@@ -1,0 +1,11 @@
+<snippet>
+	<content><![CDATA[
+#[test]
+fn ${1:name}() {
+	$0
+}
+]]></content>
+	<tabTrigger>test</tabTrigger>
+	<scope>source.rust</scope>
+	<description>test function</description>
+</snippet>

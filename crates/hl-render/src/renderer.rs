@@ -340,6 +340,7 @@ impl TextViewRenderer {
         let sel_color = colors.selection.unwrap_or(fg.with_alpha(64));
         let hl_color = colors.line_highlight.unwrap_or(fg.with_alpha(20));
         let caret_color = colors.caret.unwrap_or(fg);
+        let outline_color = fg.with_alpha(0x90);
         let caret_w = (CARET_WIDTH * scale).round().max(1.0);
         let underline_h = scale.round().max(1.0);
         let cell_w = self.cell_width(&frame.font, scale);
@@ -402,6 +403,19 @@ impl TextViewRenderer {
                     let y = top + sl.baseline + (g.font_px * 0.1).round().max(1.0);
                     push(&mut over, bx(a), y, bx(b), y + underline_h * 2.0, fg);
                 }
+            }
+            for &(a, b) in &line.outlines {
+                if b.min(re) <= a.max(rs) {
+                    continue;
+                }
+                let (x0, x1) = (bx(a).round(), bx(b).round());
+                let (y0, y1) = (top.round(), bottom.round());
+                let t = underline_h;
+                let c = outline_color;
+                push(&mut over, x0, y0, x1, y0 + t, c);
+                push(&mut over, x0, y1 - t, x1, y1, c);
+                push(&mut over, x0, y0 + t, x0 + t, y1 - t, c);
+                push(&mut over, x1 - t, y0 + t, x1, y1 - t, c);
             }
             let eol_here = line.selection_eol && line.last_row;
             let mut tail_done = !eol_here;

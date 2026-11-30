@@ -1242,6 +1242,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hl-build"
+version = "0.1.0"
+dependencies = [
+ "globset",
+ "hl-resources",
+ "regex",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "hl-commands"
 version = "0.1.0"
 dependencies = [
@@ -1335,6 +1346,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hl-snippets"
+version = "0.1.0"
+dependencies = [
+ "fancy-regex",
+ "hl-fuzzy",
+ "hl-resources",
+ "serde_json",
+]
+
+[[package]]
 name = "hl-style"
 version = "0.1.0"
 
@@ -1342,6 +1363,7 @@ version = "0.1.0"
 name = "hl-syntax"
 version = "0.1.0"
 dependencies = [
+ "fancy-regex",
  "hl-buffer",
  "hl-resources",
  "hl-style",
@@ -1354,6 +1376,20 @@ dependencies = [
 [[package]]
 name = "hl-text"
 version = "0.1.0"
+
+[[package]]
+name = "hl-theme"
+version = "0.1.0"
+dependencies = [
+ "hl-render",
+ "hl-resources",
+ "hl-style",
+ "hl-syntax",
+ "hl-ui",
+ "png",
+ "serde_json",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "hl-ui"
@@ -1378,9 +1414,11 @@ version = "0.1.0"
 dependencies = [
  "hl-buffer",
  "hl-selection",
+ "hl-snippets",
  "hl-text",
  "hl-undo",
  "proptest",
+ "regex",
  "serde_json",
 ]
 
@@ -3231,9 +3269,11 @@ dependencies = [
  "fnv",
  "once_cell",
  "onig",
+ "plist",
  "regex-syntax",
  "serde",
  "serde_derive",
+ "serde_json",
  "thiserror 2.0.21",
  "walkdir",
  "yaml-rust",

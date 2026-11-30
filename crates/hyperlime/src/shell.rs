@@ -180,6 +180,8 @@ struct TreeState {
     paths: HashMap<u64, PathBuf>,
     /// What the OPEN FILES section currently shows: (doc, title, dirty).
     open_files: Vec<(DocId, String, bool)>,
+    /// The active file last revealed in the tree.
+    revealed: Option<PathBuf>,
 }
 
 /// Tree id of the OPEN FILES section. Its rows use `OPEN_FILES + doc id`,
@@ -215,6 +217,8 @@ pub struct Shell {
     follow: bool,
     message_deadline: Option<Instant>,
     goto_cache: Option<(Vec<PathBuf>, Vec<PathBuf>)>,
+    /// The pattern currently outlined in the editor (find panel open).
+    outline: Option<(String, hl_search::FindOptions)>,
 }
 
 impl std::fmt::Debug for Shell {
@@ -370,6 +374,7 @@ impl Shell {
             follow: true,
             message_deadline: None,
             goto_cache: None,
+            outline: None,
         };
         if let Some(e) = shell.ui.widget_mut::<Embed>(embed) {
             e.bg = Some(colors.background);
@@ -474,8 +479,45 @@ impl Shell {
         self.session.doc.set_layout_env(Some(env));
     }
 
+    /// The pattern to outline: the find panel's, when it is open on a find
+    /// or replace mode with `highlight_matches` on.
+    fn outline_spec(&self) -> Option<(String, hl_search::FindOptions)> {
+        if !self.find_panel_visible()
+            || FindPanel::mode(&self.ui, self.n.find) == Some(FindMode::FindInFiles)
+        {
+            return None;
+        }
+        let o = FindPanel::options(&self.ui, self.n.find);
+        let pattern = FindPanel::pattern(&self.ui, self.n.find);
+        if !o.highlight_matches || pattern.is_empty() {
+            return None;
+        }
+        let opts = hl_search::FindOptions {
+            regex: o.regex,
+            case_sensitive: o.case_sensitive,
+            whole_word: o.whole_word,
+            ..hl_search::FindOptions::default()
+        };
+        Some((pattern, opts))
+    }
+
     fn ensure_frame(&mut self) {
         self.ensure_layout();
+        let spec = self.outline_spec();
+        let same = match (&spec, &self.outline) {
+            (Some((p, o)), Some((q, r))) => {
+                p == q
+                    && (o.regex, o.case_sensitive, o.whole_word)
+                        == (r.regex, r.case_sensitive, r.whole_word)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.session.doc.set_match_outline(spec.clone());
+            self.outline = spec;
+            self.frame = None;
+        }
         if self.frame.is_some() {
             return;
         }
@@ -588,6 +630,64 @@ impl Shell {
             self.rebuild_tree();
         }
         self.sync_open_files();
+        self.reveal_active_file();
+    }
+
+    /// Selects the active tab's file in the tree when it lies inside an
+    /// open folder, loading and expanding the folders above it.
+    fn reveal_active_file(&mut self) {
+        // Folders are stored canonical; tabs may hold the path as typed.
+        let Some(path) = self.session.doc.path().map(crate::session::canon) else {
+            return;
+        };
+        if self.tree.revealed.as_ref() == Some(&path) {
+            return;
+        }
+        self.tree.revealed = Some(path.clone());
+        let Some(root) = self
+            .tree
+            .folders
+            .iter()
+            .filter(|f| path.starts_with(f))
+            .max_by_key(|f| f.components().count())
+            .cloned()
+        else {
+            return;
+        };
+        let Ok(rel) = path.strip_prefix(&root) else {
+            return;
+        };
+        let mut chain = vec![root.clone()];
+        let mut cur = root;
+        for c in rel.components() {
+            cur = cur.join(c);
+            chain.push(cur.clone());
+        }
+        let id_of = |paths: &HashMap<u64, PathBuf>, p: &Path| {
+            paths
+                .iter()
+                .find(|(_, q)| q.as_path() == p)
+                .map(|(i, _)| *i)
+        };
+        let last = chain.len() - 1;
+        for (i, p) in chain.iter().enumerate() {
+            let Some(id) = id_of(&self.tree.paths, p) else {
+                return;
+            };
+            if i == last {
+                if let Some(t) = self.ui.widget_mut::<TreeView>(self.n.tree) {
+                    t.reveal(id);
+                }
+                break;
+            }
+            let needs_load = self
+                .ui
+                .widget_mut::<TreeView>(self.n.tree)
+                .is_some_and(|t| t.expand(id));
+            if needs_load {
+                self.load_folder(id);
+            }
+        }
     }
 
     fn set_message(&mut self, text: String) {
@@ -657,11 +757,33 @@ impl Shell {
 
     // ---- sidebar ---------------------------------------------------------------
 
+    /// Reloads settings after a change on disk; refreshes the sidebar and
+    /// Goto Anything's file list if the exclude settings changed.
+    pub fn reload_settings(&mut self) -> bool {
+        let before = format!("{:?}", self.session.file_filter());
+        let changed = self.session.reload_settings();
+        if format!("{:?}", self.session.file_filter()) != before {
+            self.goto_cache = None;
+            self.rebuild_tree();
+        }
+        changed
+    }
+
     fn dir_entries(&mut self, dir: &Path) -> Vec<Entry> {
-        let listing: Vec<DirEntryInfo> = files::read_dir_sorted(dir).unwrap_or_else(|e| {
-            app_event::log(&format!("read {}: {e}", dir.display()));
-            Vec::new()
-        });
+        let root = self
+            .tree
+            .folders
+            .iter()
+            .filter(|f| dir.starts_with(f))
+            .max_by_key(|f| f.components().count())
+            .cloned()
+            .unwrap_or_else(|| dir.to_path_buf());
+        let filter = self.session.file_filter();
+        let listing: Vec<DirEntryInfo> = files::read_dir_sorted(dir, &root, &filter)
+            .unwrap_or_else(|e| {
+                app_event::log(&format!("read {}: {e}", dir.display()));
+                Vec::new()
+            });
         listing
             .into_iter()
             .map(|e| {
@@ -681,6 +803,7 @@ impl Shell {
     fn rebuild_tree(&mut self) {
         self.tree.folders = self.session.window().folders.clone();
         self.tree.paths.clear();
+        self.tree.revealed = None;
         let mut roots = vec![
             Entry::folder(OPEN_FILES, "OPEN FILES")
                 .with_attr("open_files")
@@ -1030,7 +1153,7 @@ impl Shell {
         let files = match &self.goto_cache {
             Some((key, files)) if *key == folders => files.clone(),
             _ => {
-                let files = files::list_files(&folders, GOTO_FILE_CAP);
+                let files = files::list_files(&folders, GOTO_FILE_CAP, &self.session.file_filter());
                 self.goto_cache = Some((folders, files.clone()));
                 files
             }
@@ -1961,6 +2084,93 @@ mod tests {
         f.s.paint();
         let bar = f.s.ui.widget::<TabBar>(f.s.n.tabs).unwrap();
         assert!(bar.tabs().iter().any(|t| t.transient && t.title == "c.txt"));
+    }
+
+    #[test]
+    fn sidebar_follows_the_active_tab() {
+        let mut f = fx(FILES, true);
+        f.s.paint();
+        let base = f.t.path().to_path_buf();
+        let canon = |p: &str| std::fs::canonicalize(base.join(p)).unwrap();
+        let d = canon("proj/sub/d.txt");
+        f.run("open_file", json!({"path": d.to_string_lossy()}));
+        f.s.paint();
+        let t = f.s.ui.widget::<TreeView>(f.s.n.tree).unwrap();
+        let sel = t.selected().expect("a row is selected");
+        assert_eq!(f.s.tree.paths.get(&sel), Some(&d));
+        // The unloaded ancestor was loaded and expanded.
+        let sub = canon("proj/sub");
+        let sub_id = *f.s.tree.paths.iter().find(|(_, p)| **p == sub).unwrap().0;
+        assert!(t.is_expanded(sub_id) && t.row_of(sel).is_some());
+        // Switching back to another file moves the selection.
+        let a = canon("proj/a.txt");
+        f.run("open_file", json!({"path": a.to_string_lossy()}));
+        f.s.paint();
+        let t = f.s.ui.widget::<TreeView>(f.s.n.tree).unwrap();
+        assert_eq!(f.s.tree.paths.get(&t.selected().unwrap()), Some(&a));
+    }
+
+    #[test]
+    fn sidebar_hides_excluded_and_gitignored_entries() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("proj");
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".gitignore"), "/target\n").unwrap();
+        std::fs::write(root.join("junk.pyc"), "").unwrap();
+        std::fs::write(root.join("a.txt"), "").unwrap();
+        let session =
+            Session::with_args(DataDirs::at(t.path().join("data")), &[], &[root], false).unwrap();
+        let mut s = Shell::new(session);
+        s.set_gfx(
+            Rc::new(RefCell::new(MonoMeasure)),
+            Rc::new(RefCell::new(Fake)),
+        );
+        s.resize((1000, 700), 1.0);
+        s.paint();
+        let tree = s.ui.widget::<TreeView>(s.n.tree).unwrap();
+        let labels: Vec<String> = tree
+            .visible_rows()
+            .iter()
+            .filter_map(|(id, _)| tree.node(*id).map(|n| n.entry.label.clone()))
+            .collect();
+        assert!(labels.contains(&"src".to_string()) && labels.contains(&"a.txt".to_string()));
+        for hidden in ["target", ".git", "junk.pyc"] {
+            assert!(!labels.contains(&hidden.to_string()), "{hidden} shown");
+        }
+    }
+
+    #[test]
+    fn find_panel_outlines_matches_in_the_editor_frame() {
+        let mut f = fx(FILES, false);
+        f.run("select_by_index", json!({"index": 1}));
+        f.run("show_panel", json!({"panel": "find"}));
+        FindPanel::set_pattern(&mut f.s.ui, f.s.n.find, "one");
+        f.s.paint();
+        let fr = f.s.editor_frame().unwrap().1;
+        let b = fr.lines.iter().find(|l| l.text == "one two one").unwrap();
+        assert_eq!(b.outlines, vec![(0, 3), (8, 11)]);
+        // highlight_matches off: no outlines.
+        let mut o = FindPanel::options(&f.s.ui, f.s.n.find);
+        o.highlight_matches = false;
+        FindPanel::set_options(&mut f.s.ui, f.s.n.find, o);
+        f.s.paint();
+        let fr = f.s.editor_frame().unwrap().1;
+        assert!(fr.lines.iter().all(|l| l.outlines.is_empty()));
+        // Closing the panel clears them too.
+        o.highlight_matches = true;
+        FindPanel::set_options(&mut f.s.ui, f.s.n.find, o);
+        f.run("hide_panel", json!({}));
+        f.s.paint();
+        assert!(
+            f.s.editor_frame()
+                .unwrap()
+                .1
+                .lines
+                .iter()
+                .all(|l| l.outlines.is_empty())
+        );
     }
 
     #[test]

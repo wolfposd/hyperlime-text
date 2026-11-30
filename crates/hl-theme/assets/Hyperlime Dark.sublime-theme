@@ -1,0 +1,242 @@
+// Hyperlime Dark: an original flat, rounded UI theme.
+//
+// Everything is driven by a handful of base variables (bg, fg, accent); the
+// light and adaptive themes `extends` this file and only override variables.
+// Custom (non-Sublime) properties understood by Hyperlime's widgets:
+//   layerN.radius, layerN.inner_margin (textureless: insets the fill, so two
+//   stacked layers draw a border), selected_bg, hover_bg, dirty_color,
+//   match_fg, detail_fg, annotation_fg, selection_bg, tab_*, row_padding,
+//   indent, segment_gap.
+{
+    "variables":
+    {
+        // Base palette.
+        "bg": "#1f2329",
+        "fg": "#c9ced6",
+        "accent": "#5b9cf0",
+        "warning": "#e5b567",
+
+        // Surfaces: chrome sits below the editor, panels float above it.
+        "chrome": "color(var(bg) l(- 2.5%))",
+        "chrome_deep": "color(var(bg) l(- 5%))",
+        "raised": "color(var(bg) l(+ 5%))",
+        "field": "color(var(bg) l(- 3.5%))",
+
+        // Lines and states are overlays of the foreground, so they work on
+        // any surface.
+        "border": "color(var(fg) a(0.14))",
+        "border_strong": "color(var(fg) a(0.26))",
+        "hover": "color(var(fg) a(0.07))",
+        "pressed": "color(var(fg) a(0.15))",
+        "selected": "color(var(accent) a(0.30))",
+        "selected_idle": "color(var(fg) a(0.12))",
+        "fg_dim": "color(var(fg) a(0.62))",
+        "fg_faint": "color(var(fg) a(0.40))",
+        "match": "color(var(accent) l(+ 14%))",
+        "focus_ring": "color(var(accent) a(0.85))",
+        "on_accent": "#ffffff",
+    },
+    "rules":
+    [
+        // Every element: text colour. (Elements do not inherit.)
+        { "fg": "var(fg)" },
+
+        // --- Surfaces ---------------------------------------------------
+        { "class": "window", "layer0.tint": "var(bg)" },
+        { "class": "sidebar_container", "layer0.tint": "var(chrome)" },
+        { "class": "panel_control", "layer0.tint": "var(chrome)" },
+        {
+            "class": "overlay_control",
+            "layer0.tint": "var(border_strong)",
+            "layer0.radius": 9,
+            "layer1.tint": "var(raised)",
+            "layer1.radius": 9,
+            "layer1.inner_margin": 1,
+            "content_margin": 6,
+        },
+
+        // --- Sidebar ----------------------------------------------------
+        {
+            "class": "sidebar_tree",
+            "content_margin": [4, 6],
+            "row_padding": [8, 4],
+            "indent": 14,
+            "hover_bg": "var(hover)",
+            "selected_bg": "var(selected_idle)",
+        },
+        // The selection is accented only while the tree has focus.
+        { "class": "sidebar_tree", "attributes": ["focused"], "selected_bg": "var(selected)" },
+        { "class": "tree_row", "content_margin": [8, 3], "layer0.radius": 4 },
+        { "class": "tree_row", "attributes": ["hover"], "layer0.tint": "var(hover)" },
+        { "class": "tree_row", "attributes": ["selected"], "layer0.tint": "var(selected_idle)" },
+        {
+            "class": "tree_row",
+            "attributes": ["selected"],
+            "parents": [{ "class": "sidebar_tree", "attributes": ["focused"] }],
+            "layer0.tint": "var(selected)",
+        },
+
+        // --- Tabs -------------------------------------------------------
+        {
+            "class": "tabset_control",
+            "layer0.tint": "var(chrome_deep)",
+            "content_margin": [0, 5, 0, 0],
+            "fg": "var(fg_dim)",
+            "selected_bg": "var(bg)",
+            "hover_bg": "var(hover)",
+            "dirty_color": "var(warning)",
+            "tab_padding": 12,
+            "tab_padding_v": 6,
+            "tab_min_width": 90,
+            "tab_max_width": 220,
+            "tab_radius": 7,
+            "close_width": 20,
+        },
+        // The tab strip of the focused group is a little brighter.
+        { "class": "tabset_control", "attributes": ["focused"], "fg": "var(fg)" },
+        {
+            "class": "tab_control",
+            "content_margin": [12, 6],
+            "layer0.radius": 7,
+            "fg": "var(fg_dim)",
+        },
+        { "class": "tab_control", "attributes": ["hover"], "layer0.tint": "var(hover)" },
+        {
+            "class": "tab_control",
+            "attributes": ["selected"],
+            "layer0.tint": "var(bg)",
+            "fg": "var(fg)",
+        },
+        { "class": "tab_control", "attributes": ["dirty"], "fg": "var(warning)" },
+
+        // --- Status bar -------------------------------------------------
+        {
+            "class": "status_bar",
+            "layer0.tint": "var(chrome_deep)",
+            "content_margin": [10, 4],
+            "fg": "var(fg_dim)",
+            "hover_bg": "var(hover)",
+            "segment_gap": 14,
+        },
+
+        // --- Text input -------------------------------------------------
+        {
+            "class": "text_line_control",
+            "layer0.tint": "var(border)",
+            "layer0.radius": 6,
+            "layer1.tint": "var(field)",
+            "layer1.radius": 6,
+            "layer1.inner_margin": 1,
+            "content_margin": [9, 5],
+            "selection_bg": "color(var(accent) a(0.45))",
+        },
+        { "class": "text_line_control", "attributes": ["hover"], "layer0.tint": "var(border_strong)" },
+        { "class": "text_line_control", "attributes": ["focused"], "layer0.tint": "var(focus_ring)" },
+        // Inside the quick panel the input is a borderless strip.
+        {
+            "class": "text_line_control",
+            "parents": [{ "class": "quick_panel" }],
+            "layer0.tint": "var(border)",
+            "layer0.radius": 6,
+            "layer1.tint": "var(field)",
+            "content_margin": [10, 6],
+        },
+        {
+            "class": "text_line_control",
+            "attributes": ["focused"],
+            "parents": [{ "class": "quick_panel" }],
+            "layer0.tint": "var(focus_ring)",
+        },
+
+        // --- Quick panel ------------------------------------------------
+        {
+            "class": "quick_panel",
+            "layer0.tint": "var(border_strong)",
+            "layer0.radius": 10,
+            "layer1.tint": "var(raised)",
+            "layer1.radius": 10,
+            "layer1.inner_margin": 1,
+            "content_margin": 7,
+            "selected_bg": "var(selected)",
+            "hover_bg": "var(hover)",
+            "match_fg": "var(match)",
+            "detail_fg": "var(fg_dim)",
+            "annotation_fg": "var(fg_faint)",
+        },
+        { "class": "quick_panel_row", "content_margin": [10, 4], "layer0.radius": 5 },
+        { "class": "quick_panel_row", "attributes": ["hover"], "layer0.tint": "var(hover)" },
+        { "class": "quick_panel_row", "attributes": ["selected"], "layer0.tint": "var(selected)" },
+        { "class": "mini_quick_panel_row", "content_margin": [10, 3], "layer0.radius": 5 },
+        { "class": "mini_quick_panel_row", "attributes": ["hover"], "layer0.tint": "var(hover)" },
+        { "class": "mini_quick_panel_row", "attributes": ["selected"], "layer0.tint": "var(selected)" },
+
+        // --- Find panel -------------------------------------------------
+        { "class": "find_panel", "layer0.tint": "var(chrome)", "content_margin": [6, 4] },
+        { "class": "find_panel_row", "content_margin": 0 },
+
+        // --- Labels and buttons ----------------------------------------
+        { "class": "label_control", "fg": "var(fg_dim)", "content_margin": [4, 3] },
+        { "class": "label_control", "attributes": ["disabled"], "fg": "var(fg_faint)" },
+
+        {
+            "class": "button_control",
+            "layer0.tint": "var(border)",
+            "layer0.radius": 6,
+            "layer1.tint": "color(var(fg) a(0.06))",
+            "layer1.radius": 6,
+            "layer1.inner_margin": 1,
+            "content_margin": [13, 5],
+        },
+        { "class": "button_control", "attributes": ["hover"], "layer0.tint": "var(border_strong)", "layer1.tint": "var(hover)" },
+        { "class": "button_control", "attributes": ["pressed"], "layer1.tint": "var(pressed)" },
+        { "class": "button_control", "attributes": ["focused"], "layer0.tint": "var(focus_ring)" },
+        { "class": "button_control", "attributes": ["disabled"], "fg": "var(fg_faint)", "layer1.tint": "color(var(fg) a(0.02))" },
+        // Compact buttons in the find panel's fixed-height rows.
+        { "class": "button_control", "parents": [{ "class": "find_panel" }], "content_margin": [12, 2] },
+        // The default (primary) button.
+        {
+            "class": "button_control",
+            "attributes": ["default"],
+            "layer0.tint": "var(accent)",
+            "layer1.tint": "var(accent)",
+            "fg": "var(on_accent)",
+        },
+        {
+            "class": "button_control",
+            "attributes": ["default", "hover"],
+            "layer0.tint": "color(var(accent) l(+ 6%))",
+            "layer1.tint": "color(var(accent) l(+ 6%))",
+        },
+        {
+            "class": "button_control",
+            "attributes": ["default", "pressed"],
+            "layer0.tint": "color(var(accent) l(- 6%))",
+            "layer1.tint": "color(var(accent) l(- 6%))",
+        },
+
+        // Toggle buttons: find options, panel toolbar.
+        {
+            "class": "icon_button_control",
+            "layer0.radius": 5,
+            "layer0.tint": "color(var(fg) a(0))",
+            "layer1.radius": 5,
+            "layer1.inner_margin": 1,
+            "content_margin": [4, 3],
+            "fg": "var(fg_dim)",
+        },
+        { "class": "icon_button_control", "attributes": ["hover"], "layer0.tint": "var(hover)", "fg": "var(fg)" },
+        { "class": "icon_button_control", "attributes": ["pressed"], "layer0.tint": "var(pressed)" },
+        {
+            "class": "icon_button_control",
+            "attributes": ["selected"],
+            "layer0.tint": "color(var(accent) a(0.6))",
+            "layer1.tint": "color(var(accent) a(0.28))",
+            "fg": "var(fg)",
+        },
+        {
+            "class": "icon_button_control",
+            "attributes": ["selected", "hover"],
+            "layer1.tint": "color(var(accent) a(0.4))",
+        },
+    ],
+}

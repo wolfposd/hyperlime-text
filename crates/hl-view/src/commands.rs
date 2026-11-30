@@ -31,16 +31,16 @@ fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str)
 }
 
-fn plain(r: Region) -> Item {
+pub(crate) fn plain(r: Region) -> Item {
     (r, None)
 }
 
-fn caret(p: Point) -> Item {
+pub(crate) fn caret(p: Point) -> Item {
     (Region::point(p), None)
 }
 
 /// A region from `a` to `b` taking the direction of `like`.
-fn directed(like: Region, begin: Point, end: Point) -> Region {
+pub(crate) fn directed(like: Region, begin: Point, end: Point) -> Region {
     if like.is_reversed() {
         Region::new(end, begin)
     } else {
@@ -140,6 +140,7 @@ impl View {
         let orig: Vec<Region> = specs.iter().map(|(r, _)| *r).collect();
         let items = sel(&applied, &orig);
         self.set_regions(items);
+        self.snippet_after_edit(&applied.changes);
         let after = self.regions();
         self.history.commit(after);
     }
@@ -175,7 +176,7 @@ impl View {
 
     /// Map regions through forward changes. Non-empty regions keep their
     /// text; cursors use `cursor_bias`.
-    fn map_regions(regs: &[Region], changes: &[Change], cursor_bias: Bias) -> Vec<Item> {
+    pub(crate) fn map_regions(regs: &[Region], changes: &[Change], cursor_bias: Bias) -> Vec<Item> {
         regs.iter()
             .map(|r| {
                 if r.is_empty() {
@@ -284,6 +285,17 @@ impl View {
                     self.cmd_expand_word();
                     CommandResult::Handled
                 }
+                Some("brackets") => {
+                    self.cmd_expand_brackets();
+                    CommandResult::Handled
+                }
+                Some("indentation") => {
+                    self.cmd_expand_indentation();
+                    CommandResult::Handled
+                }
+                Some("scope") => CommandResult::Error(
+                    "expand_selection to scope needs syntax highlighting".into(),
+                ),
                 other => CommandResult::Error(format!("expand_selection: bad \"to\": {other:?}")),
             },
             "find_under_expand" => {
@@ -314,6 +326,13 @@ impl View {
                 CommandResult::Handled
             }
             "insert_snippet" => self.cmd_insert_snippet(args),
+            "next_field" => self.cmd_next_field(true),
+            "prev_field" => self.cmd_next_field(false),
+            "clear_fields" => {
+                self.snippet = None;
+                CommandResult::Handled
+            }
+            "commit_completion" => self.cmd_commit_completion(args),
             "undo" => self.history_step(|h| h.undo()),
             "redo" => self.history_step(|h| h.redo()),
             "soft_undo" => self.history_step(|h| h.soft_undo()),
@@ -359,8 +378,14 @@ impl View {
                 self.cmd_case(false);
                 CommandResult::Handled
             }
+            "toggle_comment" => self.cmd_toggle_comment(arg_bool(args, "block", false)),
+            "transpose" => {
+                self.cmd_transpose();
+                CommandResult::Handled
+            }
             _ => return CommandResult::Unknown,
         };
+        self.snippet_validate(name);
         let history_cmd = matches!(name, "undo" | "redo" | "soft_undo" | "soft_redo");
         if !history_cmd && self.buffer.change_count() == count {
             let after = self.regions();
@@ -400,30 +425,55 @@ impl View {
     fn cmd_insert(&mut self, chars: &str) {
         let regs = self.regions();
         let tab = self.tab();
-        let specs: Vec<(Region, String)> = regs
-            .iter()
-            .map(|r| {
-                let b = r.begin();
-                let text = if chars == "\n" && self.settings.auto_indent {
-                    let line = self.buffer.line_of(b);
-                    let col = b - self.buffer.line_region(line).a;
-                    let ws: String = motion::leading_ws(&self.buffer, line)
-                        .chars()
-                        .take(col)
-                        .collect();
-                    format!("\n{ws}")
-                } else if chars == "\t" && self.settings.translate_tabs_to_spaces {
-                    let col = motion::visual_col(&self.buffer, tab, b);
-                    " ".repeat(tab - col % tab)
-                } else {
-                    chars.to_string()
-                };
-                (*r, text)
-            })
-            .collect();
+        let newline = chars == "\n";
+        // The decrease-indent rule only applies to single inserted chars.
+        let single = !newline && chars.chars().count() == 1;
+        let mut specs: Vec<(Region, String)> = Vec::with_capacity(regs.len() * 2);
+        let mut insert_idx: Vec<usize> = Vec::with_capacity(regs.len());
+        let mut dedented: BTreeSet<usize> = BTreeSet::new();
+        for r in &regs {
+            let b = r.begin();
+            let text = if newline && self.settings.auto_indent {
+                let line = self.buffer.line_of(b);
+                let col = b - self.buffer.line_region(line).a;
+                let ws: String = motion::leading_ws(&self.buffer, line)
+                    .chars()
+                    .take(col)
+                    .collect();
+                let mut t = format!("\n{ws}");
+                let lr = self.buffer.line_region(line);
+                let upto = self.buffer.substr(Region::new(lr.a, b));
+                if crate::indent_rules::increase_indent(&self.settings, &upto) {
+                    t.push_str(&crate::indent_rules::indent_unit(&self.settings, tab));
+                }
+                t
+            } else if chars == "\t" && self.settings.translate_tabs_to_spaces {
+                let col = motion::visual_col(&self.buffer, tab, b);
+                " ".repeat(tab - col % tab)
+            } else {
+                chars.to_string()
+            };
+            if single {
+                // Typing e.g. a closing brace may dedent the current line;
+                // at most once per line, and only when the insert cannot
+                // overlap the dedent region at the line start.
+                let line = self.buffer.line_of(b);
+                let lr = self.buffer.line_region(line);
+                let n = crate::indent_rules::dedent_len(&self.buffer.substr(lr), tab);
+                if n > 0 && b >= lr.a + n && dedented.insert(line) {
+                    let upto = format!("{}{}", self.buffer.substr(Region::new(lr.a, b)), text);
+                    if crate::indent_rules::decrease_indent(&self.settings, &upto) {
+                        specs.push((Region::new(lr.a, lr.a + n), String::new()));
+                    }
+                }
+            }
+            insert_idx.push(specs.len());
+            specs.push((*r, text));
+        }
         self.edit("insert", specs, |ap, _| {
-            (0..ap.starts.len())
-                .map(|i| caret(ap.starts[i] + ap.lens[i]))
+            insert_idx
+                .iter()
+                .map(|&i| caret(ap.starts[i] + ap.lens[i]))
                 .collect()
         });
     }
@@ -607,6 +657,7 @@ impl View {
                 "eof" => len,
                 "hardbol" => lr.a,
                 "hardeol" => lr.b,
+                "brackets" => crate::brackets::jump_target(&self.buffer, p).unwrap_or(p),
                 "bol" | "eol" if layout.is_some() => {
                     let rows = LineRows::new(&self.buffer, line, layout.as_deref_mut().unwrap());
                     let row = rows.row_of(p);

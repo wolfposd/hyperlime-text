@@ -369,6 +369,59 @@ pub fn clamp_scroll_x(frame: &TextViewFrame, sx: f32, metrics: &mut dyn Metrics)
     sx.clamp(0.0, max)
 }
 
+/// Lines searched above and below the visible ones for match outlines, so
+/// scrolling by a few lines never shows an unfinished frame.
+pub const OUTLINE_MARGIN_LINES: usize = 20;
+
+/// The matches of `pattern` in the visible lines of `frame` (plus
+/// [`OUTLINE_MARGIN_LINES`] either side), as buffer regions.
+pub fn visible_matches(
+    buf: &hl_buffer::Buffer,
+    frame: &TextViewFrame,
+    pattern: &str,
+    opts: &hl_search::FindOptions,
+) -> Vec<hl_text::Region> {
+    let (Some(lo), Some(hi)) = (
+        frame.lines.iter().map(|l| l.number).min(),
+        frame.lines.iter().map(|l| l.number).max(),
+    ) else {
+        return Vec::new();
+    };
+    if pattern.is_empty() {
+        return Vec::new();
+    }
+    let last = buf.line_count().saturating_sub(1);
+    let a = buf.line_region(lo.saturating_sub(OUTLINE_MARGIN_LINES)).a;
+    let b = buf.line_region((hi + OUTLINE_MARGIN_LINES).min(last)).b;
+    hl_search::find::find_all(buf, pattern, opts, Some(&[hl_text::Region::new(a, b)]))
+}
+
+/// Sets `FrameLine::outlines` from the buffer-wide `matches`: each match is
+/// clipped to every buffer line it touches (empty matches are skipped).
+pub fn apply_outlines(
+    frame: &mut TextViewFrame,
+    buf: &hl_buffer::Buffer,
+    matches: &[hl_text::Region],
+) {
+    for fl in &mut frame.lines {
+        fl.outlines.clear();
+        let lr = buf.line_region(fl.number);
+        let first = matches.partition_point(|m| m.end() <= lr.a);
+        for m in &matches[first..] {
+            if m.begin() > lr.b {
+                break;
+            }
+            let (s, e) = (m.begin().max(lr.a), m.end().min(lr.b));
+            if e > s {
+                let range = (s - lr.a, e - lr.a);
+                if !fl.outlines.contains(&range) {
+                    fl.outlines.push(range);
+                }
+            }
+        }
+    }
+}
+
 /// Build the frame for the visible lines. `spans` supplies styled spans for a
 /// range of lines (one `Vec` per line).
 pub fn build_frame(
@@ -466,6 +519,44 @@ mod tests {
     fn build(v: &View, h: u32, sy: f32) -> TextViewFrame {
         let (f, c) = (FontConfig::default(), colors());
         build_frame(v, &vp(&f, &c, h, sy), &mut |_| Vec::new())
+    }
+
+    #[test]
+    fn outlines_cover_matches_in_visible_lines_only() {
+        let text: String = (0..200).map(|i| format!("foo {i} foo\n")).collect();
+        let v = view(&text);
+        let (font, c) = (FontConfig::default(), colors());
+        let lh = line_height(&font, 1.0);
+        // Scrolled to line 100; ten lines visible.
+        let mut f = build_frame(
+            &v,
+            &vp(&font, &c, (lh * 10.0) as u32, lh * 100.0),
+            &mut |_| Vec::new(),
+        );
+        let m = visible_matches(v.buffer(), &f, "foo", &hl_search::FindOptions::default());
+        // Visible lines 100..=111 plus the margin on both sides, 2 matches each.
+        assert!(m.len() < 200 * 2, "limited to the visible range");
+        assert!(m.len() >= 2 * (10 + 2 * OUTLINE_MARGIN_LINES) - 4);
+        apply_outlines(&mut f, v.buffer(), &m);
+        assert_eq!(f.lines[0].number, 100);
+        assert_eq!(f.lines[0].outlines, vec![(0, 3), (8, 11)]);
+        assert!(f.lines.iter().all(|l| l.outlines.len() == 2));
+    }
+
+    #[test]
+    fn outlines_clip_multiline_matches_per_line() {
+        let v = view("ab\ncd\nef");
+        let mut f = build(&v, 400, 0.0);
+        let opts = hl_search::FindOptions {
+            regex: true,
+            ..Default::default()
+        };
+        let m = visible_matches(v.buffer(), &f, "b\\nc", &opts);
+        apply_outlines(&mut f, v.buffer(), &m);
+        assert_eq!(f.lines[0].outlines, vec![(1, 2)]);
+        assert_eq!(f.lines[1].outlines, vec![(0, 1)]);
+        assert!(f.lines[2].outlines.is_empty());
+        assert!(visible_matches(v.buffer(), &f, "", &opts).is_empty());
     }
 
     #[test]

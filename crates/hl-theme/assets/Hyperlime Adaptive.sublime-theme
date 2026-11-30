@@ -1,0 +1,20 @@
+// Hyperlime Adaptive: the dark theme's rules, coloured from the editor's
+// colour scheme. The app provides the variables `--background`,
+// `--foreground` and optionally `--accent` / `--warning`; without them the
+// dark palette's defaults apply. Surfaces and states are derived relative to
+// the background, so the chrome follows light and dark schemes alike.
+{
+    "extends": "Hyperlime Dark.sublime-theme",
+    "variables":
+    {
+        "bg": "var(--background, #1f2329)",
+        "fg": "var(--foreground, #c9ced6)",
+        "accent": "var(--accent, #5b9cf0)",
+        "warning": "var(--warning, #e5b567)",
+
+        "chrome": "color(var(bg) l(- 3%))",
+        "chrome_deep": "color(var(bg) l(- 5.5%))",
+        "raised": "color(var(bg) l(+ 4%))",
+        "field": "color(var(bg) l(- 3%))",
+    },
+}

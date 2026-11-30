@@ -320,6 +320,114 @@ impl Highlighter {
         (out, converged)
     }
 
+    /// Parse state and scope path at the start of `line`, from the nearest
+    /// trusted checkpoint (nothing is cached).
+    fn state_at(&self, buf: &dyn LineSource, line: usize) -> (ParseState, ScopeStack) {
+        let (key, cp) = self.nearest(line.min(self.clean_until));
+        let mut parse = cp.parse.clone();
+        let mut path = cp.hl.path.clone();
+        for l in key..line {
+            let text = line_text(buf, l);
+            for (_, op) in parse
+                .parse_line(&text, self.syntaxes.set())
+                .unwrap_or_default()
+            {
+                let _ = path.apply(&op);
+            }
+        }
+        (parse, path)
+    }
+
+    /// Streams the scope segments of `lines` (clamped to the buffer):
+    /// `f(line, text_with_newline, byte_range, scope_stack)` for each
+    /// non-empty segment, in order. The newline is part of the text.
+    pub(crate) fn scan(
+        &self,
+        buf: &dyn LineSource,
+        lines: Range<usize>,
+        mut f: impl FnMut(usize, &str, Range<usize>, &ScopeStack),
+    ) {
+        let end = lines.end.min(buf.line_count());
+        if lines.start >= end {
+            return;
+        }
+        let (mut parse, mut path) = self.state_at(buf, lines.start);
+        for line in lines.start..end {
+            let text = line_text(buf, line);
+            let ops = parse
+                .parse_line(&text, self.syntaxes.set())
+                .unwrap_or_default();
+            let mut prev = 0;
+            for (idx, op) in &ops {
+                if *idx > prev {
+                    f(line, &text, prev..*idx, &path);
+                    prev = *idx;
+                }
+                let _ = path.apply(op);
+            }
+            if prev < text.len() {
+                f(line, &text, prev..text.len(), &path);
+            }
+        }
+    }
+
+    /// The scope of the character at `point`, as Sublime's space-separated
+    /// name with a trailing space, e.g.
+    /// `"source.rust meta.function.rust string.quoted.double.rust "`. The
+    /// end-of-line position reports the newline's scope. `None` past the end
+    /// of the buffer. Parses from the nearest cached checkpoint to the line
+    /// only (no state is stored).
+    pub fn scope_at(&self, buf: &dyn LineSource, point: usize) -> Option<String> {
+        let line = buf.line_of(point);
+        let col = point.checked_sub(buf.full_line_region(line).begin())?;
+        let text = line_text(buf, line);
+        let chars = text.chars().count();
+        // `text` always ends in a (possibly virtual) newline, so the caret
+        // position at the very end of the buffer is still valid.
+        if col >= chars {
+            return None;
+        }
+        let byte = text.char_indices().nth(col).map_or(text.len(), |(b, _)| b);
+        let (mut parse, mut path) = self.state_at(buf, line);
+        for (idx, op) in parse
+            .parse_line(&text, self.syntaxes.set())
+            .unwrap_or_default()
+        {
+            if idx > byte {
+                break;
+            }
+            let _ = path.apply(&op);
+        }
+        Some(scope_string(&path))
+    }
+
+    /// The scopes of `line` as `(char range relative to the line start, scope
+    /// string)`, tiling the line's text (without its newline); adjacent
+    /// ranges with equal scopes are merged. An empty line yields nothing.
+    /// Meant for `extract_scope`-style features.
+    pub fn scope_ranges_for_line(
+        &self,
+        buf: &dyn LineSource,
+        line: usize,
+    ) -> Vec<(Range<usize>, String)> {
+        let mut out: Vec<(Range<usize>, String)> = Vec::new();
+        self.scan(buf, line..line + 1, |_, text, bytes, path| {
+            let content = text.strip_suffix('\n').unwrap_or(text);
+            if bytes.start >= content.len() {
+                return;
+            }
+            let b_end = bytes.end.min(content.len());
+            let a = content[..bytes.start].chars().count();
+            let b = a + content[bytes.start..b_end].chars().count();
+            let sc = scope_string(path);
+            match out.last_mut() {
+                Some(last) if last.1 == sc && last.0.end == a => last.0.end = b,
+                _ => out.push((a..b, sc)),
+            }
+        });
+        out
+    }
+
     /// The checkpoint with the largest key <= `line`.
     fn nearest(&self, line: usize) -> (usize, &Checkpoint) {
         self.checkpoints
@@ -354,6 +462,25 @@ impl Highlighter {
         }
         spans
     }
+}
+
+/// Line `line` with a trailing `\n` (added if the buffer's last line has none).
+pub(crate) fn line_text(buf: &dyn LineSource, line: usize) -> String {
+    let mut t = buf.substr(buf.full_line_region(line));
+    if !t.ends_with('\n') {
+        t.push('\n');
+    }
+    t
+}
+
+/// Sublime-style scope name: elements separated by spaces, trailing space.
+pub(crate) fn scope_string(path: &ScopeStack) -> String {
+    let mut s = String::new();
+    for sc in path.as_slice() {
+        s.push_str(&sc.build_string());
+        s.push(' ');
+    }
+    s
 }
 
 #[cfg(test)]

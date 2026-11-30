@@ -1,0 +1,14 @@
+{
+    // Generic make build: applies whenever a makefile exists somewhere in
+    // the current file's folder hierarchy.
+    "name": "Make",
+    "cmd": ["make"],
+    // gcc/make diagnostics: `src/main.c:12:5: error: ...` or
+    // `Makefile:4: *** missing target.  Stop.`
+    "file_regex": "^(?P<file>[^:]+):(?P<line>\\d+):(?:(?P<column>\\d+):)?\\s*(?P<message>.*)$",
+    "keyfiles": ["Makefile", "makefile", "GNUmakefile"],
+    "variants": [
+        { "name": "Clean", "cmd": ["make", "clean"] },
+        { "name": "Run", "shell_cmd": "make run" },
+    ],
+}

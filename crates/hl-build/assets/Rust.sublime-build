@@ -1,0 +1,15 @@
+{
+    // Hyperlime's default Rust build: build the Cargo package of the
+    // current file.
+    "name": "Rust",
+    "cmd": ["cargo", "build"],
+    // rustc diagnostics point at the source like `  --> src/main.rs:3:14`.
+    "file_regex": "^\\s*-->\\s*(?P<file>.+):(?P<line>\\d+):(?P<column>\\d+)",
+    "selector": "source.rust",
+    "variants": [
+        { "name": "Run", "cmd": ["cargo", "run"] },
+        { "name": "Test", "cmd": ["cargo", "test"] },
+        { "name": "Check", "cmd": ["cargo", "check"] },
+        { "name": "Build (release)", "cmd": ["cargo", "build", "--release"] },
+    ],
+}

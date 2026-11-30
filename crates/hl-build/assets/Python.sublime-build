@@ -1,0 +1,12 @@
+{
+    // Hyperlime's default Python build: run the current file unbuffered.
+    "name": "Python",
+    "cmd": ["python3", "-u", "$file"],
+    // Traceback frames look like `  File "main.py", line 3, in <module>`.
+    "file_regex": "^[ ]*File \"(?P<file>[^\"]+)\", line (?P<line>\\d+)(?:, in (?P<message>.+))?$",
+    "selector": "source.python",
+    "file_patterns": ["*.py"],
+    "variants": [
+        { "name": "Syntax check", "cmd": ["python3", "-m", "py_compile", "$file"] },
+    ],
+}

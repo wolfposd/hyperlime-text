@@ -217,14 +217,18 @@ Wave B integration (done): a `Session` owns document, command registry, settings
 - App shell: window model with tabs (one group), sidebar with lazy folder loading and preview tabs, command palette, Goto Anything (files, `:line`), find/replace/find-in-files panels with a Find Results tab, status bar.
 - Known issues: quick-panel match highlighting misplaces highlighted runs; sidebar shows `.claude`/`target` (needs `folder_exclude_patterns` + .gitignore); no highlight_matches drawing; Goto `@symbol`/`#word` stubs; menus (status bar, context, tabs) only log.
 
-**Wave D: features (parallel)**
+**Wave D: features (in progress)**
+- Batch 1 done (engines, not yet wired into the app): `hl-syntax` scope-at-point, selector matching, comment/indent metadata, symbols; `hl-view` toggle_comment, bracket navigation, indentation rules, transpose (Mistral); `hl-snippets` snippet engine, field navigation, completions (Sonnet); `hl-build` build systems (Mistral); review fixes (palette highlights, sidebar excludes + .gitignore, find-match outlines, sidebar follows active tab).
+- Batch 2: wire the above into the app (comment tokens/indent rules from metadata, `selector` contexts, bracket highlight, completion popup, Tab triggers, build output panel + error navigation, Goto `@symbol`, theme switching), then folding/minimap, split layouts/multiple windows, projects/hot exit, menus.
+
+**Wave D plan (original)**
 - Goto Anything (`file@symbol:line#term`), symbol list from `.tmPreferences`.
 - Toggle comment, indentation rules, bracket matching, auto-pairing, folding, minimap.
 - Snippets and completions (buffer words + `.sublime-completions`).
 - Build systems (`exec`, output panel, result-regex navigation).
 - Projects (`.sublime-project`), multiple windows, hot exit / session restore.
 
-**Wave E: theme engine**
+**Wave E: theme engine (engine and themes done in `hl-theme`; app wiring in Wave D batch 2)**
 - `.sublime-theme` engine and an original Hyperlime default theme (light, dark, adaptive).
 
 ### Working method

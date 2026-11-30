@@ -1,0 +1,15 @@
+[package]
+name = "hl-snippets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hl-resources.workspace = true
+hl-fuzzy = { path = "../hl-fuzzy" }
+fancy-regex = "0.16"
+serde_json = "1"

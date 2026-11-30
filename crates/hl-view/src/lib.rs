@@ -62,22 +62,56 @@
 //!   `insert_line_after` / `insert_line_before` open an indented line (once
 //!   per touched line). `sort_lines` sorts the selected lines (or the buffer).
 //!   `find_under_expand_skip` drops the last selection and selects the next
-//!   match instead. `insert_snippet` is a minimal engine (see
-//!   `line_commands`): `$SELECTION`, defaults, caret at `$0`.
+//!   match instead.
+//! - Snippets (`insert_snippet`, `next_field`, `prev_field`, `clear_fields`,
+//!   `commit_completion`): see the `fields` module. Each cursor gets its own
+//!   expansion; field 1 is selected (mirrors too), Tab-style navigation moves
+//!   between fields, mirrors follow edits, `$0` ends the session.
+//!   [`View::has_next_field`] / [`View::has_prev_field`] are for keymap
+//!   contexts.
 //! - `toggle_setting {"setting": name}` flips a boolean setting
 //!   (`word_wrap`, `translate_tabs_to_spaces`, `auto_indent`);
 //!   `set_setting {"setting": name, "value": v}` sets those and the numeric
 //!   `wrap_width`, `tab_size`.
+//! - `toggle_comment {"block": bool}` comments with
+//!   `ViewSettings::line_comment` (or `block_comment` as fallback / in block
+//!   mode): line mode comments every non-blank touched line at the minimum
+//!   indentation of those lines, or uncomments when all of them are already
+//!   commented; block mode wraps/unwraps each selection (or its line).
+//! - `move_to {"to": "brackets"}` jumps to the match of the bracket next
+//!   to the caret, or to the opening bracket of the innermost enclosing pair;
+//!   [`matching_bracket`] exposes the pair for highlighting.
+//!   `expand_selection {"to": "brackets"}` selects the contents of the
+//!   nearest enclosing pair, then the pair including its brackets, then
+//!   keeps stepping outward; `{"to": "indentation"}` selects the
+//!   surrounding lines with the same or deeper indentation (blank lines do
+//!   not end the block); `{"to": "scope"}` is an error until syntax
+//!   scopes exist.
+//! - Indentation rules: with `auto_indent`, `insert "\n"` adds one level
+//!   when the line up to the caret matches `increase_indent_pattern`; typing
+//!   a single char that makes the line up to the caret match
+//!   `decrease_indent_pattern` dedents the line one level. Both patterns are
+//!   `regex`-crate patterns, matched up to the caret, and inert when `None`.
+//! - `transpose` swaps the two characters around each caret (at the buffer
+//!   end the last two; nothing at the start or across a newline), or rotates
+//!   the texts of two or more selections.
 
 #![warn(missing_docs)]
 
+mod brackets;
 mod clock;
 mod commands;
+mod comment;
+mod fields;
+mod indent_rules;
 mod line_commands;
 mod motion;
 pub mod testing;
+mod transpose;
 mod wrap;
 
+#[cfg(test)]
+mod fields_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -90,6 +124,7 @@ use hl_selection::Selection;
 use hl_text::{Change, Region};
 use hl_undo::UndoHistory;
 
+pub use brackets::matching_bracket;
 pub use clock::{Clock, ManualClock, MonotonicClock};
 pub use wrap::{MonospaceLayout, WrapLayout};
 
@@ -115,6 +150,24 @@ pub struct ViewSettings {
     /// Column to wrap at when `word_wrap` is on; `0` wraps at the window
     /// width.
     pub wrap_width: usize,
+    /// Line comment token (e.g. `"// "`, including any trailing space) used
+    /// by `toggle_comment`. Filled from syntax metadata by the app; `None`
+    /// until then, in which case line commenting falls back to block
+    /// comments (or does nothing when those are unset too).
+    pub line_comment: Option<String>,
+    /// Block comment tokens `(open, close)` (e.g. `("/*", "*/")`) used by
+    /// `toggle_comment {"block": true}` and as the line-mode fallback.
+    pub block_comment: Option<(String, String)>,
+    /// Regex (syntax of the `regex` crate, like tmPreferences
+    /// `increaseIndentPattern`) matched against the current line up to the
+    /// caret when `insert "\n"` runs with `auto_indent` on; a match adds one
+    /// indent level to the new line. An invalid pattern never matches.
+    pub increase_indent_pattern: Option<String>,
+    /// Regex (tmPreferences `decreaseIndentPattern`) matched against the
+    /// current line up to the caret after a single character was inserted; a
+    /// match dedents that line by one level. An invalid pattern never
+    /// matches.
+    pub decrease_indent_pattern: Option<String>,
 }
 
 impl Default for ViewSettings {
@@ -127,6 +180,10 @@ impl Default for ViewSettings {
             viewport_lines: 40,
             word_wrap: false,
             wrap_width: 0,
+            line_comment: None,
+            block_comment: None,
+            increase_indent_pattern: None,
+            decrease_indent_pattern: None,
         }
     }
 }
@@ -169,6 +226,12 @@ pub const COMMAND_NAMES: &[&str] = &[
     "insert_line_before",
     "sort_lines",
     "insert_snippet",
+    "next_field",
+    "prev_field",
+    "clear_fields",
+    "commit_completion",
+    "toggle_comment",
+    "transpose",
 ];
 
 /// Outcome of [`View::run_command`].
@@ -191,6 +254,9 @@ pub(crate) struct FindState {
     pub(crate) whole_word: bool,
 }
 
+/// Maps an `insert_snippet` `name` to snippet contents.
+pub type SnippetResolver = Box<dyn Fn(&str) -> Option<String> + Send>;
+
 /// A buffer with selection, undo history and settings. See the
 /// [crate docs](crate).
 pub struct View {
@@ -202,6 +268,9 @@ pub struct View {
     pub(crate) taken: u64,
     pub(crate) line_clip: Option<String>,
     pub(crate) find_state: Option<FindState>,
+    pub(crate) snippet: Option<fields::Session>,
+    pub(crate) file_path: Option<String>,
+    pub(crate) snippet_resolver: Option<SnippetResolver>,
 }
 
 impl fmt::Debug for View {
@@ -242,6 +311,9 @@ impl View {
             taken,
             line_clip: None,
             find_state: None,
+            snippet: None,
+            file_path: None,
+            snippet_resolver: None,
         }
     }
 

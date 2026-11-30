@@ -15,6 +15,7 @@ hl-buffer = { path = "crates/hl-buffer" }
 hl-selection = { path = "crates/hl-selection" }
 hl-undo = { path = "crates/hl-undo" }
 hl-resources = { path = "crates/hl-resources" }
+hl-snippets = { path = "crates/hl-snippets" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

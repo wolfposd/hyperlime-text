@@ -122,11 +122,16 @@ impl DisplayList {
                 });
             } else if let Some(t) = layer.tint {
                 let a = (t.a as f32 * layer.opacity.clamp(0.0, 1.0)).round() as u8;
+                // Without a texture, a non-zero `inner_margin` insets the
+                // fill (stacking two layers gives a border).
+                let m = layer.inner_margin.scaled(scale);
+                let inset = m.left.max(m.top).max(m.right).max(m.bottom);
+                let rect = rect.inset(m);
                 if a > 0 && rect.w > 0.0 && rect.h > 0.0 {
                     self.push(DrawCmd::Rect {
                         rect,
                         color: t.with_alpha(a),
-                        radius: layer.radius * scale,
+                        radius: (layer.radius * scale - inset).max(0.0),
                     });
                 }
             }

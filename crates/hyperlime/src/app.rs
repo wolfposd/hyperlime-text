@@ -253,7 +253,7 @@ impl ApplicationHandler<AppEvent> for App {
                 self.after_input(el);
             }
             AppEvent::SettingsChanged => {
-                if self.shell.session.reload_settings() {
+                if self.shell.reload_settings() {
                     self.shell.invalidate();
                     self.request_redraw();
                 }

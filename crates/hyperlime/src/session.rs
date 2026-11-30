@@ -1106,6 +1106,11 @@ impl Session {
         }
     }
 
+    /// The sidebar / Goto Anything / find in files exclude settings.
+    pub fn file_filter(&self) -> crate::files::FileFilter {
+        crate::files::FileFilter::from_settings(&self.store.view_settings(None))
+    }
+
     /// Starts a find in files (args: `pattern`, `where`, options). The
     /// result opens in a "Find Results" tab when
     /// [`poll_background`](Self::poll_background) sees it finished.
@@ -1121,7 +1126,9 @@ impl Session {
             return;
         }
         let where_text = args.get("where").and_then(Value::as_str).unwrap_or("");
-        let filter = WhereFilter::parse(where_text);
+        let mut filter = WhereFilter::parse(where_text);
+        let excludes = self.file_filter().exclude_tokens();
+        filter.add_excludes(excludes.iter().map(String::as_str));
         let open = self.open_paths();
         let mut roots: Vec<PathBuf> = Vec::new();
         for (sp, excluded) in &filter.specials {
@@ -1911,6 +1918,38 @@ mod tests {
         // Scratch: closing never prompts, even when edited.
         f.s.run_command("insert", &json!({"characters": "x"}));
         assert!(!f.s.doc.needs_save_prompt());
+    }
+
+    #[test]
+    fn find_in_files_applies_exclude_and_binary_patterns() {
+        let mut f = fx();
+        let _ = files3(&f);
+        for n in ["skip.pyc", "pic.png", "CVS/x.txt"] {
+            let p = f.t.path().join(n);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "text of it\n").unwrap();
+        }
+        f.s.add_folder(f.t.path());
+        f.s.run_command("find_in_files", &json!({"pattern": "text of", "where": ""}));
+        for _ in 0..400 {
+            if f.s.poll_background() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let text = f.text();
+        assert!(text.contains("3 matches across 3 files"), "{text}");
+        assert!(!text.contains("skip.pyc") && !text.contains("pic.png") && !text.contains("CVS"));
+    }
+
+    #[test]
+    fn file_filter_reads_settings_defaults() {
+        let f = fx();
+        let ff = f.s.file_filter();
+        assert!(ff.respect_gitignore);
+        assert!(ff.folders.contains(&".git".to_string()));
+        assert!(ff.files.contains(&"*.pyc".to_string()));
+        assert!(ff.binary.contains(&"*.png".to_string()));
     }
 
     #[test]

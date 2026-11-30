@@ -65,6 +65,8 @@ pub struct Document {
     layout_env: Option<LayoutEnv>,
     /// `highlight_line`: tint the lines holding carets.
     highlight_line: bool,
+    /// Pattern whose matches are outlined (find panel with highlight_matches).
+    match_outline: Option<(String, hl_search::FindOptions)>,
     /// `scroll_past_end`: the last line may scroll to the middle.
     scroll_past_end: bool,
     /// Display name of a scratch document (Find Results); no save prompts.
@@ -137,6 +139,7 @@ impl Document {
             settings: None,
             layout_env: None,
             highlight_line: true,
+            match_outline: None,
             scroll_past_end: true,
             scratch_name: None,
         }
@@ -205,6 +208,9 @@ impl Document {
             word_wrap: s.get_bool("word_wrap", defaults.word_wrap),
             wrap_width: s.get_u64("wrap_width", 0) as usize,
             viewport_lines: self.view.settings().viewport_lines,
+            // Language-specific fields come from syntax metadata, not from
+            // settings: keep whatever the document set.
+            ..self.view.settings().clone()
         };
         let highlight_line = s.get_bool("highlight_line", true);
         let scroll_past_end = s.get_bool("scroll_past_end", true);
@@ -503,8 +509,20 @@ impl Document {
         f
     }
 
-    /// Drops the caret-line tint when `highlight_line` is off.
+    /// Outline every match of this pattern in the visible lines (`None`
+    /// clears). Takes effect on the next layout.
+    pub fn set_match_outline(&mut self, outline: Option<(String, hl_search::FindOptions)>) {
+        self.match_outline = outline;
+    }
+
+    /// Drops the caret-line tint when `highlight_line` is off and draws the
+    /// match outlines.
     fn apply_line_highlight(&self, f: &mut TextViewFrame) {
+        if let (Some((pattern, opts)), None) = (&self.match_outline, &self.preedit) {
+            let buf = self.view.buffer();
+            let m = frame::visible_matches(buf, f, pattern, opts);
+            frame::apply_outlines(f, buf, &m);
+        }
         if !self.highlight_line {
             for l in &mut f.lines {
                 l.highlighted = false;

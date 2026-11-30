@@ -43,4 +43,25 @@
 	"word_separators": "./\\()\"'-:,.;<>~!@#$%^&*|+=[]{}`~?",
 	// Insert closing brackets and quotes, and skip over them when typed.
 	"auto_match_enabled": true,
+
+	// ---- Sidebar, Goto Anything and Find in Files -------------------------
+	// Folders hidden from the sidebar, Goto Anything and Find in Files
+	// (name globs).
+	"folder_exclude_patterns": [".svn", ".git", ".hg", "CVS", ".Trash", ".Trash-*"],
+	// Files hidden from the sidebar, Goto Anything and Find in Files
+	// (name globs).
+	"file_exclude_patterns": [
+		"*.pyc", "*.pyo", "*.exe", "*.dll", "*.obj", "*.o", "*.a", "*.lib",
+		"*.so", "*.dylib", "*.ncb", "*.sdf", "*.suo", "*.pdb", "*.idb",
+		".DS_Store", ".directory", "desktop.ini", "*.class", "*.psd", "*.db",
+		"*.sublime-workspace",
+	],
+	// Files left out of Goto Anything and Find in Files only (still shown
+	// in the sidebar).
+	"binary_file_patterns": [
+		"*.jpg", "*.jpeg", "*.png", "*.gif", "*.ttf", "*.tga", "*.dds",
+		"*.ico", "*.eot", "*.pdf", "*.swf", "*.jar", "*.zip",
+	],
+	// Hyperlime: hide entries ignored by .gitignore in the sidebar.
+	"sidebar_respect_gitignore": true,
 }

@@ -1,0 +1,25 @@
+// Hyperlime Light: the dark theme's rules with a light palette.
+{
+    "extends": "Hyperlime Dark.sublime-theme",
+    "variables":
+    {
+        "bg": "#fbfbfc",
+        "fg": "#2b303a",
+        "accent": "#2f6fd6",
+        "warning": "#c07a10",
+
+        // On light backgrounds surfaces step down for chrome, and panels are
+        // plain white.
+        "chrome": "color(var(bg) l(- 3.5%))",
+        "chrome_deep": "color(var(bg) l(- 6.5%))",
+        "raised": "#ffffff",
+        "field": "#ffffff",
+
+        "border": "color(var(fg) a(0.16))",
+        "border_strong": "color(var(fg) a(0.28))",
+        "hover": "color(var(fg) a(0.07))",
+        "pressed": "color(var(fg) a(0.14))",
+        "selected": "color(var(accent) a(0.20))",
+        "match": "color(var(accent) l(- 6%))",
+    },
+}

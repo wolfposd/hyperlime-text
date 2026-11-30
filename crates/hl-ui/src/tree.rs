@@ -778,18 +778,18 @@ impl Ui {
                 // A zero width or height means "fit the content".
                 let s = self.scale;
                 let (mut w, mut h) = (r.w * s, r.h * s);
-                if w <= 0.0 || h <= 0.0 {
-                    let max = Size::new(
-                        if w > 0.0 { w } else { content.w },
-                        if h > 0.0 { h } else { content.h },
-                    );
-                    let pref = self.preferred(c, max, text);
-                    if w <= 0.0 {
-                        w = pref.w.min(content.w);
-                    }
-                    if h <= 0.0 {
-                        h = pref.h.min(content.h);
-                    }
+                // Always measured so widgets refresh text metrics they cache
+                // for painting, even when the rect is fixed.
+                let max = Size::new(
+                    if w > 0.0 { w } else { content.w },
+                    if h > 0.0 { h } else { content.h },
+                );
+                let pref = self.preferred(c, max, text);
+                if w <= 0.0 {
+                    w = pref.w.min(content.w);
+                }
+                if h <= 0.0 {
+                    h = pref.h.min(content.h);
                 }
                 let r = Rect::new(content.x + r.x * s, content.y + r.y * s, w, h);
                 self.place(c, r, text);

@@ -161,6 +161,13 @@ impl WhereFilter {
         f
     }
 
+    /// Add exclude tokens (same syntax as after a leading `-`, for example
+    /// `*.pyc` or `.git/`), e.g. from `file_exclude_patterns`.
+    pub fn add_excludes<'a>(&mut self, tokens: impl IntoIterator<Item = &'a str>) {
+        self.excludes
+            .extend(tokens.into_iter().filter_map(|t| Matcher::new(t.trim())));
+    }
+
     /// True if the file at `path`, found under search root `root`, passes the filter.
     pub fn allows_file(&self, path: &Path, root: &Path) -> bool {
         !self.excludes.iter().any(|m| m.matches_file(path, root))

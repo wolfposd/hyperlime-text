@@ -175,6 +175,25 @@ fn runs(text: &str, indices: &[usize]) -> Vec<(usize, usize, bool)> {
     out
 }
 
+/// X offset of each [`runs`] run: the measured width of the whole prefix up to
+/// the run's first char, so runs drawn separately sit exactly where the full
+/// text would put them.
+fn run_offsets(
+    text: &str,
+    indices: &[usize],
+    measure: &mut dyn crate::TextMeasure,
+    style: &crate::TextStyle,
+) -> Vec<f32> {
+    let chars: Vec<char> = text.chars().collect();
+    runs(text, indices)
+        .iter()
+        .map(|&(s, ..)| {
+            let prefix: String = chars[..s].iter().collect();
+            measure.measure(&prefix, style).w
+        })
+        .collect()
+}
+
 fn slice(text: &str, s: usize, e: usize) -> String {
     text.chars().skip(s).take(e - s).collect()
 }
@@ -519,14 +538,7 @@ impl Widget for QuickPanel {
         let mut widest = 0.0f32;
         for row in &self.filtered[self.scroll.min(end)..end] {
             let item = &self.items[row.index];
-            let chars: Vec<char> = item.trigger.chars().collect();
-            let run_x = runs(&item.trigger, &row.indices)
-                .iter()
-                .map(|&(s, ..)| {
-                    let prefix: String = chars[..s].iter().collect();
-                    cx.text.measure(&prefix, &style).w
-                })
-                .collect();
+            let run_x = run_offsets(&item.trigger, &row.indices, cx.text, &style);
             let annotation_w = cx.text.measure(&item.annotation, &style).w;
             widest = widest.max(cx.text.measure(&item.trigger, &style).w + annotation_w);
             metrics.insert(

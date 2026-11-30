@@ -7,6 +7,7 @@ use std::sync::Arc;
 use syntect::parsing::{Scope, SyntaxDefinition, SyntaxReference, SyntaxSet};
 
 use crate::error::{Error, Result};
+use crate::metadata::{Metadata, PrefSet, fallbacks, merge};
 
 /// A cheap, copyable handle to a syntax inside a [`Syntaxes`] registry.
 ///
@@ -27,6 +28,8 @@ pub struct Syntaxes {
     /// Added definitions in order, kept so the set can be rebuilt when the
     /// current one is shared and cannot be extended in place.
     extras: Vec<(String, String)>,
+    /// Preference sets, lowest priority first.
+    prefs: Arc<Vec<PrefSet>>,
 }
 
 impl fmt::Debug for Syntaxes {
@@ -58,16 +61,26 @@ impl Syntaxes {
             set: Arc::new(plain_text_set()),
             defaults: false,
             extras: Vec::new(),
+            prefs: Arc::new(fallbacks()),
         }
     }
 
     /// The bundled default syntaxes (derived from the permissively licensed
     /// sublimehq/Packages, as packaged by syntect), including Plain Text.
     pub fn with_defaults() -> Syntaxes {
+        let set = SyntaxSet::load_defaults_newlines();
+        let mut prefs = fallbacks();
+        prefs.extend(
+            set.metadata()
+                .scoped_metadata
+                .iter()
+                .map(PrefSet::from_syntect),
+        );
         Syntaxes {
-            set: Arc::new(SyntaxSet::load_defaults_newlines()),
+            set: Arc::new(set),
             defaults: true,
             extras: Vec::new(),
+            prefs: Arc::new(prefs),
         }
     }
 
@@ -101,6 +114,25 @@ impl Syntaxes {
         self.set = Arc::new(builder.build());
         self.extras.push((yaml.to_owned(), path_hint.to_owned()));
         Ok(id)
+    }
+
+    /// Adds a `.tmPreferences` file (XML plist text): comment tokens,
+    /// indentation rules, symbol-list settings. It takes precedence over
+    /// everything added before (and over the bundled metadata) when selector
+    /// scores tie. See [`crate::metadata`].
+    pub fn add_tmpreferences(&mut self, plist_text: &str) -> Result<()> {
+        let prefs = Arc::make_mut(&mut self.prefs);
+        let p = PrefSet::from_plist(plist_text, prefs.len())?;
+        prefs.push(p);
+        Ok(())
+    }
+
+    /// The merged metadata for `scope` (a syntax's base scope such as
+    /// `source.rust`, or a space-separated scope stack): per key, the
+    /// preference file with the best selector score wins. See
+    /// [`crate::metadata`] for sources and fallbacks.
+    pub fn metadata_for_scope(&self, scope: &str) -> Metadata {
+        merge(&self.prefs, scope)
     }
 
     pub(crate) fn set(&self) -> &Arc<SyntaxSet> {

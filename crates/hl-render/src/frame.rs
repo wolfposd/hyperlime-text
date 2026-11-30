@@ -68,6 +68,11 @@ pub struct FrameLine {
     /// thick underline in the text's foreground colour: the selected clause
     /// of IME composition text. Clipped to the row like `spans`.
     pub thick_underlines: Vec<(usize, usize)>,
+    /// Character ranges `(start, end)` (half-open, line columns) drawn as a
+    /// 1px outline box in the foreground colour at low alpha: matches of the
+    /// find panel's pattern (`highlight_matches`). Clipped to the row like
+    /// `spans`; empty by default.
+    pub outlines: Vec<(usize, usize)>,
     /// Draw the `line_highlight` background behind this row.
     pub highlighted: bool,
     /// The selection continues past the end of this line (the newline is
@@ -90,6 +95,7 @@ impl FrameLine {
             selections: Vec::new(),
             carets: Vec::new(),
             thick_underlines: Vec::new(),
+            outlines: Vec::new(),
             highlighted: false,
             selection_eol: false,
         }
