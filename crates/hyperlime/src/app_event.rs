@@ -1,0 +1,86 @@
+//! Events posted to the event loop from other threads or from the OS, plus
+//! the tiny `HL_LOG` diagnostic logger.
+
+use std::io::Write;
+use std::path::PathBuf;
+
+use crate::highlight_worker::HighlightsReady;
+
+/// User events delivered through the winit `EventLoopProxy`.
+#[derive(Debug)]
+pub enum AppEvent {
+    /// The highlighter worker produced new spans.
+    HighlightsReady,
+    /// The OS asked us to open these files (Finder, Dock drop, `open -a`).
+    OpenFiles(Vec<PathBuf>),
+}
+
+impl From<HighlightsReady> for AppEvent {
+    fn from(_: HighlightsReady) -> Self {
+        AppEvent::HighlightsReady
+    }
+}
+
+/// How `HL_LOG` asks for logging.
+#[derive(Debug, PartialEq, Eq)]
+enum LogTarget {
+    Off,
+    Stderr,
+    File(PathBuf),
+}
+
+/// `HL_LOG` unset/empty/`0` is off, `1` is stderr, anything else a file path.
+fn parse_log_target(v: Option<&str>) -> LogTarget {
+    match v {
+        None | Some("") | Some("0") => LogTarget::Off,
+        Some("1") => LogTarget::Stderr,
+        Some(p) => LogTarget::File(PathBuf::from(p)),
+    }
+}
+
+/// Appends a line to the `HL_LOG` destination, if enabled.
+pub fn log(msg: &str) {
+    match parse_log_target(std::env::var("HL_LOG").ok().as_deref()) {
+        LogTarget::Off => {}
+        LogTarget::Stderr => eprintln!("hyperlime: {msg}"),
+        LogTarget::File(p) => {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+            {
+                let _ = writeln!(f, "hyperlime: {msg}");
+            }
+        }
+    }
+}
+
+/// True for the `-psn_0_12345` process-serial-number argument that older
+/// macOS versions pass when launching an app from Finder.
+pub fn is_psn_arg(s: &str) -> bool {
+    s.starts_with("-psn_")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn psn_args() {
+        assert!(is_psn_arg("-psn_0_12345"));
+        assert!(!is_psn_arg("--psn"));
+        assert!(!is_psn_arg("file.txt"));
+    }
+
+    #[test]
+    fn log_target() {
+        assert_eq!(parse_log_target(None), LogTarget::Off);
+        assert_eq!(parse_log_target(Some("")), LogTarget::Off);
+        assert_eq!(parse_log_target(Some("0")), LogTarget::Off);
+        assert_eq!(parse_log_target(Some("1")), LogTarget::Stderr);
+        assert_eq!(
+            parse_log_target(Some("/tmp/x.log")),
+            LogTarget::File("/tmp/x.log".into())
+        );
+    }
+}

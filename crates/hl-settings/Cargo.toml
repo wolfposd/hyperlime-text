@@ -1,0 +1,23 @@
+[package]
+name = "hl-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["watch"]
+# Hot-reload file watcher (`Watcher`), built on `notify`.
+watch = ["dep:notify"]
+
+[dependencies]
+hl-resources.workspace = true
+notify = { version = "8.2", optional = true }
+serde = "1"
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -1,0 +1,230 @@
+# Hyperlime — Plan for an Open-Source, Sublime-Compatible Editor
+
+> Status: draft plan · 2026-11-30> Reference analysed: Sublime Text **Build 4215** (`com.sublimetext.4`), macOS universal (x86_64 + arm64)
+
+---
+
+## 1. What Sublime Text actually is (findings from the bundle)
+
+### 1.1 Process architecture
+
+| Binary | Size | Role |
+|---|---|---|
+| `MacOS/sublime_text` | 27.7 MB | The editor. C++ core, Cocoa shell (`NSPrincipalClass = PXApplication`; "PX" is their in-house cross-platform UI layer). Renders with **Skia** on **OpenGL** (+ CoreText for fonts). |
+| `MacOS/plugin_host-3.14` | 9 MB | A **separate process** that embeds CPython 3.14 (`libpython3.14.dylib`) and runs plugins. |
+| `MacOS/plugin_host-3.3` | 18.9 MB | Legacy plugin host with a static Python 3.3 for older packages. |
+| `MacOS/crash_handler` | 3.3 MB | Crashpad handler. |
+| `MacOS/update_installer` | 2 MB | Self-updater (applies bsdiff patches). |
+| `SharedSupport/bin/subl` | — | CLI launcher (`subl file:line`, `--wait`, `-n`, …). |
+
+Plugins never run inside the editor process. The editor and the plugin hosts talk over IPC. Python code reaches the core only through a native module, `sublime_api`, which the hosts provide (`sublime.py` makes **306** `sublime_api.*` calls). A plugin crash can't take the editor down, and each Python version gets its own host.
+
+### 1.2 Third-party components (from `attribution.txt`)
+Boost, bsdiff, **Crashpad**, **Hunspell** (spell check), jemalloc, **LevelDB** (symbol index), **libgit2** (git status in the sidebar and gutter), libpng, LibTomCrypt/Math (licence signatures), libwebp, lz4, Earcut (polygon triangulation for GPU drawing), **Oniguruma** (regex fallback for syntaxes; they also have their own `sregex` engine), OpenSSL, Python, RapidXml (tmLanguage/plist), **rapidyaml** (sublime-syntax), **Skia**, SQLite, stb_image, XZ, zlib-ng, libc++.
+
+This list is the shopping list for Hyperlime. Every capability maps to an OSS equivalent (§3).
+
+### 1.3 Extension surface (the compatibility contract)
+All user-facing behaviour sits on top of a small C++ core and is driven by data files plus Python:
+
+**Python API** (`Lib/python314/sublime.py`, 4.4k LOC; `sublime_plugin.py`, 2.4k LOC)
+- 64 module functions: `set_timeout[_async]`, `load_settings`, `find_resources`, `load_resource`, dialogs, clipboard, `score_selector`, syntax lookup, logging toggles, and more.
+- `View`: **127** methods (buffer edit via `Edit` tokens, `sel()`, `find*`, scopes/selectors, regions/phantoms/popups/annotations, folding, symbols, …)
+- `Window`: **73** methods (groups/layout, sheets, panels, quick panel, input panel, project data, …)
+- Also `Region`, `Selection`, `Settings`, `Sheet`/`TextSheet`/`ImageSheet`/`HtmlSheet`, `Buffer`, `Phantom`/`PhantomSet`, `CompletionItem`/`CompletionList`, `QuickPanelItem`, `Syntax`, and about 20 flag enums.
+- Command classes: `ApplicationCommand`, `WindowCommand`, `TextCommand`, plus input handlers (`TextInputHandler`, `ListInputHandler`, `BackInputHandler`) for the command palette.
+- Listeners: `EventListener`, `ViewEventListener`, `TextChangeListener`. About **70 event hooks** (`on_modified[_async]`, `on_query_context`, `on_query_completions`, `on_hover`, `on_text_command`, project/window lifecycle, …).
+
+**Declarative resource formats** (all JSON-with-comments, YAML or plist)
+| Format | Purpose |
+|---|---|
+| `.sublime-syntax` (YAML, `version: 2`) | Syntax definitions: context stack, `push/pop/set/embed/branch_point/fail`, `extends` inheritance. Python.sublime-syntax alone is 4.5k lines. |
+| `.tmLanguage` / `.hidden-tmLanguage` | Legacy TextMate grammars |
+| `.sublime-color-scheme` / `.tmTheme` / `.hidden-color-scheme` | Colour schemes. Supports `variables` and CSS-like `color(... l() a())` functions. |
+| `.sublime-theme` | **UI theme**: rules match UI element *classes* and *attributes* (hover, selected, dirty, …) and set layers, textures, tints and fonts. 432 files in Theme - Default. |
+| `.sublime-settings` | Layered settings: Default → Platform → User → Syntax → Project → View |
+| `.sublime-keymap` / `.sublime-mousemap` | Bindings with `context` queries. 342 key bindings ship for macOS alone. |
+| `.sublime-commands` / `.sublime-menu` | Command palette (111 entries) and menus |
+| `.sublime-macro`, `.sublime-snippet`, `.sublime-completions`, `.sublime-build`, `.tmPreferences` | Macros, snippets, completions, build systems, symbol/indent/comment rules |
+| `.sublime-project` / `.sublime-workspace` | Projects and session state |
+| `.sublime-package` | **A zip file**. Load order: `Packages/<Name>/` overrides files inside `Installed Packages/<Name>.sublime-package`, which overrides the bundled package. `Packages/User` is last. |
+
+**Bundled packages**: 54 packages: about 45 languages, plus `Default` (keymaps, menus, settings and the Python commands: `exec.py`, `goto_line.py`, `kill_ring.py`, `side_bar.py`, `transform.py` …), `Theme - Default` (Default / Dark / Adaptive), `Color Scheme - Default` (Mariana, Monokai, Celeste, Breakers, Sixteen) and `Vintage` (vi mode).
+
+Takeaway: if Hyperlime reproduces the **core engine, the `sublime_api` IPC surface, and the resource formats**, most of the existing package ecosystem (Package Control, LSP, GitGutter, …) will run largely unmodified.
+
+---
+
+## 2. Ground rules (legal / clean-room)
+
+1. **Clean room.** Implement from the *public* API documentation (sublimetext.com/docs, the community docs at docs.sublimetext.io) and from observed behaviour. Do not decompile or copy code from `sublime_text`, the plugin hosts, or the shipped `sublime.py` / `sublime_plugin.py`. Rewrite those Python shims from the documentation and keep the same names and signatures. API names are an interface, not copied code.
+2. **Do not redistribute proprietary assets.** That covers `Default.sublime-package`, `Theme - Default`, the icons and the colour schemes. Hyperlime ships its own default keymap, theme and schemes.
+3. **Language syntaxes:** `github.com/sublimehq/Packages` is under a permissive licence ("Permission to copy, use, modify, sell and distribute this software is granted"), except files that carry their own licence or have a `*-license.txt` next to them. We may vendor syntaxes from there; check each vendored file for such an exception and keep the upstream LICENSE alongside. *(Checked 2026-11-30.)*
+4. **Name and trademark:** "Hyperlime" is deliberately close to "Sublime". Get a quick trademark check before a public launch. Never use "Sublime" in product branding, and describe compatibility only ("works with Sublime Text packages").
+5. **Licence:** **MIT** (see `LICENSE`). Third-party crates and any vendored assets must use MIT-compatible licences (MIT, Apache-2.0, BSD, ISC, Zlib, MPL-2.0 for unmodified deps). Enforce this in CI with `cargo-deny`.
+
+---
+
+## 3. Target architecture
+
+**Language: Rust.** It matches ST's performance profile (native, no GC, fast startup), and the crate ecosystem already covers most of §1.2.
+
+```
+┌────────────────────────── hyperlime (editor process) ──────────────────────────┐
+│  app shell (winit + native menus via muda, dialogs via rfd, CLI/IPC socket)    │
+│  ┌──────────────┐  ┌──────────────┐  ┌───────────────┐  ┌──────────────────┐   │
+│  │ UI toolkit   │  │ text view    │  │ command bus   │  │ resource system  │   │
+│  │ theme engine │  │ layout/shape │  │ keymap ctx    │  │ pkg zip overlay  │   │
+│  │ (.sublime-   │  │ minimap,     │  │ macros, undo  │  │ settings layers  │   │
+│  │  theme)      │  │ gutter, etc. │  │ grouping      │  │ file watching    │   │
+│  └──────┬───────┘  └──────┬───────┘  └──────┬────────┘  └────────┬─────────┘   │
+│         └──── renderer: wgpu (Metal/Vulkan/DX12/GL) + glyph atlas ─────────────┤
+│  core: rope buffer · multi-selection · undo tree · syntax engine (incremental) │
+│        · symbol indexer · find/replace · fuzzy matcher · git status · spell    │
+└───────────────────────────────▲────────────────────────────────────────────────┘
+                                │ IPC (unix socket / named pipe, msgpack frames)
+┌───────────────────────────────┴──────────────┐
+│ hyperlime-plugin-host  (CPython 3.x embedded) │  ← one process per Python ABI
+│  native module `sublime_api` (PyO3)           │
+│  clean-room sublime.py / sublime_plugin.py    │
+└───────────────────────────────────────────────┘
+```
+
+### Workspace crates
+
+| Crate | Responsibility | Build on |
+|---|---|---|
+| `hl-buffer` | Rope buffer, line index, encodings, line endings, change tracking (`change_count`, `transform_region_from`) | `ropey` or custom B-tree rope; `encoding_rs` |
+| `hl-selection` | Multi-cursor `Selection`/`Region` semantics (normalisation, merging, xpos memory) | — |
+| `hl-undo` | Undo/redo with command grouping, soft undo, `Edit` tokens | — |
+| `hl-regex` | Regex façade: fast engine first, fall back for backreferences/lookbehind | `regex` + `fancy-regex`, `onig` fallback |
+| `hl-syntax` | `.sublime-syntax` v1/v2 + tmLanguage compiler/runtime, incremental re-highlighting, scope selectors and scoring | **Start from `syntect`** (MIT). It already parses sublime-syntax and tmTheme but lacks `branch_point`/`fail`, `extends` and some v2 semantics. Fork it or upstream the missing parts. |
+| `hl-theme` | Colour schemes (`.sublime-color-scheme` vars and colour functions, tmTheme) and UI themes (`.sublime-theme` rule matching) | `palette`/own CSS-colour parser |
+| `hl-resources` | Package discovery, zip overlay, resource lookup and override order, JSON-with-comments and trailing commas, file watching | `zip`, `json5`/`jsonc-parser`, `serde_yaml`, `plist`, `notify` |
+| `hl-settings` | Layered settings with change callbacks | — |
+| `hl-keymap` | Key/mouse map parsing, chord sequences, `context` evaluation (incl. `on_query_context` round-trip to plugins) | — |
+| `hl-commands` | Command registry (native + plugin), argument JSON, macros, command palette input handlers | — |
+| `hl-index` | Workspace file indexing, symbols via `tmPreferences` symbol rules, goto-definition / goto-anything | `ignore`, `rayon`; store in `redb` or SQLite |
+| `hl-search` | Find in files and find/replace panels | `grep-searcher`, `ignore` (ripgrep internals) |
+| `hl-fuzzy` | Goto Anything / palette scoring | `nucleo` |
+| `hl-git` | Sidebar/gutter status, incremental diff | `gix` (gitoxide) or `git2` |
+| `hl-spell` | Spell check with Hunspell dictionaries | `spellbook` / `hunspell-rs` |
+| `hl-render` | GPU renderer, glyph atlas, rect/texture/path batching | `wgpu`, `cosmic-text`/`swash` (shaping + rasterising), `lyon` |
+| `hl-ui` | Retained widget tree whose node classes/attributes mirror ST's theme element names (`tab_control`, `sidebar_tree`, `scroll_bar_control`, `quick_panel`, …) so `.sublime-theme` files apply | own |
+| `hl-minihtml` | The minihtml/CSS subset for popups, phantoms, annotations and `HtmlSheet` | own; parse with `html5ever`-lite or a hand parser |
+| `hl-ipc` | Editor ↔ plugin-host protocol, request/response with async callbacks, view/window handle IDs | `rmp-serde`, `interprocess` |
+| `hl-plugin-host` | Binary embedding CPython via PyO3; exposes `sublime_api`; loads packages as zip-import paths | `pyo3` |
+| `hyperlime` | App binary: windows, groups/layout, sidebar, tabs, panels, sessions/hot-exit, projects, CLI (`hl`) | `winit`, `muda`, `rfd`, `arboard` |
+
+### Key design decisions
+
+- **Own UI toolkit, not egui/Qt/Electron.** `.sublime-theme` compatibility needs a widget tree whose element names, attributes and layering model match ST's, and existing toolkits fight this. Keep it small: Hyperlime only needs about 40 widget types.
+- **Incremental highlighting.** Cache the parser state (context stack) at line starts. On edit, re-parse from the changed line until the state converges with the cache. Highlight on a background thread and render plain text until it finishes. This is the single biggest perf lever.
+- **IPC protocol mirrors `sublime_api`.** Treat the 306 call sites in ST's `sublime.py` as the spec checklist, but write the Python side ourselves from the docs. Make IPC batched and async, and keep sync calls (e.g. `on_query_context`, `on_text_command`) on a fast path with timeouts so a slow plugin can't freeze typing.
+- **Two Python ABIs, optional.** Support 3.8 and newer first (most packages target `"3.8"` via `.python-version`), then add a separate host for legacy `3.3` packages only if demand justifies it.
+- **Settings and resources are hot-reloaded.** Saving any `.sublime-*` file applies it immediately. Users expect this from ST.
+
+---
+
+## 4. Roadmap
+
+Each phase ends in something usable. Rough estimates assume 2–3 experienced engineers.
+
+### Phase 0 — Foundations (≈1 month)
+- Cargo workspace, CI (macOS/Linux/Windows), licence, CONTRIBUTING with clean-room rules, fuzz and bench harnesses.
+- `hl-resources`: JSONC/YAML/plist loaders, package zip overlay, resource enumeration.
+- `hl-buffer`, `hl-selection`, `hl-undo` with property tests (random edit sequences vs. a naïve `String` model).
+- **Exit:** headless library that can open a 100 MB file in under 200 ms and apply 1M random multi-cursor edits correctly.
+
+### Phase 1 — Minimal editor (≈2–3 months)
+- `hl-render` + `hl-ui`: one window, one text view, cursor/selection drawing, scrolling, gutter, line wrap, high-DPI, IME.
+- Basic commands: insert/delete/move/select, multi-cursor (`⌘D`, column select), undo/redo, open/save, encodings.
+- `hl-syntax` (syntect-based) + colour schemes. Ship a default scheme and a few syntaxes.
+- **Exit:** daily-driveable single-file editor, 60 fps scrolling on 1M-line files.
+
+### Phase 2 — Sublime workflow (≈3 months)
+- Tabs, split layouts/groups, sidebar with folders, projects/workspaces, **hot exit** (session restore of unsaved buffers).
+- Settings layering, keymap with contexts, menus, command palette, **Goto Anything** (`file@symbol:line#term`), find/replace and find in files, minimap, folding, auto-indent, bracket matching, snippets, completions, build systems (`exec` equivalent).
+- `.sublime-theme` engine and a Hyperlime default theme (light, dark, adaptive).
+- **Exit:** feature parity with core ST for users who install no plugins.
+
+### Phase 3 — Plugin host & ecosystem compatibility (≈3–4 months)
+- `hl-ipc` + `hl-plugin-host` + clean-room `sublime.py` / `sublime_plugin.py`.
+- Implement the API in order of package usage (check the top 50 Package Control packages): `View`/`Window`/`Settings`/`Region` → events → commands and input handlers → phantoms/popups/minihtml → completions → quick panel kinds/annotations → `HtmlSheet`.
+- Write our own versions of the `Default` package Python commands (`exec`, `goto_line`, `side_bar`, `transform`, `kill_ring`, `sort`, `indentation` …).
+- **Compatibility test suite:** run real packages (Package Control, LSP, GitGutter, SublimeLinter, Emmet, A File Icon, Terminus) in CI and track a pass-rate dashboard.
+- **Exit:** Package Control installs and runs; LSP works with rust-analyzer and pyright.
+
+### Phase 4 — Depth & polish (≈3 months)
+- Full sublime-syntax v2 (`branch_point`/`fail`, `extends`) passing the upstream **syntax test files** (`# <- scope` assertions). These make an excellent conformance suite.
+- Symbol index (goto definition/reference), git integration, spell check, vi mode (an open re-implementation of Vintage), distraction-free mode, `subl`-compatible CLI with `--wait` (use as `$EDITOR`).
+- Performance work: startup under 300 ms, typing latency under 8 ms, memory per buffer close to file size.
+- Platform packaging: signed/notarised `.app`, MSI/winget, AppImage/Flatpak/deb/rpm, auto-update (`self_update` or Sparkle/WinSparkle).
+
+### Phase 5 — Beyond parity (ongoing)
+Built-in LSP and DAP, tree-sitter as an optional second highlighting backend, remote/SSH editing, collaborative editing (CRDT over the rope).
+
+---
+
+## 5. Conformance & testing strategy
+- **Syntax tests:** run upstream `syntax_test_*` files through `hl-syntax`. The scope-assertion pass rate is the main metric.
+- **API conformance:** a pytest suite that calls every `sublime` API function. Run it against **real Sublime Text** (via a plugin) to record expected outputs, then replay against Hyperlime. This black-box differential testing is clean-room safe.
+- **Package smoke tests:** headless Hyperlime + top-N packages, asserting no tracebacks and that key commands work.
+- **Perf benchmarks:** open a huge file, scroll, find in files over a large repo, highlight a 50k-line file, with regression gates in CI.
+
+## 6. Biggest risks
+| Risk | Mitigation |
+|---|---|
+| Syntax engine speed and v2 semantics | Start from syntect, profile early, and add a `regex`-crate fast path before falling back to Oniguruma |
+| Theme engine fidelity (layers, textures, 9-patch, animation) | Implement against Theme - Default *behaviour* screenshots, without copying its assets |
+| IPC latency for synchronous plugin hooks | Batch calls, use a shared-memory snapshot of buffer text for read-heavy plugins, enforce timeouts |
+| Scope creep (UI toolkit) | Fix the widget list from the theme element names up front and refuse anything beyond it |
+| Legal / brand | §2 rules, CONTRIBUTING attestation, early trademark check |
+
+## 7. Progress and next steps
+
+### Done
+- Licence MIT; name **Hyperlime** (crate prefix `hl-`, CLI `hl`). Trademark check still due before a public launch.
+- `sublimehq/Packages` licence checked: syntaxes may be vendored (see §2.3).
+- **Phase 0** (commit 1): `hl-text`, `hl-buffer`, `hl-selection`, `hl-undo`, `hl-resources`, CI, `cargo-deny` config.
+- **Phase 1 core** (commit 2): `hl-style`, `hl-syntax`, `hl-view`, `hl-render`, the `hyperlime` app, app/document icons, macOS bundle script.
+
+### Wave A: finish Phase 1 (done, uncommitted)
+- Word wrap: visual rows in render, view motion and frame building; Alt+Cmd+W toggles.
+- Background highlighting on a worker thread; Oniguruma is the default regex engine (about 2.7x faster than regex-fancy). On a 1M-line file the UI thread stays under 0.1 ms per frame; a cold jump to the end takes about 5 s until colours appear.
+- `hl-macos`: open files from Finder / "Open With" / Dock drops (the only crate allowed `unsafe`).
+- IME preedit drawn inline at every caret; auto-scroll while drag-selecting.
+- **Open:** hands-on test pass in the real window by a human (agents cannot drive it); end-to-end fps measurement in the live window; multiple windows (Phase 2); throttle for background highlighting on huge files.
+
+### Phase 2: everyday Sublime workflow
+Exit criterion: Hyperlime replaces Sublime for one real task without plugins; whatever blocks that gets fixed.
+
+**Wave B: headless foundations (done, uncommitted; not yet wired into the app)**
+| Crate | Content |
+|---|---|
+| `hl-settings` | Layered settings (Default → Platform → User → Syntax → Project → View), change notifications, hot reload on save |
+| `hl-keymap` | `.sublime-keymap` parsing, `context` evaluation (`selector`, `setting.*`, `selection_empty`, `preceding_text`, …), chords. Ships Hyperlime's default keymap, which follows **Sublime's documented default bindings** (written from the public docs, not copied from Sublime's files), and replaces the hard-coded table in the app |
+| `hl-commands` | Command registry, `.sublime-macro`, `.sublime-commands` (palette), `.sublime-menu` model |
+| `hl-search` | Find/replace engine (regex, case, whole word, in selection) and find in files (`grep-searcher`, `ignore`) |
+| `hl-fuzzy` | Fuzzy matching (`nucleo`) for Goto Anything and the palette |
+
+Wave B follow-ups for the integration step: register hl-view's text commands in the `hl-commands` registry; replace the app's hard-coded keymap with `hl-keymap`; drive `ViewSettings` from `hl-settings`; implement commands the default keymap already names (`delete_line`, `insert_line_after`, `find_under_expand_skip`, `hide_panel`, …) and a `Delete Left Right` macro for auto-pair deletion; give Goto Anything a filename bonus on top of `hl-fuzzy` (nucleo scores path segments equally).
+
+**Wave C: UI toolkit**
+- `hl-ui` core designed by the lead (widget tree, layout, events, focus). Element class names and attributes follow Sublime's theme vocabulary so `.sublime-theme` files can style them later.
+- Then in parallel: tabs and split layouts (groups), sidebar folder tree, quick panel (palette and Goto Anything), find/replace panels, status bar and input panel.
+
+**Wave D: features (parallel)**
+- Goto Anything (`file@symbol:line#term`), symbol list from `.tmPreferences`.
+- Toggle comment, indentation rules, bracket matching, auto-pairing, folding, minimap.
+- Snippets and completions (buffer words + `.sublime-completions`).
+- Build systems (`exec`, output panel, result-regex navigation).
+- Projects (`.sublime-project`), multiple windows, hot exit / session restore.
+
+**Wave E: theme engine**
+- `.sublime-theme` engine and an original Hyperlime default theme (light, dark, adaptive).
+
+### Working method
+- Sonnet subagents build crates and features; Haiku does config, docs and small fixes; the lead writes interface-heavy code (`hl-ui`, shared types) and reviews every hand-back with tests, snapshots and spot reads.
+- Independent crates share the main checkout; work touching the same files runs in separate git worktrees and is merged by the lead. Worktrees branch from `origin/main`, so push before starting them.
+- One commit per finished wave, authored by the project owner, only on request.

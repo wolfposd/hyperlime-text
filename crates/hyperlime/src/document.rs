@@ -1,0 +1,529 @@
+//! A document: view, highlighter, path, file format and syntax.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use hl_buffer::io::{self as bio, FileFormat};
+use hl_style::ViewColors;
+use hl_syntax::{ColorScheme, SyntaxId, Syntaxes};
+use hl_text::Change;
+use hl_view::{CommandResult, View, WrapLayout};
+use serde_json::Value;
+
+use crate::frame::{self, Metrics, Preedit, Viewport};
+use crate::highlight_worker::{Highlights, LineEdit};
+use crate::wrap;
+use hl_render::{FontConfig, TextViewFrame};
+
+/// An open document.
+pub struct Document {
+    view: View,
+    /// Background highlighter; see [`crate::highlight_worker`].
+    highlights: Highlights,
+    syntax: SyntaxId,
+    syntaxes: Arc<Syntaxes>,
+    scheme: ColorScheme,
+    path: Option<PathBuf>,
+    format: FileFormat,
+    /// Line count at the last highlighter sync.
+    hl_lines: usize,
+    /// Scroll anchor while word wrap is on (see [`wrap`]).
+    wrap_anchor: Option<wrap::Anchor>,
+    /// IME composition text drawn inline at the carets (never in the buffer).
+    preedit: Option<Preedit>,
+}
+
+impl std::fmt::Debug for Document {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Document")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Document {
+    /// An empty untitled document.
+    pub fn untitled(syntaxes: Arc<Syntaxes>, scheme: ColorScheme) -> Self {
+        Self::from_parts(syntaxes, scheme, None, "", FileFormat::default())
+    }
+
+    /// Open `path`. A missing file gives an empty buffer that saves to
+    /// `path`; other I/O errors are returned.
+    pub fn open(path: &Path, syntaxes: Arc<Syntaxes>, scheme: ColorScheme) -> io::Result<Self> {
+        match bio::load_file(path, bio::default_fallback()) {
+            Ok((buffer, format)) => Ok(Self::from_parts(
+                syntaxes,
+                scheme,
+                Some(path.to_path_buf()),
+                &buffer.text(),
+                format,
+            )),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::from_parts(
+                syntaxes,
+                scheme,
+                Some(path.to_path_buf()),
+                "",
+                FileFormat::default(),
+            )),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Opens `path` with this document's syntaxes and colour scheme.
+    pub fn open_like(&self, path: &Path) -> io::Result<Self> {
+        Self::open(path, self.syntaxes.clone(), self.scheme.clone())
+    }
+
+    fn from_parts(
+        syntaxes: Arc<Syntaxes>,
+        scheme: ColorScheme,
+        path: Option<PathBuf>,
+        text: &str,
+        format: FileFormat,
+    ) -> Self {
+        let view = View::with_text(text);
+        let id = detect_syntax(&syntaxes, path.as_deref(), text);
+        let highlights = Highlights::new(&syntaxes, id, &scheme, view.buffer().snapshot());
+        let hl_lines = view.buffer().line_count();
+        Self {
+            view,
+            highlights,
+            syntax: id,
+            syntaxes,
+            scheme,
+            path,
+            format,
+            hl_lines,
+            wrap_anchor: None,
+            preedit: None,
+        }
+    }
+
+    /// The view.
+    pub fn view(&self) -> &View {
+        &self.view
+    }
+
+    /// The view, mutably. Edits made directly are picked up at the next
+    /// highlighter sync.
+    pub fn view_mut(&mut self) -> &mut View {
+        &mut self.view
+    }
+
+    /// The file path, if any.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Display name of the document.
+    pub fn name(&self) -> String {
+        self.path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map_or_else(|| "untitled".to_string(), |n| n.to_string_lossy().into())
+    }
+
+    /// Window title: `name — Hyperlime`, prefixed by `• ` when dirty.
+    pub fn title(&self) -> String {
+        let dot = if self.view.is_dirty() { "• " } else { "" };
+        format!("{dot}{} — Hyperlime", self.name())
+    }
+
+    /// Name of the active syntax.
+    #[cfg(test)]
+    pub fn syntax_name(&self) -> &str {
+        self.syntaxes.name(self.syntax)
+    }
+
+    /// Colours of the active scheme.
+    pub fn colors(&self) -> ViewColors {
+        self.scheme.view_colors()
+    }
+
+    /// Run a command and feed the resulting changes to the highlighter.
+    pub fn run_command(&mut self, name: &str, args: &Value) -> CommandResult {
+        let r = self.view.run_command(name, args);
+        self.sync_highlighter();
+        r
+    }
+
+    /// Like [`run_command`](Self::run_command), with a wrap layout so motion
+    /// follows visual rows when word wrap is on.
+    pub fn run_command_with_layout(
+        &mut self,
+        name: &str,
+        args: &Value,
+        layout: &mut dyn WrapLayout,
+    ) -> CommandResult {
+        let r = self.view.run_command_with_layout(name, args, layout);
+        self.sync_highlighter();
+        r
+    }
+
+    /// Feed pending buffer changes to the highlighter worker (an O(1)
+    /// snapshot plus the line invalidation; nothing is parsed here).
+    ///
+    /// With one pending change the first changed line is the one holding it.
+    /// With several (multi-cursor edits, undo) only the final buffer is
+    /// available, so everything from the first touched line on is
+    /// invalidated: the prefix before the smallest change position is
+    /// untouched by every change.
+    pub fn sync_highlighter(&mut self) {
+        let changes: Vec<Change> = self.view.take_changes();
+        if changes.is_empty() {
+            return;
+        }
+        let buf = self.view.buffer();
+        let now = buf.line_count();
+        let delta = now as isize - self.hl_lines as isize;
+        let (line, simple) = match changes.as_slice() {
+            [one] => {
+                let line = buf.line_of(one.pos);
+                let intra = delta == 0
+                    && !buf
+                        .chunks_in(hl_text::Region::new(one.pos, one.pos + one.inserted))
+                        .any(|c| c.contains('\n'));
+                let simple = intra.then(|| LineEdit {
+                    col: one.pos - buf.line_region(line).a,
+                    removed: one.removed,
+                    inserted: one.inserted,
+                });
+                (line, simple)
+            }
+            many => {
+                let min = many.iter().map(|c| c.pos).min().unwrap_or(0);
+                (buf.line_of(min), None)
+            }
+        };
+        self.highlights.edited(buf.snapshot(), line, delta, simple);
+        self.hl_lines = now;
+    }
+
+    /// Sets the callback the highlighter worker calls (from its thread)
+    /// whenever new spans arrive, so the UI can redraw.
+    pub fn set_highlight_wake(&self, f: impl Fn() + Send + 'static) {
+        self.highlights.set_wake(f);
+    }
+
+    /// Installs spans that arrived from the worker; true if the cache
+    /// changed (the frame should be rebuilt). Never blocks.
+    pub fn poll_highlights(&mut self) -> bool {
+        self.highlights.poll()
+    }
+
+    /// Blocks until the lines of the latest frame are highlighted (for the
+    /// snapshot mode; the UI never calls this).
+    pub fn wait_highlighted(&mut self) -> bool {
+        self.sync_highlighter();
+        self.highlights
+            .wait_visible(std::time::Duration::from_secs(600))
+    }
+
+    /// Enables or disables parsing past the viewport while idle.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_background_highlighting(&self, on: bool) {
+        self.highlights.set_background_fill(on);
+    }
+
+    /// True if any selection spans more than one line.
+    pub fn selection_spans_lines(&self) -> bool {
+        let buf = self.view.buffer();
+        self.view
+            .selection()
+            .iter()
+            .any(|r| !r.is_empty() && buf.line_of(r.begin()) != buf.line_of(r.end()))
+    }
+
+    /// `(line, column)` of the last caret.
+    pub fn caret(&self) -> (usize, usize) {
+        let c = self.view.selection().last().map_or(0, |r| r.b);
+        self.view.buffer().rowcol(c)
+    }
+
+    /// Set or clear the IME composition text shown at the carets.
+    pub fn set_preedit(&mut self, preedit: Option<Preedit>) {
+        self.preedit = preedit;
+    }
+
+    /// True while IME composition text is shown.
+    pub fn has_preedit(&self) -> bool {
+        self.preedit.is_some()
+    }
+
+    /// `(line, column)` where the last caret is *drawn*: like
+    /// [`caret`](Self::caret), but column in the displayed line, i.e. moved to
+    /// the IME cursor inside the preedit while composing.
+    pub fn caret_display(&self) -> (usize, usize) {
+        let (line, col) = self.caret();
+        let Some(pe) = &self.preedit else {
+            return (line, col);
+        };
+        let buf = self.view.buffer();
+        let start = buf.line_region(line).a;
+        let carets: Vec<usize> = self
+            .view
+            .selection()
+            .iter()
+            .filter(|r| buf.line_of(r.b) == line)
+            .map(|r| r.b - start)
+            .collect();
+        (line, pe.caret_pos(&carets, col))
+    }
+
+    /// Build a frame for the visible lines. Never waits for the highlighter:
+    /// lines it has not delivered yet are plain.
+    pub fn build_frame(&mut self, vp: &Viewport<'_>) -> TextViewFrame {
+        self.sync_highlighter();
+        let view = &self.view;
+        let hl = &mut self.highlights;
+        let n = view.buffer().line_count();
+        let vp = Viewport {
+            preedit: self.preedit.as_ref(),
+            ..vp.clone()
+        };
+        frame::build_frame(view, &vp, &mut |r| hl.spans(r, n))
+    }
+
+    /// Full layout: clamp scroll, optionally scroll the caret into view, and
+    /// build the frame. Shared by the window and the snapshot mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout(
+        &mut self,
+        size_px: (u32, u32),
+        scale_factor: f32,
+        font: &FontConfig,
+        colors: &ViewColors,
+        scroll: &mut (f32, f32),
+        follow_caret: bool,
+        metrics: &mut dyn Metrics,
+    ) -> TextViewFrame {
+        let lh = frame::line_height(font, scale_factor);
+        let h = size_px.1 as f32;
+        self.view.settings_mut().viewport_lines = ((h / lh).floor() as usize).max(1);
+        if self.view.settings().word_wrap {
+            return self.layout_wrapped(
+                size_px,
+                scale_factor,
+                font,
+                colors,
+                scroll,
+                follow_caret,
+                metrics,
+            );
+        }
+        if let Some(a) = self.wrap_anchor.take() {
+            // Leaving word wrap: keep the top line.
+            *scroll = (0.0, a.line as f32 * lh);
+        }
+        let n = self.view.buffer().line_count();
+        if follow_caret {
+            scroll.1 = frame::scroll_y_to_reveal(self.view.caret_line(), scroll.1, lh, h);
+        }
+        scroll.1 = frame::clamp_scroll_y(scroll.1, n, lh, h);
+        let vp = Viewport {
+            size_px,
+            scale_factor,
+            font,
+            colors,
+            scroll_px: *scroll,
+            gutter: true,
+            preedit: None,
+        };
+        let mut f = self.build_frame(&vp);
+        let (line, col) = self.caret_display();
+        let new_x = if follow_caret {
+            frame::horizontal_scroll_for_caret(&f, line, col, metrics)
+        } else {
+            None
+        };
+        let sx = frame::clamp_scroll_x(&f, new_x.unwrap_or(scroll.0), metrics);
+        if sx != scroll.0 {
+            scroll.0 = sx;
+            f.scroll_px.0 = sx;
+        }
+        f
+    }
+
+    /// The word-wrapped variant of [`layout`](Self::layout).
+    #[allow(clippy::too_many_arguments)]
+    fn layout_wrapped(
+        &mut self,
+        size_px: (u32, u32),
+        scale: f32,
+        font: &FontConfig,
+        colors: &ViewColors,
+        scroll: &mut (f32, f32),
+        follow_caret: bool,
+        metrics: &mut dyn Metrics,
+    ) -> TextViewFrame {
+        self.sync_highlighter();
+        let wrap_cols = self.view.settings().wrap_width;
+        let view = &self.view;
+        let hl = &mut self.highlights;
+        let n = view.buffer().line_count();
+        let params = wrap::Params {
+            size_px,
+            scale,
+            font,
+            colors,
+            wrap_cols,
+            preedit: self.preedit.as_ref(),
+        };
+        wrap::layout(
+            view,
+            &mut |r| hl.spans(r, n),
+            &mut self.wrap_anchor,
+            params,
+            scroll,
+            follow_caret,
+            metrics,
+        )
+    }
+
+    /// Save to the current path. Errors if there is none.
+    pub fn save(&mut self) -> io::Result<()> {
+        match self.path.clone() {
+            Some(p) => self.save_as(&p),
+            None => Err(io::Error::other("document has no path")),
+        }
+    }
+
+    /// Save to `path` (atomically) and adopt it as the document's path.
+    pub fn save_as(&mut self, path: &Path) -> io::Result<()> {
+        let bytes = bio::save_bytes(self.view.buffer(), &self.format);
+        atomic_write(path, &bytes)?;
+        let renamed = self.path.as_deref() != Some(path);
+        self.path = Some(path.to_path_buf());
+        self.view.mark_saved();
+        if renamed {
+            let text = self.view.buffer().text();
+            let id = detect_syntax(&self.syntaxes, Some(path), &text);
+            if id != self.syntax {
+                self.syntax = id;
+                self.highlights.reset(
+                    &self.syntaxes,
+                    id,
+                    &self.scheme,
+                    self.view.buffer().snapshot(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Syntax from the path, else the first line, else plain text.
+pub fn detect_syntax(syntaxes: &Syntaxes, path: Option<&Path>, text: &str) -> SyntaxId {
+    path.and_then(|p| syntaxes.for_path(p))
+        .or_else(|| syntaxes.for_first_line(text.lines().next().unwrap_or("")))
+        .unwrap_or_else(|| syntaxes.plain_text())
+}
+
+/// Write `bytes` to `path` via a temp file in the same directory + rename.
+/// Symlinks are followed and existing permissions kept.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let dir = match target.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let name = target
+        .file_name()
+        .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
+    let tmp = dir.join(format!(".{name}.hl-tmp-{}", std::process::id()));
+    let result = (|| {
+        fs::write(&tmp, bytes)?;
+        if let Ok(meta) = fs::metadata(&target) {
+            fs::set_permissions(&tmp, meta.permissions())?;
+        }
+        fs::rename(&tmp, &target)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn doc(text: &str, name: &str) -> Document {
+        let syn = Arc::new(Syntaxes::with_defaults());
+        let path = std::env::temp_dir().join(format!("hl-doc-test-{}-{name}", std::process::id()));
+        fs::write(&path, text).unwrap();
+        let d = Document::open(&path, syn, ColorScheme::default_dark()).unwrap();
+        let _ = fs::remove_file(&path);
+        d
+    }
+
+    fn all_spans(d: &mut Document) -> Vec<Vec<hl_style::StyledSpan>> {
+        d.sync_highlighter();
+        let n = d.view.buffer().line_count();
+        d.highlights.spans(0..n, n);
+        assert!(d.wait_highlighted());
+        d.highlights.spans(0..n, n)
+    }
+
+    fn fresh_spans(d: &Document) -> Vec<Vec<hl_style::StyledSpan>> {
+        let buf = d.view.buffer();
+        hl_syntax::Highlighter::new(&d.syntaxes, d.syntax, &d.scheme)
+            .highlight_lines(buf, 0..buf.line_count())
+    }
+
+    #[test]
+    fn syntax_detection() {
+        let d = doc("fn main() {}\n", "a.rs");
+        assert_eq!(d.syntax_name(), "Rust");
+        let d = doc("#!/usr/bin/env python\nx = 1\n", "script");
+        assert_eq!(d.syntax_name(), "Python");
+        let d = doc("hello", "plain.zzz");
+        assert_eq!(d.syntax_name(), "Plain Text");
+    }
+
+    #[test]
+    fn multi_change_highlighting_matches_fresh() {
+        let mut d = doc("fn a() {}\nfn b() {}\nfn c() {}\n/* x */\n", "m.rs");
+        let _ = all_spans(&mut d);
+        // Multi-cursor: caret at the start of every line, type "/*".
+        d.view.run_command("select_all", &Value::Null);
+        d.run_command("split_selection_into_lines", &Value::Null);
+        d.run_command("move", &json!({"by":"characters","forward":false}));
+        d.run_command("insert", &json!({"characters":"/*"}));
+        let got = all_spans(&mut d);
+        assert_eq!(got, fresh_spans(&d));
+        d.run_command("undo", &Value::Null);
+        let got = all_spans(&mut d);
+        assert_eq!(got, fresh_spans(&d));
+    }
+
+    #[test]
+    fn save_roundtrip_and_title() {
+        let syn = Arc::new(Syntaxes::with_defaults());
+        let path = std::env::temp_dir().join(format!("hl-save-test-{}.txt", std::process::id()));
+        let mut d = Document::open(&path, syn, ColorScheme::default_dark()).unwrap();
+        assert!(d.title().ends_with("— Hyperlime"));
+        assert!(!d.title().starts_with('•'));
+        d.run_command("insert", &json!({"characters":"hi\n"}));
+        assert!(d.title().starts_with("• "));
+        d.save().unwrap();
+        assert!(!d.title().starts_with('•'));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hi\n");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn crlf_is_preserved() {
+        let syn = Arc::new(Syntaxes::with_defaults());
+        let path = std::env::temp_dir().join(format!("hl-crlf-test-{}.txt", std::process::id()));
+        fs::write(&path, "a\r\nb\r\n").unwrap();
+        let mut d = Document::open(&path, syn, ColorScheme::default_dark()).unwrap();
+        d.run_command("insert", &json!({"characters":"x"}));
+        d.save().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"xa\r\nb\r\n");
+        let _ = fs::remove_file(&path);
+    }
+}

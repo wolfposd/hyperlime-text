@@ -1,0 +1,347 @@
+use hl_buffer::Buffer;
+use hl_style::StyledSpan;
+use hl_syntax::{ColorScheme, Highlighter, Syntaxes};
+
+struct Env {
+    syntaxes: Syntaxes,
+    scheme: ColorScheme,
+    rust: hl_syntax::SyntaxId,
+}
+
+fn env() -> Env {
+    let syntaxes = Syntaxes::with_defaults();
+    let rust = syntaxes.by_name("Rust").unwrap();
+    Env {
+        syntaxes,
+        scheme: ColorScheme::default_dark(),
+        rust,
+    }
+}
+
+fn line_text(buf: &Buffer, line: usize) -> String {
+    buf.substr(buf.line_region(line))
+}
+
+fn assert_tiles(buf: &Buffer, spans: &[Vec<StyledSpan>], first_line: usize) {
+    for (i, line_spans) in spans.iter().enumerate() {
+        let len = line_text(buf, first_line + i).chars().count();
+        let mut pos = 0;
+        for s in line_spans {
+            assert_eq!(
+                s.start,
+                pos,
+                "line {} gap/overlap: {line_spans:?}",
+                first_line + i
+            );
+            assert!(s.end > s.start);
+            pos = s.end;
+        }
+        assert_eq!(pos, len, "line {} not covered", first_line + i);
+        for w in line_spans.windows(2) {
+            assert_ne!(w[0].style, w[1].style, "unmerged adjacent spans");
+        }
+    }
+}
+
+fn fresh(e: &Env, buf: &Buffer, range: std::ops::Range<usize>) -> Vec<Vec<StyledSpan>> {
+    Highlighter::new(&e.syntaxes, e.rust, &e.scheme).highlight_lines(buf, range)
+}
+
+#[test]
+fn keyword_gets_keyword_colour_and_spans_tile() {
+    let e = env();
+    let buf = Buffer::from_str("fn main() {\n    if true { 42 }\n}\n");
+    let mut h = Highlighter::new(&e.syntaxes, e.rust, &e.scheme);
+    let spans = h.highlight_lines(&buf, 0..buf.line_count());
+    assert_eq!(spans.len(), 4);
+    assert_tiles(&buf, &spans, 0);
+    assert!(spans[3].is_empty());
+
+    let storage = e
+        .scheme
+        .style_for_scope("source.rust storage.type.function");
+    assert_ne!(storage.foreground, e.scheme.view_colors().foreground);
+    let fn_span = spans[0][0];
+    assert_eq!((fn_span.start, fn_span.end), (0, 2));
+    assert_eq!(fn_span.style, storage);
+
+    let kw = e.scheme.style_for_scope("source.rust keyword.control");
+    let if_span = spans[1]
+        .iter()
+        .find(|s| s.start == 4)
+        .expect("span at `if`");
+    assert_eq!(if_span.end, 6);
+    assert_eq!(if_span.style, kw);
+
+    let num = e.scheme.style_for_scope("source.rust constant.numeric");
+    assert!(
+        spans[1]
+            .iter()
+            .any(|s| s.start == 14 && s.end == 16 && s.style == num)
+    );
+}
+
+#[test]
+fn multibyte_offsets_are_chars() {
+    let e = env();
+    let buf = Buffer::from_str("let s = \"héllo → 日本\"; // ünï\nlet n = 1;\n");
+    let mut h = Highlighter::new(&e.syntaxes, e.rust, &e.scheme);
+    let spans = h.highlight_lines(&buf, 0..2);
+    assert_tiles(&buf, &spans, 0);
+    let string = e.scheme.style_for_scope("source.rust string.quoted.double");
+    let chars: Vec<char> = line_text(&buf, 0).chars().collect();
+    let open = chars.iter().position(|&c| c == '"').unwrap();
+    let close = chars.iter().rposition(|&c| c == '"').unwrap();
+    // The string content span starts after the opening quote and ends at the closing quote.
+    assert!(
+        spans[0]
+            .iter()
+            .any(|s| s.style == string && s.start <= open + 1 && s.end > close - 1)
+    );
+    let comment = e.scheme.style_for_scope("source.rust comment.line");
+    let c = spans[0].last().unwrap();
+    assert_eq!(c.style, comment);
+    assert_eq!(c.end, chars.len());
+    assert_eq!(chars[c.start], '/');
+}
+
+#[test]
+fn ranges_clamp_and_no_trailing_newline() {
+    let e = env();
+    let buf = Buffer::from_str("let a = 1;\nlet b = 2;");
+    let mut h = Highlighter::new(&e.syntaxes, e.rust, &e.scheme);
+    let spans = h.highlight_lines(&buf, 1..50);
+    assert_eq!(spans.len(), 1);
+    assert_tiles(&buf, &spans, 1);
+    assert!(h.highlight_lines(&buf, 5..9).is_empty());
+    assert!(h.highlight_lines(&buf, 1..1).is_empty());
+    // Requesting out of order or repeatedly is stable.
+    assert_eq!(h.highlight_lines(&buf, 0..2), fresh(&e, &buf, 0..2));
+    assert_eq!(h.highlight_lines(&buf, 1..2), fresh(&e, &buf, 1..2));
+}
+
+#[test]
+fn multiline_state_carries_across_lines() {
+    let e = env();
+    let buf = Buffer::from_str("/* start\nfn inside() {}\nend */ fn real() {}\n");
+    let mut h = Highlighter::new(&e.syntaxes, e.rust, &e.scheme);
+    // Ask for line 1 only: must still know it is in a block comment.
+    let spans = h.highlight_lines(&buf, 1..2);
+    let comment = e.scheme.style_for_scope("source.rust comment.block");
+    assert_eq!(spans[0].len(), 1);
+    assert_eq!(spans[0][0].style, comment);
+}
+
+fn program(functions: usize) -> String {
+    let mut s = String::new();
+    for i in 0..functions {
+        s.push_str(&format!(
+            "fn f{i}(a: u32) -> u32 {{\n    let x = a + {i};\n    println!(\"hi {i}\");\n    x\n}}\n\n"
+        ));
+    }
+    s
+}
+
+#[test]
+fn edit_inside_a_function_converges_quickly() {
+    let e = env();
+    let mut buf = Buffer::from_str(&program(400)); // 2400 lines
+    let n = buf.line_count();
+    let mut h = Highlighter::new(&e.syntaxes, e.rust, &e.scheme);
+    let all = h.highlight_lines(&buf, 0..n);
+    assert_tiles(&buf, &all, 0);
+    let full_cost = h.lines_parsed();
+    assert!(full_cost >= n as u64);
+
+    let pos = buf.text_point(1201, 12);
+    let ch = buf.insert(pos, "y");
+    h.edit(&ch, &buf);
+    let r = h.revalidate(&buf);
+    assert!(r.converged, "{r:?}");
+    assert!(r.lines_parsed < 100, "re-parsed too much: {r:?}");
+    assert_eq!(h.highlight_lines(&buf, 0..n), fresh(&e, &buf, 0..n));
+    // Highlighting after convergence is cheap: only the requested lines.
+    let before = h.lines_parsed();
+    h.highlight_lines(&buf, 2000..2010);
+    assert!(h.lines_parsed() - before < 50);
+}
+
+#[test]
+fn opening_a_block_comment_reparses_to_eof() {
+    let e = env();
+    let mut buf = Buffer::from_str(&program(300));
+    let n = buf.line_count();
+    let mut h = Highlighter::new(&e.syntaxes, e.rust, &e.scheme);
+    h.highlight_lines(&buf, 0..n);
+
+    let pos = buf.text_point(10, 0);
+    let ch = buf.insert(pos, "/*");
+    h.edit(&ch, &buf);
+    let r = h.revalidate(&buf);
+    assert!(!r.converged, "{r:?}");
+    assert!(r.lines_parsed >= n - 10 - 1, "should reach EOF: {r:?}");
+    assert_eq!(h.highlight_lines(&buf, 0..n), fresh(&e, &buf, 0..n));
+
+    // Closing it flips every later state back, so that re-parses to EOF too.
+    let pos = buf.text_point(40, 0);
+    let ch = buf.insert(pos, "*/");
+    h.edit(&ch, &buf);
+    let r = h.revalidate(&buf);
+    assert!(!r.converged && r.lines_parsed >= n - 41, "{r:?}");
+    assert_eq!(h.highlight_lines(&buf, 0..n), fresh(&e, &buf, 0..n));
+
+    // A self-contained comment changes nothing after its line: converges.
+    let pos = buf.text_point(200, 0);
+    let ch = buf.insert(pos, "/* x */ ");
+    h.edit(&ch, &buf);
+    let r = h.revalidate(&buf);
+    assert!(r.converged && r.lines_parsed < 100, "{r:?}");
+    assert_eq!(h.highlight_lines(&buf, 0..n), fresh(&e, &buf, 0..n));
+}
+
+#[test]
+fn lazy_highlight_only_parses_what_is_asked() {
+    let e = env();
+    let buf = Buffer::from_str(&program(300));
+    let mut h = Highlighter::new(&e.syntaxes, e.rust, &e.scheme);
+    h.highlight_lines(&buf, 1000..1020);
+    assert!(h.lines_parsed() <= 1020);
+    let before = h.lines_parsed();
+    // Scrolling by a few lines reuses a checkpoint instead of starting over.
+    h.highlight_lines(&buf, 1010..1030);
+    assert!(
+        h.lines_parsed() - before < 70,
+        "{}",
+        h.lines_parsed() - before
+    );
+}
+
+/// Tiny deterministic LCG so the test needs no extra dependencies.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self, n: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.0 >> 33) as usize) % n
+    }
+}
+
+#[test]
+fn random_edits_always_match_fresh_highlighting() {
+    let e = env();
+    let mut buf = Buffer::from_str(&program(60));
+    let mut h = Highlighter::new(&e.syntaxes, e.rust, &e.scheme);
+    let mut rng = Rng(7);
+    let snippets = [
+        "/*",
+        "*/",
+        "\n",
+        "\"",
+        "//",
+        "{",
+        "}",
+        "fn x() {}\n",
+        "é日",
+        "\n\n",
+        "'",
+    ];
+    h.highlight_lines(&buf, 0..buf.line_count());
+
+    for step in 0..300 {
+        let len = buf.len();
+        let change = if rng.next(3) == 0 && len > 10 {
+            let a = rng.next(len);
+            let b = (a + rng.next(40)).min(len);
+            buf.erase(hl_text::Region::new(a, b))
+        } else {
+            let pos = rng.next(len + 1);
+            buf.insert(pos, snippets[rng.next(snippets.len())])
+        };
+        h.edit(&change, &buf);
+        let n = buf.line_count();
+        match rng.next(3) {
+            0 => {
+                h.revalidate(&buf);
+            }
+            1 => {
+                let a = rng.next(n);
+                let b = (a + 1 + rng.next(30)).min(n);
+                assert_eq!(
+                    h.highlight_lines(&buf, a..b),
+                    fresh(&e, &buf, a..b),
+                    "step {step} range {a}..{b}"
+                );
+            }
+            _ => {}
+        }
+        if step % 25 == 0 {
+            assert_eq!(
+                h.highlight_lines(&buf, 0..n),
+                fresh(&e, &buf, 0..n),
+                "step {step} full"
+            );
+        }
+    }
+    let n = buf.line_count();
+    assert_eq!(h.highlight_lines(&buf, 0..n), fresh(&e, &buf, 0..n));
+}
+
+#[test]
+fn switching_scheme_or_syntax_resets() {
+    let e = env();
+    let buf = Buffer::from_str("fn a() {}\n");
+    let mut h = Highlighter::new(&e.syntaxes, e.rust, &e.scheme);
+    let a = h.highlight_lines(&buf, 0..1);
+    h.set_syntax(&e.syntaxes, e.syntaxes.plain_text());
+    let plain = h.highlight_lines(&buf, 0..1);
+    assert_eq!(plain[0].len(), 1);
+    assert_ne!(a, plain);
+    h.set_syntax(&e.syntaxes, e.rust);
+    assert_eq!(h.highlight_lines(&buf, 0..1), a);
+    let light = ColorScheme::from_sublime_color_scheme(r##"{"globals":{"background":"#fff"},"rules":[{"scope":"storage","foreground":"#123456"}]}"##).unwrap();
+    h.set_scheme(&light);
+    let b = h.highlight_lines(&buf, 0..1);
+    assert_eq!(
+        b[0][0].style.foreground,
+        hl_style::Rgba::rgb(0x12, 0x34, 0x56)
+    );
+}
+
+#[test]
+#[ignore = "perf: run with `cargo test -p hl-syntax --release -- --ignored --nocapture`"]
+fn perf_50k_lines() {
+    use std::time::Instant;
+    let e = env();
+    let mut src = String::new();
+    let mut i = 0;
+    while src.matches('\n').count() < 50_000 {
+        src.push_str(&format!(
+            "/// Doc for item {i}\npub fn item_{i}(a: &str, b: u32) -> Option<String> {{\n    let s = format!(\"{{}}-{{}}\", a, b + {i});\n    // comment {i}\n    if b > 10 {{ return Some(s); }}\n    match a.len() {{\n        0 => None,\n        n => Some(\"x\".repeat(n)),\n    }}\n}}\n\n"
+        ));
+        i += 1;
+    }
+    let mut buf = Buffer::from_str(&src);
+    let n = buf.line_count();
+    let mut h = Highlighter::new(&e.syntaxes, e.rust, &e.scheme);
+    let t = Instant::now();
+    let spans = h.highlight_lines(&buf, 0..n);
+    let full = t.elapsed();
+    assert_eq!(spans.len(), n);
+
+    let pos = buf.text_point(5, 10);
+    let ch = buf.insert(pos, "z");
+    h.edit(&ch, &buf);
+    let t = Instant::now();
+    let r = h.revalidate(&buf);
+    let revalidate = t.elapsed();
+    let t = Instant::now();
+    let visible = h.highlight_lines(&buf, 0..60);
+    let visible_t = t.elapsed();
+    assert_eq!(visible.len(), 60);
+    eprintln!(
+        "PERF lines={n} full={full:?} ({:.0} lines/ms) edit-revalidate={revalidate:?} ({r:?}) visible-60-lines={visible_t:?}",
+        n as f64 / full.as_secs_f64() / 1000.0
+    );
+}

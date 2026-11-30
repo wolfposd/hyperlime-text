@@ -1,0 +1,23 @@
+//! GPU renderer for a Hyperlime text view.
+//!
+//! The app builds a [`TextViewFrame`] (a display list of the visible lines,
+//! with styles, selections and carets) each frame and hands it to a
+//! [`TextViewRenderer`] together with a wgpu device and a render pass.
+//! Rectangles are drawn with a small instanced-quad pipeline; text is shaped
+//! and rasterised by `glyphon` (cosmic-text). This crate has no window or
+//! event code. Everything is measured in **physical pixels**.
+//!
+//! The [`headless`] module renders to an RGBA image without a window, for
+//! tests and snapshots.
+
+#![warn(missing_docs)]
+
+mod frame;
+pub mod headless;
+mod rects;
+mod renderer;
+pub mod wrap;
+
+pub use frame::{FontConfig, FrameLine, TextViewFrame};
+pub use renderer::{CacheStats, TextViewRenderer};
+pub use wrap::WrapRows;

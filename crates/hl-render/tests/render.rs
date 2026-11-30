@@ -1,0 +1,139 @@
+//! GPU-backed tests. They skip (with a notice) when no adapter is available.
+
+use hl_render::headless::HeadlessRenderer;
+use hl_render::{FontConfig, FrameLine, TextViewFrame};
+use hl_style::{Rgba, ViewColors};
+
+fn gpu() -> Option<HeadlessRenderer> {
+    let r = HeadlessRenderer::new();
+    if r.is_none() {
+        eprintln!("NOTICE: no GPU adapter available; skipping GPU test");
+    }
+    r
+}
+
+fn frame(lines: Vec<FrameLine>) -> TextViewFrame {
+    TextViewFrame {
+        size_px: (320, 120),
+        scale_factor: 1.0,
+        colors: ViewColors {
+            background: Rgba::rgb(10, 20, 30),
+            foreground: Rgba::rgb(220, 220, 220),
+            caret: Some(Rgba::rgb(255, 0, 0)),
+            selection: Some(Rgba::rgb(0, 0, 255)),
+            gutter: Some(Rgba::rgb(40, 40, 40)),
+            ..Default::default()
+        },
+        font: FontConfig::default(),
+        scroll_px: (0.0, 0.0),
+        gutter: false,
+        gutter_min_digits: 0,
+        lines,
+    }
+}
+
+#[test]
+fn hit_test_round_trips_with_x_for_col() {
+    let Some(mut g) = gpu() else { return };
+    let f = frame(vec![
+        FrameLine::plain(0, "hello world"),
+        FrameLine::plain(1, "\tindented 你好 🎉 end"),
+        FrameLine::plain(2, ""),
+    ]);
+    let lh = hl_render::TextViewRenderer::line_height_px(&f.font, 1.0);
+    for (li, line) in f.lines.iter().enumerate() {
+        let n = line.text.chars().count();
+        let y = li as f32 * lh + lh / 2.0;
+        let r = g.renderer();
+        for col in 0..=n {
+            let x = r.x_for_col(&f, line, col);
+            assert_eq!(r.hit_test(&f, x, y), Some((li, col)), "line {li} col {col}");
+        }
+        // Past the end of the line gives end of line; left of it gives 0.
+        assert_eq!(r.hit_test(&f, 10_000.0, y), Some((li, n)));
+        assert_eq!(r.hit_test(&f, -50.0, y), Some((li, 0)));
+    }
+    let r = g.renderer();
+    assert_eq!(r.hit_test(&f, 5.0, -1.0), None);
+    assert_eq!(r.hit_test(&f, 5.0, 3.0 * lh + 1.0), None);
+}
+
+#[test]
+fn tabs_and_wide_chars_have_expected_widths() {
+    let Some(mut g) = gpu() else { return };
+    let f = frame(vec![
+        FrameLine::plain(0, "\tx"),
+        FrameLine::plain(1, "x你x"),
+    ]);
+    let r = g.renderer();
+    let cell = r.x_for_col(&f, &f.lines[1], 1) - r.x_for_col(&f, &f.lines[1], 0);
+    let tab = r.x_for_col(&f, &f.lines[0], 1) - r.x_for_col(&f, &f.lines[0], 0);
+    assert!((tab - 4.0 * cell).abs() < 1.0, "tab {tab} vs cell {cell}");
+    let wide = r.x_for_col(&f, &f.lines[1], 2) - r.x_for_col(&f, &f.lines[1], 1);
+    assert!(wide > cell * 1.2, "CJK {wide} vs cell {cell}");
+}
+
+#[test]
+fn shaped_lines_are_cached_between_frames() {
+    let Some(mut g) = gpu() else { return };
+    let mut f = frame(vec![
+        FrameLine::plain(0, "alpha"),
+        FrameLine::plain(1, "beta"),
+    ]);
+    g.render(&f);
+    let first = g.renderer().cache_stats();
+    g.render(&f);
+    let second = g.renderer().cache_stats();
+    assert_eq!(second.misses, first.misses, "unchanged frame reshaped");
+    assert!(second.hits > first.hits);
+    f.lines[1].text = "beta!".into();
+    g.render(&f);
+    let third = g.renderer().cache_stats();
+    assert_eq!(third.misses, second.misses + 1, "only the edited line");
+}
+
+#[test]
+fn pixels_background_caret_selection() {
+    let Some(mut g) = gpu() else { return };
+    let mut line = FrameLine::plain(0, "abcdefghij");
+    line.carets.push(2);
+    line.selections.push((4, 8));
+    let f = frame(vec![line]);
+    let img = g.render(&f);
+    let bg = f.colors.background;
+    assert_eq!(img.pixel(319, 119), [bg.r, bg.g, bg.b, 255]);
+
+    let lh = hl_render::TextViewRenderer::line_height_px(&f.font, 1.0);
+    let y = (lh / 2.0) as u32;
+    let cx = g.renderer().x_for_col(&f, &f.lines[0], 2).round() as u32;
+    assert_eq!(img.pixel(cx, y), [255, 0, 0, 255], "caret colour");
+    assert_eq!(img.pixel(cx + 1, y), [255, 0, 0, 255], "caret is 2px wide");
+    assert_eq!(
+        img.pixel(cx + 3, 1),
+        [bg.r, bg.g, bg.b, 255],
+        "next to caret"
+    );
+
+    let sx0 = g.renderer().x_for_col(&f, &f.lines[0], 4);
+    let sx1 = g.renderer().x_for_col(&f, &f.lines[0], 8);
+    assert_eq!(img.pixel(((sx0 + sx1) / 2.0) as u32, 1), [0, 0, 255, 255]);
+    assert_eq!(img.pixel(sx1 as u32 + 3, 1), [bg.r, bg.g, bg.b, 255]);
+    // Below the only line: plain background.
+    assert_eq!(img.pixel(100, 100), [bg.r, bg.g, bg.b, 255]);
+}
+
+#[test]
+fn gutter_and_scale() {
+    let Some(mut g) = gpu() else { return };
+    let mut f = frame(vec![FrameLine::plain(0, "x")]);
+    f.gutter = true;
+    f.scale_factor = 2.0;
+    f.size_px = (400, 160);
+    let w = g.renderer().gutter_width_px(&f);
+    assert!(w > 20.0);
+    let img = g.render(&f);
+    assert_eq!(img.pixel(1, 150), [40, 40, 40, 255], "gutter background");
+    assert_eq!(img.pixel(w as u32 + 40, 150), [10, 20, 30, 255]);
+    // x_for_col(0) sits right of the gutter.
+    assert!(g.renderer().x_for_col(&f, &f.lines[0].clone(), 0) > w);
+}

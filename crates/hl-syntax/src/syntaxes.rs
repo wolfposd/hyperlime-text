@@ -1,0 +1,195 @@
+//! The syntax registry.
+
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+
+use syntect::parsing::{Scope, SyntaxDefinition, SyntaxReference, SyntaxSet};
+
+use crate::error::{Error, Result};
+
+/// A cheap, copyable handle to a syntax inside a [`Syntaxes`] registry.
+///
+/// Ids are indices; they stay valid across [`Syntaxes::add_sublime_syntax`]
+/// (new syntaxes are appended) but only make sense for the registry (or a
+/// clone of it) that produced them.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct SyntaxId(pub(crate) usize);
+
+/// A set of loaded syntaxes. Cloning is cheap (shared, immutable data);
+/// adding a syntax produces a new internal set and leaves existing clones
+/// (and the highlighters built from them) untouched.
+#[derive(Clone)]
+pub struct Syntaxes {
+    set: Arc<SyntaxSet>,
+    /// Whether the bundled defaults are the base of the set.
+    defaults: bool,
+    /// Added definitions in order, kept so the set can be rebuilt when the
+    /// current one is shared and cannot be extended in place.
+    extras: Vec<(String, String)>,
+}
+
+impl fmt::Debug for Syntaxes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Syntaxes")
+            .field("count", &self.set.syntaxes().len())
+            .finish()
+    }
+}
+
+fn plain_text_set() -> SyntaxSet {
+    let mut b = syntect::parsing::SyntaxSetBuilder::new();
+    b.add_plain_text_syntax();
+    b.build()
+}
+
+fn parse_def(yaml: &str, path_hint: &str) -> Result<SyntaxDefinition> {
+    let stem = Path::new(path_hint)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty());
+    SyntaxDefinition::load_from_str(yaml, true, stem).map_err(|e| Error::Syntax(e.to_string()))
+}
+
+impl Syntaxes {
+    /// Only Plain Text.
+    pub fn empty() -> Syntaxes {
+        Syntaxes {
+            set: Arc::new(plain_text_set()),
+            defaults: false,
+            extras: Vec::new(),
+        }
+    }
+
+    /// The bundled default syntaxes (derived from the permissively licensed
+    /// sublimehq/Packages, as packaged by syntect), including Plain Text.
+    pub fn with_defaults() -> Syntaxes {
+        Syntaxes {
+            set: Arc::new(SyntaxSet::load_defaults_newlines()),
+            defaults: true,
+            extras: Vec::new(),
+        }
+    }
+
+    /// Adds a `.sublime-syntax` definition (YAML) and links it against the
+    /// syntaxes already present (it may `include` / `embed` them by scope).
+    /// A syntax with the same name or extensions added later takes precedence
+    /// in lookups. `path_hint` (e.g. `Packages/Foo/Foo.sublime-syntax`) supplies
+    /// the fallback name when the YAML has no `name:`.
+    pub fn add_sublime_syntax(&mut self, yaml: &str, path_hint: &str) -> Result<SyntaxId> {
+        let def = parse_def(yaml, path_hint)?;
+        let mut builder = if Arc::strong_count(&self.set) == 1 {
+            let old = std::mem::replace(&mut self.set, Arc::new(SyntaxSet::new()));
+            match Arc::try_unwrap(old) {
+                Ok(set) => set.into_builder(),
+                Err(_) => unreachable!("strong count was checked"),
+            }
+        } else {
+            // Highlighters still share the old set: rebuild a private one.
+            let mut b = if self.defaults {
+                SyntaxSet::load_defaults_newlines().into_builder()
+            } else {
+                plain_text_set().into_builder()
+            };
+            for (y, h) in &self.extras {
+                b.add(parse_def(y, h)?);
+            }
+            b
+        };
+        builder.add(def);
+        let id = SyntaxId(builder.syntaxes().len() - 1);
+        self.set = Arc::new(builder.build());
+        self.extras.push((yaml.to_owned(), path_hint.to_owned()));
+        Ok(id)
+    }
+
+    pub(crate) fn set(&self) -> &Arc<SyntaxSet> {
+        &self.set
+    }
+
+    pub(crate) fn reference(&self, id: SyntaxId) -> &SyntaxReference {
+        self.set
+            .syntaxes()
+            .get(id.0)
+            .unwrap_or_else(|| self.set.find_syntax_plain_text())
+    }
+
+    fn id_of(&self, r: &SyntaxReference) -> Option<SyntaxId> {
+        self.set
+            .syntaxes()
+            .iter()
+            .position(|s| std::ptr::eq(s, r))
+            .map(SyntaxId)
+    }
+
+    /// Looks a syntax up by file name (e.g. `Makefile`) and then by
+    /// extension, case-insensitively. Later-added syntaxes win.
+    pub fn for_path(&self, path: &Path) -> Option<SyntaxId> {
+        let name = path.file_name().and_then(|n| n.to_str());
+        let ext = path.extension().and_then(|n| n.to_str());
+        [name, ext].into_iter().flatten().find_map(|key| {
+            self.set
+                .syntaxes()
+                .iter()
+                .rposition(|s| {
+                    s.file_extensions
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case(key))
+                })
+                .map(SyntaxId)
+        })
+    }
+
+    /// Looks a syntax up from the first line of a file (shebangs, modelines,
+    /// `<?xml`, ...).
+    pub fn for_first_line(&self, line: &str) -> Option<SyntaxId> {
+        self.set
+            .find_syntax_by_first_line(line)
+            .and_then(|r| self.id_of(r))
+    }
+
+    /// Looks a syntax up by its display name, e.g. `"Rust"`.
+    pub fn by_name(&self, name: &str) -> Option<SyntaxId> {
+        self.set
+            .syntaxes()
+            .iter()
+            .rposition(|s| s.name == name)
+            .map(SyntaxId)
+    }
+
+    /// Looks a syntax up by its base scope, e.g. `"source.rust"`.
+    pub fn by_scope(&self, scope: &str) -> Option<SyntaxId> {
+        let scope = Scope::new(scope).ok()?;
+        self.set
+            .syntaxes()
+            .iter()
+            .rposition(|s| s.scope == scope)
+            .map(SyntaxId)
+    }
+
+    /// The Plain Text syntax (always present).
+    pub fn plain_text(&self) -> SyntaxId {
+        self.id_of(self.set.find_syntax_plain_text())
+            .unwrap_or(SyntaxId(0))
+    }
+
+    /// Display name of a syntax.
+    pub fn name(&self, id: SyntaxId) -> &str {
+        &self.reference(id).name
+    }
+
+    /// Base scope of a syntax, e.g. `source.rust`.
+    pub fn scope(&self, id: SyntaxId) -> String {
+        self.reference(id).scope.build_string()
+    }
+
+    /// File extensions (or exact file names) the syntax declares.
+    pub fn file_extensions(&self, id: SyntaxId) -> &[String] {
+        &self.reference(id).file_extensions
+    }
+
+    /// All syntax ids, in registration order (hidden ones included).
+    pub fn ids(&self) -> impl Iterator<Item = SyntaxId> + '_ {
+        (0..self.set.syntaxes().len()).map(SyntaxId)
+    }
+}

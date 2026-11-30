@@ -1,0 +1,15 @@
+[package]
+name = "hl-selection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hl-text.workspace = true
+
+[dev-dependencies]
+proptest = "1.11.0"

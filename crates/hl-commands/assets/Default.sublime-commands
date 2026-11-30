@@ -1,0 +1,56 @@
+// Hyperlime default command palette.
+[
+    { "caption": "File: New File", "command": "new_file" },
+    { "caption": "File: Open File…", "command": "prompt_open_file" },
+    { "caption": "File: Save", "command": "save" },
+    { "caption": "File: Save As…", "command": "prompt_save_as" },
+    { "caption": "File: Close File", "command": "close" },
+    { "caption": "File: Close Window", "command": "close_window" },
+    { "caption": "Application: Quit", "command": "exit", "platform": "!OSX" },
+
+    { "caption": "Edit: Undo", "command": "undo" },
+    { "caption": "Edit: Redo", "command": "redo" },
+    { "caption": "Edit: Soft Undo", "command": "soft_undo" },
+    { "caption": "Edit: Soft Redo", "command": "soft_redo" },
+    { "caption": "Edit: Cut", "command": "cut" },
+    { "caption": "Edit: Copy", "command": "copy" },
+    { "caption": "Edit: Paste", "command": "paste" },
+    { "caption": "Edit: Select All", "command": "select_all" },
+
+    { "caption": "Line: Indent", "command": "indent" },
+    { "caption": "Line: Unindent", "command": "unindent" },
+    { "caption": "Line: Duplicate", "command": "duplicate_line" },
+    { "caption": "Line: Swap Up", "command": "swap_line_up" },
+    { "caption": "Line: Swap Down", "command": "swap_line_down" },
+    { "caption": "Line: Join", "command": "join_lines" },
+
+    { "caption": "Convert Case: Upper Case", "command": "upper_case" },
+    { "caption": "Convert Case: Lower Case", "command": "lower_case" },
+
+    { "caption": "Selection: Single Selection", "command": "single_selection" },
+    { "caption": "Selection: Split into Lines", "command": "split_selection_into_lines" },
+    { "caption": "Selection: Expand to Line", "command": "expand_selection", "args": { "to": "line" } },
+    { "caption": "Selection: Expand to Word", "command": "expand_selection", "args": { "to": "word" } },
+    { "caption": "Selection: Quick Add Next", "command": "find_under_expand" },
+
+    { "caption": "View: Toggle Side Bar", "command": "toggle_side_bar" },
+    { "caption": "View: Toggle Full Screen", "command": "toggle_full_screen" },
+    { "caption": "View: Toggle Word Wrap", "command": "toggle_setting", "args": { "setting": "word_wrap" } },
+    { "caption": "Indentation: Toggle Tabs/Spaces", "command": "toggle_setting", "args": { "setting": "translate_tabs_to_spaces" } },
+    { "caption": "Settings: Toggle Auto Indent", "command": "toggle_setting", "args": { "setting": "auto_indent" } },
+
+    { "caption": "Set Syntax: Plain Text", "command": "set_file_type", "args": { "syntax": "Packages/Text/Plain text.tmLanguage" } },
+    { "caption": "Set Syntax: Open all with current extension as…", "command": "prompt_select_syntax" },
+
+    { "caption": "Goto: Anything…", "command": "show_overlay", "args": { "overlay": "goto", "show_files": true } },
+    { "caption": "Goto: Line…", "command": "show_overlay", "args": { "overlay": "goto", "text": ":" } },
+    { "caption": "Find: Find…", "command": "show_panel", "args": { "panel": "find" } },
+    { "caption": "Find: Replace…", "command": "show_panel", "args": { "panel": "replace" } },
+
+    { "caption": "Macro: Record/Stop Recording", "command": "toggle_record_macro" },
+    { "caption": "Macro: Play Last Recording", "command": "run_macro" },
+    { "caption": "Macro: Save Last Recording…", "command": "save_macro" },
+
+    { "caption": "Preferences: Settings", "command": "open_file", "args": { "file": "${packages}/User/Preferences.sublime-settings" } },
+    { "caption": "Preferences: Key Bindings", "command": "open_file", "args": { "file": "${packages}/User/Default (${platform}).sublime-keymap" } }
+]

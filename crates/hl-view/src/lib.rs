@@ -1,0 +1,265 @@
+//! The headless editor model of Hyperlime.
+//!
+//! A [`View`] bundles a [`Buffer`], a multi-cursor [`Selection`], an
+//! [`UndoHistory`] and [`ViewSettings`], and implements Sublime-style text
+//! commands on top of them ([`View::run_command`]). Nothing here knows about
+//! pixels: the GUI calls `run_command` from key bindings and reads state back
+//! to render.
+//!
+//! # Change feed
+//!
+//! Every buffer edit is logged by [`Buffer`]. Consumers that keep a cursor of
+//! their own can use [`Buffer::change_count`] / [`Buffer::changes_since`] via
+//! [`View::buffer`]; consumers that just want "what changed since I last
+//! asked" can call [`View::take_changes`]. Undo and redo are ordinary edits and
+//! show up in the feed too.
+//!
+//! # Undo
+//!
+//! Each editing command is one undo transaction, named after the command
+//! (`insert`, `left_delete`, ...), so typing coalesces as described in
+//! [`hl_undo`]. Commands that only move the selection are recorded as
+//! selection entries so that `soft_undo` can step through them.
+//!
+//! # Scrolling
+//!
+//! Scroll position belongs to the app. [`View::caret_line`] gives the line to
+//! keep visible.
+//!
+//! # Decisions on ambiguous behaviour
+//!
+//! - Word movement: `words` stops at the start of the next word (runs of
+//!   punctuation count as words); `word_ends` stops at the end of the next
+//!   word; both go back to word starts when moving backward. Line breaks are
+//!   always a stop of their own.
+//! - Vertical moves on the first/last line go to the start/end of the buffer.
+//!   Columns are visual (tabs expanded to the tab size); the desired column
+//!   is kept in the selection's `xpos`.
+//! - `delete_word` forward deletes to the next word end, backward to the
+//!   previous word start.
+//! - `copy`/`cut` with only empty selections take whole lines; if any
+//!   selection is non-empty the empty ones are ignored. Several selections are
+//!   joined with `\n` (whole lines are concatenated). Pasting back exactly
+//!   such a whole-line copy into empty cursors inserts it above the cursor's
+//!   line.
+//! - `unindent` removes one tab or up to a tab size of spaces; `indent` skips
+//!   blank lines when several lines are indented.
+//! - `upper_case` / `lower_case` leave empty cursors alone.
+//! - Soft wrap (`word_wrap` on, command run with a [`WrapLayout`]): `move`
+//!   by `lines`/`pages` steps through visual rows and keeps the layout's x in
+//!   `xpos` (in the layout's own units; the setting toggle clears it). A
+//!   caret on a row boundary belongs to the next row, and a vertical move
+//!   never lands after the last character of a wrapped row. `move_to` `bol`
+//!   goes to the start of the visual row; pressed again at the start of a
+//!   continuation row it goes to the line's first non-blank (then column 0
+//!   on the next press, as unwrapped). `eol` goes to the end of the visual
+//!   row (before its final, usually blank, character on wrapped rows) and a
+//!   second press goes to the hard end of the line. `hardbol`/`hardeol` and
+//!   buffer moves are never affected. `select_lines` (column-style
+//!   multi-cursor) still moves by buffer lines.
+//! - `toggle_setting {"setting": name}` flips a boolean setting
+//!   (`word_wrap`, `translate_tabs_to_spaces`, `auto_indent`);
+//!   `set_setting {"setting": name, "value": v}` sets those and the numeric
+//!   `wrap_width`, `tab_size`.
+
+#![warn(missing_docs)]
+
+mod clock;
+mod commands;
+mod motion;
+pub mod testing;
+mod wrap;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod wrap_tests;
+
+use std::fmt;
+
+use hl_buffer::Buffer;
+use hl_selection::Selection;
+use hl_text::{Change, Region};
+use hl_undo::UndoHistory;
+
+pub use clock::{Clock, ManualClock, MonotonicClock};
+pub use wrap::{MonospaceLayout, WrapLayout};
+
+/// Per-view editing settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewSettings {
+    /// Width of a tab stop in columns.
+    pub tab_size: usize,
+    /// Insert spaces instead of tab characters when indenting or typing Tab.
+    pub translate_tabs_to_spaces: bool,
+    /// Copy the current line's indentation when inserting a newline.
+    pub auto_indent: bool,
+    /// Characters that separate words (whitespace always does).
+    pub word_separators: String,
+    /// Number of visible lines (visual rows when wrapping), used by page
+    /// moves.
+    pub viewport_lines: usize,
+    /// Soft-wrap long lines at the window edge (or at `wrap_width`). The
+    /// view itself only stores the flag; the GUI wraps, and vertical and
+    /// line-end motion follow the wrapped rows when a
+    /// [`WrapLayout`] is supplied (see [`View::run_command_with_layout`]).
+    pub word_wrap: bool,
+    /// Column to wrap at when `word_wrap` is on; `0` wraps at the window
+    /// width.
+    pub wrap_width: usize,
+}
+
+impl Default for ViewSettings {
+    fn default() -> Self {
+        Self {
+            tab_size: 4,
+            translate_tabs_to_spaces: false,
+            auto_indent: true,
+            word_separators: "./\\()\"'-:,.;<>~!@#$%^&*|+=[]{}`~?".to_string(),
+            viewport_lines: 40,
+            word_wrap: false,
+            wrap_width: 0,
+        }
+    }
+}
+
+/// Outcome of [`View::run_command`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandResult {
+    /// The command ran.
+    Handled,
+    /// The command ran and produced text for the clipboard (`copy`, `cut`).
+    Clipboard(String),
+    /// No command with that name exists.
+    Unknown,
+    /// The command exists but its arguments were invalid.
+    Error(String),
+}
+
+/// State remembered between `find_under_expand` calls.
+#[derive(Clone, Debug)]
+pub(crate) struct FindState {
+    pub(crate) regions: Vec<Region>,
+    pub(crate) whole_word: bool,
+}
+
+/// A buffer with selection, undo history and settings. See the
+/// [crate docs](crate).
+pub struct View {
+    pub(crate) buffer: Buffer,
+    pub(crate) selection: Selection,
+    pub(crate) history: UndoHistory,
+    pub(crate) settings: ViewSettings,
+    pub(crate) clock: Box<dyn Clock>,
+    pub(crate) taken: u64,
+    pub(crate) line_clip: Option<String>,
+    pub(crate) find_state: Option<FindState>,
+}
+
+impl fmt::Debug for View {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("View")
+            .field("len", &self.buffer.len())
+            .field("selection", &self.selection)
+            .field("settings", &self.settings)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl View {
+    /// An empty view with the cursor at 0.
+    pub fn new() -> Self {
+        Self::with_text("")
+    }
+
+    /// A view over `text` (line endings normalised to `\n`), cursor at 0,
+    /// not dirty, with an empty undo history.
+    pub fn with_text(text: &str) -> Self {
+        let buffer = Buffer::from_str(text);
+        let mut selection = Selection::new();
+        selection.set_single(Region::point(0));
+        let taken = buffer.change_count();
+        Self {
+            buffer,
+            selection,
+            history: UndoHistory::new(),
+            settings: ViewSettings::default(),
+            clock: Box::new(MonotonicClock::new()),
+            taken,
+            line_clip: None,
+            find_state: None,
+        }
+    }
+
+    /// Replace the clock used to timestamp undo transactions.
+    pub fn set_clock(&mut self, clock: Box<dyn Clock>) {
+        self.clock = clock;
+    }
+
+    /// The text buffer.
+    pub fn buffer(&self) -> &Buffer {
+        &self.buffer
+    }
+
+    /// The current selection.
+    pub fn selection(&self) -> &Selection {
+        &self.selection
+    }
+
+    /// The undo history (read-only).
+    pub fn history(&self) -> &UndoHistory {
+        &self.history
+    }
+
+    /// The view settings.
+    pub fn settings(&self) -> &ViewSettings {
+        &self.settings
+    }
+
+    /// Mutable view settings.
+    pub fn settings_mut(&mut self) -> &mut ViewSettings {
+        &mut self.settings
+    }
+
+    /// True if the text differs from the last [`mark_saved`](Self::mark_saved)
+    /// state (a fresh view counts as saved).
+    pub fn is_dirty(&self) -> bool {
+        self.history.is_dirty()
+    }
+
+    /// Declare the current text as saved.
+    pub fn mark_saved(&mut self) {
+        self.history.mark_saved();
+    }
+
+    /// Replace the selection (regions are clamped to the buffer; an empty
+    /// selection becomes a cursor at 0). Xpos memories are kept as given.
+    pub fn set_selection(&mut self, selection: Selection) {
+        let items: Vec<_> = selection
+            .regions()
+            .iter()
+            .map(|s| (s.region, s.xpos))
+            .collect();
+        self.set_regions(items);
+    }
+
+    /// The line of the last selection's caret, for scrolling into view.
+    pub fn caret_line(&self) -> usize {
+        let caret = self.selection.last().map_or(0, |r| r.b);
+        self.buffer.line_of(caret)
+    }
+
+    /// Edits made since the previous call to this method (or since creation).
+    /// See the [crate docs](crate) for the change feed.
+    pub fn take_changes(&mut self) -> Vec<Change> {
+        let changes = self.buffer.changes_since(self.taken).to_vec();
+        self.taken = self.buffer.change_count();
+        changes
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "hl-view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hl-text.workspace = true
+hl-buffer.workspace = true
+hl-selection.workspace = true
+hl-undo.workspace = true
+serde_json = "1"
+
+[dev-dependencies]
+proptest = "1"

@@ -1,0 +1,654 @@
+//! Pure frame building: turns view state plus scroll and measurements into a
+//! [`TextViewFrame`]. Nothing here touches the GPU or the window.
+
+use std::ops::Range;
+use std::rc::Rc;
+
+use hl_render::{FontConfig, FrameLine, TextViewFrame, TextViewRenderer, WrapRows};
+use hl_style::{FontStyle, Rgba, Style, StyledSpan, ViewColors};
+use hl_view::View;
+
+/// Everything besides the document needed to build a frame.
+#[derive(Clone, Debug)]
+pub struct Viewport<'a> {
+    /// View size in physical pixels.
+    pub size_px: (u32, u32),
+    /// Device pixel ratio.
+    pub scale_factor: f32,
+    /// Font selection.
+    pub font: &'a FontConfig,
+    /// View colours.
+    pub colors: &'a ViewColors,
+    /// `(horizontal, vertical)` scroll in physical pixels; vertical is the
+    /// absolute offset from the top of the document.
+    pub scroll_px: (f32, f32),
+    /// Show line numbers.
+    pub gutter: bool,
+    /// IME composition text to draw at every caret.
+    pub preedit: Option<&'a Preedit>,
+}
+
+/// IME composition ("preedit", "marked") text, drawn inline at every caret
+/// without touching the buffer.
+///
+/// # Mapping
+///
+/// All columns are char offsets from the start of the buffer line. For a line
+/// whose carets sit at the sorted, distinct columns `c0 < c1 < ...`, the
+/// preedit (`p` chars) is spliced in at each of them, so an original column
+/// `x` becomes `x + p * (number of carets before x)`, with these rules at a
+/// caret exactly:
+///
+/// * a range *start* at a caret moves after the preedit (counts carets `<= x`);
+/// * a range *end* at a caret stays before it (counts carets `< x`);
+/// * a style span that strictly contains a caret is split around the preedit,
+///   so token colours never leak into it.
+///
+/// The preedit chars get the view foreground plus an underline; the IME's
+/// selected sub-range additionally gets a thick underline. The drawn caret
+/// sits at `start + cursor` of each preedit when the IME gives an empty
+/// cursor range, and is hidden otherwise (no range, or a selected clause).
+/// Splicing happens before word wrapping, so wrapped rows are computed from
+/// the text actually shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preedit {
+    /// The composing text (no line breaks).
+    pub text: String,
+    /// The IME's cursor or selected range in chars of `text`, if any.
+    pub cursor: Option<(usize, usize)>,
+}
+
+impl Preedit {
+    /// Build from winit's `Ime::Preedit` payload, whose cursor range is in
+    /// *bytes*. Empty text means "no preedit".
+    pub fn from_ime(text: &str, cursor_bytes: Option<(usize, usize)>) -> Option<Self> {
+        let text: String = text.chars().filter(|c| !matches!(c, '\n' | '\r')).collect();
+        if text.is_empty() {
+            return None;
+        }
+        let to_chars = |b: usize| {
+            let mut b = b.min(text.len());
+            while !text.is_char_boundary(b) {
+                b -= 1;
+            }
+            text[..b].chars().count()
+        };
+        let cursor = cursor_bytes.map(|(a, b)| {
+            let (a, b) = (to_chars(a), to_chars(b));
+            (a.min(b), a.max(b))
+        });
+        Some(Self { text, cursor })
+    }
+
+    /// Number of chars.
+    pub fn char_len(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    fn sorted(carets: &[usize]) -> Vec<usize> {
+        let mut c = carets.to_vec();
+        c.sort_unstable();
+        c.dedup();
+        c
+    }
+
+    fn map_start(&self, carets: &[usize], x: usize) -> usize {
+        x + self.char_len() * carets.partition_point(|&c| c <= x)
+    }
+
+    fn map_end(&self, carets: &[usize], x: usize) -> usize {
+        x + self.char_len() * carets.partition_point(|&c| c < x)
+    }
+
+    /// `text` with the preedit inserted at each of `carets`.
+    pub fn splice_text(&self, text: &str, carets: &[usize]) -> String {
+        let carets = Self::sorted(carets);
+        let mut out = String::with_capacity(text.len() + self.text.len() * carets.len());
+        let mut next = carets.iter().peekable();
+        for (n, ch) in text.chars().enumerate() {
+            while next.next_if(|&&c| c == n).is_some() {
+                out.push_str(&self.text);
+            }
+            out.push(ch);
+        }
+        for _ in next {
+            out.push_str(&self.text);
+        }
+        out
+    }
+
+    /// Where the caret is drawn (or, for scrolling and the IME window, would
+    /// be) for the original caret column `col`, in spliced columns.
+    pub fn caret_pos(&self, carets: &[usize], col: usize) -> usize {
+        let carets = Self::sorted(carets);
+        let before = carets.partition_point(|&c| c < col);
+        col + self.char_len() * before + self.cursor.map_or(self.char_len(), |(_, b)| b)
+    }
+
+    /// Spliced columns of the carets to draw.
+    pub fn caret_cols(&self, carets: &[usize]) -> Vec<usize> {
+        match self.cursor {
+            Some((a, b)) if a == b => {
+                let carets = Self::sorted(carets);
+                carets
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &c)| c + self.char_len() * k + a)
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Spliced ranges of the preedit text itself.
+    pub fn ranges(&self, carets: &[usize]) -> Vec<(usize, usize)> {
+        let carets = Self::sorted(carets);
+        let p = self.char_len();
+        carets
+            .iter()
+            .enumerate()
+            .map(|(k, &c)| (c + p * k, c + p * k + p))
+            .collect()
+    }
+
+    /// Spliced ranges of the IME's selected clause (thick underline).
+    pub fn thick_ranges(&self, carets: &[usize]) -> Vec<(usize, usize)> {
+        match self.cursor {
+            Some((a, b)) if a < b => self
+                .ranges(carets)
+                .iter()
+                .map(|&(s, _)| (s + a, s + b))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Spans of the spliced line: the originals shifted (and split around the
+    /// preedit), plus an underlined `fg` span over each preedit.
+    pub fn splice_spans(
+        &self,
+        spans: &[StyledSpan],
+        carets: &[usize],
+        fg: Rgba,
+    ) -> Vec<StyledSpan> {
+        let carets = Self::sorted(carets);
+        let mut out = Vec::with_capacity(spans.len() + carets.len());
+        for sp in spans {
+            let mut s = sp.start;
+            for &c in carets.iter().filter(|&&c| c > sp.start && c < sp.end) {
+                out.push(StyledSpan {
+                    start: self.map_start(&carets, s),
+                    end: self.map_end(&carets, c),
+                    style: sp.style,
+                });
+                s = c;
+            }
+            if sp.end > s {
+                out.push(StyledSpan {
+                    start: self.map_start(&carets, s),
+                    end: self.map_end(&carets, sp.end),
+                    style: sp.style,
+                });
+            }
+        }
+        let style = Style {
+            foreground: fg,
+            background: None,
+            font_style: FontStyle {
+                underline: true,
+                ..FontStyle::default()
+            },
+        };
+        out.extend(
+            self.ranges(&carets)
+                .into_iter()
+                .map(|(start, end)| StyledSpan { start, end, style }),
+        );
+        out.sort_by_key(|s| s.start);
+        out
+    }
+
+    /// Selection ranges of the spliced line.
+    pub fn splice_selections(
+        &self,
+        sels: &[(usize, usize)],
+        carets: &[usize],
+    ) -> Vec<(usize, usize)> {
+        let carets = Self::sorted(carets);
+        sels.iter()
+            .map(|&(s, e)| (self.map_start(&carets, s), self.map_end(&carets, e)))
+            .collect()
+    }
+
+    /// Transform one unwrapped [`FrameLine`] in place; its `carets` are the
+    /// insertion points. Does nothing without carets.
+    pub fn apply(&self, fl: &mut FrameLine, fg: Rgba) {
+        if fl.carets.is_empty() {
+            return;
+        }
+        let carets = Self::sorted(&fl.carets);
+        fl.text = self.splice_text(&fl.text, &carets);
+        fl.spans = self.splice_spans(&fl.spans, &carets, fg);
+        fl.selections = self.splice_selections(&fl.selections, &carets);
+        fl.thick_underlines = self.thick_ranges(&carets);
+        fl.carets = self.caret_cols(&carets);
+    }
+}
+
+/// Text measurement, implemented by the real renderer (and by fakes in tests).
+pub trait Metrics {
+    /// Physical x of the boundary before `col` in `line` (includes scroll).
+    fn x_for_col(&mut self, frame: &TextViewFrame, line: &FrameLine, col: usize) -> f32;
+    /// Gutter width in physical pixels.
+    fn gutter_width_px(&mut self, frame: &TextViewFrame) -> f32;
+    /// Visual rows of one buffer line wrapped to `width_px` (unstyled).
+    fn wrap_rows(
+        &mut self,
+        font: &FontConfig,
+        scale: f32,
+        text: &str,
+        width_px: f32,
+    ) -> Rc<WrapRows>;
+    /// Width available to wrapped text, or `wrap_cols` cells if narrower.
+    fn wrap_width_px(&mut self, frame: &TextViewFrame, wrap_cols: usize) -> f32;
+    /// X offsets of every char boundary of an unwrapped `text`.
+    fn char_x_offsets(&mut self, font: &FontConfig, scale: f32, text: &str) -> Vec<f32>;
+}
+
+impl Metrics for TextViewRenderer {
+    fn x_for_col(&mut self, frame: &TextViewFrame, line: &FrameLine, col: usize) -> f32 {
+        TextViewRenderer::x_for_col(self, frame, line, col)
+    }
+    fn gutter_width_px(&mut self, frame: &TextViewFrame) -> f32 {
+        TextViewRenderer::gutter_width_px(self, frame)
+    }
+    fn wrap_rows(
+        &mut self,
+        font: &FontConfig,
+        scale: f32,
+        text: &str,
+        width_px: f32,
+    ) -> Rc<WrapRows> {
+        TextViewRenderer::wrap_rows(self, font, scale, text, &[], width_px)
+    }
+    fn wrap_width_px(&mut self, frame: &TextViewFrame, wrap_cols: usize) -> f32 {
+        TextViewRenderer::wrap_width_px(self, frame, wrap_cols)
+    }
+    fn char_x_offsets(&mut self, font: &FontConfig, scale: f32, text: &str) -> Vec<f32> {
+        TextViewRenderer::char_x_offsets(self, font, scale, text)
+    }
+}
+
+/// Index into `frame.lines` of the row a caret at (`line_no`, `col`) is drawn
+/// on: of the rows of that buffer line, the last one starting at or before
+/// `col` (a caret on a wrap boundary sits on the row that starts there).
+pub fn caret_row(frame: &TextViewFrame, line_no: usize, col: usize) -> Option<usize> {
+    let mut found = None;
+    for (i, l) in frame.lines.iter().enumerate() {
+        if l.number == line_no && l.row_start <= col {
+            found = Some(i);
+        }
+    }
+    found.or_else(|| frame.lines.iter().position(|l| l.number == line_no))
+}
+
+/// Line height in physical pixels.
+pub fn line_height(font: &FontConfig, scale: f32) -> f32 {
+    TextViewRenderer::line_height_px(font, scale)
+}
+
+/// Largest vertical scroll: the last line may scroll up to the window middle.
+pub fn max_scroll_y(line_count: usize, lh: f32, height_px: f32) -> f32 {
+    ((line_count.saturating_sub(1)) as f32 * lh - height_px / 2.0).max(0.0)
+}
+
+/// Clamp a vertical scroll offset to the document.
+pub fn clamp_scroll_y(y: f32, line_count: usize, lh: f32, height_px: f32) -> f32 {
+    y.clamp(0.0, max_scroll_y(line_count, lh, height_px))
+}
+
+/// The vertical scroll that makes `line` fully visible, changing `current`
+/// as little as possible.
+pub fn scroll_y_to_reveal(line: usize, current: f32, lh: f32, height_px: f32) -> f32 {
+    let top = line as f32 * lh;
+    let bottom = top + lh;
+    if top < current {
+        top
+    } else if bottom > current + height_px {
+        (bottom - height_px).max(0.0)
+    } else {
+        current
+    }
+}
+
+/// Horizontal margins (logical px) kept around the caret when scrolling.
+const LEFT_MARGIN: f32 = 8.0;
+const RIGHT_MARGIN: f32 = 24.0;
+
+/// The horizontal scroll that makes the caret at (`line_no`, `col`) visible,
+/// or `None` when it already is (or the line is not in the frame).
+pub fn horizontal_scroll_for_caret(
+    frame: &TextViewFrame,
+    line_no: usize,
+    col: usize,
+    metrics: &mut dyn Metrics,
+) -> Option<f32> {
+    let line = &frame.lines[caret_row(frame, line_no, col)?];
+    let x = metrics.x_for_col(frame, line, col);
+    let gutter = metrics.gutter_width_px(frame);
+    let left = gutter + LEFT_MARGIN * frame.scale_factor;
+    let right = frame.size_px.0 as f32 - RIGHT_MARGIN * frame.scale_factor;
+    let sx = frame.scroll_px.0;
+    let new = if x < left {
+        (sx + x - left).max(0.0)
+    } else if x > right {
+        sx + x - right
+    } else {
+        return None;
+    };
+    (new != sx).then_some(new)
+}
+
+/// Clamp horizontal scroll so the widest visible line can just reach the
+/// right edge.
+pub fn clamp_scroll_x(frame: &TextViewFrame, sx: f32, metrics: &mut dyn Metrics) -> f32 {
+    let mut widest = 0.0f32;
+    for l in &frame.lines {
+        let end = metrics.x_for_col(frame, l, usize::MAX) + frame.scroll_px.0;
+        widest = widest.max(end);
+    }
+    let max = (widest - (frame.size_px.0 as f32 - RIGHT_MARGIN * frame.scale_factor)).max(0.0);
+    sx.clamp(0.0, max)
+}
+
+/// Build the frame for the visible lines. `spans` supplies styled spans for a
+/// range of lines (one `Vec` per line).
+pub fn build_frame(
+    view: &View,
+    vp: &Viewport<'_>,
+    spans: &mut dyn FnMut(Range<usize>) -> Vec<Vec<StyledSpan>>,
+) -> TextViewFrame {
+    let buf = view.buffer();
+    let n = buf.line_count();
+    let lh = line_height(vp.font, vp.scale_factor);
+    let sy = clamp_scroll_y(vp.scroll_px.1, n, lh, vp.size_px.1 as f32);
+    let first = ((sy / lh).floor() as usize).min(n - 1);
+    let off = (sy - first as f32 * lh).clamp(0.0, lh - 0.01);
+    let count = ((vp.size_px.1 as f32 + off) / lh).ceil() as usize + 1;
+    let last = (first + count).min(n);
+
+    let regions: Vec<_> = (first..last).map(|l| buf.line_region(l)).collect();
+    let mut lines: Vec<FrameLine> = (first..last)
+        .zip(&regions)
+        .map(|(l, r)| FrameLine::plain(l, buf.substr(*r)))
+        .collect();
+    for (line, sp) in lines.iter_mut().zip(spans(first..last)) {
+        line.spans = sp;
+    }
+
+    for r in view.selection().iter() {
+        if !r.is_empty() {
+            let (lb, le) = (buf.line_of(r.begin()), buf.line_of(r.end()));
+            for l in lb.max(first)..=le.min(last.saturating_sub(1)) {
+                if l < first {
+                    continue;
+                }
+                let lr = regions[l - first];
+                let fl = &mut lines[l - first];
+                if r.begin() <= lr.b && r.end() > lr.a {
+                    let s = r.begin().max(lr.a) - lr.a;
+                    let e = r.end().min(lr.b) - lr.a;
+                    if e > s {
+                        fl.selections.push((s, e));
+                    }
+                }
+                if r.begin() <= lr.b && r.end() > lr.b && l + 1 < n {
+                    fl.selection_eol = true;
+                }
+            }
+        }
+        let c = r.b;
+        let cl = buf.line_of(c);
+        if (first..last).contains(&cl) {
+            let fl = &mut lines[cl - first];
+            fl.carets.push(c - regions[cl - first].a);
+            fl.highlighted = true;
+        }
+    }
+
+    if let Some(pe) = vp.preedit {
+        for fl in &mut lines {
+            pe.apply(fl, vp.colors.foreground);
+        }
+    }
+
+    TextViewFrame {
+        size_px: vp.size_px,
+        scale_factor: vp.scale_factor,
+        colors: *vp.colors,
+        font: vp.font.clone(),
+        scroll_px: (vp.scroll_px.0, off),
+        gutter: vp.gutter,
+        gutter_min_digits: 0,
+        lines,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hl_view::testing::view;
+
+    fn vp<'a>(font: &'a FontConfig, colors: &'a ViewColors, h: u32, sy: f32) -> Viewport<'a> {
+        Viewport {
+            size_px: (800, h),
+            scale_factor: 1.0,
+            font,
+            colors,
+            scroll_px: (0.0, sy),
+            gutter: true,
+            preedit: None,
+        }
+    }
+
+    fn colors() -> ViewColors {
+        hl_syntax::ColorScheme::default_dark().view_colors()
+    }
+
+    fn build(v: &View, h: u32, sy: f32) -> TextViewFrame {
+        let (f, c) = (FontConfig::default(), colors());
+        build_frame(v, &vp(&f, &c, h, sy), &mut |_| Vec::new())
+    }
+
+    #[test]
+    fn selection_is_clipped_per_line() {
+        let v = view("ab[c\nde\nf|]gh");
+        let f = build(&v, 400, 0.0);
+        assert_eq!(f.lines[0].selections, vec![(2, 3)]);
+        assert!(f.lines[0].selection_eol);
+        assert_eq!(f.lines[1].selections, vec![(0, 2)]);
+        assert!(f.lines[1].selection_eol);
+        assert_eq!(f.lines[2].selections, vec![(0, 1)]);
+        assert!(!f.lines[2].selection_eol);
+        assert_eq!(f.lines[2].carets, vec![1]);
+    }
+
+    #[test]
+    fn empty_line_inside_selection_has_eol_only() {
+        let v = view("[a\n\nb|]");
+        let f = build(&v, 400, 0.0);
+        assert!(f.lines[1].selections.is_empty());
+        assert!(f.lines[1].selection_eol);
+    }
+
+    #[test]
+    fn carets_and_highlight() {
+        let v = view("a|b\ncd\ne|f");
+        let f = build(&v, 400, 0.0);
+        assert_eq!(f.lines[0].carets, vec![1]);
+        assert!(f.lines[0].highlighted);
+        assert!(!f.lines[1].highlighted);
+        assert!(f.lines[2].highlighted);
+        assert!(f.lines[1].carets.is_empty());
+    }
+
+    #[test]
+    fn reversed_region_caret_is_b_end() {
+        let v = view("a[|bc]d");
+        let f = build(&v, 400, 0.0);
+        assert_eq!(f.lines[0].carets, vec![1]);
+        assert_eq!(f.lines[0].selections, vec![(1, 3)]);
+    }
+
+    #[test]
+    fn only_visible_lines_are_built() {
+        let text: String = (0..1000).map(|i| format!("line {i}\n")).collect();
+        let v = hl_view::View::with_text(&text);
+        let lh = line_height(&FontConfig::default(), 1.0);
+        let f = build(&v, 200, lh * 10.0 + 3.0);
+        assert_eq!(f.lines[0].number, 10);
+        assert!((f.scroll_px.1 - 3.0).abs() < 0.01);
+        assert!(f.lines.len() < 20);
+    }
+
+    #[test]
+    fn scroll_clamps_to_middle() {
+        let lh = 10.0;
+        assert_eq!(max_scroll_y(1, lh, 400.0), 0.0);
+        assert_eq!(max_scroll_y(100, lh, 400.0), 99.0 * 10.0 - 200.0);
+        assert_eq!(clamp_scroll_y(-5.0, 100, lh, 400.0), 0.0);
+        assert_eq!(clamp_scroll_y(1e9, 100, lh, 400.0), 790.0);
+    }
+
+    #[test]
+    fn reveal_scrolls_minimally() {
+        assert_eq!(scroll_y_to_reveal(5, 0.0, 10.0, 100.0), 0.0);
+        assert_eq!(scroll_y_to_reveal(20, 0.0, 10.0, 100.0), 110.0);
+        assert_eq!(scroll_y_to_reveal(2, 50.0, 10.0, 100.0), 20.0);
+    }
+
+    fn sp(start: usize, end: usize, bold: bool) -> StyledSpan {
+        StyledSpan {
+            start,
+            end,
+            style: Style {
+                foreground: Rgba::rgb(1, 2, 3),
+                background: None,
+                font_style: FontStyle {
+                    bold,
+                    ..FontStyle::default()
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn preedit_from_ime_converts_byte_offsets() {
+        assert_eq!(Preedit::from_ime("", Some((0, 0))), None);
+        // Each hiragana is 3 bytes.
+        let p = Preedit::from_ime("にほんご", Some((3, 6))).unwrap();
+        assert_eq!(p.char_len(), 4);
+        assert_eq!(p.cursor, Some((1, 2)));
+        // Off-boundary offsets floor; out-of-range clamps; newlines dropped.
+        let p = Preedit::from_ime("a\nにb", Some((2, 99))).unwrap();
+        assert_eq!(p.text, "aにb");
+        assert_eq!(p.cursor, Some((1, 3)));
+        assert_eq!(Preedit::from_ime("x", None).unwrap().cursor, None);
+    }
+
+    #[test]
+    fn preedit_splices_text_at_every_caret() {
+        let p = Preedit::from_ime("XY", Some((2, 2))).unwrap();
+        assert_eq!(p.splice_text("abcd", &[1, 3]), "aXYbcXYd");
+        assert_eq!(p.splice_text("abcd", &[0, 4]), "XYabcdXY");
+        assert_eq!(p.splice_text("", &[0]), "XY");
+        assert_eq!(p.caret_cols(&[1, 3]), vec![3, 7]);
+        assert_eq!(p.ranges(&[1, 3]), vec![(1, 3), (5, 7)]);
+        assert_eq!(p.caret_pos(&[1, 3], 3), 7);
+    }
+
+    #[test]
+    fn preedit_caret_follows_ime_cursor_and_hides_for_clauses() {
+        let p = Preedit::from_ime("abc", Some((1, 1))).unwrap();
+        assert_eq!(p.caret_cols(&[2]), vec![3]);
+        assert!(p.thick_ranges(&[2]).is_empty());
+        let p = Preedit::from_ime("abc", Some((1, 3))).unwrap();
+        assert!(p.caret_cols(&[2]).is_empty());
+        assert_eq!(p.thick_ranges(&[2, 5]), vec![(3, 5), (9, 11)]);
+        assert_eq!(p.caret_pos(&[2], 2), 5);
+        let p = Preedit::from_ime("abc", None).unwrap();
+        assert!(p.caret_cols(&[2]).is_empty());
+        assert_eq!(p.caret_pos(&[2], 2), 5);
+    }
+
+    #[test]
+    fn preedit_shifts_spans_and_selections_and_splits_around_it() {
+        let p = Preedit::from_ime("XY", Some((2, 2))).unwrap();
+        let fg = Rgba::rgb(9, 9, 9);
+        // Carets at 2 and 6. Span 0..4 strictly contains 2: split.
+        let out = p.splice_spans(&[sp(0, 4, true), sp(6, 8, false)], &[2, 6], fg);
+        let got: Vec<(usize, usize)> = out.iter().map(|s| (s.start, s.end)).collect();
+        // 0..2 | preedit 2..4 | 2..4 -> 4..6 | preedit 8..10 |
+        // 6..8 -> 10..12
+        assert_eq!(got, vec![(0, 2), (2, 4), (4, 6), (8, 10), (10, 12)]);
+        let pre: Vec<_> = out.iter().filter(|s| s.style.foreground == fg).collect();
+        assert_eq!(pre.len(), 2);
+        assert!(pre.iter().all(|s| s.style.font_style.underline));
+        // Selection starting at a caret moves after it; ending at one stays before.
+        assert_eq!(
+            p.splice_selections(&[(2, 5), (0, 2), (1, 7)], &[2, 6]),
+            vec![(4, 7), (0, 2), (1, 11)]
+        );
+    }
+
+    #[test]
+    fn preedit_in_built_frame_two_cursors() {
+        let v = view("ab|c\nde|f\nxyz");
+        let (f, c) = (FontConfig::default(), colors());
+        let pe = Preedit::from_ime("にほ", Some((3, 3))).unwrap();
+        let mut vpt = vp(&f, &c, 400, 0.0);
+        vpt.preedit = Some(&pe);
+        let fr = build_frame(&v, &vpt, &mut |_| Vec::new());
+        assert_eq!(fr.lines[0].text, "abにほc");
+        assert_eq!(fr.lines[1].text, "deにほf");
+        assert_eq!(fr.lines[2].text, "xyz");
+        assert_eq!(fr.lines[0].carets, vec![3]);
+        assert_eq!(fr.lines[1].carets, vec![3]);
+        assert_eq!(fr.lines[0].spans.len(), 1);
+        assert_eq!(fr.lines[0].spans[0].start, 2);
+        assert!(fr.lines[2].spans.is_empty() && fr.lines[2].carets.is_empty());
+        assert!(fr.lines[0].highlighted);
+    }
+
+    struct Fake;
+    impl Metrics for Fake {
+        fn x_for_col(&mut self, f: &TextViewFrame, _l: &FrameLine, col: usize) -> f32 {
+            50.0 + col.min(1000) as f32 * 8.0 - f.scroll_px.0
+        }
+        fn gutter_width_px(&mut self, _f: &TextViewFrame) -> f32 {
+            40.0
+        }
+        fn wrap_rows(&mut self, _: &FontConfig, _: f32, _: &str, _: f32) -> Rc<WrapRows> {
+            Rc::new(WrapRows::single())
+        }
+        fn wrap_width_px(&mut self, _: &TextViewFrame, _: usize) -> f32 {
+            800.0
+        }
+        fn char_x_offsets(&mut self, _: &FontConfig, _: f32, text: &str) -> Vec<f32> {
+            (0..=text.chars().count()).map(|i| i as f32 * 8.0).collect()
+        }
+    }
+
+    #[test]
+    fn horizontal_follow() {
+        let v = view("x|");
+        let mut f = build(&v, 400, 0.0);
+        assert_eq!(horizontal_scroll_for_caret(&f, 0, 5, &mut Fake), None);
+        let s = horizontal_scroll_for_caret(&f, 0, 200, &mut Fake).unwrap();
+        assert!(s > 0.0);
+        f.scroll_px.0 = s;
+        assert_eq!(horizontal_scroll_for_caret(&f, 0, 200, &mut Fake), None);
+        let back = horizontal_scroll_for_caret(&f, 0, 0, &mut Fake).unwrap();
+        assert!(back <= 2.0);
+    }
+}

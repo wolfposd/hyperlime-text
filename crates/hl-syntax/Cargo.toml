@@ -1,0 +1,26 @@
+[package]
+name = "hl-syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hl-text.workspace = true
+hl-style.workspace = true
+hl-buffer.workspace = true
+hl-resources.workspace = true
+syntect = { version = "5", default-features = false, features = ["parsing", "yaml-load", "default-syntaxes"] }
+serde_json = "1"
+thiserror = "2"
+
+[features]
+default = ["onig"]
+# Regex engine behind the syntax matcher. `onig` (Oniguruma, C built by `cc`,
+# BSD-2-Clause) is ~2.7x faster on a 1M-line Rust file; `fancy` is pure Rust
+# (`default-features = false, features = ["fancy"]`). If both are enabled, `onig` wins.
+fancy = ["syntect/regex-fancy"]
+onig = ["syntect/regex-onig"]

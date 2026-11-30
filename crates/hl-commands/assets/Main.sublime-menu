@@ -1,0 +1,116 @@
+// Hyperlime main menu bar. Items whose commands are not implemented yet are
+// shown disabled.
+[
+    {
+        "id": "file", "caption": "&File",
+        "children": [
+            { "id": "new_file", "caption": "&New File", "command": "new_file" },
+            { "id": "open_file", "caption": "&Open File…", "command": "prompt_open_file" },
+            { "caption": "-", "id": "file_sep_1" },
+            { "id": "save", "caption": "&Save", "command": "save" },
+            { "id": "save_as", "caption": "Save &As…", "command": "prompt_save_as" },
+            { "caption": "-", "id": "file_sep_2" },
+            { "id": "close_file", "caption": "&Close File", "command": "close" },
+            { "id": "close_window", "caption": "Close &Window", "command": "close_window" },
+            { "caption": "-", "platform": "!OSX" },
+            { "id": "exit", "caption": "E&xit", "command": "exit", "platform": "!OSX" }
+        ]
+    },
+    {
+        "id": "edit", "caption": "&Edit",
+        "children": [
+            { "id": "undo", "caption": "&Undo", "command": "undo" },
+            { "id": "redo", "caption": "&Redo", "command": "redo" },
+            { "caption": "-" },
+            { "id": "cut", "caption": "Cu&t", "command": "cut" },
+            { "id": "copy", "caption": "&Copy", "command": "copy" },
+            { "id": "paste", "caption": "&Paste", "command": "paste" },
+            { "caption": "-" },
+            {
+                "id": "line", "caption": "&Line",
+                "children": [
+                    { "caption": "&Indent", "command": "indent" },
+                    { "caption": "&Unindent", "command": "unindent" },
+                    { "caption": "-" },
+                    { "caption": "&Duplicate Line", "command": "duplicate_line" },
+                    { "caption": "Swap Line &Up", "command": "swap_line_up" },
+                    { "caption": "Swap Line &Down", "command": "swap_line_down" },
+                    { "caption": "&Join Lines", "command": "join_lines" }
+                ]
+            },
+            {
+                "id": "text", "caption": "&Text",
+                "children": [
+                    { "caption": "&Upper Case", "command": "upper_case" },
+                    { "caption": "&Lower Case", "command": "lower_case" }
+                ]
+            }
+        ]
+    },
+    {
+        "id": "selection", "caption": "&Selection",
+        "children": [
+            { "id": "select_all", "caption": "Select &All", "command": "select_all" },
+            { "id": "single_selection", "caption": "&Single Selection", "command": "single_selection" },
+            { "id": "split_lines", "caption": "S&plit into Lines", "command": "split_selection_into_lines" },
+            { "caption": "-" },
+            { "caption": "Expand Selection to &Line", "command": "expand_selection", "args": { "to": "line" } },
+            { "caption": "Expand Selection to &Word", "command": "expand_selection", "args": { "to": "word" } },
+            { "caption": "Quick Add &Next", "command": "find_under_expand" }
+        ]
+    },
+    {
+        "id": "find", "caption": "F&ind",
+        "children": [
+            { "caption": "&Find…", "command": "show_panel", "args": { "panel": "find" } },
+            { "caption": "Find &Next", "command": "find_next" },
+            { "caption": "Find &Previous", "command": "find_prev" },
+            { "caption": "&Replace…", "command": "show_panel", "args": { "panel": "replace" } }
+        ]
+    },
+    {
+        "id": "view", "caption": "&View",
+        "children": [
+            { "id": "side_bar", "caption": "Side &Bar", "command": "toggle_side_bar", "checkbox": true },
+            { "caption": "-" },
+            { "id": "word_wrap", "caption": "&Word Wrap", "command": "toggle_setting", "args": { "setting": "word_wrap" }, "checkbox": true },
+            { "caption": "-" },
+            { "id": "full_screen", "caption": "Enter &Full Screen", "command": "toggle_full_screen" }
+        ]
+    },
+    {
+        "id": "goto", "caption": "&Goto",
+        "children": [
+            { "caption": "Goto &Anything…", "command": "show_overlay", "args": { "overlay": "goto", "show_files": true } },
+            { "caption": "Goto &Line…", "command": "show_overlay", "args": { "overlay": "goto", "text": ":" } }
+        ]
+    },
+    {
+        "id": "tools", "caption": "&Tools",
+        "children": [
+            { "id": "command_palette", "caption": "Command &Palette…", "command": "show_overlay", "args": { "overlay": "command_palette" } },
+            { "caption": "-" },
+            {
+                "id": "macros", "caption": "&Macros",
+                "children": [
+                    { "caption": "&Record Macro", "command": "toggle_record_macro" },
+                    { "caption": "&Playback Macro", "command": "run_macro" },
+                    { "caption": "&Save Macro…", "command": "save_macro" }
+                ]
+            }
+        ]
+    },
+    {
+        "id": "preferences", "caption": "&Preferences",
+        "children": [
+            { "caption": "&Settings", "command": "open_file", "args": { "file": "${packages}/User/Preferences.sublime-settings" } },
+            { "caption": "&Key Bindings", "command": "open_file", "args": { "file": "${packages}/User/Default (${platform}).sublime-keymap" } }
+        ]
+    },
+    {
+        "id": "help", "caption": "&Help",
+        "children": [
+            { "caption": "&About Hyperlime", "command": "about" }
+        ]
+    }
+]

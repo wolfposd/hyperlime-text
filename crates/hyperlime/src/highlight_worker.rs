@@ -1,0 +1,644 @@
+//! Background syntax highlighting.
+//!
+//! The [`Highlighter`] lives on a worker thread together with a
+//! [`BufferSnapshot`] of the text. The UI thread owns a [`Highlights`]
+//! handle that never waits for the worker (except in the explicit blocking
+//! methods used by the snapshot mode and tests):
+//!
+//! * [`Highlights::spans`] returns whatever is cached for the lines asked
+//!   for (lines with nothing cached come back with no spans, i.e. plain
+//!   text) and tells the worker which range is visible.
+//! * The worker parses forward from the nearest checkpoint in small chunks,
+//!   looking at its inbox between chunks, so a newer request (an edit, a
+//!   scroll) pre-empts a long parse. When the visible range is done it sends
+//!   the spans back, tagged with the epoch (syntax/scheme generation) and the
+//!   buffer version they were computed for, and calls the wake callback so
+//!   the event loop redraws. With nothing left to do it keeps parsing toward
+//!   the end of the file, so later jumps are cheap.
+//! * Edits send a fresh snapshot plus the line invalidation. Replies for any
+//!   other epoch/version are dropped. Meanwhile the cache is *mapped*
+//!   through the edit: lines before it stay valid, an edit inside one line
+//!   adjusts that line's span offsets, later lines shift; everything from the
+//!   edit on is marked not fresh until the worker confirms it.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use hl_buffer::{BufferSnapshot, LineSource};
+use hl_style::StyledSpan;
+use hl_syntax::{ColorScheme, Highlighter, SyntaxId, Syntaxes};
+
+/// Lines parsed between two looks at the worker's inbox (about 30 ms of
+/// parsing with the pure-Rust regex engine).
+const CHUNK: usize = 1000;
+/// Cached lines kept at most; beyond it lines far from the viewport go.
+const CACHE_LIMIT: usize = 8000;
+
+/// Event posted to the UI loop when new spans have arrived.
+#[derive(Clone, Copy, Debug)]
+pub struct HighlightsReady;
+
+type Wake = Arc<Mutex<Option<Box<dyn Fn() + Send>>>>;
+
+enum Request {
+    /// The text changed. `invalidate` is `(first changed line, line delta)`.
+    Sync {
+        snapshot: BufferSnapshot,
+        invalidate: Option<(usize, isize)>,
+    },
+    /// New syntax and/or scheme; everything cached is void.
+    Reset {
+        epoch: u64,
+        syntaxes: Syntaxes,
+        syntax: SyntaxId,
+        scheme: ColorScheme,
+        snapshot: BufferSnapshot,
+    },
+    /// Highlight this line range next.
+    Want(Range<usize>),
+    /// Turn background parsing past the viewport on or off.
+    #[cfg_attr(not(test), allow(dead_code))] // only the benchmark turns it off
+    Fill(bool),
+}
+
+struct Reply {
+    epoch: u64,
+    version: u64,
+    first: usize,
+    spans: Vec<Vec<StyledSpan>>,
+}
+
+// ---------------------------------------------------------------- worker
+
+struct Worker {
+    rx: Receiver<Request>,
+    tx: Sender<Reply>,
+    wake: Wake,
+    /// Created on the worker thread: with the Oniguruma engine a
+    /// `Highlighter` is not `Send`.
+    hl: Highlighter,
+    snap: BufferSnapshot,
+    epoch: u64,
+    want: Option<Range<usize>>,
+    fill: bool,
+    fill_done: bool,
+}
+
+impl Worker {
+    fn apply(&mut self, req: Request) {
+        match req {
+            Request::Sync {
+                snapshot,
+                invalidate,
+            } => {
+                if let Some((line, delta)) = invalidate {
+                    self.hl.invalidate_from_line(line, delta);
+                }
+                self.snap = snapshot;
+                self.fill_done = false;
+            }
+            Request::Reset {
+                epoch,
+                syntaxes,
+                syntax,
+                scheme,
+                snapshot,
+            } => {
+                self.hl.set_syntax(&syntaxes, syntax);
+                self.hl.set_scheme(&scheme);
+                self.epoch = epoch;
+                self.snap = snapshot;
+                self.fill_done = false;
+            }
+            Request::Want(r) => self.want = Some(r),
+            Request::Fill(on) => {
+                self.fill = on;
+                self.fill_done = false;
+            }
+        }
+    }
+
+    /// Applies everything queued. `Err` if the UI side is gone.
+    fn drain(&mut self) -> Result<bool, ()> {
+        let mut any = false;
+        loop {
+            match self.rx.try_recv() {
+                Ok(r) => {
+                    self.apply(r);
+                    any = true;
+                }
+                Err(TryRecvError::Empty) => return Ok(any),
+                Err(TryRecvError::Disconnected) => return Err(()),
+            }
+        }
+    }
+
+    /// Parses (without collecting spans) up to `target`, in chunks. Returns
+    /// false if a message arrived and interrupted it.
+    fn advance_to(&mut self, target: usize) -> Result<bool, ()> {
+        let mut pos = self.hl.frontier();
+        while pos < target {
+            pos = (pos + CHUNK).min(target);
+            self.hl.highlight_lines(&self.snap, pos..pos);
+            if self.drain()? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn run(mut self) {
+        loop {
+            let idle = self.want.is_none() && (!self.fill || self.fill_done);
+            if idle {
+                match self.rx.recv() {
+                    Ok(r) => self.apply(r),
+                    Err(_) => return,
+                }
+            }
+            if self.drain().is_err() {
+                return;
+            }
+            if let Some(range) = self.want.clone() {
+                let n = self.snap.line_count();
+                match self.advance_to(range.start.min(n)) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(()) => return,
+                }
+                let spans = self.hl.highlight_lines(&self.snap, range.clone());
+                self.want = None;
+                let reply = Reply {
+                    epoch: self.epoch,
+                    version: self.snap.version(),
+                    first: range.start.min(n),
+                    spans,
+                };
+                if self.tx.send(reply).is_err() {
+                    return;
+                }
+                if let Ok(g) = self.wake.lock() {
+                    if let Some(f) = g.as_ref() {
+                        f();
+                    }
+                }
+            } else if self.fill && !self.fill_done {
+                let n = self.snap.line_count();
+                let target = (self.hl.frontier() + CHUNK).min(n);
+                let before = self.hl.frontier();
+                self.hl.highlight_lines(&self.snap, target..target);
+                if target >= n || self.hl.frontier() <= before {
+                    self.fill_done = true;
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------- UI handle
+
+#[derive(Debug)]
+struct CachedLine {
+    spans: Vec<StyledSpan>,
+    fresh: bool,
+}
+
+/// A single-line edit, for mapping cached spans through it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineEdit {
+    /// Column (chars) of the edit.
+    pub col: usize,
+    /// Chars removed.
+    pub removed: usize,
+    /// Chars inserted (none of them a newline).
+    pub inserted: usize,
+}
+
+fn map_col(p: usize, e: LineEdit) -> usize {
+    if p < e.col {
+        p
+    } else if p >= e.col + e.removed {
+        p + e.inserted - e.removed
+    } else {
+        e.col
+    }
+}
+
+fn map_spans(spans: &[StyledSpan], e: LineEdit) -> Vec<StyledSpan> {
+    let mut out: Vec<StyledSpan> = Vec::with_capacity(spans.len() + 1);
+    for s in spans {
+        let (start, end) = (map_col(s.start, e), map_col(s.end, e));
+        if start >= end {
+            continue;
+        }
+        match out.last_mut() {
+            Some(l) if l.style == s.style && l.end == start => l.end = end,
+            _ => out.push(StyledSpan {
+                start,
+                end,
+                style: s.style,
+            }),
+        }
+    }
+    out
+}
+
+/// UI-side handle to the highlighter worker. See the [module docs](self).
+pub struct Highlights {
+    tx: Sender<Request>,
+    rx: Receiver<Reply>,
+    wake: Wake,
+    lines: BTreeMap<usize, CachedLine>,
+    epoch: u64,
+    version: u64,
+    /// The request last sent, with the stamp it was sent under.
+    requested: Option<(Range<usize>, u64, u64)>,
+    /// The range of the latest [`spans`](Self::spans) call.
+    visible: Range<usize>,
+}
+
+impl std::fmt::Debug for Highlights {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Highlights")
+            .field("cached", &self.lines.len())
+            .field("epoch", &self.epoch)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Highlights {
+    /// Starts a worker for `snapshot`.
+    pub fn new(
+        syntaxes: &Syntaxes,
+        syntax: SyntaxId,
+        scheme: &ColorScheme,
+        snapshot: BufferSnapshot,
+    ) -> Highlights {
+        let (tx, wrx) = mpsc::channel();
+        let (wtx, rx) = mpsc::channel();
+        let wake: Wake = Arc::new(Mutex::new(None));
+        let version = snapshot.version();
+        let (syntaxes, scheme) = (syntaxes.clone(), scheme.clone());
+        let (wake2, snap) = (wake.clone(), snapshot);
+        thread::Builder::new()
+            .name("hl-highlight".into())
+            .stack_size(8 << 20)
+            .spawn(move || {
+                Worker {
+                    rx: wrx,
+                    tx: wtx,
+                    wake: wake2,
+                    hl: Highlighter::new(&syntaxes, syntax, &scheme),
+                    snap,
+                    epoch: 0,
+                    want: None,
+                    fill: true,
+                    fill_done: false,
+                }
+                .run()
+            })
+            .expect("spawn highlight worker");
+        Highlights {
+            tx,
+            rx,
+            wake,
+            lines: BTreeMap::new(),
+            epoch: 0,
+            version,
+            requested: None,
+            visible: 0..0,
+        }
+    }
+
+    /// Sets the callback the worker calls (from its thread) after it has
+    /// sent new spans.
+    pub fn set_wake(&self, f: impl Fn() + Send + 'static) {
+        if let Ok(mut g) = self.wake.lock() {
+            *g = Some(Box::new(f));
+        }
+    }
+
+    /// Enables or disables parsing past the viewport while idle.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_background_fill(&self, on: bool) {
+        let _ = self.tx.send(Request::Fill(on));
+    }
+
+    /// The text changed; `snapshot` is the new text. `line` is the first
+    /// changed line and `delta` the change in line count. `simple`, if the
+    /// edit was confined to `line`, lets the cached spans of that line be
+    /// adjusted instead of dropped.
+    pub fn edited(
+        &mut self,
+        snapshot: BufferSnapshot,
+        line: usize,
+        delta: isize,
+        simple: Option<LineEdit>,
+    ) {
+        self.version = snapshot.version();
+        self.map_cache(line, delta, simple);
+        let _ = self.tx.send(Request::Sync {
+            snapshot,
+            invalidate: Some((line, delta)),
+        });
+    }
+
+    /// Switches syntax and/or colour scheme: the cache is dropped.
+    pub fn reset(
+        &mut self,
+        syntaxes: &Syntaxes,
+        syntax: SyntaxId,
+        scheme: &ColorScheme,
+        snapshot: BufferSnapshot,
+    ) {
+        self.epoch += 1;
+        self.version = snapshot.version();
+        self.lines.clear();
+        self.requested = None;
+        let _ = self.tx.send(Request::Reset {
+            epoch: self.epoch,
+            syntaxes: syntaxes.clone(),
+            syntax,
+            scheme: scheme.clone(),
+            snapshot,
+        });
+    }
+
+    fn map_cache(&mut self, line: usize, delta: isize, simple: Option<LineEdit>) {
+        let mut tail = self.lines.split_off(&line);
+        let first = tail.remove(&line);
+        if let (Some(c), Some(e)) = (first, simple) {
+            self.lines.insert(
+                line,
+                CachedLine {
+                    spans: map_spans(&c.spans, e),
+                    fresh: false,
+                },
+            );
+        }
+        if delta < 0 {
+            // Lines (line, line + |delta|] no longer exist.
+            let gone = line + delta.unsigned_abs();
+            tail = tail.split_off(&(gone + 1));
+        }
+        for (k, mut v) in tail {
+            v.fresh = false;
+            if let Some(k) = k.checked_add_signed(delta) {
+                self.lines.insert(k, v);
+            }
+        }
+    }
+
+    /// Installs arrived replies; true if the cache changed. Never blocks.
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(r) = self.rx.try_recv() {
+            changed |= self.install(r);
+        }
+        changed
+    }
+
+    fn install(&mut self, r: Reply) -> bool {
+        if r.epoch != self.epoch || r.version != self.version {
+            return false; // stale
+        }
+        for (i, spans) in r.spans.into_iter().enumerate() {
+            self.lines
+                .insert(r.first + i, CachedLine { spans, fresh: true });
+        }
+        if self.lines.len() > CACHE_LIMIT {
+            let lo = self.visible.start.saturating_sub(CACHE_LIMIT / 4);
+            let hi = self.visible.end + CACHE_LIMIT / 4;
+            self.lines.retain(|k, _| (lo..hi).contains(k));
+        }
+        true
+    }
+
+    fn is_fresh(&self, range: &Range<usize>) -> bool {
+        range
+            .clone()
+            .all(|l| self.lines.get(&l).is_some_and(|c| c.fresh))
+    }
+
+    /// Spans for `range`, one `Vec` per line (empty for lines not highlighted
+    /// yet: draw them plain), clamped like the highlighter to the number of
+    /// lines available. Records `range` as the visible range and asks the
+    /// worker for it if anything in it is missing or stale. Never blocks.
+    pub fn spans(&mut self, range: Range<usize>, line_count: usize) -> Vec<Vec<StyledSpan>> {
+        self.poll();
+        let range = range.start.min(line_count)..range.end.min(line_count);
+        self.visible = range.clone();
+        if !self.is_fresh(&range) {
+            let stamp = (range.clone(), self.epoch, self.version);
+            if self.requested.as_ref() != Some(&stamp) {
+                let _ = self.tx.send(Request::Want(range.clone()));
+                self.requested = Some(stamp);
+            }
+        }
+        range
+            .map(|l| {
+                self.lines
+                    .get(&l)
+                    .map(|c| c.spans.clone())
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// True if everything in the visible range is up to date.
+    pub fn visible_is_fresh(&self) -> bool {
+        self.is_fresh(&self.visible)
+    }
+
+    /// Blocks until the visible range (as of the latest [`spans`](Self::spans)
+    /// call) is up to date. Only for the snapshot mode and tests.
+    pub fn wait_visible(&mut self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        self.poll();
+        while !self.visible_is_fresh() {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match self.rx.recv_timeout(left) {
+                Ok(r) => {
+                    self.install(r);
+                }
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hl_buffer::Buffer;
+    use hl_text::Region;
+    use std::time::Instant;
+
+    const WAIT: Duration = Duration::from_secs(120);
+
+    fn setup(text: &str) -> (Buffer, Highlights, Syntaxes, ColorScheme, SyntaxId) {
+        let syn = Syntaxes::with_defaults();
+        let scheme = ColorScheme::default_dark();
+        let id = syn.for_first_line("#!/usr/bin/env python").expect("python");
+        let buf = Buffer::from_str(text);
+        let hs = Highlights::new(&syn, id, &scheme, buf.snapshot());
+        (buf, hs, syn, scheme, id)
+    }
+
+    fn fresh_spans(
+        syn: &Syntaxes,
+        id: SyntaxId,
+        scheme: &ColorScheme,
+        buf: &Buffer,
+        r: Range<usize>,
+    ) -> Vec<Vec<StyledSpan>> {
+        Highlighter::new(syn, id, scheme).highlight_lines(buf, r)
+    }
+
+    /// Applies an edit the way `Document` does.
+    fn edit(buf: &mut Buffer, hs: &mut Highlights, region: Region, text: &str) {
+        let before = buf.line_count();
+        let c = buf.replace(region, text);
+        let line = buf.line_of(c.pos);
+        let delta = buf.line_count() as isize - before as isize;
+        hs.edited(buf.snapshot(), line, delta, None);
+    }
+
+    fn sample(n: usize) -> String {
+        let mut s = String::new();
+        for i in 0..n {
+            s.push_str(&format!("def f{i}(x):\n    return x + {i}  # c\n"));
+        }
+        s
+    }
+
+    #[test]
+    fn matches_fresh_highlighter_after_edits() {
+        let text = sample(300);
+        let (mut buf, mut hs, syn, scheme, id) = setup(&text);
+        let n = buf.line_count();
+        hs.spans(0..40, n);
+        assert!(hs.wait_visible(WAIT));
+        // A series of edits, incl. opening/closing a triple-quoted string.
+        edit(&mut buf, &mut hs, Region::point(0), "\"\"\"");
+        edit(&mut buf, &mut hs, Region::point(100), "x");
+        edit(&mut buf, &mut hs, Region::new(10, 40), "");
+        edit(&mut buf, &mut hs, Region::point(5), "\n\n");
+        for range in [0..50usize, 100..140, 500..560] {
+            let n = buf.line_count();
+            let got = hs.spans(range.clone(), n);
+            assert!(hs.wait_visible(WAIT));
+            let got2 = hs.spans(range.clone(), n);
+            assert_eq!(got2, fresh_spans(&syn, id, &scheme, &buf, range));
+            drop(got);
+        }
+        edit(&mut buf, &mut hs, Region::point(0), "# ");
+        let n = buf.line_count();
+        hs.spans(0..30, n);
+        assert!(hs.wait_visible(WAIT));
+        assert_eq!(
+            hs.spans(0..30, n),
+            fresh_spans(&syn, id, &scheme, &buf, 0..30)
+        );
+    }
+
+    #[test]
+    fn stale_results_are_dropped() {
+        let (mut buf, mut hs, _syn, _scheme, _id) = setup(&sample(50));
+        let n = buf.line_count();
+        hs.spans(0..10, n);
+        // Make a reply for the old version arrive after an edit.
+        let deadline = Instant::now() + WAIT;
+        let old = loop {
+            match hs.rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(r) => break r,
+                Err(_) => assert!(Instant::now() < deadline),
+            }
+        };
+        let c = buf.insert(0, "x");
+        hs.edited(buf.snapshot(), buf.line_of(c.pos), 0, None);
+        assert!(!hs.install(old), "stale reply must be ignored");
+        assert!(hs.lines.values().all(|c| !c.fresh));
+        // A reply from another epoch is ignored too.
+        let reply = Reply {
+            epoch: 99,
+            version: hs.version,
+            first: 0,
+            spans: vec![Vec::new()],
+        };
+        assert!(!hs.install(reply));
+    }
+
+    #[test]
+    fn ui_path_never_blocks() {
+        // Big enough that parsing to the end takes much longer than the test.
+        let text = sample(150_000);
+        let (buf, mut hs, _syn, _scheme, _id) = setup(&text);
+        let n = buf.line_count();
+        let t = Instant::now();
+        let spans = hs.spans(n - 50..n, n);
+        let took = t.elapsed();
+        assert_eq!(spans.len(), 50);
+        assert!(spans.iter().all(Vec::is_empty), "plain until highlighted");
+        assert!(took < Duration::from_millis(100), "took {took:?}");
+        // And an edit followed by another frame is just as quick.
+        let mut buf = buf;
+        let t = Instant::now();
+        let c = buf.insert(0, "x");
+        hs.edited(buf.snapshot(), 0, 0, None);
+        let _ = c;
+        hs.spans(n - 50..n, n);
+        assert!(t.elapsed() < Duration::from_millis(100));
+        // A scroll back to the top pre-empts the long parse.
+        hs.spans(0..50, n);
+        assert!(hs.wait_visible(Duration::from_secs(60)));
+        assert!(hs.spans(0..50, n).iter().any(|l| !l.is_empty()));
+    }
+
+    #[test]
+    fn mapped_line_edit() {
+        use hl_style::{Rgba, Style};
+        let st = |c| Style {
+            foreground: Rgba::rgb(c, 0, 0),
+            ..Style::default()
+        };
+        let spans = vec![
+            StyledSpan {
+                start: 0,
+                end: 3,
+                style: st(1),
+            },
+            StyledSpan {
+                start: 3,
+                end: 8,
+                style: st(2),
+            },
+        ];
+        // Insert two chars at col 3: the first span grows, the second shifts.
+        let m = map_spans(
+            &spans,
+            LineEdit {
+                col: 3,
+                removed: 0,
+                inserted: 2,
+            },
+        );
+        assert_eq!((m[0].start, m[0].end, m[1].start, m[1].end), (0, 5, 5, 10));
+        // Delete cols 2..5.
+        let m = map_spans(
+            &spans,
+            LineEdit {
+                col: 2,
+                removed: 3,
+                inserted: 0,
+            },
+        );
+        assert_eq!((m[0].start, m[0].end, m[1].start, m[1].end), (0, 2, 2, 5));
+    }
+}

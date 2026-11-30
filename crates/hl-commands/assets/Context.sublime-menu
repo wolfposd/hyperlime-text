@@ -1,0 +1,8 @@
+// Hyperlime text-area context menu.
+[
+    { "id": "cut", "caption": "Cut", "command": "cut" },
+    { "id": "copy", "caption": "Copy", "command": "copy" },
+    { "id": "paste", "caption": "Paste", "command": "paste" },
+    { "caption": "-" },
+    { "id": "select_all", "caption": "Select All", "command": "select_all" }
+]

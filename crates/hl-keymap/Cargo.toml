@@ -1,0 +1,18 @@
+[package]
+name = "hl-keymap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Key bindings, chords and context evaluation for Hyperlime"
+
+[lints]
+workspace = true
+
+[dependencies]
+fancy-regex = "0.16.2"
+hl-resources.workspace = true
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

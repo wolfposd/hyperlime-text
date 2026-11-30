@@ -1,0 +1,30 @@
+[package]
+name = "hl-macos"
+description = "macOS platform glue for Hyperlime (the only crate allowed to use unsafe)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Not `workspace = true`: the workspace forbids `unsafe_code`, and `forbid`
+# cannot be overridden. These are the workspace lints with `unsafe_code`
+# lowered to `deny`; only `src/apple_events.rs` opts back in.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Same versions winit 0.30 uses, so there is a single copy of each in the tree.
+objc2 = "0.5.2"
+objc2-foundation = { version = "0.2.2", default-features = false, features = [
+    "std",
+    "NSObject",
+    "NSString",
+    "NSNotification",
+    "NSURL",
+    "NSAppleEventDescriptor",
+    "NSAppleEventManager",
+] }
