@@ -274,29 +274,25 @@ fn double_click_file_opens_permanently() {
 }
 
 #[test]
-fn folder_click_selects_triangle_toggles_double_click_toggles() {
+fn folder_single_click_anywhere_toggles_double_click_does_not_undo() {
     let (mut ui, t) = setup(300.0, sample());
-    // Click label of folder 1: selects only.
+    // Single click on the label of folder 1 expands it (Sublime behaviour).
     click(&mut ui, 60.0, row_y(0), 1, MouseButton::Left);
     assert_eq!(tv(&mut ui, t).selected(), Some(1));
-    assert!(!tv(&mut ui, t).is_expanded(1));
-    assert!(ui.take_actions().is_empty());
-    // Click the triangle (x within the first 16px at depth 0).
-    click(&mut ui, 4.0, row_y(0), 1, MouseButton::Left);
     assert!(tv(&mut ui, t).is_expanded(1));
     assert_eq!(ids(&ui, t), [1, 2, 3, 4, 5, 10]);
     assert!(ui.take_actions().is_empty(), "loaded: no load_folder");
+    // The triangle works too, and toggles back.
     click(&mut ui, 4.0, row_y(0), 1, MouseButton::Left);
     assert!(!tv(&mut ui, t).is_expanded(1));
-    // Double-click the label toggles.
+    // A double click is first click (toggle) + second click (no-op),
+    // so it ends expanded rather than flipping twice.
+    click(&mut ui, 60.0, row_y(0), 1, MouseButton::Left);
     click(&mut ui, 60.0, row_y(0), 2, MouseButton::Left);
     assert!(tv(&mut ui, t).is_expanded(1));
-    // Triangle of a depth-1 folder (docs, row 4) sits at x = 12..28.
-    click(&mut ui, 15.0, row_y(4), 1, MouseButton::Left);
+    // A depth-1 folder (docs, row 4) toggles from anywhere on its row.
+    click(&mut ui, 150.0, row_y(4), 1, MouseButton::Left);
     assert!(tv(&mut ui, t).is_expanded(5));
-    // A click right of a depth-1 triangle but left of its label only selects.
-    click(&mut ui, 150.0, row_y(1), 1, MouseButton::Left);
-    assert!(!tv(&mut ui, t).is_expanded(2));
 }
 
 #[test]

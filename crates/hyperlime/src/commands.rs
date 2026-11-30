@@ -36,6 +36,8 @@ pub enum Request {
     NewFile,
     /// Show the open dialog.
     PromptOpen,
+    /// Ask for a folder and add it to the sidebar.
+    PromptAddFolder,
     /// Open a path in a tab (a preview tab when `transient`).
     OpenFile {
         /// The path (`${packages}` is expanded).
@@ -240,6 +242,12 @@ pub fn build_registry() -> Reg {
     request(&mut reg, "new_file", |_| Ok(Request::NewFile));
     request(&mut reg, "prompt_open_file", |_| Ok(Request::PromptOpen));
     request(&mut reg, "prompt_open", |_| Ok(Request::PromptOpen));
+    request(&mut reg, "prompt_add_folder", |_| {
+        Ok(Request::PromptAddFolder)
+    });
+    request(&mut reg, "prompt_open_folder", |_| {
+        Ok(Request::PromptAddFolder)
+    });
     request(&mut reg, "open_file", |a| {
         str_arg(a, "file")
             .or_else(|| str_arg(a, "path"))

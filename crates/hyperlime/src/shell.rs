@@ -178,7 +178,14 @@ struct TreeState {
     folders: Vec<PathBuf>,
     next_id: u64,
     paths: HashMap<u64, PathBuf>,
+    /// What the OPEN FILES section currently shows: (doc, title, dirty).
+    open_files: Vec<(DocId, String, bool)>,
 }
+
+/// Tree id of the OPEN FILES section. Its rows use `OPEN_FILES + doc id`,
+/// far above the ids handed out for folder entries, so they never collide
+/// and stay stable while folders are reloaded.
+const OPEN_FILES: u64 = 1 << 62;
 
 /// Editor-side input state (mouse, scroll, caret following).
 struct EditorInput {
@@ -580,6 +587,7 @@ impl Shell {
         if self.tree.folders != self.session.window().folders {
             self.rebuild_tree();
         }
+        self.sync_open_files();
     }
 
     fn set_message(&mut self, text: String) {
@@ -673,8 +681,12 @@ impl Shell {
     fn rebuild_tree(&mut self) {
         self.tree.folders = self.session.window().folders.clone();
         self.tree.paths.clear();
-        let mut roots = Vec::new();
-        let mut root_ids = Vec::new();
+        let mut roots = vec![
+            Entry::folder(OPEN_FILES, "OPEN FILES")
+                .with_attr("open_files")
+                .with_children(self.open_file_entries()),
+        ];
+        let mut root_ids = vec![OPEN_FILES];
         for f in self.tree.folders.clone() {
             self.tree.next_id += 1;
             let id = self.tree.next_id;
@@ -695,6 +707,40 @@ impl Shell {
             for id in root_ids {
                 t.expand(id);
             }
+        }
+    }
+
+    fn open_file_entries(&self) -> Vec<Entry> {
+        self.tree
+            .open_files
+            .iter()
+            .map(|(doc, title, dirty)| {
+                let e = Entry::file(OPEN_FILES + doc, title);
+                if *dirty { e.with_attr("dirty") } else { e }
+            })
+            .collect()
+    }
+
+    /// Refresh the OPEN FILES section when tabs open, close, rename or get dirty.
+    fn sync_open_files(&mut self) {
+        let now: Vec<(DocId, String, bool)> = self
+            .session
+            .sheet_infos()
+            .into_iter()
+            .map(|i| (i.id, i.title, i.dirty))
+            .collect();
+        if now == self.tree.open_files {
+            return;
+        }
+        self.tree.open_files = now;
+        let entries = self.open_file_entries();
+        let updated = self
+            .ui
+            .widget_mut::<TreeView>(self.n.tree)
+            .is_some_and(|t| t.set_children(OPEN_FILES, entries));
+        if !updated {
+            // First sync: the section doesn't exist yet.
+            self.rebuild_tree();
         }
     }
 
@@ -766,6 +812,16 @@ impl Shell {
                 }
             }
             "quick_panel_cancel" => self.hide_overlay(),
+            "open_file"
+                if a.args.get("path").is_none()
+                    && a.args
+                        .get("id")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|i| i > OPEN_FILES) =>
+            {
+                let id = a.args["id"].as_u64().unwrap_or_default() - OPEN_FILES;
+                self.run_command("select_tab", &json!({ "id": id }));
+            }
             "quick_panel_highlight" => {}
             "copy" | "cut" => {
                 if let Some(t) = a.args.get("text").and_then(Value::as_str) {
@@ -1841,12 +1897,56 @@ mod tests {
             .iter()
             .map(|(id, _)| t.node(*id).unwrap().entry.label.clone())
             .collect();
-        assert_eq!(labels, ["proj", "sub", "apple.txt", "Zed.txt"]);
+        // OPEN FILES comes first, then the folder.
+        assert_eq!(labels[0], "OPEN FILES");
+        let proj = labels.iter().position(|l| l == "proj").unwrap();
+        assert_eq!(labels[proj..], ["proj", "sub", "apple.txt", "Zed.txt"]);
         // Expanding a folder loads it lazily through `load_folder`.
-        let sub = t.visible_rows()[1].0;
+        let sub = t.visible_rows()[proj + 1].0;
         f.run("load_folder", json!({"id": sub}));
         let t = f.s.ui.widget::<TreeView>(f.s.n.tree).unwrap();
         assert!(t.node(sub).unwrap().children.len() == 1);
+    }
+
+    #[test]
+    fn toggle_side_bar_without_folders_lists_open_files() {
+        let mut f = fx(FILES, false);
+        assert!(f.s.session.window().folders.is_empty());
+        f.s.paint();
+        assert!(
+            f.s.ui.is_hidden(f.s.n.sidebar),
+            "hidden by default without folders"
+        );
+        f.run("toggle_side_bar", Value::Null);
+        f.s.paint();
+        assert!(
+            !f.s.ui.is_hidden(f.s.n.sidebar),
+            "toggle shows it without folders"
+        );
+        f.run("new_file", Value::Null);
+        f.s.paint();
+        let tabs = f.s.session.sheet_infos();
+        assert!(tabs.len() >= 2);
+        let t = f.s.ui.widget::<TreeView>(f.s.n.tree).unwrap();
+        let rows: Vec<(u64, String)> = t
+            .visible_rows()
+            .iter()
+            .map(|(id, _)| (*id, t.node(*id).unwrap().entry.label.clone()))
+            .collect();
+        assert_eq!(rows[0].1, "OPEN FILES");
+        assert_eq!(rows.len(), 1 + tabs.len(), "one row per open tab");
+        // Clicking an OPEN FILES row selects that tab.
+        let first = tabs[0].id;
+        assert!(!tabs[0].selected);
+        f.s.handle_action(Action {
+            source: f.s.n.tree,
+            command: "open_file".into(),
+            args: json!({"id": OPEN_FILES + first, "transient": true}),
+        });
+        assert!(f.s.session.sheet_infos()[0].selected);
+        f.run("toggle_side_bar", Value::Null);
+        f.s.paint();
+        assert!(f.s.ui.is_hidden(f.s.n.sidebar));
     }
 
     #[test]

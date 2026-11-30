@@ -543,6 +543,13 @@ impl Session {
                     }
                 }
             }
+            Request::PromptAddFolder => {
+                if self.interactive
+                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                {
+                    self.add_folder(&dir);
+                }
+            }
             Request::OpenFile { file, transient } => {
                 let p = self.expand(&file);
                 if transient {

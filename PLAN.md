@@ -1,6 +1,7 @@
 # Hyperlime — Plan for an Open-Source, Sublime-Compatible Editor
 
-> Status: draft plan · 2026-11-30> Reference analysed: Sublime Text **Build 4215** (`com.sublimetext.4`), macOS universal (x86_64 + arm64)
+> Status: draft plan · 2026-11-30
+> Reference analysed: Sublime Text **Build 4215** (`com.sublimetext.4`), macOS universal (x86_64 + arm64)
 
 ---
 

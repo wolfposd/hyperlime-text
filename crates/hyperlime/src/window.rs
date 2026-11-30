@@ -31,7 +31,8 @@ pub struct Window {
     pub active_group: usize,
     /// Open folders shown in the sidebar.
     pub folders: Vec<PathBuf>,
-    /// Whether the sidebar is shown (when there are folders).
+    /// Whether the sidebar is shown. Off for a window without folders,
+    /// on once a folder is added; `toggle_side_bar` flips it.
     pub sidebar_visible: bool,
     /// The transient (preview) tab: replaced by the next preview, made
     /// permanent by an edit or a double click.
@@ -52,7 +53,7 @@ impl Window {
             groups: vec![Group::default()],
             active_group: 0,
             folders: Vec::new(),
-            sidebar_visible: true,
+            sidebar_visible: false,
             transient: None,
             next_id: 1,
         }
@@ -213,9 +214,10 @@ impl Window {
         }
     }
 
-    /// True if the sidebar should be on screen.
+    /// True if the sidebar should be on screen. Like Sublime it can be shown
+    /// without folders (it then lists only the open files).
     pub fn sidebar_shown(&self) -> bool {
-        self.sidebar_visible && !self.folders.is_empty()
+        self.sidebar_visible
     }
 }
 
@@ -282,14 +284,14 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_needs_folders() {
+    fn sidebar_hidden_by_default_and_toggles_without_folders() {
         let mut w = Window::new();
         assert!(!w.sidebar_shown());
+        w.sidebar_visible = true;
+        assert!(w.sidebar_shown(), "shown without folders (open files only)");
+        w.sidebar_visible = false;
         w.add_folder("/x".into());
         w.add_folder("/x".into());
         assert_eq!(w.folders.len(), 1);
-        assert!(w.sidebar_shown());
-        w.sidebar_visible = false;
-        assert!(!w.sidebar_shown());
     }
 }

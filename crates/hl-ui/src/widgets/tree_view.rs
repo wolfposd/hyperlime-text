@@ -486,12 +486,6 @@ impl TreeView {
         first.min(last)..last
     }
 
-    fn on_triangle(&self, pos: Point, content: Rect, depth: usize) -> bool {
-        let m = self.metrics.get();
-        let x0 = content.x + depth as f32 * m.indent;
-        pos.x >= x0 && pos.x < x0 + m.tri_w + m.pad_x
-    }
-
     // ---- interaction ----
 
     fn open_args(&self, id: u64, transient: bool) -> Value {
@@ -667,13 +661,16 @@ impl Widget for TreeView {
                 let Some(row) = self.hit_row(*pos, cx.content) else {
                     return Handled::Yes;
                 };
-                let (id, depth) = self.visible[row];
+                let (id, _) = self.visible[row];
                 let kind = self.nodes[&id].entry.kind;
                 self.selected = Some(id);
                 match button {
                     MouseButton::Left => match kind {
                         EntryKind::Folder => {
-                            if self.on_triangle(*pos, cx.content, depth) || *clicks == 2 {
+                            // Like Sublime: a single click anywhere on the
+                            // row toggles; the second click of a double click
+                            // must not undo it.
+                            if *clicks == 1 {
                                 self.toggle(cx, id);
                             }
                         }
