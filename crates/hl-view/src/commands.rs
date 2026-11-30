@@ -144,6 +144,35 @@ impl View {
         self.history.commit(after);
     }
 
+    /// Apply replacements `(region, text)` as ONE undo transaction named
+    /// `command`. The regions refer to the current text, must be ascending
+    /// and non-overlapping (overlaps are clipped). Afterwards the inserted
+    /// texts are selected (`select == true`) or carets sit after them.
+    /// Used by Find panel replace commands.
+    pub fn apply_replacements(
+        &mut self,
+        command: &str,
+        specs: Vec<(Region, String)>,
+        select: bool,
+    ) {
+        if specs.is_empty() {
+            return;
+        }
+        self.edit(command, specs, |a, _| {
+            a.starts
+                .iter()
+                .zip(&a.lens)
+                .map(|(&s, &n)| {
+                    if select {
+                        plain(Region::new(s, s + n))
+                    } else {
+                        caret(s + n)
+                    }
+                })
+                .collect()
+        });
+    }
+
     /// Map regions through forward changes. Non-empty regions keep their
     /// text; cursors use `cursor_bias`.
     fn map_regions(regs: &[Region], changes: &[Change], cursor_bias: Bias) -> Vec<Item> {

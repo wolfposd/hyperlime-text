@@ -11,7 +11,7 @@ use hl_buffer::io::{self as bio, FileFormat};
 use hl_style::ViewColors;
 use hl_syntax::{ColorScheme, SyntaxId, Syntaxes};
 use hl_text::Change;
-use hl_view::{CommandResult, View, WrapLayout};
+use hl_view::{CommandResult, View};
 use serde_json::Value;
 
 use crate::frame::{self, Metrics, Preedit, Viewport};
@@ -67,6 +67,8 @@ pub struct Document {
     highlight_line: bool,
     /// `scroll_past_end`: the last line may scroll to the middle.
     scroll_past_end: bool,
+    /// Display name of a scratch document (Find Results); no save prompts.
+    scratch_name: Option<String>,
 }
 
 impl std::fmt::Debug for Document {
@@ -136,7 +138,39 @@ impl Document {
             layout_env: None,
             highlight_line: true,
             scroll_past_end: true,
+            scratch_name: None,
         }
+    }
+
+    /// A scratch document named `name` holding `text`: it is never "dirty"
+    /// for close prompts (like Sublime's Find Results buffer).
+    pub fn scratch(syntaxes: Arc<Syntaxes>, scheme: ColorScheme, name: &str, text: &str) -> Self {
+        let mut d = Self::from_parts(syntaxes, scheme, None, text, FileFormat::default());
+        d.scratch_name = Some(name.to_string());
+        d
+    }
+
+    /// True for scratch documents.
+    pub fn is_scratch(&self) -> bool {
+        self.scratch_name.is_some()
+    }
+
+    /// True if closing needs a "save changes?" prompt.
+    pub fn needs_save_prompt(&self) -> bool {
+        self.view.is_dirty() && !self.is_scratch()
+    }
+
+    /// An untitled, empty, unmodified document (a new window's blank tab).
+    pub fn is_pristine(&self) -> bool {
+        self.path.is_none()
+            && !self.is_scratch()
+            && !self.view.is_dirty()
+            && self.view.buffer().is_empty()
+    }
+
+    /// The file format (encoding, BOM, line endings).
+    pub fn format(&self) -> &FileFormat {
+        &self.format
     }
 
     /// The layered settings handle, once attached.
@@ -237,6 +271,9 @@ impl Document {
 
     /// Display name of the document.
     pub fn name(&self) -> String {
+        if let Some(n) = &self.scratch_name {
+            return n.clone();
+        }
         self.path
             .as_ref()
             .and_then(|p| p.file_name())
@@ -280,19 +317,6 @@ impl Document {
             }
             _ => self.view.run_command(name, args),
         };
-        self.sync_highlighter();
-        r
-    }
-
-    /// Like [`run_command`](Self::run_command), with a wrap layout so motion
-    /// follows visual rows when word wrap is on.
-    pub fn run_command_with_layout(
-        &mut self,
-        name: &str,
-        args: &Value,
-        layout: &mut dyn WrapLayout,
-    ) -> CommandResult {
-        let r = self.view.run_command_with_layout(name, args, layout);
         self.sync_highlighter();
         r
     }

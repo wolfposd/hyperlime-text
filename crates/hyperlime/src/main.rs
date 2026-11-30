@@ -1,4 +1,4 @@
-//! Hyperlime: `hyperlime [FILE]`.
+//! Hyperlime: `hyperlime [FILE|DIR]...`.
 
 mod app;
 mod app_event;
@@ -6,6 +6,8 @@ mod commands;
 mod context;
 mod default_package;
 mod document;
+mod files;
+mod find_ops;
 mod frame;
 mod highlight_worker;
 mod keymap;
@@ -14,12 +16,15 @@ mod paths;
 #[cfg(test)]
 mod perf_bench;
 mod session;
+mod shell;
 mod snapshot;
+mod theme;
+mod window;
 mod wrap;
 
 use std::path::PathBuf;
 
-const USAGE: &str = "Usage: hyperlime [FILE]\n       hyperlime --snapshot OUT.png [--size WxH] [--scale N] [--commands JSON] [--settings JSON] FILE";
+const USAGE: &str = "Usage: hyperlime [FILE|DIR]...\n       hyperlime --snapshot OUT.png [--size WxH] [--scale N] [--folder DIR] [--commands JSON] [--settings JSON] [--type TEXT] [FILE...]";
 
 fn main() {
     if let Err(e) = real_main() {
@@ -30,13 +35,15 @@ fn main() {
 
 fn real_main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
-    let mut file: Option<PathBuf> = None;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut folders: Vec<PathBuf> = Vec::new();
     let mut snap: Option<PathBuf> = None;
     let mut size = (1000, 700);
     let mut scale = 2.0f32;
     let mut commands = Vec::new();
     let mut settings = serde_json::Map::new();
     let mut preedit = None;
+    let mut type_text = None;
     while let Some(a) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match a.as_str() {
@@ -53,14 +60,15 @@ fn real_main() -> Result<(), String> {
             "--scale" => {
                 scale = value("--scale")?.parse().map_err(|_| "bad --scale")?;
             }
+            "--folder" => folders.push(app::path_arg(&value("--folder")?)),
             "--commands" => commands = snapshot::parse_commands(&value("--commands")?)?,
             "--settings" => settings = snapshot::parse_settings(&value("--settings")?)?,
+            "--type" => type_text = Some(value("--type")?),
             // Hidden: render as if TEXT were being composed (for testing).
             "--preedit" => preedit = Some(value("--preedit")?),
             s if app_event::is_psn_arg(s) => {}
             s if s.starts_with("--") => return Err(format!("unknown option {s}\n{USAGE}")),
-            _ if file.is_none() => file = Some(app::path_arg(&a)),
-            _ => return Err(format!("too many arguments\n{USAGE}")),
+            _ => paths.push(app::path_arg(&a)),
         }
     }
     if let Some(out) = snap {
@@ -70,11 +78,13 @@ fn real_main() -> Result<(), String> {
             scale,
             commands,
             settings,
-            file,
+            files: paths,
+            folders,
+            type_text,
             preedit,
         });
     }
-    let session = session::Session::new(paths::DataDirs::from_env(), file.as_deref(), true)?;
+    let session = session::Session::with_args(paths::DataDirs::from_env(), &paths, &folders, true)?;
     app::run(session);
     Ok(())
 }

@@ -1,4 +1,6 @@
-//! The winit application: window, wgpu surface, input handling.
+//! The winit application: window, wgpu surface, and the translation of
+//! window-system events into [`Shell`](crate::shell::Shell) input. All layout,
+//! routing between the UI tree and the editor, and commands live in the shell.
 //!
 //! IME: `set_ime_allowed(true)`; `Ime::Commit` inserts text and the IME
 //! candidate window follows the caret. The pre-edit (marked) text is drawn
@@ -7,7 +9,7 @@
 //!
 //! Drag selection: while the left button is held with the pointer outside the
 //! text area, a `ControlFlow::WaitUntil` timer keeps scrolling and extending
-//! the selection (see [`crate::mouse::autoscroll_delta`]).
+//! the selection (see [`crate::shell::Shell::tick`]).
 
 use std::cell::RefCell;
 use std::io::Cursor;
@@ -16,11 +18,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hl_keymap::Modifiers;
-use hl_render::{TextViewFrame, TextViewRenderer};
-use hl_selection::Selection;
-use hl_text::Region;
-use serde_json::{Value, json};
+use hl_render::{TextViewRenderer, UiRenderer, set_embed_viewport};
+use hl_ui::MouseButton as UiButton;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -29,14 +28,11 @@ use winit::keyboard::ModifiersState;
 use winit::window::{CursorIcon, Icon, Window, WindowId};
 
 use crate::app_event::{self, AppEvent};
-use crate::document::LayoutEnv;
-use crate::frame::{self, Preedit};
+use crate::frame::Preedit;
 use crate::highlight_worker::HighlightsReady;
-use crate::keymap::{self, current_platform, insertable_text, press_from_event};
-use crate::mouse::{
-    AUTOSCROLL_TICK, ClickTracker, Drag, Granularity, autoscroll_delta, overshoot, unit_at,
-};
-use crate::session::{KeyOutcome, Session};
+use crate::keymap::{self, press_from_event};
+use crate::session::Session;
+use crate::shell::Shell;
 
 static ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/hyperlime-256.png");
 
@@ -57,36 +53,31 @@ struct Gfx {
     config: wgpu::SurfaceConfiguration,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    renderer: Rc<RefCell<TextViewRenderer>>,
+    ui: Rc<RefCell<UiRenderer>>,
+    editor: Rc<RefCell<TextViewRenderer>>,
     // Declared last so the window outlives the surface during drop.
     window: Arc<Window>,
 }
 
 struct App {
-    session: Session,
-    scroll: (f32, f32),
+    shell: Shell,
     modifiers: ModifiersState,
     mouse_pos: (f32, f32),
-    clicks: ClickTracker,
-    drag: Option<Drag>,
-    /// Time of the last auto-scroll step while dragging outside the text.
-    autoscroll_last: Option<Instant>,
-    frame: Option<TextViewFrame>,
-    follow: bool,
     last_title: String,
-    last_ime: Option<(i32, i32)>,
+    text_cursor: bool,
     gfx: Option<Gfx>,
 }
 
 /// Run the editor on `session`.
-pub fn run(mut session: Session) {
+pub fn run(session: Session) {
     let el = EventLoop::<AppEvent>::with_user_event()
         .build()
         .expect("event loop");
     el.set_control_flow(ControlFlow::Wait);
     let proxy = el.create_proxy();
-    wake_on_highlights(&mut session, &proxy);
-    watch_settings(&session, &proxy);
+    let mut shell = Shell::new(session);
+    wake_on_highlights(&mut shell.session, &proxy);
+    watch_settings(&shell.session, &proxy);
     // Must be registered before the loop starts: the launch-time open event
     // arrives early.
     let open_proxy = el.create_proxy();
@@ -94,17 +85,11 @@ pub fn run(mut session: Session) {
         let _ = open_proxy.send_event(AppEvent::OpenFiles(paths));
     });
     let mut app = App {
-        session,
-        scroll: (0.0, 0.0),
+        shell,
         modifiers: ModifiersState::empty(),
         mouse_pos: (0.0, 0.0),
-        clicks: ClickTracker::default(),
-        drag: None,
-        autoscroll_last: None,
-        frame: None,
-        follow: false,
         last_title: String::new(),
-        last_ime: None,
+        text_cursor: false,
         gfx: None,
     };
     el.run_app(&mut app).expect("run");
@@ -144,280 +129,54 @@ fn watch_settings(session: &Session, proxy: &EventLoopProxy<AppEvent>) {
     }
 }
 
-impl App {
-    fn primary_held(&self) -> bool {
-        match current_platform() {
-            hl_keymap::Platform::Osx => self.modifiers.super_key(),
-            _ => self.modifiers.control_key(),
-        }
+fn ui_button(b: MouseButton) -> Option<UiButton> {
+    match b {
+        MouseButton::Left => Some(UiButton::Left),
+        MouseButton::Right => Some(UiButton::Right),
+        MouseButton::Middle => Some(UiButton::Middle),
+        _ => None,
     }
+}
 
+impl App {
     fn request_redraw(&self) {
         if let Some(g) = &self.gfx {
             g.window.request_redraw();
         }
     }
 
-    fn invalidate(&mut self) {
-        self.frame = None;
-        self.request_redraw();
-    }
-
-    /// Lay out the frame now (if stale).
-    fn ensure_frame(&mut self) {
-        if self.frame.is_some() {
-            return;
-        }
-        let Some(g) = self.gfx.as_mut() else { return };
-        let size = (g.config.width, g.config.height);
-        let scale = g.window.scale_factor() as f32;
-        let follow = std::mem::take(&mut self.follow);
-        let font = self.session.font().clone();
-        let colors = self.session.doc.colors();
-        let mut metrics = g.renderer.borrow_mut();
-        self.frame = Some(self.session.doc.layout(
-            size,
-            scale,
-            &font,
-            &colors,
-            &mut self.scroll,
-            follow,
-            &mut *metrics,
-        ));
-    }
-
-    /// Tells the document how this window measures text (for wrap-aware
-    /// motion).
-    fn update_layout_env(&mut self) {
-        let Some(g) = self.gfx.as_ref() else { return };
-        let env = LayoutEnv {
-            metrics: g.renderer.clone(),
-            font: self.session.font().clone(),
-            size_px: (g.config.width, g.config.height),
-            scale: g.window.scale_factor() as f32,
-        };
-        self.session.doc.set_layout_env(Some(env));
-    }
-
-    /// Runs a command through the session and refreshes the window.
-    fn exec(&mut self, el: &ActiveEventLoop, name: &str, args: Value) {
-        self.update_layout_env();
-        self.session.run_command(name, &args);
-        self.after_command(el);
-    }
-
-    fn after_command(&mut self, el: &ActiveEventLoop) {
-        if self.session.exit_requested() {
+    fn after_input(&mut self, el: &ActiveEventLoop) {
+        if self.shell.exit_requested() {
             el.exit();
         }
-        self.follow = true;
-        self.invalidate();
+        self.request_redraw();
     }
 
     fn handle_key(&mut self, el: &ActiveEventLoop, ev: &KeyEvent) {
         let Some(press) = press_from_event(ev, self.modifiers) else {
             return;
         };
-        self.update_layout_env();
-        match self.session.handle_press(press) {
-            KeyOutcome::Ran => self.after_command(el),
-            KeyOutcome::Pending | KeyOutcome::Consumed => {}
-            KeyOutcome::Unbound => {
-                let mods: Modifiers = keymap::modifiers(self.modifiers);
-                if let Some(t) = ev
-                    .text
-                    .as_deref()
-                    .and_then(|t| insertable_text(current_platform(), mods, t))
-                {
-                    let t = t.to_string();
-                    self.exec(el, "insert", json!({ "characters": t }));
-                }
-            }
-        }
-    }
-
-    /// Buffer position under a view-space point.
-    fn point_at(&mut self, x: f32, y: f32) -> Option<usize> {
-        self.ensure_frame();
-        let frame = self.frame.as_ref()?;
-        let g = self.gfx.as_mut()?;
-        let y = y.clamp(0.0, frame.size_px.1 as f32 - 1.0);
-        let buf = self.session.doc.view().buffer();
-        Some(match g.renderer.borrow_mut().hit_test(frame, x, y) {
-            Some((i, col)) => buf.line_region(frame.lines[i].number).a + col,
-            None => buf.len(),
-        })
-    }
-
-    fn set_regions(&mut self, regions: Vec<Region>) {
-        self.session
-            .doc
-            .view_mut()
-            .set_selection(Selection::from_regions(regions));
-        self.invalidate();
-    }
-
-    /// Show (or clear) the IME composition text.
-    fn set_preedit(&mut self, preedit: Option<Preedit>) {
-        if self.session.doc.has_preedit() == preedit.is_some() && preedit.is_none() {
-            return;
-        }
-        self.session.doc.set_preedit(preedit);
-        self.follow = true;
-        self.last_ime = None;
-        self.invalidate();
-    }
-
-    /// Stop any drag selection (button released or focus lost).
-    fn end_drag(&mut self) {
-        self.drag = None;
-        self.autoscroll_last = None;
-    }
-
-    /// Physical width of the gutter.
-    fn gutter_width(&mut self) -> f32 {
-        self.ensure_frame();
-        match (self.frame.as_ref(), self.gfx.as_mut()) {
-            (Some(f), Some(g)) => g.renderer.borrow_mut().gutter_width_px(f),
-            _ => 0.0,
-        }
-    }
-
-    /// `(dx, dy)`: how far the pointer is outside the text area (physical
-    /// px; horizontal only without word wrap, as wrapped text never scrolls
-    /// sideways).
-    fn pointer_overshoot(&mut self) -> (f32, f32) {
-        let gutter = self.gutter_width();
-        let Some(g) = self.gfx.as_ref() else {
-            return (0.0, 0.0);
-        };
-        let (w, h) = (g.config.width as f32, g.config.height as f32);
-        let (x, y) = self.mouse_pos;
-        let dx = if self.session.doc.view().settings().word_wrap {
-            0.0
-        } else {
-            overshoot(x, gutter, w)
-        };
-        (dx, overshoot(y, 0.0, h))
-    }
-
-    /// One auto-scroll step: scroll towards the pointer and extend the
-    /// selection to the position now under it.
-    fn autoscroll_step(&mut self, dt: Duration) {
-        let (dx, dy) = self.pointer_overshoot();
-        let Some(g) = self.gfx.as_ref() else { return };
-        let scale = g.window.scale_factor() as f32;
-        let (sx, sy) = (
-            autoscroll_delta(dx, scale, dt),
-            autoscroll_delta(dy, scale, dt),
-        );
-        if sx == 0.0 && sy == 0.0 {
-            return;
-        }
-        self.scroll_by(-sx, -sy);
-        self.mouse_drag();
-    }
-
-    fn mouse_down(&mut self) {
-        // Clicking commits the composition in native editors; here it is
-        // dropped (the IME resends what it still wants), so hit-testing
-        // never sees spliced text.
-        self.set_preedit(None);
-        let (x, y) = self.mouse_pos;
-        let Some(p) = self.point_at(x, y) else { return };
-        let count = self.clicks.register(Instant::now(), (x, y));
-        let gran = Granularity::for_count(count);
-        let view = self.session.doc.view();
-        let seps = view.settings().word_separators.clone();
-        let existing: Vec<Region> = view.selection().iter().collect();
-        let shift = self.modifiers.shift_key();
-        let drag = if self.primary_held() {
-            Drag {
-                base: existing,
-                anchor: unit_at(view.buffer(), &seps, gran, p),
-                gran,
-            }
-        } else if shift && count == 1 && !existing.is_empty() {
-            let mut base = existing;
-            let last = base.pop().expect("non-empty");
-            Drag {
-                base,
-                anchor: Region::point(last.a),
-                gran,
-            }
-        } else {
-            Drag {
-                base: Vec::new(),
-                anchor: unit_at(view.buffer(), &seps, gran, p),
-                gran,
-            }
-        };
-        let regions = drag.regions_at(view.buffer(), &seps, p);
-        self.drag = Some(drag);
-        self.set_regions(regions);
-    }
-
-    fn mouse_drag(&mut self) {
-        let Some(drag) = self.drag.clone() else {
-            return;
-        };
-        let (x, y) = self.mouse_pos;
-        // Outside the text area the pointer maps to the nearest visible edge
-        // (the vertical clamp is in `point_at`).
-        let gutter = self.gutter_width();
-        let w = self.gfx.as_ref().map_or(0.0, |g| g.config.width as f32);
-        let x = x.clamp(gutter, (w - 1.0).max(gutter));
-        let Some(p) = self.point_at(x, y) else { return };
-        let view = self.session.doc.view();
-        let regions = drag.regions_at(view.buffer(), &view.settings().word_separators, p);
-        if regions != view.selection().iter().collect::<Vec<_>>() {
-            self.set_regions(regions);
-        }
-    }
-
-    fn scroll_by(&mut self, dx: f32, dy: f32) {
-        self.scroll.0 -= dx;
-        self.scroll.1 -= dy;
-        // Vertical clamping and horizontal clamping happen in layout.
-        self.invalidate();
-    }
-
-    fn update_ime_area(&mut self) {
-        let (Some(g), Some(frame)) = (self.gfx.as_mut(), self.frame.as_ref()) else {
-            return;
-        };
-        let (line, col) = self.session.doc.caret_display();
-        let Some(l) = frame::caret_row(frame, line, col) else {
-            return;
-        };
-        let lh = frame::line_height(self.session.font(), frame.scale_factor);
-        let x = g
-            .renderer
-            .borrow_mut()
-            .x_for_col(frame, &frame.lines[l], col);
-        let y = l as f32 * lh - frame.scroll_px.1;
-        let key = (x as i32, y as i32);
-        if self.last_ime != Some(key) {
-            self.last_ime = Some(key);
-            g.window.set_ime_cursor_area(
-                PhysicalPosition::new(x as f64, y as f64),
-                PhysicalSize::new(2.0, lh as f64),
-            );
-        }
+        self.shell.key(press, ev.text.as_deref());
+        self.after_input(el);
     }
 
     fn redraw(&mut self) {
-        self.ensure_frame();
-        let title = self.session.doc.title();
+        let title = self.shell.title();
+        let colors = self.shell.session.doc.colors();
         let Some(g) = self.gfx.as_mut() else { return };
         if title != self.last_title {
             g.window.set_title(&title);
             self.last_title = title;
         }
-        let Some(frame) = self.frame.as_ref() else {
-            return;
-        };
-        g.renderer.borrow_mut().prepare(&g.device, &g.queue, frame);
+        let list = self.shell.paint();
+        let size = (g.config.width, g.config.height);
+        g.ui.borrow_mut().prepare(&g.device, &g.queue, &list, size);
+        let editor = self.shell.editor_frame();
+        if let Some((_, frame)) = editor {
+            g.editor.borrow_mut().prepare(&g.device, &g.queue, frame);
+        }
+        let embed = editor.map(|(n, _)| n);
+        let clear = g.editor.borrow().clear_color(&colors);
         let tex = match g.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t)
             | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
@@ -437,7 +196,7 @@ impl App {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(g.renderer.borrow().clear_color(&frame.colors)),
+                        load: wgpu::LoadOp::Clear(clear),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -446,11 +205,36 @@ impl App {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            g.renderer.borrow().render(&mut pass);
+            let ui = g.ui.borrow();
+            let ed = g.editor.borrow();
+            ui.render_with(&mut pass, |pass, node, rect| {
+                if Some(node) == embed && set_embed_viewport(pass, rect, size) {
+                    ed.render(pass);
+                }
+            });
         }
         g.queue.submit(Some(enc.finish()));
         g.queue.present(tex);
-        self.update_ime_area();
+        if let Some((x, y, lh)) = self.shell.ime_area() {
+            g.window.set_ime_cursor_area(
+                PhysicalPosition::new(x as f64, y as f64),
+                PhysicalSize::new(2.0, lh as f64),
+            );
+        }
+    }
+
+    fn update_cursor(&mut self) {
+        let want_text = self.shell.over_editor(self.mouse_pos.0, self.mouse_pos.1);
+        if want_text != self.text_cursor {
+            self.text_cursor = want_text;
+            if let Some(g) = &self.gfx {
+                g.window.set_cursor(if want_text {
+                    CursorIcon::Text
+                } else {
+                    CursorIcon::Default
+                });
+            }
+        }
     }
 }
 
@@ -458,43 +242,37 @@ impl ApplicationHandler<AppEvent> for App {
     fn user_event(&mut self, el: &ActiveEventLoop, ev: AppEvent) {
         match ev {
             AppEvent::HighlightsReady => {
-                if self.session.doc.poll_highlights() {
-                    self.invalidate();
+                if self.shell.session.doc.poll_highlights() {
+                    self.shell.invalidate();
                 }
+                self.shell.poll_background();
+                self.after_input(el);
             }
             AppEvent::OpenFiles(paths) => {
-                self.session.open_files(&paths);
-                self.scroll = (0.0, 0.0);
-                self.drag = None;
-                self.after_command(el);
+                self.shell.open_files(&paths);
+                self.after_input(el);
             }
             AppEvent::SettingsChanged => {
-                if self.session.reload_settings() {
-                    self.invalidate();
+                if self.shell.session.reload_settings() {
+                    self.shell.invalidate();
+                    self.request_redraw();
                 }
             }
         }
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        // Timer-driven auto-scroll only while dragging outside the text.
-        let outside = self.drag.is_some() && self.gfx.is_some() && {
-            let (dx, dy) = self.pointer_overshoot();
-            dx != 0.0 || dy != 0.0
-        };
-        if !outside {
-            self.autoscroll_last = None;
-            el.set_control_flow(ControlFlow::Wait);
+        if self.gfx.is_none() {
             return;
         }
-        let now = Instant::now();
-        let last = *self.autoscroll_last.get_or_insert(now);
-        if now.duration_since(last) >= AUTOSCROLL_TICK {
-            self.autoscroll_last = Some(now);
-            self.autoscroll_step(now.duration_since(last));
+        let t = self.shell.tick(Instant::now());
+        if t.redraw {
+            self.request_redraw();
         }
-        let last = self.autoscroll_last.unwrap_or(now);
-        el.set_control_flow(ControlFlow::WaitUntil(last + AUTOSCROLL_TICK));
+        el.set_control_flow(match t.next {
+            Some(at) => ControlFlow::WaitUntil(at),
+            None => ControlFlow::Wait,
+        });
     }
 
     fn resumed(&mut self, el: &ActiveEventLoop) {
@@ -502,12 +280,11 @@ impl ApplicationHandler<AppEvent> for App {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title(self.session.doc.title())
+            .with_title(self.shell.title())
             .with_window_icon(window_icon())
             .with_inner_size(LogicalSize::new(1000.0, 700.0));
         let window = Arc::new(el.create_window(attrs).expect("window"));
         window.set_ime_allowed(true);
-        window.set_cursor(CursorIcon::Text);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
             Box::new(el.owned_display_handle()),
         ));
@@ -525,82 +302,95 @@ impl ApplicationHandler<AppEvent> for App {
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .expect("surface config");
         surface.configure(&device, &config);
-        let renderer = Rc::new(RefCell::new(TextViewRenderer::new(
+        let ui = Rc::new(RefCell::new(UiRenderer::new(
             &device,
             &queue,
             config.format,
         )));
+        let editor = Rc::new(RefCell::new(TextViewRenderer::new(
+            &device,
+            &queue,
+            config.format,
+        )));
+        self.shell.set_gfx(ui.clone(), editor.clone());
+        self.shell
+            .resize((config.width, config.height), window.scale_factor() as f32);
         self.gfx = Some(Gfx {
             surface,
             config,
             device,
             queue,
-            renderer,
+            ui,
+            editor,
             window,
         });
-        self.follow = true;
-        self.invalidate();
+        self.request_redraw();
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        if self.gfx.is_none() {
-            return;
-        }
+        let Some(g) = self.gfx.as_mut() else { return };
         match event {
             WindowEvent::CloseRequested => {
-                if self.session.confirm_close() {
+                if self.shell.session.confirm_close() {
                     el.exit();
                 }
             }
             WindowEvent::Resized(size) => {
-                if let Some(g) = self.gfx.as_mut() {
-                    g.config.width = size.width.max(1);
-                    g.config.height = size.height.max(1);
-                    g.surface.configure(&g.device, &g.config);
-                }
-                self.invalidate();
+                g.config.width = size.width.max(1);
+                g.config.height = size.height.max(1);
+                g.surface.configure(&g.device, &g.config);
+                let scale = g.window.scale_factor() as f32;
+                self.shell.resize((g.config.width, g.config.height), scale);
+                self.request_redraw();
             }
-            WindowEvent::ScaleFactorChanged { .. } => self.invalidate(),
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let scale = g.window.scale_factor() as f32;
+                self.shell.resize((g.config.width, g.config.height), scale);
+                self.request_redraw();
+            }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 self.handle_key(el, &event);
             }
             WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
-                self.set_preedit(Preedit::from_ime(&text, cursor));
+                self.shell.set_ime_preedit(Preedit::from_ime(&text, cursor));
+                self.request_redraw();
             }
             WindowEvent::Ime(Ime::Commit(s)) => {
-                self.set_preedit(None);
-                self.update_layout_env();
-                self.session
-                    .run_command("insert", &json!({ "characters": s }));
-                self.follow = true;
-                self.invalidate();
+                self.shell.commit_text(&s);
+                self.after_input(el);
             }
-            WindowEvent::Ime(Ime::Disabled) => self.set_preedit(None),
-            WindowEvent::Focused(false) => {
-                self.set_preedit(None);
-                self.end_drag();
-            }
+            WindowEvent::Ime(Ime::Disabled) => self.shell.set_ime_preedit(None),
+            WindowEvent::Focused(false) => self.shell.focus_lost(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse_pos = (position.x as f32, position.y as f32);
-                self.mouse_drag();
+                self.shell.pointer_moved(self.mouse_pos.0, self.mouse_pos.1);
+                self.update_cursor();
+                self.after_input(el);
             }
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Left,
-                ..
-            } => match state {
-                ElementState::Pressed => self.mouse_down(),
-                ElementState::Released => self.end_drag(),
-            },
+            WindowEvent::CursorLeft { .. } => {
+                self.shell.pointer_left();
+                self.request_redraw();
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let Some(b) = ui_button(button) else { return };
+                let mods = keymap::modifiers(self.modifiers);
+                let (x, y) = self.mouse_pos;
+                match state {
+                    ElementState::Pressed => self.shell.pointer_down(x, y, b, mods),
+                    ElementState::Released => self.shell.pointer_up(x, y, b, mods),
+                }
+                self.after_input(el);
+            }
             WindowEvent::MouseWheel { delta, .. } => {
-                let Some(g) = self.gfx.as_ref() else { return };
-                let lh = frame::line_height(self.session.font(), g.window.scale_factor() as f32);
+                let lh = self.shell.line_height_px();
                 let (dx, dy) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (x * lh * 3.0, y * lh * 3.0),
                     MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),
                 };
-                self.scroll_by(dx, dy);
+                self.shell
+                    .scroll(self.mouse_pos.0, self.mouse_pos.1, dx, dy);
+                self.request_redraw();
             }
             WindowEvent::RedrawRequested => self.redraw(),
             _ => {}

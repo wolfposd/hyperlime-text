@@ -200,6 +200,12 @@ impl EventCx<'_> {
         self.requests.push(Request::Emit(command.into(), args));
     }
 
+    /// Set or clear an attribute on another node (e.g. a child toggle).
+    pub fn set_attr_on(&mut self, node: NodeId, name: &str, on: bool) {
+        self.requests
+            .push(Request::Attr(node, name.to_string(), on));
+    }
+
     /// Set or clear an attribute on this node.
     pub fn set_attr(&mut self, name: &str, on: bool) {
         self.requests
@@ -474,6 +480,21 @@ impl Ui {
                 self.needs_layout = true;
             }
         }
+    }
+
+    /// Show or hide `id` (hidden nodes take no space and get no events).
+    pub fn set_hidden(&mut self, id: NodeId, hidden: bool) {
+        if let Some(n) = self.node_mut(id) {
+            if n.layout.hidden != hidden {
+                n.layout.hidden = hidden;
+                self.needs_layout = true;
+            }
+        }
+    }
+
+    /// True if `id` is hidden (itself, not through an ancestor).
+    pub fn is_hidden(&self, id: NodeId) -> bool {
+        self.node(id).is_some_and(|n| n.layout.hidden)
     }
 
     /// The layout parameters of `id`, for changing them.

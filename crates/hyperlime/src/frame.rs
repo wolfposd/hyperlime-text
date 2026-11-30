@@ -253,6 +253,11 @@ pub trait Metrics {
     fn wrap_width_px(&mut self, frame: &TextViewFrame, wrap_cols: usize) -> f32;
     /// X offsets of every char boundary of an unwrapped `text`.
     fn char_x_offsets(&mut self, font: &FontConfig, scale: f32, text: &str) -> Vec<f32>;
+    /// `(index into frame.lines, column)` under a view-local point; `None`
+    /// below the last line. Fakes without text shaping return `None`.
+    fn hit_test(&mut self, _frame: &TextViewFrame, _x: f32, _y: f32) -> Option<(usize, usize)> {
+        None
+    }
 }
 
 impl Metrics for TextViewRenderer {
@@ -276,6 +281,9 @@ impl Metrics for TextViewRenderer {
     }
     fn char_x_offsets(&mut self, font: &FontConfig, scale: f32, text: &str) -> Vec<f32> {
         TextViewRenderer::char_x_offsets(self, font, scale, text)
+    }
+    fn hit_test(&mut self, frame: &TextViewFrame, x: f32, y: f32) -> Option<(usize, usize)> {
+        TextViewRenderer::hit_test(self, frame, x, y)
     }
 }
 

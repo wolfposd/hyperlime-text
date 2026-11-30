@@ -1228,3 +1228,21 @@ fn command_names_are_all_known() {
         CommandResult::Unknown
     );
 }
+
+#[test]
+fn apply_replacements_is_one_undo_step() {
+    let mut v = View::with_text("a b a");
+    v.apply_replacements(
+        "replace_all",
+        vec![
+            (hl_text::Region::new(0, 1), "xx".into()),
+            (hl_text::Region::new(4, 5), "yy".into()),
+        ],
+        true,
+    );
+    assert_eq!(v.buffer().text(), "xx b yy");
+    let sel: Vec<_> = v.selection().iter().map(|r| (r.begin(), r.end())).collect();
+    assert_eq!(sel, [(0, 2), (5, 7)]);
+    v.run_command("undo", &serde_json::Value::Null);
+    assert_eq!(v.buffer().text(), "a b a");
+}

@@ -210,11 +210,11 @@ Exit criterion: Hyperlime replaces Sublime for one real task without plugins; wh
 
 Wave B integration (done): a `Session` owns document, command registry, settings store, keymap matcher and clipboard; keys go through `.sublime-keymap` files; all text commands run through `hl-commands`; settings hot-reload from `Packages/User`; an embedded `Default` package ships Hyperlime's preferences, keymaps, palette, menus, colour scheme and macros. Open: `selector`/`eol_selector` contexts need a scope-at-point API in `hl-syntax`; about 45 keymap commands belong to Waves C/D.
 
-**Wave C: UI toolkit (in progress)**
-- Done: `hl-ui` core (tree, layout, events, focus, actions, style hook, display list); widgets `TreeView` (sidebar), `TextLine`, `QuickPanel`; `UiRenderer` in `hl-render` draws display lists with embedded editor views.
-- Next: tab bar and status bar (Mistral Vibe), find/replace panel, and the app shell that lays out sidebar, tab groups, panels and status bar and wires the quick panel to the palette.
-- `hl-ui` core designed by the lead (widget tree, layout, events, focus). Element class names and attributes follow Sublime's theme vocabulary so `.sublime-theme` files can style them later.
-- Then in parallel: tabs and split layouts (groups), sidebar folder tree, quick panel (palette and Goto Anything), find/replace panels, status bar and input panel.
+**Wave C: UI toolkit (done)**
+- `hl-ui` core (tree, layout, events, focus, actions, style hook, display list) and widgets: `TreeView`, `TextLine`, `QuickPanel`, `FindPanel`, `TabBar`, `StatusBar` (the last two by Mistral Vibe agents), `Embed`.
+- `UiRenderer` in `hl-render` draws display lists with embedded editor views.
+- App shell: window model with tabs (one group), sidebar with lazy folder loading and preview tabs, command palette, Goto Anything (files, `:line`), find/replace/find-in-files panels with a Find Results tab, status bar.
+- Known issues: quick-panel match highlighting misplaces highlighted runs; sidebar shows `.claude`/`target` (needs `folder_exclude_patterns` + .gitignore); no highlight_matches drawing; Goto `@symbol`/`#word` stubs; menus (status bar, context, tabs) only log.
 
 **Wave D: features (parallel)**
 - Goto Anything (`file@symbol:line#term`), symbol list from `.tmPreferences`.

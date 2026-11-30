@@ -198,6 +198,11 @@ impl StyleResolver for PlainStyle {
             "window" | "sidebar_container" | "panel_control" | "overlay_control" => {
                 s.layers.push(tint(self.bg));
             }
+            "status_bar" => {
+                s.layers
+                    .push(tint(Rgba::BLACK.with_alpha(40).over(self.bg)));
+                s.content_margin = Insets::hv(10.0, 3.0);
+            }
             "quick_panel" => {
                 let mut l = tint(Rgba::WHITE.with_alpha(12).over(self.bg));
                 l.radius = 6.0;

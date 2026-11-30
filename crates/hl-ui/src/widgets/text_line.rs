@@ -294,6 +294,8 @@ impl TextLine {
             if let Some(cmd) = &self.on_change {
                 cx.emit(cmd.clone(), json!({ "text": self.text }));
             }
+            // Containers (quick panel, find panel) can react without polling.
+            cx.notify_parent("text_changed", json!({ "text": self.text }));
             cx.request_layout();
         }
         cx.request_paint();

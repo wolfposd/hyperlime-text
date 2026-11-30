@@ -22,6 +22,10 @@ hl-resources.workspace = true
 hl-settings = { path = "../hl-settings" }
 hl-keymap = { path = "../hl-keymap" }
 hl-commands = { path = "../hl-commands" }
+hl-ui = { path = "../hl-ui" }
+hl-search = { path = "../hl-search" }
+hl-fuzzy = { path = "../hl-fuzzy" }
+ignore = "0.4"
 dirs = "6"
 serde_json = "1"
 wgpu = { version = "30", default-features = false, features = ["wgsl", "metal", "vulkan", "dx12", "gles"] }

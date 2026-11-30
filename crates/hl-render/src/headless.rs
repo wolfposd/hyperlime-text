@@ -1,9 +1,12 @@
 //! Offscreen rendering for tests, snapshots and tooling.
 
-use hl_style::Rgba;
-use hl_ui::DisplayList;
+use std::cell::RefCell;
+use std::rc::Rc;
 
-use crate::{TextViewFrame, TextViewRenderer, UiRenderer};
+use hl_style::Rgba;
+use hl_ui::{DisplayList, NodeId};
+
+use crate::{TextViewFrame, TextViewRenderer, UiRenderer, set_embed_viewport};
 
 /// A rendered image: tightly packed 8-bit RGBA, row-major, top row first.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,31 +168,66 @@ fn request_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
 }
 
-/// A [`UiRenderer`] bound to its own offscreen device (no window needed).
-/// Its renderer is also the [`TextMeasure`] to lay a UI out with (via
-/// [`ui`](Self::ui)) so measurement matches what is drawn.
+/// A [`UiRenderer`] (and an editor [`TextViewRenderer`]) bound to its own
+/// offscreen device (no window needed). The renderers are shared handles
+/// ([`ui_shared`](Self::ui_shared), [`editor_shared`](Self::editor_shared)) so
+/// an app shell can lay out with them (the UI renderer is the
+/// [`TextMeasure`](hl_ui::TextMeasure) to lay a UI out with, so measurement
+/// matches what is drawn) while this type renders.
 #[derive(Debug)]
 pub struct HeadlessUi {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    renderer: UiRenderer,
+    renderer: Rc<RefCell<UiRenderer>>,
+    editor: Rc<RefCell<TextViewRenderer>>,
 }
 
 impl HeadlessUi {
     /// Create one, or `None` when no GPU adapter is available.
     pub fn new() -> Option<Self> {
         let (device, queue) = request_device()?;
-        let renderer = UiRenderer::new(&device, &queue, FORMAT);
+        let renderer = Rc::new(RefCell::new(UiRenderer::new(&device, &queue, FORMAT)));
+        let editor = Rc::new(RefCell::new(TextViewRenderer::new(&device, &queue, FORMAT)));
         Some(Self {
             device,
             queue,
             renderer,
+            editor,
         })
     }
 
-    /// The renderer; it implements [`TextMeasure`] for `Ui::layout`.
+    /// The renderer; it implements [`TextMeasure`](hl_ui::TextMeasure) for
+    /// `Ui::layout`.
+    ///
+    /// # Panics
+    ///
+    /// If a handle from [`ui_shared`](Self::ui_shared) is alive.
     pub fn ui(&mut self) -> &mut UiRenderer {
-        &mut self.renderer
+        Rc::get_mut(&mut self.renderer)
+            .expect("UiRenderer is shared; use ui_shared()")
+            .get_mut()
+    }
+
+    /// A shared handle to the UI renderer.
+    pub fn ui_shared(&self) -> Rc<RefCell<UiRenderer>> {
+        self.renderer.clone()
+    }
+
+    /// A shared handle to the editor text renderer (the text metrics for
+    /// building editor frames).
+    pub fn editor_shared(&self) -> Rc<RefCell<TextViewRenderer>> {
+        self.editor.clone()
+    }
+
+    fn clear_color(clear: Rgba) -> wgpu::Color {
+        let c = clear.to_f32();
+        // The target is not sRGB, so channel values go through unchanged.
+        wgpu::Color {
+            r: c[0] as f64,
+            g: c[1] as f64,
+            b: c[2] as f64,
+            a: c[3] as f64,
+        }
     }
 
     /// Render `list` onto a `size_px` image cleared to `clear`
@@ -197,19 +235,55 @@ impl HeadlessUi {
     /// left empty.
     pub fn render(&mut self, list: &DisplayList, size_px: (u32, u32), clear: Rgba) -> RgbaImage {
         let size = (size_px.0.max(1), size_px.1.max(1));
-        self.renderer.prepare(&self.device, &self.queue, list, size);
-        let c = clear.to_f32();
-        // The target is not sRGB, so channel values go through unchanged.
-        let clear = wgpu::Color {
-            r: c[0] as f64,
-            g: c[1] as f64,
-            b: c[2] as f64,
-            a: c[3] as f64,
-        };
-        let renderer = &self.renderer;
-        offscreen(&self.device, &self.queue, size, clear, |pass| {
-            renderer.render(pass)
-        })
+        self.renderer
+            .borrow_mut()
+            .prepare(&self.device, &self.queue, list, size);
+        let renderer = self.renderer.borrow();
+        offscreen(
+            &self.device,
+            &self.queue,
+            size,
+            Self::clear_color(clear),
+            |pass| renderer.render(pass),
+        )
+    }
+
+    /// Like [`render`](Self::render), drawing `frame` into the
+    /// [`DrawCmd::Embed`](hl_ui::DrawCmd::Embed) region of `node` (in
+    /// painter order, so overlays painted after the embed cover it). The
+    /// frame's `size_px` should be the embed rect's size.
+    pub fn render_embedding(
+        &mut self,
+        list: &DisplayList,
+        size_px: (u32, u32),
+        clear: Rgba,
+        editor: Option<(NodeId, &TextViewFrame)>,
+    ) -> RgbaImage {
+        let size = (size_px.0.max(1), size_px.1.max(1));
+        self.renderer
+            .borrow_mut()
+            .prepare(&self.device, &self.queue, list, size);
+        if let Some((_, frame)) = editor {
+            self.editor
+                .borrow_mut()
+                .prepare(&self.device, &self.queue, frame);
+        }
+        let (ui, ed) = (self.renderer.borrow(), self.editor.borrow());
+        offscreen(
+            &self.device,
+            &self.queue,
+            size,
+            Self::clear_color(clear),
+            |pass| {
+                ui.render_with(pass, |pass, node, rect| {
+                    if editor.is_some_and(|(n, _)| n == node)
+                        && set_embed_viewport(pass, rect, size)
+                    {
+                        ed.render(pass);
+                    }
+                });
+            },
+        )
     }
 }
 

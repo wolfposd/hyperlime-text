@@ -1,17 +1,31 @@
-//! The window-independent core of the app: the document, the command
-//! registry, layered settings, the keymap and the clipboard. The winit
-//! `App` is a thin shell around it, and tests and the snapshot mode drive it
-//! directly.
+//! The window-independent core of the app: the open documents (sheets), the
+//! command registry, layered settings, the keymap and the clipboard. The
+//! winit `App` and the [`Shell`](crate::shell::Shell) are thin layers around
+//! it, and tests and the snapshot mode drive it directly.
+//!
+//! # Documents
+//!
+//! [`Window`] (see [`crate::window`]) says which documents are open and which
+//! is active. The *active* document lives in [`Session::doc`] (with its scroll
+//! offset in [`Session::scroll`]) so all text commands keep working on one
+//! field; the others are parked in a map and swapped in by
+//! [`activate`](Session::activate). A document's [`DocId`] is also its view id
+//! in the command registry (macros, `last_command`).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc;
 
 use hl_commands::{CommandOutcome, Ctx, Dispatch, Macro, Menu, Palette};
 use hl_keymap::{KeyPress, Keymap, Match, Matcher, Platform};
 use hl_render::FontConfig;
 use hl_resources::PackageSet;
+use hl_search::files::{FilesRequest, format_find_results, search_files_collect};
+use hl_search::filter::{Special, WhereFilter};
 use hl_settings::SettingsStore;
 use hl_syntax::{ColorScheme, Syntaxes};
+use hl_text::Region;
 use serde_json::{Value, json};
 
 use crate::app_event;
@@ -19,8 +33,10 @@ use crate::commands::{self, Reg, Request, WindowCtx};
 use crate::context::DocContext;
 use crate::default_package;
 use crate::document::Document;
+use crate::find_ops::{self, FindState};
 use crate::keymap::current_platform;
 use crate::paths::DataDirs;
+use crate::window::{DocId, Window};
 
 /// Clipboard: the system one, or an in-memory stand-in for tests.
 enum Clip {
@@ -74,10 +90,58 @@ pub enum RunResult {
     Failed(String),
 }
 
+/// A document that is open but not the active one.
+struct Parked {
+    doc: Document,
+    scroll: (f32, f32),
+}
+
+/// What the tab bar shows for one tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SheetInfo {
+    /// The document.
+    pub id: DocId,
+    /// Tab title.
+    pub title: String,
+    /// Full path (tooltip).
+    pub path: Option<PathBuf>,
+    /// Unsaved changes.
+    pub dirty: bool,
+    /// Preview tab.
+    pub transient: bool,
+    /// The active tab.
+    pub selected: bool,
+}
+
+/// The status bar's view of the active document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusInfo {
+    /// `Line 3, Column 7`, or the selection size.
+    pub position: String,
+    /// `Spaces: 4` / `Tab Size: 4`.
+    pub indentation: String,
+    /// `Unix` / `Windows` / `Mac OS 9`.
+    pub line_endings: String,
+    /// `UTF-8`.
+    pub encoding: String,
+    /// The syntax name.
+    pub syntax: String,
+}
+
+/// A find-in-files search running on a background thread.
+struct FindJob {
+    rx: mpsc::Receiver<Result<String, String>>,
+}
+
 /// The editor session. See the module docs.
 pub struct Session {
     /// The active document.
     pub doc: Document,
+    /// The active document's scroll offset `(x, y)` in physical pixels.
+    pub scroll: (f32, f32),
+    active_id: DocId,
+    parked: HashMap<DocId, Parked>,
+    window: Window,
     reg: Reg,
     win: WindowCtx,
     packages: PackageSet,
@@ -88,12 +152,16 @@ pub struct Session {
     platform: Platform,
     syntaxes: Arc<Syntaxes>,
     clip: Clip,
-    view_id: u64,
     interactive: bool,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     exit: bool,
     font: FontConfig,
     scheme_name: String,
+    messages: Vec<String>,
+    shell_requests: Vec<(String, Value)>,
+    find: FindState,
+    find_scope: Option<Vec<Region>>,
+    find_job: Option<FindJob>,
 }
 
 impl std::fmt::Debug for Session {
@@ -105,9 +173,23 @@ impl std::fmt::Debug for Session {
 }
 
 impl Session {
-    /// Builds a session over `dirs`. `interactive` allows dialogs and the
-    /// system clipboard (off for tests and snapshots).
+    /// Builds a session over `dirs` with at most one file. `interactive`
+    /// allows dialogs and the system clipboard (off for tests and snapshots).
+    #[cfg(test)]
     pub fn new(dirs: DataDirs, file: Option<&Path>, interactive: bool) -> Result<Session, String> {
+        let files: Vec<PathBuf> = file.into_iter().map(Path::to_path_buf).collect();
+        Self::with_args(dirs, &files, &[], interactive)
+    }
+
+    /// Builds a session that opens `files` in tabs and `folders` in the
+    /// sidebar (a directory among `files` is treated as a folder). With
+    /// nothing to open there is one untitled tab.
+    pub fn with_args(
+        dirs: DataDirs,
+        files: &[PathBuf],
+        folders: &[PathBuf],
+        interactive: bool,
+    ) -> Result<Session, String> {
         if let Err(e) = dirs.ensure() {
             app_event::log(&format!("cannot create {}: {e}", dirs.root.display()));
         }
@@ -126,17 +208,16 @@ impl Session {
         }
         let keymap = load_keymap(&packages, platform);
         let syntaxes = Arc::new(Syntaxes::with_defaults());
-        let scheme = ColorScheme::default_dark();
-        let doc = match file {
-            Some(p) => {
-                app_event::log(&format!("open {}", p.display()));
-                Document::open(p, syntaxes.clone(), scheme)
-                    .map_err(|e| format!("{}: {e}", p.display()))?
-            }
-            None => Document::untitled(syntaxes.clone(), scheme),
-        };
+        let doc = Document::untitled(syntaxes.clone(), ColorScheme::default_dark());
+        let mut window = Window::new();
+        let active_id = window.alloc_id();
+        window.add_sheet(active_id, false);
         let mut s = Session {
             doc,
+            scroll: (0.0, 0.0),
+            active_id,
+            parked: HashMap::new(),
+            window,
             reg: commands::build_registry(),
             win: WindowCtx::default(),
             packages,
@@ -151,15 +232,30 @@ impl Session {
             } else {
                 Clip::Memory(String::new())
             },
-            view_id: 1,
             interactive,
             wake: None,
             exit: false,
             font: FontConfig::default(),
             scheme_name: String::new(),
+            messages: Vec::new(),
+            shell_requests: Vec::new(),
+            find: FindState::default(),
+            find_scope: None,
+            find_job: None,
         };
         s.attach_settings();
         s.sync_settings();
+        for f in folders {
+            s.add_folder(f);
+        }
+        for f in files {
+            if f.is_dir() {
+                s.add_folder(f);
+            } else {
+                s.open_path_result(f, false)
+                    .map_err(|e| format!("{}: {e}", f.display()))?;
+            }
+        }
         Ok(s)
     }
 
@@ -173,6 +269,22 @@ impl Session {
         &self.dirs
     }
 
+    /// The window model (tabs, folders).
+    pub fn window(&self) -> &Window {
+        &self.window
+    }
+
+    /// The window model, mutably (sidebar toggle).
+    pub fn window_mut(&mut self) -> &mut Window {
+        &mut self.window
+    }
+
+    /// The active document's id.
+    #[cfg(test)]
+    pub fn active_id(&self) -> DocId {
+        self.active_id
+    }
+
     /// The package overlay.
     #[cfg(test)]
     pub fn packages(&self) -> &PackageSet {
@@ -180,9 +292,13 @@ impl Session {
     }
 
     /// The loaded keymap.
-    #[cfg(test)]
     pub fn keymap(&self) -> &Keymap {
         &self.keymap
+    }
+
+    /// The platform key bindings are shown for.
+    pub fn platform(&self) -> Platform {
+        self.platform
     }
 
     /// The command registry.
@@ -191,8 +307,19 @@ impl Session {
         &self.reg
     }
 
-    /// The command palette entries from all packages (for the UI wave).
-    #[allow(dead_code)]
+    /// The command palette entries from all packages that can run now, with
+    /// the caption of commands that describe themselves.
+    pub fn palette_entries(&self) -> Vec<hl_commands::PaletteEntry> {
+        let env = hl_commands::Env {
+            app: &(),
+            window: &self.win,
+            view: Some(&self.doc),
+        };
+        Palette::from_packages(&self.packages, self.platform).visible(&self.reg, &env)
+    }
+
+    /// The command palette from all packages.
+    #[cfg(test)]
     pub fn palette(&self) -> Palette {
         Palette::from_packages(&self.packages, self.platform)
     }
@@ -205,11 +332,16 @@ impl Session {
         m
     }
 
-    /// Calls `f` (from any thread) whenever new highlight spans arrive.
+    /// Calls `f` (from any thread) whenever new highlight spans or
+    /// background results arrive.
     pub fn set_wake(&mut self, f: impl Fn() + Send + Sync + 'static) {
         let f: Arc<dyn Fn() + Send + Sync> = Arc::new(f);
         let g = f.clone();
         self.doc.set_highlight_wake(move || g());
+        for p in self.parked.values() {
+            let g = f.clone();
+            p.doc.set_highlight_wake(move || g());
+        }
         self.wake = Some(f);
     }
 
@@ -221,6 +353,26 @@ impl Session {
     /// True once a command asked to quit.
     pub fn exit_requested(&self) -> bool {
         self.exit
+    }
+
+    /// Reads the clipboard.
+    pub fn clipboard_get(&mut self) -> String {
+        self.clip.get()
+    }
+
+    /// Writes the clipboard.
+    pub fn clipboard_set(&mut self, text: String) {
+        self.clip.set(text);
+    }
+
+    /// Status messages produced since the last call ("Saved foo.rs").
+    pub fn take_messages(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.messages)
+    }
+
+    /// Commands only the shell can run, queued by the registry.
+    pub fn take_shell_requests(&mut self) -> Vec<(String, Value)> {
+        std::mem::take(&mut self.shell_requests)
     }
 
     // ---- settings ---------------------------------------------------------
@@ -247,7 +399,11 @@ impl Session {
         let want = s.get_str("color_scheme", "");
         if want != self.scheme_name {
             self.scheme_name = want.clone();
-            self.doc.set_scheme(self.load_scheme(&want));
+            let scheme = self.load_scheme(&want);
+            self.doc.set_scheme(scheme.clone());
+            for p in self.parked.values_mut() {
+                p.doc.set_scheme(scheme.clone());
+            }
             changed = true;
         }
         changed
@@ -296,7 +452,7 @@ impl Session {
         let was_pending = self.matcher.is_pending();
         let last = self
             .reg
-            .last_command(self.view_id)
+            .last_command(self.active_id)
             .map(|(n, _)| n.to_owned())
             .unwrap_or_default();
         let m = {
@@ -328,7 +484,7 @@ impl Session {
                 window: &mut self.win,
                 view: Some(&mut self.doc),
                 window_id: 1,
-                view_id: Some(self.view_id),
+                view_id: Some(self.active_id),
             };
             self.reg.run(&mut ctx, name, &args)
         };
@@ -354,6 +510,7 @@ impl Session {
         for r in reqs {
             self.handle_request(r);
         }
+        self.refresh_transient();
         self.sync_settings();
         result
     }
@@ -363,28 +520,56 @@ impl Session {
             Request::Save => {
                 self.save();
             }
+            Request::SaveAll => self.save_all(),
             Request::SaveAs => {
                 self.save_as_prompt();
             }
-            Request::Close | Request::Exit => {
+            Request::Close => self.close_active(),
+            Request::CloseWindow | Request::Exit => {
                 if self.confirm_close() {
                     self.exit = true;
                 }
             }
             Request::NewFile => {
-                if self.confirm_close() {
-                    let doc = Document::untitled(self.syntaxes.clone(), self.doc.scheme().clone());
-                    self.replace_doc(doc);
-                }
+                let doc = Document::untitled(self.syntaxes.clone(), self.doc.scheme().clone());
+                self.install(doc, false);
             }
             Request::PromptOpen => {
                 if self.interactive
-                    && let Some(p) = rfd::FileDialog::new().pick_file()
+                    && let Some(ps) = rfd::FileDialog::new().pick_files()
                 {
+                    for p in ps {
+                        self.open_path(&p);
+                    }
+                }
+            }
+            Request::OpenFile { file, transient } => {
+                let p = self.expand(&file);
+                if transient {
+                    self.open_transient(&p);
+                } else {
                     self.open_path(&p);
                 }
             }
-            Request::OpenFile(f) => self.open_path(Path::new(&f)),
+            Request::CloseTab(id) => {
+                self.close_tab(id);
+            }
+            Request::SelectTab(id) => {
+                self.activate(id);
+            }
+            Request::MoveTab { id, index } => {
+                self.window.move_sheet(id, index);
+            }
+            Request::NextView => self.step_tab(true),
+            Request::PrevView => self.step_tab(false),
+            Request::SelectByIndex(i) => {
+                if let Some(id) = self.window.at(i) {
+                    self.activate(id);
+                }
+            }
+            Request::Find(name, args) => self.find_command(&name, &args),
+            Request::FindInFiles(args) => self.start_find_in_files(&args),
+            Request::Shell(name, args) => self.shell_requests.push((name, args)),
             Request::RunMacroFile(f) => {
                 if let Err(e) = self.run_macro_file(&f) {
                     eprintln!("hyperlime: run_macro_file {f}: {e}");
@@ -404,7 +589,7 @@ impl Session {
                     window: &mut self.win,
                     view: Some(&mut self.doc),
                     window_id: 1,
-                    view_id: Some(self.view_id),
+                    view_id: Some(self.active_id),
                 };
                 if let Err(e) = self.reg.run_recorded_macro(&mut ctx) {
                     eprintln!("hyperlime: run_macro: {e}");
@@ -413,6 +598,10 @@ impl Session {
             Request::SaveMacro(name) => self.save_macro(name),
             Request::EditSettings(file) => self.edit_settings(file),
         }
+    }
+
+    fn expand(&self, file: &str) -> PathBuf {
+        PathBuf::from(file.replace("${packages}", &self.dirs.packages().to_string_lossy()))
     }
 
     /// Plays a macro file. `res://Packages/X/f.sublime-macro` and
@@ -433,7 +622,7 @@ impl Session {
             window: &mut self.win,
             view: Some(&mut self.doc),
             window_id: 1,
-            view_id: Some(self.view_id),
+            view_id: Some(self.active_id),
         };
         self.reg.run_macro(&mut ctx, &m).map_err(|e| e.to_string())
     }
@@ -478,9 +667,6 @@ impl Session {
             Some(f) => PathBuf::from(f.replace("${packages}", &packages.to_string_lossy())),
             None => self.dirs.user_preferences(),
         };
-        if !self.confirm_close() {
-            return;
-        }
         let missing = !path.exists();
         self.open_path(&path);
         if missing && self.doc.path() == Some(path.as_path()) {
@@ -493,57 +679,220 @@ impl Session {
 
     // ---- documents --------------------------------------------------------
 
-    fn replace_doc(&mut self, doc: Document) {
-        self.reg.forget_view(self.view_id);
-        self.view_id += 1;
-        self.doc = doc;
+    fn doc_ref(&self, id: DocId) -> Option<&Document> {
+        if id == self.active_id {
+            Some(&self.doc)
+        } else {
+            self.parked.get(&id).map(|p| &p.doc)
+        }
+    }
+
+    fn doc_mut(&mut self, id: DocId) -> Option<&mut Document> {
+        if id == self.active_id {
+            Some(&mut self.doc)
+        } else {
+            self.parked.get_mut(&id).map(|p| &mut p.doc)
+        }
+    }
+
+    /// The document with `id`.
+    pub fn document(&self, id: DocId) -> Option<&Document> {
+        self.doc_ref(id)
+    }
+
+    /// Ids of every open document, in tab order.
+    pub fn doc_ids(&self) -> Vec<DocId> {
+        self.window.all_docs()
+    }
+
+    /// The tabs of the active group, for the tab bar.
+    pub fn sheet_infos(&self) -> Vec<SheetInfo> {
+        self.window
+            .sheets()
+            .iter()
+            .filter_map(|&id| {
+                let d = self.doc_ref(id)?;
+                Some(SheetInfo {
+                    id,
+                    title: d.name(),
+                    path: d.path().map(Path::to_path_buf),
+                    dirty: d.view().is_dirty(),
+                    transient: self.window.transient == Some(id),
+                    selected: self.window.active() == Some(id),
+                })
+            })
+            .collect()
+    }
+
+    /// Paths of every open file.
+    pub fn open_paths(&self) -> Vec<PathBuf> {
+        self.window
+            .all_docs()
+            .into_iter()
+            .filter_map(|id| self.doc_ref(id)?.path().map(Path::to_path_buf))
+            .collect()
+    }
+
+    /// The tab that shows `path`, if it is open.
+    pub fn doc_for_path(&self, path: &Path) -> Option<DocId> {
+        let want = canon(path);
+        self.window.all_docs().into_iter().find(|&id| {
+            self.doc_ref(id)
+                .and_then(Document::path)
+                .is_some_and(|p| canon(p) == want)
+        })
+    }
+
+    /// Adds `doc` as a new tab and activates it. A pristine untitled tab is
+    /// replaced; a transient document replaces the current preview tab.
+    fn install(&mut self, mut doc: Document, transient: bool) -> DocId {
+        let id = self.window.alloc_id();
+        let vs = self.store.view_settings(Some(doc.syntax_name()));
+        doc.attach_settings(vs);
         if let Some(w) = self.wake.clone() {
-            self.doc.set_highlight_wake(move || w());
+            doc.set_highlight_wake(move || w());
         }
-        self.attach_settings();
-        self.scheme_name.clear();
+        self.parked.insert(
+            id,
+            Parked {
+                doc,
+                scroll: (0.0, 0.0),
+            },
+        );
+        let pristine = self.window.sheets().len() == 1
+            && self.window.active() == Some(self.active_id)
+            && self.doc.is_pristine();
+        let old_transient = self
+            .window
+            .transient
+            .filter(|&t| self.window.contains(t) && t != id);
+        let replaced = if pristine {
+            let old = self.active_id;
+            self.window.replace_sheet(old, id, transient);
+            Some(old)
+        } else if let (true, Some(t)) = (transient, old_transient) {
+            self.window.replace_sheet(t, id, true);
+            Some(t)
+        } else {
+            self.window.add_sheet(id, transient);
+            None
+        };
+        self.activate(id);
+        if let Some(old) = replaced {
+            self.drop_doc(old);
+        }
         self.sync_settings();
+        id
     }
 
-    /// Opens `path` in place of the current document (the caller has
-    /// already dealt with unsaved changes). Errors are shown or logged.
+    fn drop_doc(&mut self, id: DocId) {
+        if id != self.active_id {
+            self.parked.remove(&id);
+        }
+        self.reg.forget_view(id);
+    }
+
+    /// Makes `id` the active document. False if it is not open.
+    pub fn activate(&mut self, id: DocId) -> bool {
+        if !self.window.contains(id) {
+            return false;
+        }
+        if id != self.active_id {
+            let Some(p) = self.parked.remove(&id) else {
+                return false;
+            };
+            let old_doc = std::mem::replace(&mut self.doc, p.doc);
+            let old_scroll = std::mem::replace(&mut self.scroll, p.scroll);
+            self.parked.insert(
+                self.active_id,
+                Parked {
+                    doc: old_doc,
+                    scroll: old_scroll,
+                },
+            );
+            self.active_id = id;
+            self.doc.poll_highlights();
+        }
+        self.window.focus(id);
+        true
+    }
+
+    fn step_tab(&mut self, forward: bool) {
+        if let Some(id) = self.window.neighbour(forward) {
+            self.activate(id);
+        }
+    }
+
+    /// A preview tab that was edited becomes a permanent tab.
+    fn refresh_transient(&mut self) {
+        if self.window.transient == Some(self.active_id) && self.doc.view().is_dirty() {
+            self.window.make_permanent(self.active_id);
+        }
+    }
+
+    /// Opens `path` in a tab (or selects its tab), reporting problems in a
+    /// dialog (or on stderr when not interactive).
     pub fn open_path(&mut self, path: &Path) {
-        match self.doc.open_like(path) {
-            Ok(doc) => {
-                app_event::log(&format!("opened {}", path.display()));
-                self.replace_doc(doc);
-            }
-            Err(e) => {
-                if self.interactive {
-                    rfd::MessageDialog::new()
-                        .set_level(rfd::MessageLevel::Error)
-                        .set_title("Open failed")
-                        .set_description(format!("{}: {e}", path.display()))
-                        .show();
-                } else {
-                    eprintln!("hyperlime: open {}: {e}", path.display());
-                }
-            }
-        }
-    }
-
-    /// The OS asked us to open `paths` (single window: only the first, after
-    /// the unsaved-changes prompt).
-    pub fn open_files(&mut self, paths: &[PathBuf]) {
-        app_event::log(&format!("open-files event: {paths:?}"));
-        let Some(path) = paths.first() else { return };
-        if paths.len() > 1 {
-            app_event::log(&format!(
-                "ignoring {} extra file(s); multi-window is not implemented",
-                paths.len() - 1
-            ));
-        }
-        let untitled_clean = self.doc.path().is_none() && !self.doc.view().is_dirty();
-        if !untitled_clean && !self.confirm_close() {
+        if path.is_dir() {
+            self.add_folder(path);
             return;
         }
-        self.open_path(path);
+        if let Err(e) = self.open_path_result(path, false) {
+            self.report_error("Open failed", &format!("{}: {e}", path.display()));
+        }
     }
+
+    /// Opens `path` as the transient preview tab (a click in the sidebar).
+    /// Files already open are just selected.
+    pub fn open_transient(&mut self, path: &Path) {
+        if let Err(e) = self.open_path_result(path, true) {
+            self.report_error("Open failed", &format!("{}: {e}", path.display()));
+        }
+    }
+
+    /// Opens `path` as a permanent tab (a double click on a preview makes it
+    /// permanent).
+    fn open_path_result(&mut self, path: &Path, transient: bool) -> Result<DocId, String> {
+        if let Some(id) = self.doc_for_path(path) {
+            self.activate(id);
+            if !transient {
+                self.window.make_permanent(id);
+            }
+            return Ok(id);
+        }
+        let doc = self.doc.open_like(path).map_err(|e| e.to_string())?;
+        app_event::log(&format!("opened {}", path.display()));
+        Ok(self.install(doc, transient))
+    }
+
+    /// The OS asked us to open `paths`: each opens in a tab (or selects its
+    /// tab); folders go to the sidebar.
+    pub fn open_files(&mut self, paths: &[PathBuf]) {
+        app_event::log(&format!("open-files event: {paths:?}"));
+        for p in paths {
+            self.open_path(p);
+        }
+    }
+
+    /// Adds an open folder to the sidebar.
+    pub fn add_folder(&mut self, path: &Path) {
+        self.window.add_folder(canon(path));
+        self.window.sidebar_visible = true;
+    }
+
+    fn report_error(&mut self, title: &str, msg: &str) {
+        if self.interactive {
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title(title)
+                .set_description(msg)
+                .show();
+        } else {
+            eprintln!("hyperlime: {title}: {msg}");
+        }
+    }
+
+    // ---- saving and closing ----------------------------------------------
 
     /// Saves to the document's path, asking for one if it has none.
     pub fn save(&mut self) -> bool {
@@ -551,6 +900,20 @@ impl Session {
             return self.finish_save(|d| d.save());
         }
         self.save_as_prompt()
+    }
+
+    fn save_all(&mut self) {
+        for id in self.window.all_docs() {
+            let Some(d) = self.doc_mut(id) else { continue };
+            if d.view().is_dirty() && d.path().is_some() {
+                let r = d.save();
+                let name = d.name();
+                match r {
+                    Ok(()) => self.messages.push(format!("Saved {name}")),
+                    Err(e) => self.report_error("Save failed", &e.to_string()),
+                }
+            }
+        }
     }
 
     fn save_as_prompt(&mut self) -> bool {
@@ -568,28 +931,75 @@ impl Session {
 
     fn finish_save(&mut self, f: impl FnOnce(&mut Document) -> std::io::Result<()>) -> bool {
         match f(&mut self.doc) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.messages.push(format!("Saved {}", self.doc.name()));
+                self.refresh_transient();
+                self.window.make_permanent(self.active_id);
+                true
+            }
             Err(e) => {
-                if self.interactive {
-                    rfd::MessageDialog::new()
-                        .set_level(rfd::MessageLevel::Error)
-                        .set_title("Save failed")
-                        .set_description(e.to_string())
-                        .show();
-                } else {
-                    eprintln!("hyperlime: save failed: {e}");
-                }
+                self.report_error("Save failed", &e.to_string());
                 false
             }
         }
     }
 
-    /// True when it is fine to close (clean, saved, or discarded). Without
-    /// dialogs (tests) unsaved changes are discarded.
-    pub fn confirm_close(&mut self) -> bool {
-        if !self.doc.view().is_dirty() || !self.interactive {
+    /// Closes the active tab. Closing the last tab leaves a fresh untitled
+    /// one; closing that (empty) one closes the window.
+    fn close_active(&mut self) {
+        if self.window.sheets().len() <= 1 && self.doc.is_pristine() {
+            self.exit = true;
+            return;
+        }
+        self.close_tab(self.active_id);
+    }
+
+    /// Closes tab `id`, asking about unsaved changes first. False if the
+    /// user cancelled (or `id` is not open).
+    pub fn close_tab(&mut self, id: DocId) -> bool {
+        if !self.window.contains(id) || !self.confirm_close_doc(id) {
+            return false;
+        }
+        let was_active = id == self.active_id;
+        let next = self.window.close(id);
+        if was_active {
+            match next {
+                Some(n) => {
+                    self.activate(n);
+                }
+                None => {
+                    let mut doc =
+                        Document::untitled(self.syntaxes.clone(), self.doc.scheme().clone());
+                    let vs = self.store.view_settings(Some(doc.syntax_name()));
+                    doc.attach_settings(vs);
+                    if let Some(w) = self.wake.clone() {
+                        doc.set_highlight_wake(move || w());
+                    }
+                    let nid = self.window.alloc_id();
+                    self.parked.insert(
+                        nid,
+                        Parked {
+                            doc,
+                            scroll: (0.0, 0.0),
+                        },
+                    );
+                    self.window.add_sheet(nid, false);
+                    self.activate(nid);
+                }
+            }
+        }
+        self.drop_doc(id);
+        true
+    }
+
+    /// True when it is fine to close document `id` (clean, saved, or
+    /// discarded). Without dialogs (tests) unsaved changes are discarded.
+    fn confirm_close_doc(&mut self, id: DocId) -> bool {
+        let needs = self.doc_ref(id).is_some_and(Document::needs_save_prompt);
+        if !needs || !self.interactive {
             return true;
         }
+        self.activate(id);
         let r = rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Warning)
             .set_title("Hyperlime")
@@ -608,6 +1018,253 @@ impl Session {
             _ => false,
         }
     }
+
+    /// True when the whole window may close: every document is clean, saved
+    /// or discarded.
+    pub fn confirm_close(&mut self) -> bool {
+        self.window
+            .all_docs()
+            .into_iter()
+            .all(|id| self.confirm_close_doc(id))
+    }
+
+    // ---- find and replace ------------------------------------------------
+
+    /// The pattern, replacement and options of the last find.
+    pub fn find_state(&self) -> &FindState {
+        &self.find
+    }
+
+    /// Sets the pattern (find panel prefill, Cmd+E).
+    pub fn set_find_pattern(&mut self, pattern: &str) {
+        self.find.pattern = pattern.to_string();
+        self.find_scope = None;
+    }
+
+    fn find_command(&mut self, name: &str, args: &Value) {
+        let st = self.find.merged(args);
+        if !st.opts.in_selection {
+            self.find_scope = None;
+        } else if self.find_scope.is_none() {
+            let regs: Vec<Region> = self
+                .doc
+                .view()
+                .selection()
+                .iter()
+                .filter(|r| !r.is_empty())
+                .collect();
+            self.find_scope = (!regs.is_empty()).then_some(regs);
+        }
+        self.find = st.clone();
+        let scope = self.find_scope.clone();
+        let within = scope.as_deref();
+        let msg = match name {
+            "find_next" | "find_prev" => {
+                let found = find_ops::find_next(&mut self.doc, &st, name == "find_prev", within);
+                (found.is_none() && !st.pattern.is_empty())
+                    .then(|| format!("Can't find \"{}\"", st.pattern))
+            }
+            "find_incremental" => {
+                let origin = args.get("origin").and_then(Value::as_u64).map_or_else(
+                    || self.doc.view().selection().last().map_or(0, |r| r.begin()),
+                    |o| o as usize,
+                );
+                find_ops::find_from(&mut self.doc, &st, origin);
+                None
+            }
+            "find_all" => {
+                let n = find_ops::find_all_matches(&mut self.doc, &st, within);
+                Some(match n {
+                    0 => format!("Can't find \"{}\"", st.pattern),
+                    1 => "1 match".to_string(),
+                    n => format!("{n} matches"),
+                })
+            }
+            "replace_next" => match find_ops::replace_next(&mut self.doc, &st) {
+                None if !st.pattern.is_empty() => Some(format!("Can't find \"{}\"", st.pattern)),
+                _ => None,
+            },
+            "replace_all" => {
+                let n = find_ops::replace_all_matches(&mut self.doc, &st, within);
+                Some(match n {
+                    0 => format!("Can't find \"{}\"", st.pattern),
+                    1 => "Replaced 1 occurrence".to_string(),
+                    n => format!("Replaced {n} occurrences"),
+                })
+            }
+            _ => None,
+        };
+        if let Some(m) = msg {
+            self.messages.push(m);
+        }
+    }
+
+    /// Starts a find in files (args: `pattern`, `where`, options). The
+    /// result opens in a "Find Results" tab when
+    /// [`poll_background`](Self::poll_background) sees it finished.
+    pub fn start_find_in_files(&mut self, args: &Value) {
+        let st = self.find.merged(args);
+        self.find = st.clone();
+        if st.pattern.is_empty() {
+            return;
+        }
+        if args.get("replacement").is_some() {
+            self.messages
+                .push("Replace in files is not supported yet".into());
+            return;
+        }
+        let where_text = args.get("where").and_then(Value::as_str).unwrap_or("");
+        let filter = WhereFilter::parse(where_text);
+        let open = self.open_paths();
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for (sp, excluded) in &filter.specials {
+            if *excluded {
+                continue;
+            }
+            match sp {
+                Special::OpenFiles => roots.extend(open.iter().cloned()),
+                Special::OpenFolders | Special::ProjectFolders => {
+                    roots.extend(self.window.folders.iter().cloned())
+                }
+                Special::Other(_) => {}
+            }
+        }
+        if roots.is_empty() {
+            roots = if self.window.folders.is_empty() {
+                open
+            } else {
+                self.window.folders.clone()
+            };
+        }
+        roots.dedup();
+        let mut req = FilesRequest::new(&st.pattern, st.opts.clone(), roots);
+        req.filter = filter;
+        let (tx, rx) = mpsc::channel();
+        let wake = self.wake.clone();
+        let pattern = st.pattern.clone();
+        let opts = st.opts.clone();
+        let spawned = std::thread::Builder::new()
+            .name("find-in-files".into())
+            .spawn(move || {
+                let out = search_files_collect(&req)
+                    .map(|(results, sum)| {
+                        format_find_results(&pattern, &opts, sum.files_searched, &results)
+                    })
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(out);
+                if let Some(w) = wake {
+                    w();
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                self.find_job = Some(FindJob { rx });
+                self.messages
+                    .push(format!("Searching for \"{}\"…", st.pattern));
+            }
+            Err(e) => self.messages.push(format!("Find in files failed: {e}")),
+        }
+    }
+
+    /// Picks up finished background work (find in files). Returns true if a
+    /// tab was opened.
+    pub fn poll_background(&mut self) -> bool {
+        let Some(job) = &self.find_job else {
+            return false;
+        };
+        let out = match job.rx.try_recv() {
+            Ok(o) => o,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Err("search thread died".into()),
+        };
+        self.find_job = None;
+        match out {
+            Ok(text) => {
+                let doc = Document::scratch(
+                    self.syntaxes.clone(),
+                    self.doc.scheme().clone(),
+                    "Find Results",
+                    &text,
+                );
+                self.install(doc, false);
+                true
+            }
+            Err(e) => {
+                self.messages.push(format!("Find in files: {e}"));
+                false
+            }
+        }
+    }
+
+    /// True while a find in files runs.
+    pub fn busy(&self) -> bool {
+        self.find_job.is_some()
+    }
+
+    // ---- status ----------------------------------------------------------
+
+    /// What the status bar shows for the active document.
+    pub fn status_info(&self) -> StatusInfo {
+        let d = &self.doc;
+        let view = d.view();
+        let buf = view.buffer();
+        let tab = view.settings().tab_size.max(1);
+        let sel: Vec<_> = view.selection().iter().collect();
+        let position = if sel.len() > 1 {
+            format!("{} selection regions", sel.len())
+        } else if let Some(r) = sel.first().filter(|r| !r.is_empty()) {
+            let lines = buf.line_of(r.end()) - buf.line_of(r.begin()) + 1;
+            if lines > 1 {
+                format!("{lines} lines, {} characters selected", r.size())
+            } else if r.size() == 1 {
+                "1 character selected".to_string()
+            } else {
+                format!("{} characters selected", r.size())
+            }
+        } else {
+            let caret = sel.first().map_or(0, |r| r.b);
+            let (line, col) = buf.rowcol(caret);
+            let start = buf.line_region(line).a;
+            let mut visual = 0;
+            for c in buf.substr(Region::new(start, start + col)).chars() {
+                visual = if c == '\t' {
+                    (visual / tab + 1) * tab
+                } else {
+                    visual + 1
+                };
+            }
+            format!("Line {}, Column {}", line + 1, visual + 1)
+        };
+        let indentation = if view.settings().translate_tabs_to_spaces {
+            format!("Spaces: {tab}")
+        } else {
+            format!("Tab Size: {tab}")
+        };
+        let f = d.format();
+        let line_endings = match f.line_ending {
+            hl_buffer::io::LineEnding::Unix => "Unix",
+            hl_buffer::io::LineEnding::Windows => "Windows",
+            hl_buffer::io::LineEnding::Mac => "Mac OS 9",
+        };
+        let mut encoding = f.encoding.name().to_string();
+        if f.bom {
+            encoding.push_str(" with BOM");
+        }
+        StatusInfo {
+            position,
+            indentation,
+            line_endings: line_endings.to_string(),
+            encoding,
+            syntax: d.syntax_name().to_string(),
+        }
+    }
+}
+
+/// `path` made absolute and symlink-free when possible.
+pub(crate) fn canon(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The keymap of all packages (Default, Hyperlime, others, User last); the
@@ -741,7 +1398,7 @@ mod tests {
         assert!(f.s.exit_requested());
         // Not implemented yet: consumed.
         assert_eq!(
-            f.s.run_command("show_overlay", &json!({"overlay": "goto"})),
+            f.s.run_command("toggle_bookmark", &Value::Null),
             RunResult::Unimplemented
         );
         assert_eq!(f.text(), "abc");
@@ -755,7 +1412,8 @@ mod tests {
     #[test]
     fn unimplemented_keymap_command_consumes_key() {
         let mut f = fx();
-        assert_eq!(f.key("primary+shift+p"), KeyOutcome::Ran); // show_overlay
+        assert_eq!(f.key("primary+shift+p"), KeyOutcome::Ran); // show_overlay (shell request)
+        assert_eq!(f.s.take_shell_requests().len(), 1);
         assert_eq!(f.text(), "");
     }
 
@@ -1027,18 +1685,21 @@ mod tests {
     }
 
     #[test]
-    fn new_file_and_open_file_replace_document() {
+    fn new_file_and_open_file_use_tabs() {
         let mut f = fx_with(Some("hello"));
         assert_eq!(f.s.doc.name(), "f.txt");
         f.s.run_command("new_file", &Value::Null);
         assert_eq!(f.s.doc.name(), "untitled");
         assert_eq!(f.text(), "");
+        assert_eq!(f.s.window().sheets().len(), 2);
         let p = f.t.path().join("f.txt");
+        // Already open: its tab is focused, no new tab.
         f.s.run_command("open_file", &json!({"file": p.to_string_lossy()}));
         assert_eq!(f.text(), "hello");
+        assert_eq!(f.s.window().sheets().len(), 2);
         // Last command is tracked per document.
         f.s.run_command("move_to", &json!({"to": "eof"}));
-        assert_eq!(f.s.reg.last_command(f.s.view_id).unwrap().0, "move_to");
+        assert_eq!(f.s.reg.last_command(f.s.active_id()).unwrap().0, "move_to");
     }
 
     #[test]
@@ -1084,10 +1745,192 @@ mod tests {
                 .collect();
         missing.sort();
         missing.dedup();
-        assert!(missing.contains(&"show_overlay".to_owned()));
+        assert!(missing.contains(&"toggle_bookmark".to_owned()));
+        assert!(!missing.contains(&"show_overlay".to_owned()));
         assert!(!missing.contains(&"delete_line".to_owned()));
         assert!(!missing.contains(&"insert_line_after".to_owned()));
         assert!(!missing.contains(&"run_macro_file".to_owned()));
         eprintln!("unimplemented: {missing:?}");
+    }
+
+    // ---- window model through the session ----
+
+    fn files3(f: &Fx) -> Vec<PathBuf> {
+        ["a.txt", "b.txt", "c.txt"]
+            .iter()
+            .map(|n| {
+                let p = f.t.path().join(n);
+                std::fs::write(&p, format!("text of {n}\n")).unwrap();
+                p
+            })
+            .collect()
+    }
+
+    #[test]
+    fn multiple_files_open_in_tabs_and_reopen_focuses() {
+        let mut f = fx();
+        let ps = files3(&f);
+        f.s.open_files(&ps);
+        let titles: Vec<_> = f.s.sheet_infos().into_iter().map(|i| i.title).collect();
+        assert_eq!(titles, ["a.txt", "b.txt", "c.txt"]); // pristine untitled replaced
+        assert_eq!(f.s.doc.name(), "c.txt");
+        f.s.open_files(&ps[..1]);
+        assert_eq!(f.s.doc.name(), "a.txt");
+        assert_eq!(f.s.window().sheets().len(), 3);
+        f.s.run_command("next_view", &Value::Null);
+        assert_eq!(f.s.doc.name(), "b.txt");
+        f.s.run_command("prev_view", &Value::Null);
+        f.s.run_command("prev_view", &Value::Null);
+        assert_eq!(f.s.doc.name(), "c.txt");
+        f.s.run_command("select_by_index", &json!({"index": 1}));
+        assert_eq!(f.s.doc.name(), "b.txt");
+    }
+
+    #[test]
+    fn cli_args_files_and_folders() {
+        let f = fx();
+        let ps = files3(&f);
+        let s = Session::with_args(
+            DataDirs::at(f.t.path().join("d2")),
+            &[ps[0].clone(), ps[1].clone(), f.t.path().to_path_buf()],
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(s.window().sheets().len(), 2);
+        assert_eq!(s.window().folders.len(), 1);
+    }
+
+    #[test]
+    fn close_tab_dirty_discarded_non_interactive_and_selects_neighbour() {
+        let mut f = fx();
+        let ps = files3(&f);
+        f.s.open_files(&ps);
+        f.s.run_command("insert", &json!({"characters": "x"}));
+        let c = f.s.active_id();
+        assert!(f.s.sheet_infos().iter().any(|i| i.dirty));
+        f.s.run_command("close_tab", &json!({"id": c}));
+        assert_eq!(f.s.window().sheets().len(), 2);
+        assert_eq!(f.s.doc.name(), "b.txt");
+        // Closing the middle of the remaining ones.
+        f.s.run_command("close", &Value::Null);
+        assert_eq!(f.s.doc.name(), "a.txt");
+        f.s.run_command("close", &Value::Null);
+        // Last tab closed: a fresh untitled one; closing that exits.
+        assert_eq!(f.s.doc.name(), "untitled");
+        assert!(!f.s.exit_requested());
+        f.s.run_command("close", &Value::Null);
+        assert!(f.s.exit_requested());
+    }
+
+    #[test]
+    fn move_tab_reorders() {
+        let mut f = fx();
+        let ps = files3(&f);
+        f.s.open_files(&ps);
+        let a = f.s.doc_for_path(&ps[0]).unwrap();
+        f.s.run_command("move_tab", &json!({"id": a, "index": 2}));
+        let titles: Vec<_> = f.s.sheet_infos().into_iter().map(|i| i.title).collect();
+        assert_eq!(titles, ["b.txt", "c.txt", "a.txt"]);
+    }
+
+    #[test]
+    fn transient_tab_is_reused_and_made_permanent_by_edit() {
+        let mut f = fx();
+        let ps = files3(&f);
+        f.s.open_path(&ps[0]);
+        f.s.run_command(
+            "open_file",
+            &json!({"file": ps[1].to_string_lossy(), "transient": true}),
+        );
+        assert_eq!(f.s.window().sheets().len(), 2);
+        f.s.run_command(
+            "open_file",
+            &json!({"file": ps[2].to_string_lossy(), "transient": true}),
+        );
+        let titles: Vec<_> =
+            f.s.sheet_infos()
+                .into_iter()
+                .map(|i| (i.title, i.transient))
+                .collect();
+        assert_eq!(titles, [("a.txt".into(), false), ("c.txt".into(), true)]);
+        f.s.run_command("insert", &json!({"characters": "x"}));
+        assert!(f.s.sheet_infos().iter().all(|i| !i.transient));
+        // A new preview now opens a new tab.
+        f.s.run_command(
+            "open_file",
+            &json!({"file": ps[1].to_string_lossy(), "transient": true}),
+        );
+        assert_eq!(f.s.window().sheets().len(), 3);
+        // Opening it permanently (double click) keeps the tab, drops the flag.
+        f.s.run_command("open_file", &json!({"file": ps[1].to_string_lossy()}));
+        assert!(f.s.sheet_infos().iter().all(|i| !i.transient));
+        assert_eq!(f.s.window().sheets().len(), 3);
+    }
+
+    #[test]
+    fn find_commands_select_and_replace_in_one_undo_step() {
+        let mut f = fx_with(Some("one two one two"));
+        f.s.run_command("find_next", &json!({"pattern": "two"}));
+        assert_eq!(f.s.doc.view().selection().last().unwrap().begin(), 4);
+        f.s.run_command("find_next", &Value::Null); // reuses the pattern
+        assert_eq!(f.s.doc.view().selection().last().unwrap().begin(), 12);
+        f.s.run_command(
+            "replace_all",
+            &json!({"pattern": "one", "replacement": "1"}),
+        );
+        assert_eq!(f.text(), "1 two 1 two");
+        f.s.run_command("undo", &Value::Null);
+        assert_eq!(f.text(), "one two one two");
+        assert!(f.s.take_messages().iter().any(|m| m.contains("Replaced 2")));
+    }
+
+    #[test]
+    fn find_in_files_opens_results_tab() {
+        let mut f = fx();
+        let ps = files3(&f);
+        f.s.add_folder(f.t.path());
+        let _ = ps;
+        f.s.run_command("find_in_files", &json!({"pattern": "text of", "where": ""}));
+        for _ in 0..400 {
+            if f.s.poll_background() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(f.s.doc.name(), "Find Results");
+        assert!(f.text().contains("a.txt:"));
+        assert!(f.text().contains("3 matches across 3 files"));
+        // Scratch: closing never prompts, even when edited.
+        f.s.run_command("insert", &json!({"characters": "x"}));
+        assert!(!f.s.doc.needs_save_prompt());
+    }
+
+    #[test]
+    fn saving_reports_a_message() {
+        let mut f = fx_with(Some("x"));
+        f.s.run_command("insert", &json!({"characters": "y"}));
+        f.s.run_command("save", &Value::Null);
+        assert_eq!(f.s.take_messages(), ["Saved f.txt"]);
+    }
+
+    #[test]
+    fn status_info_reports_position_and_format() {
+        let mut f = fx_with(Some("a\tb\nsecond"));
+        f.s.run_command("move_to", &json!({"to": "bof"}));
+        f.s.run_command("move", &json!({"by": "characters", "forward": true}));
+        f.s.run_command("move", &json!({"by": "characters", "forward": true}));
+        let i = f.s.status_info();
+        assert_eq!(i.position, "Line 1, Column 5"); // after a tab (4 columns)
+        assert_eq!(i.indentation, "Tab Size: 4");
+        assert_eq!(
+            (i.line_endings.as_str(), i.encoding.as_str()),
+            ("Unix", "UTF-8")
+        );
+        f.s.run_command("select_all", &Value::Null);
+        assert_eq!(
+            f.s.status_info().position,
+            "2 lines, 10 characters selected"
+        );
     }
 }

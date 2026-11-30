@@ -3,12 +3,18 @@
 
 use serde_json::Value;
 
+pub mod find_panel;
 pub mod quick_panel;
+pub mod status_bar;
+pub mod tab_bar;
 pub mod text_line;
 pub mod tree_view;
 
+use hl_style::Rgba;
+
 use crate::event::{Button as MouseButton, Event, Handled, KeyCode};
 use crate::geom::{Point, Size};
+use crate::paint::DrawCmd;
 use crate::tree::{EventCx, MeasureCx, PaintCx, Widget};
 
 /// Implements the downcasting boilerplate of [`Widget`].
@@ -29,6 +35,35 @@ macro_rules! widget_any {
 pub struct Container;
 
 impl Widget for Container {
+    widget_any!();
+}
+
+/// A region painted by someone else (an editor text view): fills `bg`, then
+/// emits [`DrawCmd::Embed`] for its rectangle. It is focusable so a click
+/// moves focus to it, and it handles no events itself: the app asks
+/// [`Ui::focused`](crate::Ui::focused) / [`Ui::hit_test`](crate::Ui::hit_test)
+/// to route pointer, scroll and key input to the embedded view.
+#[derive(Debug, Default)]
+pub struct Embed {
+    /// Background drawn under the embedded content.
+    pub bg: Option<Rgba>,
+}
+
+impl Widget for Embed {
+    fn paint(&self, cx: &mut PaintCx<'_>) {
+        if let Some(bg) = self.bg {
+            cx.list.rect(cx.rect, bg);
+        }
+        cx.list.push(DrawCmd::Embed {
+            node: cx.id,
+            rect: cx.rect,
+        });
+    }
+
+    fn focusable(&self) -> bool {
+        true
+    }
+
     widget_any!();
 }
 

@@ -1,16 +1,18 @@
 //! Headless snapshot mode: `hyperlime --snapshot OUT.png [--size WxH]
-//! [--scale N] [--commands JSON] [--settings JSON] [--preedit TEXT] FILE`. Uses the same layout code as the window.
+//! [--scale N] [--folder DIR] [--commands JSON] [--settings JSON] [--type TEXT]
+//! [--preedit TEXT] [FILE...]`. Renders the whole window (sidebar, tabs,
+//! editor, panels, status bar) with the same shell as the real window.
 
 use std::io::BufWriter;
 use std::path::PathBuf;
 
-use hl_render::headless::{HeadlessRenderer, RgbaImage};
+use hl_render::headless::{HeadlessUi, RgbaImage};
 use serde_json::{Map, Value};
 
 use crate::frame::Preedit;
 use crate::paths::DataDirs;
 use crate::session::{RunResult, Session};
-use crate::wrap::RendererLayout;
+use crate::shell::Shell;
 
 /// Parsed snapshot options.
 #[derive(Debug)]
@@ -25,8 +27,12 @@ pub struct SnapshotArgs {
     pub commands: Vec<(String, Value)>,
     /// View-local settings applied before the commands (`--settings`).
     pub settings: Map<String, Value>,
-    /// File to open.
-    pub file: Option<PathBuf>,
+    /// Files to open in tabs.
+    pub files: Vec<PathBuf>,
+    /// Folders to open in the sidebar.
+    pub folders: Vec<PathBuf>,
+    /// Text typed into the focused widget after the commands (`--type`).
+    pub type_text: Option<String>,
     /// Render as if this text were being composed at the caret(s).
     pub preedit: Option<String>,
 }
@@ -63,84 +69,52 @@ pub fn parse_size(s: &str) -> Result<(u32, u32), String> {
     ))
 }
 
-/// Run the commands on the session's document and render it. `None` if no
-/// GPU is available.
-pub fn render(session: &mut Session, args: &SnapshotArgs) -> Result<Option<RgbaImage>, String> {
-    let mut hr = HeadlessRenderer::new();
-    if let Some(vs) = session.doc.settings().cloned() {
-        for (k, v) in &args.settings {
-            vs.set(k, v.clone());
-        }
-    }
-    session.sync_settings();
-    let font = session.font().clone();
+/// Run the commands on the session and render the whole window (UI and
+/// embedded editor). `None` if no GPU is available.
+pub fn render(session: Session, args: &SnapshotArgs) -> Result<Option<RgbaImage>, String> {
+    let Some(mut hu) = HeadlessUi::new() else {
+        return Ok(None);
+    };
+    let mut shell = Shell::new(session);
+    shell.set_gfx(hu.ui_shared(), hu.editor_shared());
     let size = (
         (args.size.0 as f32 * args.scale) as u32,
         (args.size.1 as f32 * args.scale) as u32,
     );
-    for (name, a) in &args.commands {
-        let wrapped = session.doc.view().settings().word_wrap;
-        let native = hl_view::COMMAND_NAMES.contains(&name.as_str());
-        match hr.as_mut() {
-            // Word wrap: motion needs the real row layout. The headless
-            // renderer cannot be shared with the registry, so these run on
-            // the document directly (no macro recording or last_command).
-            Some(hr) if wrapped && native && name != "toggle_setting" && name != "set_setting" => {
-                let lines = session.doc.view().buffer().line_count();
-                let cols = session.doc.view().settings().wrap_width;
-                let mut layout =
-                    RendererLayout::new(hr.renderer(), &font, size, args.scale, lines, cols);
-                match session.doc.run_command_with_layout(name, a, &mut layout) {
-                    hl_view::CommandResult::Error(e) => return Err(format!("{name}: {e}")),
-                    hl_view::CommandResult::Unknown => {
-                        return Err(format!("unknown command {name}"));
-                    }
-                    _ => {}
-                }
-            }
-            _ => match session.run_command(name, a) {
-                RunResult::Ran => {}
-                RunResult::Unimplemented => return Err(format!("unknown command {name}")),
-                RunResult::Failed(e) => return Err(format!("{name}: {e}")),
-            },
+    shell.resize(size, args.scale);
+    if let Some(vs) = shell.session.doc.settings().cloned() {
+        for (k, v) in &args.settings {
+            vs.set(k, v.clone());
         }
     }
-    let font = session.font().clone();
-    let colors = session.doc.colors();
-    let doc = &mut session.doc;
-    let Some(mut hr) = hr else {
-        return Ok(None);
-    };
+    shell.session.sync_settings();
+    for (name, a) in &args.commands {
+        match shell.run_command(name, a) {
+            RunResult::Ran => {}
+            RunResult::Unimplemented => return Err(format!("unknown command {name}")),
+            RunResult::Failed(e) => return Err(format!("{name}: {e}")),
+        }
+    }
+    if let Some(t) = &args.type_text {
+        shell.type_text(t);
+    }
+    // Background work (find in files) finishes before the picture is taken.
+    while shell.session.busy() {
+        if shell.poll_background() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     // Whole text underlined, the IME cursor after its last char.
-    doc.set_preedit(
+    shell.set_ime_preedit(
         args.preedit
             .as_deref()
             .and_then(|t| Preedit::from_ime(t, Some((t.len(), t.len())))),
     );
-    let mut scroll = (0.0, 0.0);
-    // The first layout tells the worker which lines are visible; wait for
-    // them (the only place that blocks on the highlighter), then lay out again.
-    let mut frame = doc.layout(
-        size,
-        args.scale,
-        &font,
-        &colors,
-        &mut scroll,
-        true,
-        hr.renderer(),
-    );
-    if doc.wait_highlighted() {
-        frame = doc.layout(
-            size,
-            args.scale,
-            &font,
-            &colors,
-            &mut scroll,
-            true,
-            hr.renderer(),
-        );
-    }
-    Ok(Some(hr.render(&frame)))
+    let list = shell.paint_blocking();
+    let clear = shell.clear_color();
+    let editor = shell.editor_frame();
+    Ok(Some(hu.render_embedding(&list, size, clear, editor)))
 }
 
 /// Entry point of the snapshot mode. Uses a throwaway data directory
@@ -162,8 +136,8 @@ pub fn run(args: SnapshotArgs) -> Result<(), String> {
 }
 
 fn run_in(args: &SnapshotArgs, dirs: DataDirs) -> Result<(), String> {
-    let mut session = Session::new(dirs, args.file.as_deref(), false)?;
-    let img = render(&mut session, args)?.ok_or("no GPU adapter available")?;
+    let session = Session::with_args(dirs, &args.files, &args.folders, false)?;
+    let img = render(session, args)?.ok_or("no GPU adapter available")?;
     let file = BufWriter::new(std::fs::File::create(&args.out).map_err(|e| e.to_string())?);
     let mut enc = png::Encoder::new(file, img.width, img.height);
     enc.set_color(png::ColorType::Rgba);
@@ -204,18 +178,20 @@ mod tests {
     #[test]
     fn renders_if_gpu() {
         let t = tempfile::tempdir().unwrap();
-        let mut session = Session::new(DataDirs::at(t.path()), None, false).unwrap();
+        let session = Session::new(DataDirs::at(t.path()), None, false).unwrap();
         let args = SnapshotArgs {
             out: PathBuf::new(),
-            size: (200, 100),
+            size: (400, 200),
             scale: 1.0,
             commands: vec![("insert".into(), serde_json::json!({"characters": "hi"}))],
             settings: serde_json::Map::new(),
-            file: None,
+            files: Vec::new(),
+            folders: Vec::new(),
+            type_text: None,
             preedit: None,
         };
-        match render(&mut session, &args).unwrap() {
-            Some(img) => assert_eq!((img.width, img.height), (200, 100)),
+        match render(session, &args).unwrap() {
+            Some(img) => assert_eq!((img.width, img.height), (400, 200)),
             None => eprintln!("no GPU, skipping"),
         }
     }

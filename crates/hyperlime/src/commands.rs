@@ -11,6 +11,7 @@ use hl_view::CommandResult;
 use serde_json::{Value, json};
 
 use crate::document::Document;
+use crate::window::DocId;
 
 /// The registry type: no application context, a window context, documents as
 /// the text target.
@@ -19,20 +20,54 @@ pub type Reg = Registry<(), WindowCtx, Document>;
 /// Work a window command asks the session to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
-    /// Save the document (Save As when it has no path).
+    /// Save the active document (Save As when it has no path).
     Save,
+    /// Save every modified document that has a path.
+    SaveAll,
     /// Always ask for a path.
     SaveAs,
-    /// Close the window (single window: quits).
+    /// Close the active tab (the window if it is the last, empty one).
     Close,
+    /// Close the window (single window: quits).
+    CloseWindow,
     /// Quit.
     Exit,
-    /// Replace the document by an empty one.
+    /// Open a new untitled tab.
     NewFile,
     /// Show the open dialog.
     PromptOpen,
-    /// Open a path.
-    OpenFile(String),
+    /// Open a path in a tab (a preview tab when `transient`).
+    OpenFile {
+        /// The path (`${packages}` is expanded).
+        file: String,
+        /// Open as the transient preview tab.
+        transient: bool,
+    },
+    /// Close a tab.
+    CloseTab(DocId),
+    /// Select a tab.
+    SelectTab(DocId),
+    /// Move a tab to an index.
+    MoveTab {
+        /// The tab.
+        id: DocId,
+        /// New position.
+        index: usize,
+    },
+    /// Select the next tab.
+    NextView,
+    /// Select the previous tab.
+    PrevView,
+    /// Select the tab at an index.
+    SelectByIndex(usize),
+    /// A find / replace command on the active document
+    /// (`find_next`, `replace_all`, …) with its arguments.
+    Find(String, Value),
+    /// Find in files with its arguments.
+    FindInFiles(Value),
+    /// A command only the window shell (UI) can carry out
+    /// (`show_overlay`, `toggle_side_bar`, …).
+    Shell(String, Value),
     /// Play a `.sublime-macro` (`res://Packages/...`, `Packages/...` or a path).
     RunMacroFile(String),
     /// Start or stop macro recording.
@@ -152,6 +187,36 @@ fn str_arg(args: &Value, key: &str) -> Option<String> {
     args.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
+fn id_arg(args: &Value) -> Result<DocId, String> {
+    args.get("id")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing \"id\"".to_string())
+}
+
+/// Find and replace commands the session carries out on the active document.
+pub const FIND_COMMANDS: &[&str] = &[
+    "find_next",
+    "find_prev",
+    "find_all",
+    "replace_next",
+    "replace_all",
+    "find_incremental",
+];
+
+/// Commands that need the window shell (the UI tree) to run.
+pub const SHELL_COMMANDS: &[&str] = &[
+    "show_overlay",
+    "hide_overlay",
+    "show_panel",
+    "hide_panel",
+    "toggle_side_bar",
+    "slurp_find_string",
+    "load_folder",
+    "context_menu",
+    "tab_context_menu",
+    "status_bar_menu",
+];
+
 fn zoom(w: &mut WindowCtx, f: impl Fn(f32) -> f32) {
     let cur = w.font_override.unwrap_or(w.font_size);
     w.font_override = Some(f(cur).clamp(MIN_FONT, MAX_FONT));
@@ -167,19 +232,58 @@ pub fn build_registry() -> Reg {
     reg.register_text("set_setting", Box::new(SettingCommand { toggle: false }));
 
     request(&mut reg, "save", |_| Ok(Request::Save));
-    request(&mut reg, "save_all", |_| Ok(Request::Save));
+    request(&mut reg, "save_all", |_| Ok(Request::SaveAll));
     request(&mut reg, "prompt_save_as", |_| Ok(Request::SaveAs));
     request(&mut reg, "close", |_| Ok(Request::Close));
-    request(&mut reg, "close_window", |_| Ok(Request::Close));
+    request(&mut reg, "close_window", |_| Ok(Request::CloseWindow));
     request(&mut reg, "exit", |_| Ok(Request::Exit));
     request(&mut reg, "new_file", |_| Ok(Request::NewFile));
     request(&mut reg, "prompt_open_file", |_| Ok(Request::PromptOpen));
     request(&mut reg, "prompt_open", |_| Ok(Request::PromptOpen));
     request(&mut reg, "open_file", |a| {
         str_arg(a, "file")
-            .map(Request::OpenFile)
+            .or_else(|| str_arg(a, "path"))
+            .map(|file| Request::OpenFile {
+                file,
+                transient: a.get("transient").and_then(Value::as_bool).unwrap_or(false),
+            })
             .ok_or_else(|| "open_file needs \"file\"".into())
     });
+    request(&mut reg, "close_tab", |a| id_arg(a).map(Request::CloseTab));
+    request(&mut reg, "select_tab", |a| {
+        id_arg(a).map(Request::SelectTab)
+    });
+    request(&mut reg, "move_tab", |a| {
+        let index = a
+            .get("index")
+            .and_then(Value::as_u64)
+            .ok_or("move_tab needs \"index\"")?;
+        Ok(Request::MoveTab {
+            id: id_arg(a)?,
+            index: index as usize,
+        })
+    });
+    request(&mut reg, "next_view", |_| Ok(Request::NextView));
+    request(&mut reg, "prev_view", |_| Ok(Request::PrevView));
+    request(&mut reg, "select_by_index", |a| {
+        a.get("index")
+            .and_then(Value::as_u64)
+            .map(|i| Request::SelectByIndex(i as usize))
+            .ok_or_else(|| "select_by_index needs \"index\"".into())
+    });
+    for name in FIND_COMMANDS {
+        request(&mut reg, name, move |a| {
+            Ok(Request::Find((*name).to_string(), a.clone()))
+        });
+    }
+    request(&mut reg, "find_in_files", |a| {
+        Ok(Request::FindInFiles(a.clone()))
+    });
+    for name in SHELL_COMMANDS {
+        request(&mut reg, name, move |a| {
+            Ok(Request::Shell((*name).to_string(), a.clone()))
+        });
+    }
     request(&mut reg, "run_macro_file", |a| {
         str_arg(a, "file")
             .map(Request::RunMacroFile)
