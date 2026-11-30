@@ -16,8 +16,11 @@ mod frame;
 pub mod headless;
 mod rects;
 mod renderer;
+pub mod ui;
+mod ui_rects;
 pub mod wrap;
 
 pub use frame::{FontConfig, FrameLine, TextViewFrame};
 pub use renderer::{CacheStats, TextViewRenderer};
+pub use ui::{UiRenderer, set_embed_viewport};
 pub use wrap::WrapRows;

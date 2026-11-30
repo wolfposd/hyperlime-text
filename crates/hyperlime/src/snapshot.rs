@@ -1,18 +1,15 @@
 //! Headless snapshot mode: `hyperlime --snapshot OUT.png [--size WxH]
-//! [--scale N] [--commands JSON] [--preedit TEXT] FILE`. Uses the same layout code as the window.
+//! [--scale N] [--commands JSON] [--settings JSON] [--preedit TEXT] FILE`. Uses the same layout code as the window.
 
 use std::io::BufWriter;
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use hl_render::FontConfig;
 use hl_render::headless::{HeadlessRenderer, RgbaImage};
-use hl_syntax::{ColorScheme, Syntaxes};
-use hl_view::CommandResult;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-use crate::document::Document;
 use crate::frame::Preedit;
+use crate::paths::DataDirs;
+use crate::session::{RunResult, Session};
 use crate::wrap::RendererLayout;
 
 /// Parsed snapshot options.
@@ -26,6 +23,8 @@ pub struct SnapshotArgs {
     pub scale: f32,
     /// Commands to run before rendering.
     pub commands: Vec<(String, Value)>,
+    /// View-local settings applied before the commands (`--settings`).
+    pub settings: Map<String, Value>,
     /// File to open.
     pub file: Option<PathBuf>,
     /// Render as if this text were being composed at the caret(s).
@@ -47,6 +46,14 @@ pub fn parse_commands(json: &str) -> Result<Vec<(String, Value)>, String> {
         .collect()
 }
 
+/// Parse the `--settings` JSON object.
+pub fn parse_settings(json: &str) -> Result<Map<String, Value>, String> {
+    match serde_json::from_str(json).map_err(|e| format!("bad --settings: {e}"))? {
+        Value::Object(m) => Ok(m),
+        _ => Err("--settings must be a JSON object".into()),
+    }
+}
+
 /// Parse `WxH`.
 pub fn parse_size(s: &str) -> Result<(u32, u32), String> {
     let (w, h) = s.split_once('x').ok_or("--size must be WxH")?;
@@ -56,33 +63,51 @@ pub fn parse_size(s: &str) -> Result<(u32, u32), String> {
     ))
 }
 
-/// Run the commands on `doc` and render it. `None` if no GPU is available.
-pub fn render(doc: &mut Document, args: &SnapshotArgs) -> Result<Option<RgbaImage>, String> {
+/// Run the commands on the session's document and render it. `None` if no
+/// GPU is available.
+pub fn render(session: &mut Session, args: &SnapshotArgs) -> Result<Option<RgbaImage>, String> {
     let mut hr = HeadlessRenderer::new();
-    let font = FontConfig::default();
-    let colors = doc.colors();
+    if let Some(vs) = session.doc.settings().cloned() {
+        for (k, v) in &args.settings {
+            vs.set(k, v.clone());
+        }
+    }
+    session.sync_settings();
+    let font = session.font().clone();
     let size = (
         (args.size.0 as f32 * args.scale) as u32,
         (args.size.1 as f32 * args.scale) as u32,
     );
     for (name, a) in &args.commands {
-        let res = match hr.as_mut() {
-            // Word wrap: motion needs the real row layout.
-            Some(hr) if doc.view().settings().word_wrap => {
-                let lines = doc.view().buffer().line_count();
-                let cols = doc.view().settings().wrap_width;
+        let wrapped = session.doc.view().settings().word_wrap;
+        let native = hl_view::COMMAND_NAMES.contains(&name.as_str());
+        match hr.as_mut() {
+            // Word wrap: motion needs the real row layout. The headless
+            // renderer cannot be shared with the registry, so these run on
+            // the document directly (no macro recording or last_command).
+            Some(hr) if wrapped && native && name != "toggle_setting" && name != "set_setting" => {
+                let lines = session.doc.view().buffer().line_count();
+                let cols = session.doc.view().settings().wrap_width;
                 let mut layout =
                     RendererLayout::new(hr.renderer(), &font, size, args.scale, lines, cols);
-                doc.run_command_with_layout(name, a, &mut layout)
+                match session.doc.run_command_with_layout(name, a, &mut layout) {
+                    hl_view::CommandResult::Error(e) => return Err(format!("{name}: {e}")),
+                    hl_view::CommandResult::Unknown => {
+                        return Err(format!("unknown command {name}"));
+                    }
+                    _ => {}
+                }
             }
-            _ => doc.run_command(name, a),
-        };
-        match res {
-            CommandResult::Handled | CommandResult::Clipboard(_) => {}
-            CommandResult::Unknown => return Err(format!("unknown command {name}")),
-            CommandResult::Error(e) => return Err(format!("{name}: {e}")),
+            _ => match session.run_command(name, a) {
+                RunResult::Ran => {}
+                RunResult::Unimplemented => return Err(format!("unknown command {name}")),
+                RunResult::Failed(e) => return Err(format!("{name}: {e}")),
+            },
         }
     }
+    let font = session.font().clone();
+    let colors = session.doc.colors();
+    let doc = &mut session.doc;
     let Some(mut hr) = hr else {
         return Ok(None);
     };
@@ -118,17 +143,27 @@ pub fn render(doc: &mut Document, args: &SnapshotArgs) -> Result<Option<RgbaImag
     Ok(Some(hr.render(&frame)))
 }
 
-/// Entry point of the snapshot mode.
+/// Entry point of the snapshot mode. Uses a throwaway data directory
+/// (`HYPERLIME_DATA_DIR` if set), never the user's.
 pub fn run(args: SnapshotArgs) -> Result<(), String> {
-    let syntaxes = Arc::new(Syntaxes::with_defaults());
-    let scheme = ColorScheme::default_dark();
-    let mut doc = match &args.file {
-        Some(p) => {
-            Document::open(p, syntaxes, scheme).map_err(|e| format!("{}: {e}", p.display()))?
+    let (dirs, temp) = match std::env::var_os(crate::paths::DATA_DIR_ENV).filter(|v| !v.is_empty())
+    {
+        Some(d) => (DataDirs::at(d), None),
+        None => {
+            let t = std::env::temp_dir().join(format!("hyperlime-snapshot-{}", std::process::id()));
+            (DataDirs::at(&t), Some(t))
         }
-        None => Document::untitled(syntaxes, scheme),
     };
-    let img = render(&mut doc, &args)?.ok_or("no GPU adapter available")?;
+    let result = run_in(&args, dirs);
+    if let Some(t) = temp {
+        let _ = std::fs::remove_dir_all(t);
+    }
+    result
+}
+
+fn run_in(args: &SnapshotArgs, dirs: DataDirs) -> Result<(), String> {
+    let mut session = Session::new(dirs, args.file.as_deref(), false)?;
+    let img = render(&mut session, args)?.ok_or("no GPU adapter available")?;
     let file = BufWriter::new(std::fs::File::create(&args.out).map_err(|e| e.to_string())?);
     let mut enc = png::Encoder::new(file, img.width, img.height);
     enc.set_color(png::ColorType::Rgba);
@@ -160,20 +195,26 @@ mod tests {
     }
 
     #[test]
+    fn parses_settings() {
+        let m = parse_settings(r#"{"word_wrap": true}"#).unwrap();
+        assert_eq!(m["word_wrap"], true);
+        assert!(parse_settings("[]").is_err());
+    }
+
+    #[test]
     fn renders_if_gpu() {
-        let mut doc = Document::untitled(
-            Arc::new(Syntaxes::with_defaults()),
-            ColorScheme::default_dark(),
-        );
+        let t = tempfile::tempdir().unwrap();
+        let mut session = Session::new(DataDirs::at(t.path()), None, false).unwrap();
         let args = SnapshotArgs {
             out: PathBuf::new(),
             size: (200, 100),
             scale: 1.0,
             commands: vec![("insert".into(), serde_json::json!({"characters": "hi"}))],
+            settings: serde_json::Map::new(),
             file: None,
             preedit: None,
         };
-        match render(&mut doc, &args).unwrap() {
+        match render(&mut session, &args).unwrap() {
             Some(img) => assert_eq!((img.width, img.height), (200, 100)),
             None => eprintln!("no GPU, skipping"),
         }

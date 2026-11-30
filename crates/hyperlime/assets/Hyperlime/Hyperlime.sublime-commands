@@ -1,0 +1,4 @@
+// Command palette entries for Hyperlime's own commands.
+[
+	{ "caption": "Preferences: Settings", "command": "edit_settings", "args": {"base_file": "${packages}/Default/Preferences.sublime-settings", "user_file": "${packages}/User/Preferences.sublime-settings"} }
+]

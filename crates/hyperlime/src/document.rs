@@ -1,8 +1,10 @@
 //! A document: view, highlighter, path, file format and syntax.
 
+use std::cell::RefCell;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use hl_buffer::io::{self as bio, FileFormat};
@@ -14,8 +16,32 @@ use serde_json::Value;
 
 use crate::frame::{self, Metrics, Preedit, Viewport};
 use crate::highlight_worker::{Highlights, LineEdit};
-use crate::wrap;
+use crate::wrap::{self, RendererLayout};
 use hl_render::{FontConfig, TextViewFrame};
+
+/// What a document needs to measure wrapped rows while running a command:
+/// the text metrics plus the geometry of the window showing it. Set by the
+/// window before dispatching commands (see [`Document::set_layout_env`]).
+#[derive(Clone)]
+pub struct LayoutEnv {
+    /// Text measurement (the window's renderer).
+    pub metrics: Rc<RefCell<dyn Metrics>>,
+    /// Font in use.
+    pub font: FontConfig,
+    /// View size in physical pixels.
+    pub size_px: (u32, u32),
+    /// Device pixel ratio.
+    pub scale: f32,
+}
+
+impl std::fmt::Debug for LayoutEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LayoutEnv")
+            .field("size_px", &self.size_px)
+            .field("scale", &self.scale)
+            .finish_non_exhaustive()
+    }
+}
 
 /// An open document.
 pub struct Document {
@@ -33,6 +59,14 @@ pub struct Document {
     wrap_anchor: Option<wrap::Anchor>,
     /// IME composition text drawn inline at the carets (never in the buffer).
     preedit: Option<Preedit>,
+    /// Layered settings of this view (see [`crate::session`]).
+    settings: Option<hl_settings::ViewSettings>,
+    /// Geometry for wrap-aware commands (window only).
+    layout_env: Option<LayoutEnv>,
+    /// `highlight_line`: tint the lines holding carets.
+    highlight_line: bool,
+    /// `scroll_past_end`: the last line may scroll to the middle.
+    scroll_past_end: bool,
 }
 
 impl std::fmt::Debug for Document {
@@ -98,7 +132,91 @@ impl Document {
             hl_lines,
             wrap_anchor: None,
             preedit: None,
+            settings: None,
+            layout_env: None,
+            highlight_line: true,
+            scroll_past_end: true,
         }
+    }
+
+    /// The layered settings handle, once attached.
+    pub fn settings(&self) -> Option<&hl_settings::ViewSettings> {
+        self.settings.as_ref()
+    }
+
+    /// Attaches the layered settings handle (its syntax layer should be this
+    /// document's syntax name) and applies it to the view.
+    pub fn attach_settings(&mut self, settings: hl_settings::ViewSettings) {
+        settings.set_syntax(Some(self.syntax_name()));
+        self.settings = Some(settings);
+        self.apply_settings();
+    }
+
+    /// Copies the resolved settings into the editing model and the
+    /// presentation flags. Returns true if anything changed.
+    pub fn apply_settings(&mut self) -> bool {
+        let Some(s) = &self.settings else {
+            return false;
+        };
+        let defaults = hl_view::ViewSettings::default();
+        let seps = s.get_str("word_separators", &defaults.word_separators);
+        let want = hl_view::ViewSettings {
+            tab_size: (s.get_u64("tab_size", defaults.tab_size as u64) as usize).max(1),
+            translate_tabs_to_spaces: s.get_bool(
+                "translate_tabs_to_spaces",
+                defaults.translate_tabs_to_spaces,
+            ),
+            auto_indent: s.get_bool("auto_indent", defaults.auto_indent),
+            word_separators: seps,
+            word_wrap: s.get_bool("word_wrap", defaults.word_wrap),
+            wrap_width: s.get_u64("wrap_width", 0) as usize,
+            viewport_lines: self.view.settings().viewport_lines,
+        };
+        let highlight_line = s.get_bool("highlight_line", true);
+        let scroll_past_end = s.get_bool("scroll_past_end", true);
+        let mut changed = false;
+        if *self.view.settings() != want {
+            let wrap_flipped = self.view.settings().word_wrap != want.word_wrap;
+            *self.view.settings_mut() = want.clone();
+            if wrap_flipped {
+                // The view forgets remembered columns when the wrap mode
+                // changes (their unit differs); a no-op write does that.
+                let _ = self.view.run_command(
+                    "set_setting",
+                    &serde_json::json!({"setting": "word_wrap", "value": want.word_wrap}),
+                );
+            }
+            changed = true;
+        }
+        if self.highlight_line != highlight_line || self.scroll_past_end != scroll_past_end {
+            self.highlight_line = highlight_line;
+            self.scroll_past_end = scroll_past_end;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Tells the document how the window measures text, so commands can
+    /// follow wrapped rows when `word_wrap` is on.
+    pub fn set_layout_env(&mut self, env: Option<LayoutEnv>) {
+        self.layout_env = env;
+    }
+
+    /// Replaces the colour scheme (and re-highlights).
+    pub fn set_scheme(&mut self, scheme: ColorScheme) {
+        self.scheme = scheme;
+        self.highlights.reset(
+            &self.syntaxes,
+            self.syntax,
+            &self.scheme,
+            self.view.buffer().snapshot(),
+        );
+        self.hl_lines = self.view.buffer().line_count();
+    }
+
+    /// The colour scheme in use.
+    pub fn scheme(&self) -> &ColorScheme {
+        &self.scheme
     }
 
     /// The view.
@@ -132,7 +250,6 @@ impl Document {
     }
 
     /// Name of the active syntax.
-    #[cfg(test)]
     pub fn syntax_name(&self) -> &str {
         self.syntaxes.name(self.syntax)
     }
@@ -143,8 +260,26 @@ impl Document {
     }
 
     /// Run a command and feed the resulting changes to the highlighter.
+    /// With `word_wrap` on and a [`LayoutEnv`] set, motion follows the
+    /// wrapped rows.
     pub fn run_command(&mut self, name: &str, args: &Value) -> CommandResult {
-        let r = self.view.run_command(name, args);
+        let r = match self.layout_env.clone() {
+            Some(env) if self.view.settings().word_wrap => {
+                let lines = self.view.buffer().line_count();
+                let cols = self.view.settings().wrap_width;
+                let mut metrics = env.metrics.borrow_mut();
+                let mut layout = RendererLayout::new(
+                    &mut *metrics,
+                    &env.font,
+                    env.size_px,
+                    env.scale,
+                    lines,
+                    cols,
+                );
+                self.view.run_command_with_layout(name, args, &mut layout)
+            }
+            _ => self.view.run_command(name, args),
+        };
         self.sync_highlighter();
         r
     }
@@ -227,15 +362,6 @@ impl Document {
         self.highlights.set_background_fill(on);
     }
 
-    /// True if any selection spans more than one line.
-    pub fn selection_spans_lines(&self) -> bool {
-        let buf = self.view.buffer();
-        self.view
-            .selection()
-            .iter()
-            .any(|r| !r.is_empty() && buf.line_of(r.begin()) != buf.line_of(r.end()))
-    }
-
     /// `(line, column)` of the last caret.
     pub fn caret(&self) -> (usize, usize) {
         let c = self.view.selection().last().map_or(0, |r| r.b);
@@ -303,7 +429,7 @@ impl Document {
         let h = size_px.1 as f32;
         self.view.settings_mut().viewport_lines = ((h / lh).floor() as usize).max(1);
         if self.view.settings().word_wrap {
-            return self.layout_wrapped(
+            let mut f = self.layout_wrapped(
                 size_px,
                 scale_factor,
                 font,
@@ -312,6 +438,8 @@ impl Document {
                 follow_caret,
                 metrics,
             );
+            self.apply_line_highlight(&mut f);
+            return f;
         }
         if let Some(a) = self.wrap_anchor.take() {
             // Leaving word wrap: keep the top line.
@@ -321,7 +449,11 @@ impl Document {
         if follow_caret {
             scroll.1 = frame::scroll_y_to_reveal(self.view.caret_line(), scroll.1, lh, h);
         }
-        scroll.1 = frame::clamp_scroll_y(scroll.1, n, lh, h);
+        scroll.1 = if self.scroll_past_end {
+            frame::clamp_scroll_y(scroll.1, n, lh, h)
+        } else {
+            scroll.1.clamp(0.0, (n as f32 * lh - h).max(0.0))
+        };
         let vp = Viewport {
             size_px,
             scale_factor,
@@ -343,7 +475,17 @@ impl Document {
             scroll.0 = sx;
             f.scroll_px.0 = sx;
         }
+        self.apply_line_highlight(&mut f);
         f
+    }
+
+    /// Drops the caret-line tint when `highlight_line` is off.
+    fn apply_line_highlight(&self, f: &mut TextViewFrame) {
+        if !self.highlight_line {
+            for l in &mut f.lines {
+                l.highlighted = false;
+            }
+        }
     }
 
     /// The word-wrapped variant of [`layout`](Self::layout).
@@ -402,6 +544,9 @@ impl Document {
             let id = detect_syntax(&self.syntaxes, Some(path), &text);
             if id != self.syntax {
                 self.syntax = id;
+                if let Some(st) = &self.settings {
+                    st.set_syntax(Some(self.syntaxes.name(id)));
+                }
                 self.highlights.reset(
                     &self.syntaxes,
                     id,

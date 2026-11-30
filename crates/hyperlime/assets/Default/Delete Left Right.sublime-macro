@@ -1,0 +1,7 @@
+// Delete the character before and the character after every caret.
+// Used by the auto-pairing key bindings so Backspace between "(" and ")"
+// removes both.
+[
+	{"command": "left_delete"},
+	{"command": "right_delete"}
+]

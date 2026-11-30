@@ -38,6 +38,7 @@ pub struct PackageRoots {
 enum Source {
     Zip { archive: PathBuf, entry: String },
     File(PathBuf),
+    Embedded(&'static [u8]),
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +53,14 @@ pub struct PackageSet {
     roots: PackageRoots,
     packages: Vec<Package>,
     scan_errors: Vec<Error>,
+    embedded: Vec<EmbeddedPackage>,
+}
+
+/// An in-memory package registered with [`PackageSet::add_embedded`].
+#[derive(Debug, Clone)]
+struct EmbeddedPackage {
+    name: String,
+    files: Vec<(String, &'static [u8])>,
 }
 
 const EXT: &str = ".sublime-package";
@@ -152,6 +161,28 @@ fn order_key(name: &str) -> (u8, String, String) {
     (rank, name.to_lowercase(), name.to_owned())
 }
 
+/// Adds the files of `pkg` that no existing package file already provides,
+/// then restores the package order.
+fn merge_embedded(packages: &mut Vec<Package>, pkg: &EmbeddedPackage) {
+    let idx = match packages.iter().position(|p| p.name == pkg.name) {
+        Some(i) => i,
+        None => {
+            packages.push(Package {
+                name: pkg.name.clone(),
+                files: BTreeMap::new(),
+            });
+            packages.len() - 1
+        }
+    };
+    for (path, bytes) in &pkg.files {
+        packages[idx]
+            .files
+            .entry(path.clone())
+            .or_insert(Source::Embedded(bytes));
+    }
+    packages.sort_by_key(|p| order_key(&p.name));
+}
+
 impl PackageSet {
     /// Scans the given roots and builds the overlay.
     ///
@@ -192,12 +223,38 @@ impl PackageSet {
             roots: roots.clone(),
             packages,
             scan_errors,
+            embedded: Vec::new(),
         })
     }
 
-    /// Re-scans the same roots, replacing the contents.
+    /// Registers an in-memory package (for example one compiled into the
+    /// application with `include_bytes!`). `files` are `(relative path,
+    /// contents)` pairs with forward slashes.
+    ///
+    /// Embedded files have the **lowest precedence**: a zip or loose file with
+    /// the same virtual path hides them, while embedded files at other paths
+    /// stay visible. Registering the same package name twice keeps the first
+    /// contents for a path. Embedded packages survive [`rescan`](Self::rescan)
+    /// and are ordered like any other package (`Default` first, `User` last).
+    pub fn add_embedded(&mut self, name: &str, files: &[(&str, &'static [u8])]) {
+        self.embedded.push(EmbeddedPackage {
+            name: name.to_owned(),
+            files: files.iter().map(|(p, b)| ((*p).to_owned(), *b)).collect(),
+        });
+        let last = self.embedded.len() - 1;
+        let pkg = self.embedded[last].clone();
+        merge_embedded(&mut self.packages, &pkg);
+    }
+
+    /// Re-scans the same roots, replacing the contents. Embedded packages
+    /// are kept.
     pub fn rescan(&mut self) -> Result<()> {
-        *self = PackageSet::scan(&self.roots.clone())?;
+        let mut fresh = PackageSet::scan(&self.roots.clone())?;
+        for pkg in &self.embedded {
+            merge_embedded(&mut fresh.packages, pkg);
+        }
+        fresh.embedded = std::mem::take(&mut self.embedded);
+        *self = fresh;
         Ok(())
     }
 
@@ -260,6 +317,7 @@ impl PackageSet {
         match self.lookup(virtual_path) {
             None => Err(Error::NotFound(virtual_path.to_owned())),
             Some(Source::File(p)) => fs::read(p).map_err(|e| io_err(p, e)),
+            Some(Source::Embedded(b)) => Ok(b.to_vec()),
             Some(Source::Zip { archive, entry }) => {
                 let f = fs::File::open(archive).map_err(|e| io_err(archive, e))?;
                 let zerr = |m: String| Error::Zip {

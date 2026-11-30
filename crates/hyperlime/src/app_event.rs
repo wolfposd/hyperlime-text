@@ -13,6 +13,8 @@ pub enum AppEvent {
     HighlightsReady,
     /// The OS asked us to open these files (Finder, Dock drop, `open -a`).
     OpenFiles(Vec<PathBuf>),
+    /// A `.sublime-settings` file changed on disk.
+    SettingsChanged,
 }
 
 impl From<HighlightsReady> for AppEvent {

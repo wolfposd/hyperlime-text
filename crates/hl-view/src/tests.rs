@@ -1101,3 +1101,130 @@ proptest! {
         prop_assert_eq!(v.buffer().text(), original);
     }
 }
+
+// ---- line commands & snippets ---------------------------------------------
+
+#[test]
+fn delete_line_middle_keeps_column() {
+    let mut v = view("one\nt|wo\nthree");
+    run(&mut v, "delete_line", Value::Null);
+    assert_view(&v, "one\nt|hree");
+    // Undoable as one step.
+    run(&mut v, "undo", Value::Null);
+    assert_eq!(v.buffer().text(), "one\ntwo\nthree");
+}
+
+#[test]
+fn delete_line_last_line_takes_preceding_break() {
+    let mut v = view("one\ntw|o");
+    run(&mut v, "delete_line", Value::Null);
+    assert_view(&v, "on|e");
+    let mut v = view("|only");
+    run(&mut v, "delete_line", Value::Null);
+    assert_view(&v, "|");
+}
+
+#[test]
+fn delete_line_multi_cursor_and_selection() {
+    let mut v = view("a|\nb\nc|\nd");
+    run(&mut v, "delete_line", Value::Null);
+    assert_view(&v, "b|\nd|");
+    let mut v = view("a\n[b\nc|]\nd");
+    run(&mut v, "delete_line", Value::Null);
+    assert_eq!(v.buffer().text(), "a\nd");
+    // Two cursors on one line delete it once.
+    let mut v = view("a|b|c\nd");
+    run(&mut v, "delete_line", Value::Null);
+    assert_eq!(v.buffer().text(), "d");
+}
+
+#[test]
+fn insert_line_after_and_before() {
+    let mut v = view("  fo|o\nbar");
+    run(&mut v, "insert_line_after", Value::Null);
+    assert_view(&v, "  foo\n  |\nbar");
+    let mut v = view("  fo|o\nbar");
+    run(&mut v, "insert_line_before", Value::Null);
+    assert_view(&v, "  |\n  foo\nbar");
+    // First line, no indentation, with auto_indent off.
+    let mut v = view("a|\nb");
+    v.settings_mut().auto_indent = false;
+    run(&mut v, "insert_line_before", Value::Null);
+    assert_view(&v, "|\na\nb");
+    // Multi-cursor on distinct lines; one new line per line.
+    let mut v = view("a|\nb|\nc");
+    run(&mut v, "insert_line_after", Value::Null);
+    assert_view(&v, "a\n|\nb\n|\nc");
+}
+
+#[test]
+fn find_under_expand_skip_replaces_last() {
+    let mut v = view("foo bar foo baz foo");
+    run(&mut v, "move_to", json!({"to": "bof"}));
+    run(&mut v, "find_under_expand", Value::Null);
+    run(&mut v, "find_under_expand", Value::Null);
+    assert_view(&v, "[foo|] bar [foo|] baz foo");
+    run(&mut v, "find_under_expand_skip", Value::Null);
+    assert_view(&v, "[foo|] bar foo baz [foo|]");
+}
+
+#[test]
+fn sort_lines_variants() {
+    let mut v = view("[b\nA\nc|]\nz");
+    run(&mut v, "sort_lines", json!({"case_sensitive": false}));
+    assert_eq!(v.buffer().text(), "A\nb\nc\nz");
+    let mut v = view("b\nA\nc|");
+    run(&mut v, "sort_lines", json!({"case_sensitive": true}));
+    assert_eq!(v.buffer().text(), "A\nb\nc");
+    let mut v = view("[a\nb|]");
+    run(&mut v, "sort_lines", json!({"reverse": true}));
+    assert_eq!(v.buffer().text(), "b\na");
+}
+
+#[test]
+fn insert_snippet_caret_selection_and_indent() {
+    let mut v = view("x|y");
+    run(&mut v, "insert_snippet", json!({"contents": "($0)"}));
+    assert_view(&v, "x(|)y");
+    let mut v = view("[ab|]");
+    run(
+        &mut v,
+        "insert_snippet",
+        json!({"contents": "(${0:$SELECTION})"}),
+    );
+    // The default text (the selection) is inserted and the caret sits before it.
+    assert_eq!(v.buffer().text(), "(ab)");
+    assert_view(&v, "(|ab)");
+    // Brace body: new lines pick up the line's indentation.
+    let mut v = view("  fn() {|}");
+    run(&mut v, "insert_snippet", json!({"contents": "\n\t$0\n"}));
+    assert_eq!(v.buffer().text(), "  fn() {\n  \t\n  }");
+    assert_view(&v, "  fn() {\n  \t|\n  }");
+    // Multi-cursor, tabs translate.
+    let mut v = view("|a|");
+    v.settings_mut().translate_tabs_to_spaces = true;
+    v.settings_mut().tab_size = 2;
+    run(&mut v, "insert_snippet", json!({"contents": "[\t$0]"}));
+    assert_view(&v, "[  |]a[  |]");
+    assert!(matches!(
+        run(&mut v, "insert_snippet", Value::Null),
+        CommandResult::Error(_)
+    ));
+}
+
+#[test]
+fn command_names_are_all_known() {
+    for name in crate::COMMAND_NAMES {
+        let mut v = view("a|b");
+        assert_ne!(
+            v.run_command(name, &Value::Null),
+            CommandResult::Unknown,
+            "{name}"
+        );
+    }
+    let mut v = view("a|b");
+    assert_eq!(
+        v.run_command("not_a_command", &Value::Null),
+        CommandResult::Unknown
+    );
+}

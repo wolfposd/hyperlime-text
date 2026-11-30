@@ -2,22 +2,24 @@
 
 mod app;
 mod app_event;
+mod commands;
+mod context;
+mod default_package;
 mod document;
 mod frame;
 mod highlight_worker;
 mod keymap;
 mod mouse;
+mod paths;
 #[cfg(test)]
 mod perf_bench;
+mod session;
 mod snapshot;
 mod wrap;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use hl_syntax::{ColorScheme, Syntaxes};
-
-const USAGE: &str = "Usage: hyperlime [FILE]\n       hyperlime --snapshot OUT.png [--size WxH] [--scale N] [--commands JSON] FILE";
+const USAGE: &str = "Usage: hyperlime [FILE]\n       hyperlime --snapshot OUT.png [--size WxH] [--scale N] [--commands JSON] [--settings JSON] FILE";
 
 fn main() {
     if let Err(e) = real_main() {
@@ -33,6 +35,7 @@ fn real_main() -> Result<(), String> {
     let mut size = (1000, 700);
     let mut scale = 2.0f32;
     let mut commands = Vec::new();
+    let mut settings = serde_json::Map::new();
     let mut preedit = None;
     while let Some(a) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
@@ -51,6 +54,7 @@ fn real_main() -> Result<(), String> {
                 scale = value("--scale")?.parse().map_err(|_| "bad --scale")?;
             }
             "--commands" => commands = snapshot::parse_commands(&value("--commands")?)?,
+            "--settings" => settings = snapshot::parse_settings(&value("--settings")?)?,
             // Hidden: render as if TEXT were being composed (for testing).
             "--preedit" => preedit = Some(value("--preedit")?),
             s if app_event::is_psn_arg(s) => {}
@@ -65,20 +69,12 @@ fn real_main() -> Result<(), String> {
             size,
             scale,
             commands,
+            settings,
             file,
             preedit,
         });
     }
-    let syntaxes = Arc::new(Syntaxes::with_defaults());
-    let scheme = ColorScheme::default_dark();
-    let doc = match file {
-        Some(p) => {
-            app_event::log(&format!("open {}", p.display()));
-            document::Document::open(&p, syntaxes, scheme)
-                .map_err(|e| format!("{}: {e}", p.display()))?
-        }
-        None => document::Document::untitled(syntaxes, scheme),
-    };
-    app::run(doc);
+    let session = session::Session::new(paths::DataDirs::from_env(), file.as_deref(), true)?;
+    app::run(session);
     Ok(())
 }

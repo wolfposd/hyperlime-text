@@ -1,0 +1,5 @@
+// Key bindings for Hyperlime's own commands (not part of the Sublime-style
+// default set). Loaded after the Default package and before User keymaps.
+[
+	{ "keys": ["primary+,"], "command": "edit_settings", "args": {"base_file": "${packages}/Default/Preferences.sublime-settings", "user_file": "${packages}/User/Preferences.sublime-settings"} }
+]

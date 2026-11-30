@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 hl-style.workspace = true
+hl-ui = { path = "../hl-ui" }
 glyphon = "0.12"
 wgpu = { version = "30", default-features = false, features = ["wgsl", "metal", "vulkan", "dx12", "gles"] }
 bytemuck = { version = "1", features = ["derive"] }
@@ -17,4 +18,5 @@ pollster = "0.4"
 
 [dev-dependencies]
 png = "0.18"
+serde_json = "1"
 winit = "0.30"

@@ -255,3 +255,70 @@ fn settings_merge_with_platform_variants() {
     let m = merged_settings(&s, "Nothing", Platform::Osx);
     assert!(m.settings.is_empty() && m.errors.is_empty());
 }
+
+#[test]
+fn embedded_package_has_lowest_precedence_and_survives_rescan() {
+    let e = env();
+    let mut set = PackageSet::scan(&e.roots).unwrap();
+    set.add_embedded(
+        "Default",
+        &[
+            ("Preferences.sublime-settings", br#"{"a": 1}"#),
+            ("Sub/dir.txt", b"embedded"),
+        ],
+    );
+    assert_eq!(set.package_names().collect::<Vec<_>>(), ["Default"]);
+    assert_eq!(
+        set.load_resource("Packages/Default/Preferences.sublime-settings")
+            .unwrap(),
+        r#"{"a": 1}"#
+    );
+    assert_eq!(
+        set.load_binary_resource("Packages/Default/Sub/dir.txt")
+            .unwrap(),
+        b"embedded"
+    );
+    assert_eq!(
+        set.find_resources("*.sublime-settings"),
+        ["Packages/Default/Preferences.sublime-settings"]
+    );
+
+    // A loose file with the same path overrides the embedded one; the other
+    // embedded file stays visible. User sorts after Default.
+    write(p(&e), "Default/Preferences.sublime-settings", r#"{"a": 2}"#);
+    write(p(&e), "User/u.txt", "u");
+    set.rescan().unwrap();
+    assert_eq!(set.package_names().collect::<Vec<_>>(), ["Default", "User"]);
+    assert_eq!(
+        set.load_resource("Packages/Default/Preferences.sublime-settings")
+            .unwrap(),
+        r#"{"a": 2}"#
+    );
+    assert_eq!(
+        set.load_resource("Packages/Default/Sub/dir.txt").unwrap(),
+        "embedded"
+    );
+
+    // Merged settings see the overlay too.
+    let m = merged_settings(&set, "Preferences", Platform::Osx);
+    assert_eq!(m.settings["a"], 2);
+}
+
+#[test]
+fn embedded_package_added_after_disk_package_of_same_name() {
+    let e = env();
+    write(p(&e), "Default/only_disk.txt", "d");
+    let mut set = PackageSet::scan(&e.roots).unwrap();
+    set.add_embedded(
+        "Default",
+        &[("only_disk.txt", b"e"), ("only_mem.txt", b"m")],
+    );
+    assert_eq!(
+        set.load_resource("Packages/Default/only_disk.txt").unwrap(),
+        "d"
+    );
+    assert_eq!(
+        set.load_resource("Packages/Default/only_mem.txt").unwrap(),
+        "m"
+    );
+}

@@ -9,34 +9,34 @@
 //! text area, a `ControlFlow::WaitUntil` timer keeps scrolling and extending
 //! the selection (see [`crate::mouse::autoscroll_delta`]).
 
+use std::cell::RefCell;
 use std::io::Cursor;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hl_render::{FontConfig, TextViewFrame, TextViewRenderer};
+use hl_keymap::Modifiers;
+use hl_render::{TextViewFrame, TextViewRenderer};
 use hl_selection::Selection;
-use hl_style::ViewColors;
 use hl_text::Region;
-use hl_view::CommandResult;
 use serde_json::{Value, json};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
-use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+use winit::keyboard::ModifiersState;
 use winit::window::{CursorIcon, Icon, Window, WindowId};
 
 use crate::app_event::{self, AppEvent};
-use crate::document::Document;
+use crate::document::LayoutEnv;
 use crate::frame::{self, Preedit};
 use crate::highlight_worker::HighlightsReady;
-use crate::keymap::{self, Action, Key, Keymap, Lookup, Platform};
+use crate::keymap::{self, current_platform, insertable_text, press_from_event};
 use crate::mouse::{
     AUTOSCROLL_TICK, ClickTracker, Drag, Granularity, autoscroll_delta, overshoot, unit_at,
 };
-use crate::wrap::RendererLayout;
+use crate::session::{KeyOutcome, Session};
 
 static ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/hyperlime-256.png");
 
@@ -57,130 +57,98 @@ struct Gfx {
     config: wgpu::SurfaceConfiguration,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    renderer: TextViewRenderer,
+    renderer: Rc<RefCell<TextViewRenderer>>,
     // Declared last so the window outlives the surface during drop.
     window: Arc<Window>,
 }
 
 struct App {
-    doc: Document,
-    font: FontConfig,
-    colors: ViewColors,
+    session: Session,
     scroll: (f32, f32),
-    keymap: Keymap,
     modifiers: ModifiersState,
     mouse_pos: (f32, f32),
     clicks: ClickTracker,
     drag: Option<Drag>,
     /// Time of the last auto-scroll step while dragging outside the text.
     autoscroll_last: Option<Instant>,
-    clipboard: Option<arboard::Clipboard>,
     frame: Option<TextViewFrame>,
     follow: bool,
     last_title: String,
     last_ime: Option<(i32, i32)>,
     gfx: Option<Gfx>,
-    proxy: EventLoopProxy<AppEvent>,
 }
 
-/// Run the editor on `doc`.
-pub fn run(doc: Document) {
+/// Run the editor on `session`.
+pub fn run(mut session: Session) {
     let el = EventLoop::<AppEvent>::with_user_event()
         .build()
         .expect("event loop");
     el.set_control_flow(ControlFlow::Wait);
     let proxy = el.create_proxy();
-    wake_on_highlights(&doc, &proxy);
+    wake_on_highlights(&mut session, &proxy);
+    watch_settings(&session, &proxy);
     // Must be registered before the loop starts: the launch-time open event
     // arrives early.
     let open_proxy = el.create_proxy();
     hl_macos::install_open_files_handler(move |paths| {
         let _ = open_proxy.send_event(AppEvent::OpenFiles(paths));
     });
-    let colors = doc.colors();
     let mut app = App {
-        doc,
-        font: FontConfig::default(),
-        colors,
+        session,
         scroll: (0.0, 0.0),
-        keymap: Keymap::new(Platform::current()),
         modifiers: ModifiersState::empty(),
         mouse_pos: (0.0, 0.0),
         clicks: ClickTracker::default(),
         drag: None,
         autoscroll_last: None,
-        clipboard: arboard::Clipboard::new().ok(),
         frame: None,
         follow: false,
         last_title: String::new(),
         last_ime: None,
         gfx: None,
-        proxy,
     };
     el.run_app(&mut app).expect("run");
 }
 
-fn wake_on_highlights(doc: &Document, proxy: &EventLoopProxy<AppEvent>) {
+fn wake_on_highlights(session: &mut Session, proxy: &EventLoopProxy<AppEvent>) {
     let proxy = proxy.clone();
-    doc.set_highlight_wake(move || {
+    session.set_wake(move || {
         let _ = proxy.send_event(HighlightsReady.into());
     });
 }
 
-fn convert_key(k: &WKey) -> Option<Key> {
-    Some(match k {
-        WKey::Named(n) => match n {
-            NamedKey::ArrowLeft => Key::Left,
-            NamedKey::ArrowRight => Key::Right,
-            NamedKey::ArrowUp => Key::Up,
-            NamedKey::ArrowDown => Key::Down,
-            NamedKey::Home => Key::Home,
-            NamedKey::End => Key::End,
-            NamedKey::PageUp => Key::PageUp,
-            NamedKey::PageDown => Key::PageDown,
-            NamedKey::Backspace => Key::Backspace,
-            NamedKey::Delete => Key::Delete,
-            NamedKey::Enter => Key::Enter,
-            NamedKey::Tab => Key::Tab,
-            NamedKey::Escape => Key::Escape,
-            NamedKey::Space => Key::Char(' '),
-            _ => return None,
-        },
-        WKey::Character(s) => {
-            let mut it = s.chars();
-            let c = it.next()?;
-            if it.next().is_some() {
-                return None;
-            }
-            Key::Char(c.to_lowercase().next().unwrap_or(c))
+/// Polls the settings directories on a background thread and posts an event
+/// when a `.sublime-settings` file changed, so the event loop sleeps otherwise.
+fn watch_settings(session: &Session, proxy: &EventLoopProxy<AppEvent>) {
+    let mut watcher = match hl_settings::Watcher::for_roots(&session.dirs().roots()) {
+        Ok(w) => w,
+        Err(e) => {
+            app_event::log(&format!("settings watcher unavailable: {e}"));
+            return;
         }
-        _ => return None,
-    })
+    };
+    let proxy = proxy.clone();
+    let spawned = std::thread::Builder::new()
+        .name("settings-watcher".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(250));
+                let changed = watcher.poll();
+                if !changed.is_empty() && proxy.send_event(AppEvent::SettingsChanged).is_err() {
+                    return;
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        app_event::log(&format!("settings watcher thread: {e}"));
+    }
 }
 
 impl App {
-    fn mods(&self) -> keymap::Mods {
-        let m = self.modifiers;
-        let mut r = 0;
-        if m.shift_key() {
-            r |= keymap::S;
-        }
-        if m.alt_key() {
-            r |= keymap::A;
-        }
-        if m.control_key() {
-            r |= keymap::C;
-        }
-        if m.super_key() {
-            r |= keymap::M;
-        }
-        r
-    }
-
     fn primary_held(&self) -> bool {
-        match self.keymap.platform() {
-            Platform::Mac => self.modifiers.super_key(),
-            Platform::Other => self.modifiers.control_key(),
+        match current_platform() {
+            hl_keymap::Platform::Osx => self.modifiers.super_key(),
+            _ => self.modifiers.control_key(),
         }
     }
 
@@ -204,202 +172,65 @@ impl App {
         let size = (g.config.width, g.config.height);
         let scale = g.window.scale_factor() as f32;
         let follow = std::mem::take(&mut self.follow);
-        self.frame = Some(self.doc.layout(
+        let font = self.session.font().clone();
+        let colors = self.session.doc.colors();
+        let mut metrics = g.renderer.borrow_mut();
+        self.frame = Some(self.session.doc.layout(
             size,
             scale,
-            &self.font,
-            &self.colors,
+            &font,
+            &colors,
             &mut self.scroll,
             follow,
-            &mut g.renderer,
+            &mut *metrics,
         ));
     }
 
-    fn exec(&mut self, name: &str, args: Value) {
-        let wrap = self.doc.view().settings().word_wrap;
-        let res = match self.gfx.as_mut() {
-            // Word wrap: motion needs the real row layout.
-            Some(g) if wrap => {
-                let size = (g.config.width, g.config.height);
-                let scale = g.window.scale_factor() as f32;
-                let lines = self.doc.view().buffer().line_count();
-                let cols = self.doc.view().settings().wrap_width;
-                let mut layout =
-                    RendererLayout::new(&mut g.renderer, &self.font, size, scale, lines, cols);
-                self.doc.run_command_with_layout(name, &args, &mut layout)
-            }
-            _ => self.doc.run_command(name, &args),
+    /// Tells the document how this window measures text (for wrap-aware
+    /// motion).
+    fn update_layout_env(&mut self) {
+        let Some(g) = self.gfx.as_ref() else { return };
+        let env = LayoutEnv {
+            metrics: g.renderer.clone(),
+            font: self.session.font().clone(),
+            size_px: (g.config.width, g.config.height),
+            scale: g.window.scale_factor() as f32,
         };
-        match res {
-            CommandResult::Clipboard(t) => {
-                if let Some(c) = self.clipboard.as_mut() {
-                    let _ = c.set_text(t);
-                }
-            }
-            CommandResult::Error(e) => eprintln!("hyperlime: {name}: {e}"),
-            CommandResult::Unknown => eprintln!("hyperlime: unknown command {name}"),
-            CommandResult::Handled => {}
+        self.session.doc.set_layout_env(Some(env));
+    }
+
+    /// Runs a command through the session and refreshes the window.
+    fn exec(&mut self, el: &ActiveEventLoop, name: &str, args: Value) {
+        self.update_layout_env();
+        self.session.run_command(name, &args);
+        self.after_command(el);
+    }
+
+    fn after_command(&mut self, el: &ActiveEventLoop) {
+        if self.session.exit_requested() {
+            el.exit();
         }
         self.follow = true;
         self.invalidate();
     }
 
-    fn insert_text(&mut self, text: &str) {
-        self.exec("insert", json!({ "characters": text }));
-    }
-
-    fn save(&mut self) -> bool {
-        let res = if self.doc.path().is_some() {
-            self.doc.save()
-        } else {
-            let Some(p) = rfd::FileDialog::new()
-                .set_file_name("untitled.txt")
-                .save_file()
-            else {
-                return false;
-            };
-            self.doc.save_as(&p)
-        };
-        match res {
-            Ok(()) => {
-                self.invalidate();
-                true
-            }
-            Err(e) => {
-                rfd::MessageDialog::new()
-                    .set_level(rfd::MessageLevel::Error)
-                    .set_title("Save failed")
-                    .set_description(e.to_string())
-                    .show();
-                false
-            }
-        }
-    }
-
-    /// True when it is fine to close (clean, saved, or discarded).
-    fn confirm_close(&mut self) -> bool {
-        if !self.doc.view().is_dirty() {
-            return true;
-        }
-        let r = rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Warning)
-            .set_title("Hyperlime")
-            .set_description(format!("Save changes to {}?", self.doc.name()))
-            .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
-                "Save".into(),
-                "Don't Save".into(),
-                "Cancel".into(),
-            ))
-            .show();
-        match r {
-            rfd::MessageDialogResult::Custom(s) if s == "Save" => self.save(),
-            rfd::MessageDialogResult::Yes => self.save(),
-            rfd::MessageDialogResult::Custom(s) if s == "Don't Save" => true,
-            rfd::MessageDialogResult::No => true,
-            _ => false,
-        }
-    }
-
-    /// The OS asked us to open `paths`. Single-window for now: only the first
-    /// is opened, replacing the current document (after the dirty prompt if
-    /// it has a path or unsaved edits).
-    fn open_files(&mut self, paths: Vec<PathBuf>) {
-        app_event::log(&format!("open-files event: {paths:?}"));
-        let Some(path) = paths.first() else { return };
-        if paths.len() > 1 {
-            app_event::log(&format!(
-                "ignoring {} extra file(s); multi-window is not implemented",
-                paths.len() - 1
-            ));
-        }
-        let untitled_clean = self.doc.path().is_none() && !self.doc.view().is_dirty();
-        if !untitled_clean && !self.confirm_close() {
-            return;
-        }
-        match self.doc.open_like(path) {
-            Ok(doc) => {
-                app_event::log(&format!("opened {}", path.display()));
-                wake_on_highlights(&doc, &self.proxy);
-                self.colors = doc.colors();
-                self.doc = doc;
-                self.scroll = (0.0, 0.0);
-                self.follow = true;
-                self.drag = None;
-                self.invalidate();
-            }
-            Err(e) => {
-                rfd::MessageDialog::new()
-                    .set_level(rfd::MessageLevel::Error)
-                    .set_title("Open failed")
-                    .set_description(format!("{}: {e}", path.display()))
-                    .show();
-            }
-        }
-    }
-
-    fn change_font(&mut self, size: f32) {
-        self.font.size_pt = size.clamp(6.0, 72.0);
-        self.invalidate();
-    }
-
-    fn run_action(&mut self, el: &ActiveEventLoop, a: Action) {
-        match a {
-            Action::Command(name, _) => self.exec(name, a.args()),
-            Action::TabOrIndent => {
-                if self.doc.selection_spans_lines() {
-                    self.exec("indent", Value::Null);
-                } else {
-                    self.insert_text("\t");
-                }
-            }
-            Action::Save => {
-                self.save();
-            }
-            Action::Close | Action::Quit => {
-                if self.confirm_close() {
-                    el.exit();
-                }
-            }
-            Action::Copy => self.exec("copy", Value::Null),
-            Action::Cut => self.exec("cut", Value::Null),
-            Action::Paste => {
-                let t = self
-                    .clipboard
-                    .as_mut()
-                    .and_then(|c| c.get_text().ok())
-                    .unwrap_or_default();
-                self.exec("paste", json!({ "text": t }));
-            }
-            Action::FontLarger => self.change_font(self.font.size_pt + 1.0),
-            Action::FontSmaller => self.change_font(self.font.size_pt - 1.0),
-            Action::FontReset => self.change_font(FontConfig::default().size_pt),
-            Action::ChordStart => {}
-        }
-    }
-
     fn handle_key(&mut self, el: &ActiveEventLoop, ev: &KeyEvent) {
-        let mods = self.mods();
-        // With Alt held the logical key may be a composed character (Option+W
-        // gives a different glyph on macOS): bind on the unmodified key.
-        let logical = if mods & keymap::A != 0 {
-            ev.key_without_modifiers()
-        } else {
-            ev.logical_key.clone()
-        };
-        let Some(key) = convert_key(&logical) else {
+        let Some(press) = press_from_event(ev, self.modifiers) else {
             return;
         };
-        match self.keymap.lookup(key, mods) {
-            Lookup::Action(a) => self.run_action(el, a),
-            Lookup::Pending => {}
-            Lookup::Miss => {
+        self.update_layout_env();
+        match self.session.handle_press(press) {
+            KeyOutcome::Ran => self.after_command(el),
+            KeyOutcome::Pending | KeyOutcome::Consumed => {}
+            KeyOutcome::Unbound => {
+                let mods: Modifiers = keymap::modifiers(self.modifiers);
                 if let Some(t) = ev
                     .text
                     .as_deref()
-                    .and_then(|t| self.keymap.insertable_text(mods, t))
+                    .and_then(|t| insertable_text(current_platform(), mods, t))
                 {
                     let t = t.to_string();
-                    self.insert_text(&t);
+                    self.exec(el, "insert", json!({ "characters": t }));
                 }
             }
         }
@@ -411,15 +242,16 @@ impl App {
         let frame = self.frame.as_ref()?;
         let g = self.gfx.as_mut()?;
         let y = y.clamp(0.0, frame.size_px.1 as f32 - 1.0);
-        let buf = self.doc.view().buffer();
-        Some(match g.renderer.hit_test(frame, x, y) {
+        let buf = self.session.doc.view().buffer();
+        Some(match g.renderer.borrow_mut().hit_test(frame, x, y) {
             Some((i, col)) => buf.line_region(frame.lines[i].number).a + col,
             None => buf.len(),
         })
     }
 
     fn set_regions(&mut self, regions: Vec<Region>) {
-        self.doc
+        self.session
+            .doc
             .view_mut()
             .set_selection(Selection::from_regions(regions));
         self.invalidate();
@@ -427,10 +259,10 @@ impl App {
 
     /// Show (or clear) the IME composition text.
     fn set_preedit(&mut self, preedit: Option<Preedit>) {
-        if self.doc.has_preedit() == preedit.is_some() && preedit.is_none() {
+        if self.session.doc.has_preedit() == preedit.is_some() && preedit.is_none() {
             return;
         }
-        self.doc.set_preedit(preedit);
+        self.session.doc.set_preedit(preedit);
         self.follow = true;
         self.last_ime = None;
         self.invalidate();
@@ -446,7 +278,7 @@ impl App {
     fn gutter_width(&mut self) -> f32 {
         self.ensure_frame();
         match (self.frame.as_ref(), self.gfx.as_mut()) {
-            (Some(f), Some(g)) => g.renderer.gutter_width_px(f),
+            (Some(f), Some(g)) => g.renderer.borrow_mut().gutter_width_px(f),
             _ => 0.0,
         }
     }
@@ -461,7 +293,7 @@ impl App {
         };
         let (w, h) = (g.config.width as f32, g.config.height as f32);
         let (x, y) = self.mouse_pos;
-        let dx = if self.doc.view().settings().word_wrap {
+        let dx = if self.session.doc.view().settings().word_wrap {
             0.0
         } else {
             overshoot(x, gutter, w)
@@ -495,7 +327,7 @@ impl App {
         let Some(p) = self.point_at(x, y) else { return };
         let count = self.clicks.register(Instant::now(), (x, y));
         let gran = Granularity::for_count(count);
-        let view = self.doc.view();
+        let view = self.session.doc.view();
         let seps = view.settings().word_separators.clone();
         let existing: Vec<Region> = view.selection().iter().collect();
         let shift = self.modifiers.shift_key();
@@ -536,7 +368,7 @@ impl App {
         let w = self.gfx.as_ref().map_or(0.0, |g| g.config.width as f32);
         let x = x.clamp(gutter, (w - 1.0).max(gutter));
         let Some(p) = self.point_at(x, y) else { return };
-        let view = self.doc.view();
+        let view = self.session.doc.view();
         let regions = drag.regions_at(view.buffer(), &view.settings().word_separators, p);
         if regions != view.selection().iter().collect::<Vec<_>>() {
             self.set_regions(regions);
@@ -554,12 +386,15 @@ impl App {
         let (Some(g), Some(frame)) = (self.gfx.as_mut(), self.frame.as_ref()) else {
             return;
         };
-        let (line, col) = self.doc.caret_display();
+        let (line, col) = self.session.doc.caret_display();
         let Some(l) = frame::caret_row(frame, line, col) else {
             return;
         };
-        let lh = frame::line_height(&self.font, frame.scale_factor);
-        let x = g.renderer.x_for_col(frame, &frame.lines[l], col);
+        let lh = frame::line_height(self.session.font(), frame.scale_factor);
+        let x = g
+            .renderer
+            .borrow_mut()
+            .x_for_col(frame, &frame.lines[l], col);
         let y = l as f32 * lh - frame.scroll_px.1;
         let key = (x as i32, y as i32);
         if self.last_ime != Some(key) {
@@ -573,7 +408,7 @@ impl App {
 
     fn redraw(&mut self) {
         self.ensure_frame();
-        let title = self.doc.title();
+        let title = self.session.doc.title();
         let Some(g) = self.gfx.as_mut() else { return };
         if title != self.last_title {
             g.window.set_title(&title);
@@ -582,7 +417,7 @@ impl App {
         let Some(frame) = self.frame.as_ref() else {
             return;
         };
-        g.renderer.prepare(&g.device, &g.queue, frame);
+        g.renderer.borrow_mut().prepare(&g.device, &g.queue, frame);
         let tex = match g.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t)
             | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
@@ -602,7 +437,7 @@ impl App {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(g.renderer.clear_color(&frame.colors)),
+                        load: wgpu::LoadOp::Clear(g.renderer.borrow().clear_color(&frame.colors)),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -611,7 +446,7 @@ impl App {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            g.renderer.render(&mut pass);
+            g.renderer.borrow().render(&mut pass);
         }
         g.queue.submit(Some(enc.finish()));
         g.queue.present(tex);
@@ -620,14 +455,24 @@ impl App {
 }
 
 impl ApplicationHandler<AppEvent> for App {
-    fn user_event(&mut self, _el: &ActiveEventLoop, ev: AppEvent) {
+    fn user_event(&mut self, el: &ActiveEventLoop, ev: AppEvent) {
         match ev {
             AppEvent::HighlightsReady => {
-                if self.doc.poll_highlights() {
+                if self.session.doc.poll_highlights() {
                     self.invalidate();
                 }
             }
-            AppEvent::OpenFiles(paths) => self.open_files(paths),
+            AppEvent::OpenFiles(paths) => {
+                self.session.open_files(&paths);
+                self.scroll = (0.0, 0.0);
+                self.drag = None;
+                self.after_command(el);
+            }
+            AppEvent::SettingsChanged => {
+                if self.session.reload_settings() {
+                    self.invalidate();
+                }
+            }
         }
     }
 
@@ -657,7 +502,7 @@ impl ApplicationHandler<AppEvent> for App {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title(self.doc.title())
+            .with_title(self.session.doc.title())
             .with_window_icon(window_icon())
             .with_inner_size(LogicalSize::new(1000.0, 700.0));
         let window = Arc::new(el.create_window(attrs).expect("window"));
@@ -680,7 +525,11 @@ impl ApplicationHandler<AppEvent> for App {
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .expect("surface config");
         surface.configure(&device, &config);
-        let renderer = TextViewRenderer::new(&device, &queue, config.format);
+        let renderer = Rc::new(RefCell::new(TextViewRenderer::new(
+            &device,
+            &queue,
+            config.format,
+        )));
         self.gfx = Some(Gfx {
             surface,
             config,
@@ -699,7 +548,7 @@ impl ApplicationHandler<AppEvent> for App {
         }
         match event {
             WindowEvent::CloseRequested => {
-                if self.confirm_close() {
+                if self.session.confirm_close() {
                     el.exit();
                 }
             }
@@ -721,7 +570,11 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::Ime(Ime::Commit(s)) => {
                 self.set_preedit(None);
-                self.insert_text(&s);
+                self.update_layout_env();
+                self.session
+                    .run_command("insert", &json!({ "characters": s }));
+                self.follow = true;
+                self.invalidate();
             }
             WindowEvent::Ime(Ime::Disabled) => self.set_preedit(None),
             WindowEvent::Focused(false) => {
@@ -742,7 +595,7 @@ impl ApplicationHandler<AppEvent> for App {
             },
             WindowEvent::MouseWheel { delta, .. } => {
                 let Some(g) = self.gfx.as_ref() else { return };
-                let lh = frame::line_height(&self.font, g.window.scale_factor() as f32);
+                let lh = frame::line_height(self.session.font(), g.window.scale_factor() as f32);
                 let (dx, dy) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (x * lh * 3.0, y * lh * 3.0),
                     MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),

@@ -199,7 +199,7 @@ Built-in LSP and DAP, tree-sitter as an optional second highlighting backend, re
 ### Phase 2: everyday Sublime workflow
 Exit criterion: Hyperlime replaces Sublime for one real task without plugins; whatever blocks that gets fixed.
 
-**Wave B: headless foundations (done, uncommitted; not yet wired into the app)**
+**Wave B: headless foundations (done, wired into the app)**
 | Crate | Content |
 |---|---|
 | `hl-settings` | Layered settings (Default → Platform → User → Syntax → Project → View), change notifications, hot reload on save |
@@ -208,9 +208,11 @@ Exit criterion: Hyperlime replaces Sublime for one real task without plugins; wh
 | `hl-search` | Find/replace engine (regex, case, whole word, in selection) and find in files (`grep-searcher`, `ignore`) |
 | `hl-fuzzy` | Fuzzy matching (`nucleo`) for Goto Anything and the palette |
 
-Wave B follow-ups for the integration step: register hl-view's text commands in the `hl-commands` registry; replace the app's hard-coded keymap with `hl-keymap`; drive `ViewSettings` from `hl-settings`; implement commands the default keymap already names (`delete_line`, `insert_line_after`, `find_under_expand_skip`, `hide_panel`, …) and a `Delete Left Right` macro for auto-pair deletion; give Goto Anything a filename bonus on top of `hl-fuzzy` (nucleo scores path segments equally).
+Wave B integration (done): a `Session` owns document, command registry, settings store, keymap matcher and clipboard; keys go through `.sublime-keymap` files; all text commands run through `hl-commands`; settings hot-reload from `Packages/User`; an embedded `Default` package ships Hyperlime's preferences, keymaps, palette, menus, colour scheme and macros. Open: `selector`/`eol_selector` contexts need a scope-at-point API in `hl-syntax`; about 45 keymap commands belong to Waves C/D.
 
-**Wave C: UI toolkit**
+**Wave C: UI toolkit (in progress)**
+- Done: `hl-ui` core (tree, layout, events, focus, actions, style hook, display list); widgets `TreeView` (sidebar), `TextLine`, `QuickPanel`; `UiRenderer` in `hl-render` draws display lists with embedded editor views.
+- Next: tab bar and status bar (Mistral Vibe), find/replace panel, and the app shell that lays out sidebar, tab groups, panels and status bar and wires the quick panel to the palette.
 - `hl-ui` core designed by the lead (widget tree, layout, events, focus). Element class names and attributes follow Sublime's theme vocabulary so `.sublime-theme` files can style them later.
 - Then in parallel: tabs and split layouts (groups), sidebar folder tree, quick panel (palette and Goto Anything), find/replace panels, status bar and input panel.
 

@@ -57,6 +57,13 @@
 //!   second press goes to the hard end of the line. `hardbol`/`hardeol` and
 //!   buffer moves are never affected. `select_lines` (column-style
 //!   multi-cursor) still moves by buffer lines.
+//! - `delete_line` removes the touched lines with their line breaks (on the
+//!   last line the preceding break goes); the caret keeps its column.
+//!   `insert_line_after` / `insert_line_before` open an indented line (once
+//!   per touched line). `sort_lines` sorts the selected lines (or the buffer).
+//!   `find_under_expand_skip` drops the last selection and selects the next
+//!   match instead. `insert_snippet` is a minimal engine (see
+//!   `line_commands`): `$SELECTION`, defaults, caret at `$0`.
 //! - `toggle_setting {"setting": name}` flips a boolean setting
 //!   (`word_wrap`, `translate_tabs_to_spaces`, `auto_indent`);
 //!   `set_setting {"setting": name, "value": v}` sets those and the numeric
@@ -66,6 +73,7 @@
 
 mod clock;
 mod commands;
+mod line_commands;
 mod motion;
 pub mod testing;
 mod wrap;
@@ -122,6 +130,46 @@ impl Default for ViewSettings {
         }
     }
 }
+
+/// Every command name [`View::run_command`] understands (never
+/// [`CommandResult::Unknown`]), for registering them in a command registry.
+pub const COMMAND_NAMES: &[&str] = &[
+    "insert",
+    "left_delete",
+    "right_delete",
+    "delete_word",
+    "delete_line",
+    "move",
+    "move_to",
+    "toggle_setting",
+    "set_setting",
+    "select_all",
+    "single_selection",
+    "split_selection_into_lines",
+    "select_lines",
+    "expand_selection",
+    "find_under_expand",
+    "find_under_expand_skip",
+    "undo",
+    "redo",
+    "soft_undo",
+    "soft_redo",
+    "copy",
+    "cut",
+    "paste",
+    "indent",
+    "unindent",
+    "duplicate_line",
+    "swap_line_up",
+    "swap_line_down",
+    "join_lines",
+    "upper_case",
+    "lower_case",
+    "insert_line_after",
+    "insert_line_before",
+    "sort_lines",
+    "insert_snippet",
+];
 
 /// Outcome of [`View::run_command`].
 #[derive(Clone, Debug, PartialEq, Eq)]

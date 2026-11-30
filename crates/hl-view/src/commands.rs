@@ -11,16 +11,16 @@ use crate::motion::{self, is_word_at};
 use crate::wrap::{self, LineRows, WrapLayout};
 use crate::{CommandResult, FindState, View};
 
-type Item = (Region, Option<f32>);
+pub(crate) type Item = (Region, Option<f32>);
 
 /// The outcome of applying a batch of edits: where everything ended up.
-struct Applied {
+pub(crate) struct Applied {
     /// Forward-ordered changes (each position valid after the earlier ones).
-    changes: Vec<Change>,
+    pub(crate) changes: Vec<Change>,
     /// New start of each spec's inserted text.
-    starts: Vec<Point>,
+    pub(crate) starts: Vec<Point>,
     /// Inserted length of each spec, in chars.
-    lens: Vec<usize>,
+    pub(crate) lens: Vec<usize>,
 }
 
 fn arg_bool(args: &Value, key: &str, default: bool) -> bool {
@@ -67,11 +67,11 @@ impl View {
         self.selection = sel;
     }
 
-    fn seps(&self) -> &str {
+    pub(crate) fn seps(&self) -> &str {
         &self.settings.word_separators
     }
 
-    fn tab(&self) -> usize {
+    pub(crate) fn tab(&self) -> usize {
         self.settings.tab_size.max(1)
     }
 
@@ -81,7 +81,7 @@ impl View {
 
     /// Lines touched by the regions; a non-empty region ending at a line
     /// start does not touch that last line.
-    fn lines_of(&self, regs: &[Region]) -> BTreeSet<usize> {
+    pub(crate) fn lines_of(&self, regs: &[Region]) -> BTreeSet<usize> {
         let mut out = BTreeSet::new();
         for r in regs {
             let l1 = self.buffer.line_of(r.begin());
@@ -97,7 +97,7 @@ impl View {
     /// Apply `specs` (ascending, non-overlapping regions of the current text
     /// and their replacement text) as one undo transaction, then set the
     /// selection from `sel`.
-    fn edit(
+    pub(crate) fn edit(
         &mut self,
         command: &str,
         mut specs: Vec<(Region, String)>,
@@ -258,9 +258,33 @@ impl View {
                 other => CommandResult::Error(format!("expand_selection: bad \"to\": {other:?}")),
             },
             "find_under_expand" => {
-                self.cmd_find_under_expand();
+                self.cmd_find_under_expand(false);
                 CommandResult::Handled
             }
+            "find_under_expand_skip" => {
+                self.cmd_find_under_expand(true);
+                CommandResult::Handled
+            }
+            "delete_line" => {
+                self.cmd_delete_line();
+                CommandResult::Handled
+            }
+            "insert_line_after" => {
+                self.cmd_insert_line(true);
+                CommandResult::Handled
+            }
+            "insert_line_before" => {
+                self.cmd_insert_line(false);
+                CommandResult::Handled
+            }
+            "sort_lines" => {
+                self.cmd_sort_lines(
+                    arg_bool(args, "case_sensitive", false),
+                    arg_bool(args, "reverse", false),
+                );
+                CommandResult::Handled
+            }
+            "insert_snippet" => self.cmd_insert_snippet(args),
             "undo" => self.history_step(|h| h.undo()),
             "redo" => self.history_step(|h| h.redo()),
             "soft_undo" => self.history_step(|h| h.soft_undo()),
@@ -744,7 +768,7 @@ impl View {
         self.set_regions(out);
     }
 
-    fn cmd_find_under_expand(&mut self) {
+    fn cmd_find_under_expand(&mut self, skip: bool) {
         let seps = self.seps().to_string();
         if !self.selection.has_non_empty_region() {
             let out: Vec<Item> = self
@@ -799,6 +823,9 @@ impl View {
             let r = Region::new(start, start + needle.chars().count());
             if !self.selection.contains(r) {
                 let mut sel = self.selection.clone();
+                if skip {
+                    sel.subtract(last);
+                }
                 sel.add(if last.is_reversed() {
                     Region::new(r.b, r.a)
                 } else {
