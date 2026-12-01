@@ -12,6 +12,7 @@ mod file_format;
 mod files;
 mod find_ops;
 mod frame;
+mod ghost;
 mod headless;
 mod highlight_worker;
 mod hot_exit;

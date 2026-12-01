@@ -2415,6 +2415,33 @@ impl Shell {
         self.tab_drag.map(|d| d.id)
     }
 
+    /// What the drag ghost shows for the dragged tab, while the pointer
+    /// (window-local physical px) is outside the tab strip the drag started
+    /// in. `None` without a drag, or while over that strip (the strip itself
+    /// is the feedback there, like Sublime).
+    pub fn tab_drag_ghost(&mut self, x: f32, y: f32) -> Option<crate::ghost::GhostContent> {
+        let drag = self.tab_drag?;
+        self.ensure_layout();
+        let over_strip = self
+            .groups
+            .get(drag.from)
+            .and_then(|g| self.ui.rect(g.tabs))
+            .is_some_and(|r| r.contains(hl_ui::Point::new(x, y)));
+        if over_strip {
+            return None;
+        }
+        let info = self
+            .session
+            .all_sheet_infos()
+            .into_iter()
+            .find(|s| s.id == drag.id)?;
+        Some(crate::ghost::GhostContent::new(
+            info.title,
+            info.dirty,
+            &self.session.doc.colors(),
+        ))
+    }
+
     /// Gives up the tab drag of this window (Escape, or the app takes the
     /// drop to another window / a new window). Returns the dragged document.
     /// The tab bar's own press stays until the button is released; its
@@ -4236,6 +4263,37 @@ mod tests {
         release(&mut f, r0.x + 190.0, y);
         f.s.paint();
         assert_ne!(group_tabs(&f, 0), before);
+    }
+
+    #[test]
+    fn the_drag_ghost_shows_only_outside_the_own_tab_strip() {
+        let mut f = split_fx();
+        assert!(f.s.tab_drag_ghost(0.0, 0.0).is_none(), "no drag, no ghost");
+        let id = start_drag(&mut f);
+        let r0 = f.s.ui.rect(f.s.groups[0].tabs).unwrap();
+        let title =
+            f.s.session
+                .all_sheet_infos()
+                .into_iter()
+                .find(|s| s.id == id)
+                .unwrap()
+                .title;
+        // Over the strip the drag started in: the strip is the feedback.
+        assert!(f.s.tab_drag_ghost(r0.x + 80.0, r0.y + r0.h / 2.0).is_none());
+        // Below the strip, over another group, or outside the window: ghost.
+        let e1 = f.s.ui.rect(f.s.groups[1].embed).unwrap();
+        for (x, y) in [
+            (r0.x + 80.0, r0.y + r0.h + 120.0),
+            (e1.x + 40.0, e1.y + 40.0),
+            (-300.0, 400.0),
+        ] {
+            let g = f.s.tab_drag_ghost(x, y).expect("ghost outside the strip");
+            assert_eq!(g.title, title);
+            assert!(!g.dirty);
+        }
+        // Escape ends the drag: no ghost anywhere.
+        f.key("escape");
+        assert!(f.s.tab_drag_ghost(-300.0, 400.0).is_none());
     }
 
     #[test]

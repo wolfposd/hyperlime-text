@@ -125,6 +125,10 @@ struct App {
     drag_src: Option<WindowId>,
     /// The other window currently showing a drop indicator.
     drag_hover: Option<WindowId>,
+    /// The drag ghost window (created on the first tab drag, then reused).
+    ghost: Option<crate::ghost::Ghost>,
+    /// Creating the ghost failed once; don't retry on every move.
+    ghost_failed: bool,
     proxy: EventLoopProxy<AppEvent>,
     /// The session of the last run, restored when the first window opens.
     restore: Option<SessionFile>,
@@ -159,6 +163,8 @@ pub fn run(session: Session, restore: Option<SessionFile>, launch: crate::startu
         focus_order: Vec::new(),
         drag_src: None,
         drag_hover: None,
+        ghost: None,
+        ghost_failed: false,
         proxy,
         restore,
         launch,
@@ -411,6 +417,9 @@ impl App {
     /// Drops every cross-window drag indicator and forgets the drag.
     fn end_cross_drag(&mut self) {
         self.drag_src = None;
+        if let Some(g) = &mut self.ghost {
+            g.hide();
+        }
         if let Some(h) = self.drag_hover.take()
             && let Some(i) = self.index_of(h)
         {
@@ -437,6 +446,7 @@ impl App {
             return;
         };
         let geoms = self.geoms();
+        self.update_ghost(src, &geoms, p);
         let target = match tab_drag::decide(src, &geoms, p) {
             Outcome::MoveTo(k) => Some(k),
             _ => None,
@@ -461,6 +471,34 @@ impl App {
             if let Some(si) = self.index_of(src) {
                 self.windows[si].shell.foreign_tab_hover(None);
                 self.windows[si].request_redraw();
+            }
+        }
+    }
+
+    /// Creates the drag ghost window on the first tab drag.
+    fn ensure_ghost(&mut self, el: &ActiveEventLoop) {
+        if self.ghost.is_none() && !self.ghost_failed {
+            self.ghost = crate::ghost::Ghost::new(el);
+            self.ghost_failed = self.ghost.is_none();
+        }
+    }
+
+    /// Shows the ghost of the dragged tab at screen point `p` while the
+    /// pointer is outside the tab strip the drag started in; hides it over
+    /// that strip.
+    fn update_ghost(&mut self, src: WindowId, geoms: &[WinGeom<WindowId>], p: (f64, f64)) {
+        let content = geoms
+            .iter()
+            .find(|g| g.key == src)
+            .zip(self.index_of(src))
+            .and_then(|(g, si)| {
+                let (x, y) = tab_drag::to_local(g, p);
+                self.windows[si].shell.tab_drag_ghost(x, y)
+            });
+        if let Some(ghost) = &mut self.ghost {
+            match content {
+                Some(c) => ghost.show(c, p),
+                None => ghost.hide(),
             }
         }
     }
@@ -748,6 +786,9 @@ impl App {
         if self.drag_src == Some(id) || self.drag_hover == Some(id) {
             self.drag_src = None;
             self.drag_hover = None;
+            if let Some(g) = &mut self.ghost {
+                g.hide();
+            }
         }
         if self.last_focused == Some(id) {
             self.last_focused = self
@@ -843,6 +884,14 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let Some(g) = &mut self.ghost
+            && g.id() == id
+        {
+            if matches!(event, WindowEvent::RedrawRequested) {
+                g.render();
+            }
+            return;
+        }
         let Some(idx) = self.index_of(id) else { return };
         match event {
             WindowEvent::CloseRequested => {
@@ -893,11 +942,17 @@ impl ApplicationHandler<AppEvent> for App {
                 self.sync_menus();
             }
             WindowEvent::Ime(Ime::Disabled) => w.shell.set_ime_preedit(None),
-            WindowEvent::Focused(false) => w.shell.focus_lost(),
+            WindowEvent::Focused(false) => {
+                w.shell.focus_lost();
+                self.track_tab_drag(id);
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 w.mouse_pos = (position.x as f32, position.y as f32);
                 w.shell.pointer_moved(w.mouse_pos.0, w.mouse_pos.1);
                 w.update_cursor();
+                if self.drag_src.is_some() || self.windows[idx].shell.tab_drag_id().is_some() {
+                    self.ensure_ghost(el);
+                }
                 self.track_tab_drag(id);
                 self.after_input(el, idx);
             }
@@ -922,6 +977,11 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 self.autosave.mark_changed(Instant::now());
                 w.update_cursor();
+                if state == ElementState::Released {
+                    // A drop the shell handled itself: the drag is over, so
+                    // the ghost goes away.
+                    self.track_tab_drag(id);
+                }
                 self.after_input(el, idx);
                 if state == ElementState::Released {
                     self.sync_menus();
