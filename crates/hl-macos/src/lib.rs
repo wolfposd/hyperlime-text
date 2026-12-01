@@ -8,6 +8,8 @@ use std::path::PathBuf;
 
 #[cfg(target_os = "macos")]
 mod apple_events;
+#[cfg(target_os = "macos")]
+mod window;
 
 /// Registers `callback` to receive the files macOS asks the app to open
 /// (Finder double-click, "Open With", Dock drops, `open -a App file`).
@@ -20,4 +22,17 @@ pub fn install_open_files_handler(callback: impl Fn(Vec<PathBuf>) + Send + 'stat
     apple_events::install(Box::new(callback));
     #[cfg(not(target_os = "macos"))]
     let _ = callback;
+}
+
+/// Shows `window` in front of the others without taking focus from the
+/// focused window (a drag ghost, a tooltip-like window). Returns false when
+/// the platform has no such call (the caller then shows it normally).
+pub fn order_front_without_focus(window: &impl raw_window_handle::HasWindowHandle) -> bool {
+    #[cfg(target_os = "macos")]
+    return window::order_front_without_focus(window);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        false
+    }
 }

@@ -263,7 +263,11 @@ impl Ghost {
         let (x, y) = ghost_origin(p);
         self.window.set_outer_position(LogicalPosition::new(x, y));
         if !self.shown {
-            self.window.set_visible(true);
+            // Not `set_visible(true)`: on macOS that makes the ghost the key
+            // window, the source window loses focus and the drag ends.
+            if !hl_macos::order_front_without_focus(&*self.window) {
+                self.window.set_visible(true);
+            }
             self.shown = true;
             self.render();
         }

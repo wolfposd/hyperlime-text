@@ -584,3 +584,40 @@ fn set_tabs_and_selection_api() {
     relayout(&mut ui, 400.0, &Style);
     assert_eq!(bar(&ui, id).tab_ids(), [7]);
 }
+
+#[test]
+fn a_reorder_drag_shows_the_tab_under_the_pointer_and_opens_a_gap() {
+    let (mut ui, _id) = setup(vec![Tab::new(1, "a"), Tab::new(2, "b"), Tab::new(3, "c")]);
+    let at = |ui: &mut Ui| -> Vec<(String, f32)> {
+        texts(ui)
+            .into_iter()
+            .filter(|(t, ..)| t.len() == 1 && t != "●" && t != "×")
+            .map(|(t, p, _)| (t, p.x))
+            .collect()
+    };
+    assert_eq!(
+        at(&mut ui),
+        [("a".into(), 10.0), ("b".into(), 90.0), ("c".into(), 170.0)]
+    );
+    // Grab "a" at x 40 and drag it to 130: past b's midpoint, so b slides
+    // into slot 0 and a (drawn last, on top) follows the pointer.
+    down(&mut ui, 40.0, MouseButton::Left, 1);
+    move_to(&mut ui, 130.0);
+    assert_eq!(
+        at(&mut ui),
+        [("b".into(), 10.0), ("c".into(), 170.0), ("a".into(), 100.0)]
+    );
+    // Far below the strip it is no reorder any more: normal layout.
+    ui.dispatch(&Event::PointerMove(Point::new(130.0, 200.0)));
+    assert_eq!(
+        at(&mut ui),
+        [("a".into(), 10.0), ("b".into(), 90.0), ("c".into(), 170.0)]
+    );
+    // Released: the layout is normal again (the app applies move_tab).
+    move_to(&mut ui, 130.0);
+    up(&mut ui, 130.0, MouseButton::Left);
+    assert_eq!(
+        at(&mut ui),
+        [("a".into(), 10.0), ("b".into(), 90.0), ("c".into(), 170.0)]
+    );
+}

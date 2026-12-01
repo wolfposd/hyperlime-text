@@ -407,10 +407,11 @@ impl Document {
         if let Some(n) = &self.scratch_name {
             return n.clone();
         }
-        self.path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map_or_else(|| "untitled".to_string(), |n| n.to_string_lossy().into())
+        if let Some(n) = self.path.as_ref().and_then(|p| p.file_name()) {
+            return n.to_string_lossy().into();
+        }
+        // Like Sublime: an unsaved buffer is named after its first line.
+        untitled_name(&self.view)
     }
 
     /// Window title: `name — Hyperlime`, prefixed by `• ` when dirty.
@@ -1055,6 +1056,26 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// Longest name (in chars) an unsaved buffer takes from its first line.
+const UNTITLED_NAME_MAX: usize = 50;
+
+/// The name of a buffer without a file: its first line, trimmed and cut to
+/// [`UNTITLED_NAME_MAX`] characters, or `untitled` when that is blank.
+fn untitled_name(view: &View) -> String {
+    let buf = view.buffer();
+    let line = buf.line_region(0);
+    // Only the start of a (possibly huge) first line is read.
+    let end = line.b.min(line.a + UNTITLED_NAME_MAX * 4);
+    let text = buf.substr(hl_text::Region::new(line.a, end));
+    let name: String = text.trim().chars().take(UNTITLED_NAME_MAX).collect();
+    let name = name.trim_end();
+    if name.is_empty() {
+        "untitled".to_string()
+    } else {
+        name.to_string()
+    }
 }
 
 #[cfg(test)]

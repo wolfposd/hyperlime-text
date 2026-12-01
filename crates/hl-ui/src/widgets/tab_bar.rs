@@ -143,6 +143,8 @@ struct Drag {
     index: usize,
     start_x: f32,
     x: f32,
+    /// Last pointer y (a drag far above or below the strip is not a reorder).
+    y: f32,
     active: bool,
 }
 
@@ -300,6 +302,67 @@ impl TabBar {
         (0..self.tabs.len()).map(|i| self.width(i)).sum()
     }
 
+    /// True if `(x, y)` is too far from the strip for a drag to be a
+    /// reorder (the app may move the tab to another group or window).
+    fn outside(&self, x: f32, y: f32, content: Rect) -> bool {
+        let tol = content.h;
+        y < content.y - tol || y > content.bottom() + tol || x < content.x || x > content.right()
+    }
+
+    /// Where tab `dragged` lands when released at `x`: the number of other
+    /// tabs whose midpoint is left of the pointer.
+    fn reorder_index(&self, dragged: usize, x: f32, content: Rect) -> usize {
+        let x = x - content.x + self.scroll_offset();
+        let mut new_index = 0;
+        let mut left = 0.0;
+        for i in 0..self.tabs.len() {
+            let w = self.width(i);
+            if i != dragged && left + w / 2.0 < x {
+                new_index += 1;
+            }
+            left += w;
+        }
+        new_index
+    }
+
+    /// While a drag reorders: the dragged tab's index, its rectangle under
+    /// the pointer, and where every tab is drawn meanwhile (the others
+    /// shifted to open a gap at the insertion point).
+    fn reorder_preview(&self, content: Rect) -> Option<(usize, Rect, Vec<Rect>)> {
+        let d = self.drag.filter(|d| d.active)?;
+        if d.index >= self.tabs.len() || self.outside(d.x, d.y, content) {
+            return None;
+        }
+        let target = self.reorder_index(d.index, d.x, content);
+        let dw = self.width(d.index);
+        let mut rects = Vec::with_capacity(self.tabs.len());
+        let mut left = 0.0;
+        let mut slot = 0;
+        for i in 0..self.tabs.len() {
+            if i == d.index {
+                rects.push(Rect::default());
+                continue;
+            }
+            if slot == target {
+                left += dw;
+            }
+            rects.push(Rect::new(
+                content.x + left - self.scroll_offset(),
+                content.y,
+                self.width(i),
+                content.h,
+            ));
+            left += self.width(i);
+            slot += 1;
+        }
+        // The dragged tab keeps the offset at which it was grabbed.
+        let orig = self.tab_rect(d.index, content)?;
+        let x = (orig.x + d.x - d.start_x).clamp(content.x, (content.right() - dw).max(content.x));
+        let dragged = Rect::new(x, content.y, dw, content.h);
+        rects[d.index] = dragged;
+        Some((d.index, dragged, rects))
+    }
+
     /// The rectangle of tab `index` inside `content`, given the scroll offset.
     pub fn tab_rect(&self, index: usize, content: Rect) -> Option<Rect> {
         self.tabs.get(index).map(|_| {
@@ -454,15 +517,28 @@ impl Widget for TabBar {
             .unwrap_or(fg.with_alpha(200));
         let node_hover = cx.attrs.has("hover");
         cx.list.push(DrawCmd::PushClip(c));
-        for i in 0..self.tabs.len() {
-            let Some(rect) = self.tab_rect(i, c) else {
-                continue;
+        // While reordering, the others make room and the dragged tab follows
+        // the pointer (painted last, on top).
+        let preview = self.reorder_preview(c);
+        let mut order: Vec<usize> = (0..self.tabs.len()).collect();
+        if let Some((d, ..)) = preview {
+            order.retain(|&i| i != d);
+            order.push(d);
+        }
+        for i in order {
+            let rect = match &preview {
+                Some((_, _, rects)) => rects[i],
+                None => match self.tab_rect(i, c) {
+                    Some(r) => r,
+                    None => continue,
+                },
             };
             if rect.right() <= c.x || rect.x >= c.right() {
                 continue;
             }
-            let selected = self.tabs[i].selected;
-            let hovered = node_hover && self.hover == Some(i);
+            let dragging = preview.as_ref().is_some_and(|(d, ..)| *d == i);
+            let selected = self.tabs[i].selected || dragging;
+            let hovered = node_hover && self.hover == Some(i) && preview.is_none();
             if selected || hovered {
                 // Rounded-top rectangle: a rounded rect extended below the
                 // tab and clipped to the tab's own rectangle.
@@ -522,6 +598,7 @@ impl Widget for TabBar {
                 let mut started = None;
                 if let Some(d) = &mut self.drag {
                     d.x = p.x;
+                    d.y = p.y;
                     if !d.active && (d.x - d.start_x).abs() > DRAG_THRESHOLD * cx.scale {
                         d.active = true;
                         started = Some(d.id);
@@ -570,6 +647,7 @@ impl Widget for TabBar {
                                     index: i,
                                     start_x: pos.x,
                                     x: pos.x,
+                                    y: pos.y,
                                     active: false,
                                 });
                             }
@@ -619,25 +697,8 @@ impl Widget for TabBar {
                 if let Some(d) = self.drag.take() {
                     // Released well outside the strip (the app may drop the
                     // tab into another group): no reorder.
-                    let tol = content.h;
-                    let outside = pos.y < content.y - tol
-                        || pos.y > content.bottom() + tol
-                        || pos.x < content.x
-                        || pos.x > content.right();
-                    if d.active && !outside {
-                        // Insertion index: non-dragged tabs whose midpoint is
-                        // left of the pointer; releasing past half of a
-                        // neighbour therefore moves the tab.
-                        let x = pos.x - content.x + self.scroll_offset();
-                        let mut new_index = 0;
-                        let mut left = 0.0;
-                        for (i, _) in self.tabs.iter().enumerate() {
-                            let w = self.width(i);
-                            if i != d.index && left + w / 2.0 < x {
-                                new_index += 1;
-                            }
-                            left += w;
-                        }
+                    if d.active && !self.outside(pos.x, pos.y, content) {
+                        let new_index = self.reorder_index(d.index, pos.x, content);
                         if new_index != d.index {
                             let id = self.tabs[d.index].id;
                             cx.emit("move_tab", json!({ "id": id, "index": new_index }));

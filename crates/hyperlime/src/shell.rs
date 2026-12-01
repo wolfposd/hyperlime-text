@@ -4546,6 +4546,30 @@ mod tests {
     }
 
     #[test]
+    fn an_unsaved_tab_is_named_after_its_first_line() {
+        let mut f = fx(FILES, false);
+        let selected = |f: &Fx| {
+            f.s.ui
+                .widget::<TabBar>(f.s.groups[0].tabs)
+                .unwrap()
+                .tabs()
+                .iter()
+                .find(|t| t.selected)
+                .map(|t| t.title.clone())
+                .unwrap()
+        };
+        f.run("new_file", json!({}));
+        f.s.paint();
+        assert_eq!(selected(&f), "untitled");
+        f.typ("  fn main() {");
+        f.key("enter");
+        f.typ("body");
+        f.s.paint();
+        assert_eq!(selected(&f), "fn main() {");
+        assert!(f.s.title().starts_with("• fn main() {"));
+    }
+
+    #[test]
     fn grid_layout_places_four_groups() {
         let mut f = fx(FILES, false);
         layout(&mut f, GRID);

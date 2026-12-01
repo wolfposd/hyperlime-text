@@ -1,6 +1,6 @@
 //! "Open documents" Apple Event handler (`aevt`/`odoc`).
 //!
-//! All `unsafe` in the crate lives here: calls into Objective-C for which
+//! Its `unsafe` (like that of `window.rs`) is confined to calls into Objective-C for which
 //! the generated bindings are `unsafe` or missing.
 #![allow(unsafe_code)]
 
