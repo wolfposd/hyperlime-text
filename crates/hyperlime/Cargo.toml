@@ -14,6 +14,7 @@ workspace = true
 hl-text.workspace = true
 hl-style.workspace = true
 hl-buffer.workspace = true
+hl-ipc = { path = "../hl-ipc" }
 hl-selection.workspace = true
 hl-view = { path = "../hl-view" }
 hl-syntax = { path = "../hl-syntax" }

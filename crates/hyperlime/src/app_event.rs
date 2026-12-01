@@ -17,6 +17,8 @@ pub enum AppEvent {
     Menu(String),
     /// A `.sublime-settings` file changed on disk.
     SettingsChanged,
+    /// The plugin host sent something (see [`crate::plugins`]).
+    Plugins,
 }
 
 impl From<HighlightsReady> for AppEvent {

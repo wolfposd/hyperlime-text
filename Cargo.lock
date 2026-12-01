@@ -1297,6 +1297,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hl-ipc"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "hl-keymap"
 version = "0.1.0"
 dependencies = [
@@ -1462,6 +1469,7 @@ dependencies = [
  "hl-build",
  "hl-commands",
  "hl-fuzzy",
+ "hl-ipc",
  "hl-keymap",
  "hl-macos",
  "hl-render",

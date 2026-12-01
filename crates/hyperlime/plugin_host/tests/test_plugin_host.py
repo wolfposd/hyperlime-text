@@ -1,0 +1,533 @@
+import os
+import threading
+import time
+import unittest
+
+from tests.support import HostTestCase, sublime, sublime_plugin
+
+Region = sublime.Region
+
+
+class NamingTests(unittest.TestCase):
+    def test_command_names(self):
+        n = sublime_plugin._command_name
+        self.assertEqual(n("ExampleCommand"), "example")
+        self.assertEqual(n("FooBarBazCommand"), "foo_bar_baz")
+        self.assertEqual(n("HTMLToTextCommand"), "html_to_text")
+        self.assertEqual(n("Plain"), "plain")
+
+        class MyThingCommand(sublime_plugin.TextCommand):
+            pass
+        self.assertEqual(MyThingCommand.name(), "my_thing")
+
+
+COMMANDS = '''
+import sublime, sublime_plugin
+
+class InsertHelloCommand(sublime_plugin.TextCommand):
+    def run(self, edit, text="Hello", at=0):
+        n = self.view.insert(edit, at, text)
+        self.view.settings().set("last_len", n)
+
+class UpperWordCommand(sublime_plugin.TextCommand):
+    def run(self, edit):
+        for r in self.view.sel():
+            w = self.view.word(r)
+            self.view.replace(edit, w, self.view.substr(w).upper())
+
+    def is_enabled(self, only=None):
+        return only != "never"
+
+    def is_visible(self):
+        return False
+
+    def is_checked(self):
+        return True
+
+    def description(self, **kw):
+        return "Upper " + str(kw.get("only"))
+
+class ShowMsgCommand(sublime_plugin.WindowCommand):
+    def run(self, msg):
+        self.window.status_message(msg)
+
+class PingCommand(sublime_plugin.ApplicationCommand):
+    def run(self):
+        sublime.status_message("pong")
+
+class BoomCommand(sublime_plugin.ApplicationCommand):
+    def run(self):
+        raise RuntimeError("boom")
+'''
+
+
+class CommandTests(HostTestCase):
+    def setUp(self):
+        super().setUp()
+        self.write("Demo/commands.py", COMMANDS)
+        self.vid = self.editor.add_view("abc def")
+
+    def test_load_registers_and_pushes(self):
+        res = self.load()
+        self.assertEqual(res, {"loaded": ["Demo.commands"], "errors": []})
+        self.assertEqual(self.command_names(), {
+            "text": ["insert_hello", "upper_word"],
+            "window": ["show_msg"],
+            "application": ["boom", "ping"]})
+
+    def test_text_command_inserts_and_reads_back(self):
+        self.load()
+        res = self.editor.run_text_command(self.vid, "insert_hello", {"text": "XY", "at": 3})
+        self.assertEqual(res, {"ran": True})
+        view = sublime.View(self.vid)
+        self.assertEqual(view.substr(Region(0, view.size())), "abcXY def")
+        self.assertEqual(view.settings().get("last_len"), 2)
+        sent = self.editor.called("view.insert")[0]
+        self.assertEqual((sent["point"], sent["text"]), (3, "XY"))
+
+    def test_text_command_uses_selection(self):
+        self.load()
+        self.editor.api_view_sel_set(self.vid, [[5, 5]])
+        self.editor.run_text_command(self.vid, "upper_word")
+        self.assertEqual(self.editor.views[self.vid]["text"], "abc DEF")
+
+    def test_edit_token_must_be_live(self):
+        view = sublime.View(self.vid)
+        with self.assertRaises(ValueError):
+            view.insert(sublime.Edit(12345), 0, "x")
+
+    def test_window_and_application_commands(self):
+        self.load()
+        wid = self.editor.api_app_active_window()
+        r = self.host.handle_request("command.run", {
+            "kind": "window", "name": "show_msg", "args": {"msg": "m1"}, "window_id": wid,
+            "view_id": 0})
+        self.assertEqual(r, {"ran": True})
+        r = self.host.handle_request("command.run", {
+            "kind": "application", "name": "ping", "args": None, "window_id": 0, "view_id": 0})
+        self.assertEqual(r, {"ran": True})
+        self.assertEqual(self.editor.status, ["m1", "pong"])
+
+    def test_unknown_and_failing_commands(self):
+        self.load()
+        self.assertEqual(self.host.handle_request("command.run", {
+            "kind": "application", "name": "nope", "args": None}), {"ran": False})
+        self.assertEqual(self.host.handle_request("command.run", {
+            "kind": "application", "name": "boom", "args": None}), {"ran": True})
+
+    def test_query(self):
+        self.load()
+
+        def q(what, args=None):
+            return self.host.handle_request("command.query", {
+                "kind": "text", "name": "upper_word", "args": args, "window_id": 0,
+                "view_id": self.vid, "what": what})
+        self.assertIs(q("is_enabled"), True)
+        self.assertIs(q("is_enabled", {"only": "never"}), False)
+        self.assertIs(q("is_visible"), False)
+        self.assertIs(q("is_checked"), True)
+        self.assertEqual(q("description", {"only": "x"}), "Upper x")
+        self.assertIsNone(self.host.handle_request("command.query", {
+            "kind": "text", "name": "missing", "args": None, "view_id": self.vid,
+            "what": "is_enabled"}))
+
+    def test_unknown_method_is_an_error(self):
+        with self.assertRaises(ValueError):
+            self.host.handle_request("nope.nothing", {})
+
+
+LISTENERS = '''
+import threading
+import sublime, sublime_plugin
+
+LOG = []
+
+class Rec(sublime_plugin.EventListener):
+    def on_modified(self, view):
+        LOG.append(("sync", "on_modified", view.id(), threading.current_thread().name))
+    def on_modified_async(self, view):
+        LOG.append(("async", "on_modified", view.id(), threading.current_thread().name))
+    def on_post_text_command(self, view, name, args):
+        LOG.append(("sync", "post_text", name, args))
+    def on_new_window(self, window):
+        LOG.append(("sync", "new_window", window.id()))
+    def on_close(self, view):
+        LOG.append(("sync", "close", view.id()))
+    def on_query_context(self, view, key, operator, operand, match_all):
+        if key == "hl_a":
+            return operand == 1
+        return None
+    def on_text_command(self, view, name, args):
+        if name == "old":
+            return ("new", {"x": 1})
+        if name == "str":
+            return "just_name"
+        return None
+    def on_window_command(self, window, name, args):
+        if name == "wold":
+            return ("wnew", None)
+
+class Second(sublime_plugin.EventListener):
+    def on_query_context(self, view, key, operator, operand, match_all):
+        if key == "hl_a":
+            return True      # must lose against the first listener
+        if key == "hl_b":
+            return False
+        return None
+
+class PerView(sublime_plugin.ViewEventListener):
+    created = []
+    @classmethod
+    def is_applicable(cls, settings):
+        return settings.get("syntax_ok") is True
+    def __init__(self, view):
+        super().__init__(view)
+        PerView.created.append(view.id())
+    def on_modified(self):
+        LOG.append(("sync", "pv_modified", self.view.id()))
+    def on_modified_async(self):
+        LOG.append(("async", "pv_modified", self.view.id()))
+    def on_query_context(self, key, operator, operand, match_all):
+        if key == "hl_c":
+            return True
+'''
+
+
+class EventTests(HostTestCase):
+    def setUp(self):
+        super().setUp()
+        self.write("Ev/listeners.py", LISTENERS)
+        self.v1 = self.editor.add_view("one")
+        self.editor.views[self.v1]["settings"]["syntax_ok"] = True
+        self.v2 = self.editor.add_view("two")
+        self.load()
+        self.mod = __import__("Ev.listeners", fromlist=["LOG"])
+
+    def wait_log(self, entry, timeout=5):
+        end = time.time() + timeout
+        while time.time() < end:
+            if entry in self.mod.LOG or any(e[:3] == entry[:3] for e in self.mod.LOG
+                                            if len(entry) == 3 and e[:3] == entry):
+                return
+            time.sleep(0.01)
+        self.fail("%r not logged: %r" % (entry, self.mod.LOG))
+
+    def test_sync_and_async_dispatch(self):
+        self.host.handle_notification("event", {"name": "on_modified", "view_id": self.v1})
+        kinds = [(e[0], e[1]) for e in self.mod.LOG]
+        self.assertIn(("sync", "on_modified"), kinds)
+        self.assertIn(("sync", "pv_modified"), kinds)  # applicable view
+        deadline = time.time() + 5
+        while time.time() < deadline and len([e for e in self.mod.LOG if e[0] == "async"]) < 2:
+            time.sleep(0.01)
+        asyncs = [e for e in self.mod.LOG if e[0] == "async"]
+        self.assertEqual(sorted(e[1] for e in asyncs), ["on_modified", "pv_modified"])
+        thread_names = [e[3] for e in asyncs if len(e) > 3]
+        self.assertEqual(thread_names, ["hl-async"])
+
+    def test_view_listener_applicability_and_cleanup(self):
+        self.host.handle_notification("event", {"name": "on_modified", "view_id": self.v2})
+        self.assertNotIn(("sync", "pv_modified", self.v2), self.mod.LOG)
+        self.assertEqual(self.mod.PerView.created, [self.v1])  # created once, at load
+        self.host.handle_notification("event", {"name": "on_close", "view_id": self.v1})
+        self.assertNotIn(self.v1, sublime_plugin._view_listeners)
+
+    def test_other_events(self):
+        self.host.handle_notification("event", {
+            "name": "on_post_text_command", "view_id": self.v1, "command": "foo", "args": {"a": 1}})
+        self.host.handle_notification("event", {"name": "on_new_window", "window_id": 5})
+        self.assertIn(("sync", "post_text", "foo", {"a": 1}), self.mod.LOG)
+        self.assertIn(("sync", "new_window", 5), self.mod.LOG)
+
+    def test_query_context(self):
+        def q(key, operand=True, view=None):
+            return self.host.handle_request("event.query_context", {
+                "view_id": view or self.v2, "key": key, "operator": sublime.OP_EQUAL,
+                "operand": operand, "match_all": False})
+        self.assertIsNone(q("unknown_key"))
+        self.assertIs(q("hl_a", 1), True)
+        self.assertIs(q("hl_a", 2), False)      # first listener answers, the second is ignored
+        self.assertIs(q("hl_b"), False)
+        self.assertIsNone(q("hl_c", view=self.v2))
+        self.assertIs(q("hl_c", view=self.v1), True)  # view listener
+
+    def test_on_text_command_rewrite(self):
+        def r(name, args=None):
+            return self.host.handle_request("event.on_text_command", {
+                "view_id": self.v1, "name": name, "args": args})
+        self.assertEqual(r("old"), ["new", {"x": 1}])
+        self.assertEqual(r("str"), ["just_name", None])
+        self.assertIsNone(r("other"))
+        self.assertEqual(self.host.handle_request("event.on_window_command", {
+            "window_id": 1, "name": "wold", "args": None}), ["wnew", None])
+        self.assertIsNone(self.host.handle_request("event.on_window_command", {
+            "window_id": 1, "name": "else", "args": None}))
+
+
+class LoadingTests(HostTestCase):
+    def test_relative_import_and_hooks_order(self):
+        self.write("Pkg/helpers.py", "VALUE = 41\n")
+        self.write("Pkg/plugin.py", '''
+            import sublime, sublime_plugin
+            from .helpers import VALUE
+            from . import helpers
+            SEEN = {}
+
+            def plugin_loaded():
+                SEEN["loaded"] = True
+                SEEN["value"] = VALUE + 1
+
+            def plugin_unloaded():
+                SEEN["unloaded"] = True
+
+            class ValueCommand(sublime_plugin.ApplicationCommand):
+                def run(self):
+                    sublime.status_message(str(helpers.VALUE))
+        ''')
+        self.write("Pkg/sub/__init__.py", "")
+        self.write("Pkg/sub/deep.py", "X = 1\n")
+        res = self.load()
+        # helpers.py is a top-level file, so it is loaded as a plugin too
+        self.assertEqual(res["loaded"], ["Pkg.helpers", "Pkg.plugin"])
+        self.assertEqual(res["errors"], [])
+        import sys
+        mod = sys.modules["Pkg.plugin"]
+        self.assertEqual(mod.SEEN, {"loaded": True, "value": 42})
+        self.host.handle_request("command.run", {"kind": "application", "name": "value",
+                                                 "args": None})
+        self.assertEqual(self.editor.status, ["41"])
+        self.host.handle_request("host.shutdown", {})
+        self.assertTrue(mod.SEEN.get("unloaded"))
+        self.assertTrue(self.host.exit_requested)
+
+    def test_commands_pushed_before_plugin_loaded(self):
+        self.write("Pkg/p.py", '''
+            import sublime_plugin
+            SNAP = []
+            def plugin_loaded():
+                import _hl_ipc
+                SNAP.append(list(_hl_ipc.get_backend().notifications))
+            class AaaCommand(sublime_plugin.ApplicationCommand):
+                def run(self): pass
+        ''')
+        self.load()
+        import sys
+        snap = sys.modules["Pkg.p"].SNAP[0]
+        self.assertEqual(snap[0][0], "commands.changed")
+        self.assertEqual(snap[0][1]["application"], ["aaa"])
+
+    def test_import_errors_are_reported_and_skipped(self):
+        self.write("Bad/broken.py", "import does_not_exist_zzz\n")
+        self.write("Bad/syntax.py", "def (:\n")
+        self.write("Good/ok.py", '''
+            import sublime_plugin
+            class FineCommand(sublime_plugin.ApplicationCommand):
+                def run(self): pass
+        ''')
+        res = self.load()
+        self.assertEqual(res["loaded"], ["Good.ok"])
+        self.assertEqual(len(res["errors"]), 2)
+        self.assertTrue(any("Bad.broken" in e and "does_not_exist_zzz" in e for e in res["errors"]))
+        self.assertTrue(any("Bad.syntax" in e for e in res["errors"]))
+        self.assertEqual(self.command_names()["application"], ["fine"])
+
+    def test_imported_commands_are_registered_in_importing_module(self):
+        self.write("Pkg/impl.py", '''
+            import sublime_plugin
+            class ImplCommand(sublime_plugin.ApplicationCommand):
+                def run(self): pass
+        ''')
+        self.write("Pkg/main.py", "from .impl import *\n")
+        self.load()
+        self.assertEqual(self.command_names()["application"], ["impl"])
+
+    def test_reload_single_file(self):
+        path = self.write("Rl/p.py", '''
+            import sublime_plugin
+            LOG = []
+            def plugin_unloaded(): print("bye-old")
+            class OneCommand(sublime_plugin.ApplicationCommand):
+                def run(self): pass
+            class KeepCommand(sublime_plugin.ApplicationCommand):
+                def run(self): pass
+        ''')
+        self.write("Rl/other.py", '''
+            import sublime_plugin
+            class OtherCommand(sublime_plugin.ApplicationCommand):
+                def run(self): pass
+        ''')
+        self.load()
+        self.assertEqual(self.command_names()["application"], ["keep", "one", "other"])
+        self.write("Rl/p.py", '''
+            import sublime_plugin
+            class TwoCommand(sublime_plugin.ApplicationCommand):
+                def run(self): pass
+            class KeepCommand(sublime_plugin.ApplicationCommand):
+                def run(self): pass
+        ''')
+        res = self.host.handle_request("plugins.reload", {"path": path})
+        self.assertEqual(res, {"loaded": ["Rl.p"], "errors": []})
+        self.assertEqual(self.command_names()["application"], ["keep", "other", "two"])
+
+    def test_reload_with_error_unregisters(self):
+        path = self.write("Rl/p.py", '''
+            import sublime_plugin
+            class OneCommand(sublime_plugin.ApplicationCommand):
+                def run(self): pass
+        ''')
+        self.load()
+        self.write("Rl/p.py", "raise RuntimeError('nope')\n")
+        res = self.host.handle_request("plugins.reload", {"path": path})
+        self.assertEqual(res["loaded"], [])
+        self.assertEqual(len(res["errors"]), 1)
+        self.assertEqual(self.command_names()["application"], [])
+
+    def test_reload_deleted_file_and_nested_file(self):
+        p = self.write("Rl/p.py", '''
+            import sublime_plugin
+            from .lib import util
+            class UseCommand(sublime_plugin.ApplicationCommand):
+                def run(self): pass
+        ''')
+        self.write("Rl/lib/__init__.py", "")
+        util = self.write("Rl/lib/util.py", "N = 1\n")
+        self.load()
+        import sys
+        self.assertEqual(sys.modules["Rl.lib.util"].N, 1)
+        self.write("Rl/lib/util.py", "N = 2\n")
+        res = self.host.handle_request("plugins.reload", {"path": util})
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(sys.modules["Rl.lib.util"].N, 2)
+        self.assertEqual(self.command_names()["application"], ["use"])
+        os.remove(p)
+        res = self.host.handle_request("plugins.reload", {"path": p})
+        self.assertEqual(res, {"loaded": [], "errors": []})
+        self.assertEqual(self.command_names()["application"], [])
+
+    def test_reload_outside_packages(self):
+        res = self.host.handle_request("plugins.reload", {"path": "/etc/passwd"})
+        self.assertEqual(res["loaded"], [])
+        self.assertTrue(res["errors"])
+
+
+class CallbackTests(HostTestCase):
+    def test_quick_panel_select(self):
+        win = sublime.Window(self.editor.api_app_active_window())
+        picked = []
+        highlighted = []
+        win.show_quick_panel(["a", ["b", "detail"], sublime.QuickPanelItem("c", "d")],
+                             picked.append, selected_index=1, on_highlight=highlighted.append,
+                             placeholder="pick")
+        qp = self.editor.quick_panels[0]
+        self.assertEqual(qp["items"][0], "a")
+        self.assertEqual(qp["items"][1], ["b", "detail"])
+        self.assertEqual(qp["items"][2]["trigger"], "c")
+        self.assertEqual((qp["selected_index"], qp["placeholder"]), (1, "pick"))
+        self.host.handle_notification("callback", {"token": qp["highlight_token"], "args": [2]})
+        self.host.handle_notification("callback", {"token": qp["token"], "args": [2]})
+        self.assertEqual((highlighted, picked), ([2], [2]))
+        # tokens are dropped after the terminal call
+        self.host.handle_notification("callback", {"token": qp["token"], "args": [0]})
+        self.host.handle_notification("callback", {"token": qp["highlight_token"], "args": [0]})
+        self.assertEqual((highlighted, picked), ([2], [2]))
+
+    def test_quick_panel_cancel(self):
+        win = sublime.Window(self.editor.api_app_active_window())
+        picked = []
+        win.show_quick_panel(["a"], picked.append)
+        self.host.handle_notification("callback", {
+            "token": self.editor.quick_panels[0]["token"], "args": [-1]})
+        self.assertEqual(picked, [-1])
+
+    def test_input_panel(self):
+        win = sublime.Window(self.editor.api_app_active_window())
+        done, change, cancel = [], [], []
+        self.assertIsNone(win.show_input_panel("Name:", "x", done.append, change.append,
+                                               lambda: cancel.append(1)))
+        ip = self.editor.input_panels[0]
+        self.host.handle_notification("callback", {"token": ip["change_token"], "args": ["xy"]})
+        self.host.handle_notification("callback", {"token": ip["done_token"], "args": ["xyz"]})
+        self.host.handle_notification("callback", {"token": ip["cancel_token"], "args": []})
+        self.assertEqual((done, change, cancel), (["xyz"], ["xy"], []))
+
+
+class TimerTests(HostTestCase):
+    def test_set_timeout_runs_on_main_thread(self):
+        box = []
+        done = threading.Event()
+
+        def cb():
+            box.append(threading.current_thread().name)
+            done.set()
+        start = time.monotonic()
+        sublime.set_timeout(cb, 50)
+        self.assertTrue(done.wait(5))
+        self.assertEqual(box, ["hl-main"])
+        self.assertGreaterEqual(time.monotonic() - start, 0.04)
+
+    def test_set_timeout_async_and_order(self):
+        order = []
+        done = threading.Event()
+        sublime.set_timeout_async(lambda: (order.append("late"), done.set()), 80)
+        sublime.set_timeout_async(lambda: order.append("early"), 10)
+        self.assertTrue(done.wait(5))
+        self.assertEqual(order, ["early", "late"])
+
+    def test_main_thread_call_serves_requests_while_waiting(self):
+        """A main-thread API call keeps serving incoming editor requests."""
+        from _hl_ipc import Channel
+        import io
+
+        served = []
+
+        class Handler(object):
+            exit_requested = False
+
+            def handle_request(self, method, params):
+                served.append(method)
+                return {"echo": params}
+
+            def handle_notification(self, method, params):
+                served.append(method)
+
+        class Pipe(object):
+            """Line-buffered in-memory pipe usable as rfile and wfile."""
+            def __init__(self):
+                self.q = __import__("queue").Queue()
+
+            def write(self, s):
+                self.q.put(s)
+
+            def flush(self):
+                pass
+
+            def __iter__(self):
+                while True:
+                    s = self.q.get()
+                    if s is None:
+                        return
+                    yield s
+
+        to_host, from_host = Pipe(), Pipe()
+        ch = Channel(to_host, from_host, self.dispatcher, Handler())
+        ch.start_reader()
+        import json
+
+        def editor_side():
+            # wait for host's request, send a nested request first, then answer
+            msg = json.loads(next(iter(from_host)))
+            to_host.write(json.dumps({"id": 77, "method": "ping", "params": {"a": 1}}) + "\n")
+            nested = json.loads(next(iter(from_host)))
+            assert nested == {"id": 77, "result": {"echo": {"a": 1}}}, nested
+            to_host.write(json.dumps({"id": msg["id"], "result": "done"}) + "\n")
+        t = threading.Thread(target=editor_side)
+        t.start()
+        result = self.on_main(lambda: ch.call("app.thing", {"x": 1}))
+        t.join(5)
+        self.assertEqual(result, "done")
+        self.assertEqual(served, ["ping"])
+        to_host.write(None)
+
+
+if __name__ == "__main__":
+    unittest.main()

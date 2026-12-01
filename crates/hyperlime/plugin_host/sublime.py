@@ -1,0 +1,1500 @@
+"""Hyperlime's implementation of the ``sublime`` module.
+
+Written from the public Sublime Text API documentation. Everything that needs
+the editor goes through :mod:`_hl_ipc` (``view.*``, ``window.*``, ``app.*``,
+``settings.*`` requests, see ``docs/plugin-protocol.md``); the rest (regions,
+selections, argument handling, ``find_all`` formatting, ...) is pure Python.
+
+Handles are plain ints on the wire; ``0`` means "none" and becomes ``None``.
+"""
+
+import itertools
+import json
+import os
+import re
+import sys
+import threading
+
+import _hl_ipc
+
+# ---------------------------------------------------------------------------
+# Constants. Where the public docs give no numeric value, the values below are
+# Hyperlime's own and form part of the editor/host protocol.
+# ---------------------------------------------------------------------------
+
+# find / find_all flags
+LITERAL = 1
+IGNORECASE = 2
+
+# Selector / context operators
+OP_EQUAL = 0
+OP_NOT_EQUAL = 1
+OP_REGEX_MATCH = 2
+OP_NOT_REGEX_MATCH = 3
+OP_REGEX_CONTAINS = 4
+OP_NOT_REGEX_CONTAINS = 5
+
+# View.classify() / find_by_class() / expand_by_class() bits
+CLASS_WORD_START = 1
+CLASS_WORD_END = 2
+CLASS_PUNCTUATION_START = 4
+CLASS_PUNCTUATION_END = 8
+CLASS_SUB_WORD_START = 16
+CLASS_SUB_WORD_END = 32
+CLASS_LINE_START = 64
+CLASS_LINE_END = 128
+CLASS_EMPTY_LINE = 256
+
+# add_regions flags
+DRAW_EMPTY = 1
+HIDE_ON_MINIMAP = 2
+DRAW_EMPTY_AS_OVERWRITE = 4
+PERSISTENT = 8
+DRAW_NO_FILL = 16
+DRAW_NO_OUTLINE = 32
+DRAW_SOLID_UNDERLINE = 64
+DRAW_STIPPLED_UNDERLINE = 128
+DRAW_SQUIGGLY_UNDERLINE = 256
+HIDDEN = 512
+NO_UNDO = 1024
+
+# open_file / new_file flags
+ENCODED_POSITION = 1
+TRANSIENT = 2
+FORCE_GROUP = 4
+ADD_TO_SELECTION = 8
+SEMI_TRANSIENT = 16
+REPLACE_MRU = 32
+CLEAR_TO_RIGHT = 64
+FORCE_CLONE = 128
+
+# show_quick_panel flags
+MONOSPACE_FONT = 1
+KEEP_OPEN_ON_FOCUS_LOST = 2
+WANT_EVENT = 4
+
+# popups / hover
+HTML = 1
+COOPERATE_WITH_AUTO_COMPLETE = 2
+HIDE_ON_MOUSE_MOVE = 4
+HIDE_ON_MOUSE_MOVE_AWAY = 8
+KEEP_ON_SELECTION_MODIFIED = 16
+HOVER_TEXT = 1
+HOVER_GUTTER = 2
+HOVER_MARGIN = 3
+
+# Phantom layouts
+LAYOUT_INLINE = 0
+LAYOUT_BELOW = 1
+LAYOUT_BLOCK = 2
+
+# Completions
+INHIBIT_WORD_COMPLETIONS = 8
+INHIBIT_EXPLICIT_COMPLETIONS = 16
+INHIBIT_REORDER = 32
+DYNAMIC_COMPLETIONS = 64
+COMPLETION_FLAG_KEEP_PREFIX = 1
+COMPLETION_FLAG_INHIBIT_WORD_COMPLETIONS = 2
+COMPLETION_FLAG_INHIBIT_EXPLICIT_COMPLETIONS = 4
+
+# Dialogs
+DIALOG_CANCEL = 0
+DIALOG_YES = 1
+DIALOG_NO = 2
+
+# Kinds (id, letter, name)
+KIND_ID_AMBIGUOUS = 0
+KIND_ID_KEYWORD = 1
+KIND_ID_TYPE = 2
+KIND_ID_FUNCTION = 3
+KIND_ID_NAMESPACE = 4
+KIND_ID_NAVIGATION = 5
+KIND_ID_MARKUP = 6
+KIND_ID_VARIABLE = 7
+KIND_ID_SNIPPET = 8
+KIND_ID_COLOR_REDISH = 9
+KIND_ID_COLOR_ORANGISH = 10
+KIND_ID_COLOR_YELLOWISH = 11
+KIND_ID_COLOR_GREENISH = 12
+KIND_ID_COLOR_CYANISH = 13
+KIND_ID_COLOR_BLUISH = 14
+KIND_ID_COLOR_PURPLISH = 15
+KIND_ID_COLOR_PINKISH = 16
+KIND_ID_COLOR_DARK = 17
+KIND_ID_COLOR_LIGHT = 18
+
+KIND_AMBIGUOUS = (KIND_ID_AMBIGUOUS, "", "")
+KIND_KEYWORD = (KIND_ID_KEYWORD, "", "")
+KIND_TYPE = (KIND_ID_TYPE, "", "")
+KIND_FUNCTION = (KIND_ID_FUNCTION, "", "")
+KIND_NAMESPACE = (KIND_ID_NAMESPACE, "", "")
+KIND_NAVIGATION = (KIND_ID_NAVIGATION, "", "")
+KIND_MARKUP = (KIND_ID_MARKUP, "", "")
+KIND_VARIABLE = (KIND_ID_VARIABLE, "", "")
+KIND_SNIPPET = (KIND_ID_SNIPPET, "s", "Snippet")
+
+# ---------------------------------------------------------------------------
+# Environment (filled by host.init)
+# ---------------------------------------------------------------------------
+
+_env = {
+    "packages_path": "",
+    "installed_packages_path": "",
+    "cache_path": "",
+    "user_dir": "",
+    "platform": "linux",
+    "arch": "x64",
+    "version": 4200,
+    "channel": "stable",
+}
+
+
+def _init(packages_path="", installed_packages_path="", cache_path="", user_dir="",
+          platform="linux", arch="x64", version=4200, channel="stable", **_ignored):
+    """Record the values given by ``host.init``."""
+    _env.update(
+        packages_path=packages_path, installed_packages_path=installed_packages_path,
+        cache_path=cache_path, user_dir=user_dir, platform=platform, arch=arch,
+        version=version, channel=channel)
+
+
+def packages_path():
+    """Path of the ``Packages`` directory."""
+    return _env["packages_path"]
+
+
+def installed_packages_path():
+    """Path of the directory holding ``.sublime-package`` archives."""
+    return _env["installed_packages_path"]
+
+
+def cache_path():
+    """Path of the cache directory."""
+    return _env["cache_path"]
+
+
+def executable_path():
+    """Path of the editor executable (unknown to the host: empty)."""
+    return ""
+
+
+def platform():
+    """``"osx"``, ``"linux"`` or ``"windows"``."""
+    return _env["platform"]
+
+
+def arch():
+    """``"x32"``, ``"x64"`` or ``"arm64"``."""
+    return _env["arch"]
+
+
+def version():
+    """The editor build number as a string."""
+    return str(_env["version"])
+
+
+def channel():
+    """``"stable"`` or ``"dev"``."""
+    return _env["channel"]
+
+
+def log_message(msg):
+    _hl_ipc.log(msg)
+
+
+# ---------------------------------------------------------------------------
+# Callback registry (quick panel / input panel callbacks)
+# ---------------------------------------------------------------------------
+
+_callbacks = {}
+_callbacks_lock = threading.Lock()
+_token_ids = itertools.count(1)
+
+
+def _new_token(fn, group, terminal):
+    """Register ``fn``; ``group`` is a list shared by sibling tokens that are
+    all dropped once a ``terminal`` token fires."""
+    token = next(_token_ids)
+    group.append(token)
+    with _callbacks_lock:
+        _callbacks[token] = (fn, group, terminal)
+    return token
+
+
+def _run_callback(token, args):
+    """Run the callback registered under ``token`` (``callback`` notification)."""
+    with _callbacks_lock:
+        entry = _callbacks.get(token)
+        if entry is None:
+            return False
+        fn, group, terminal = entry
+        if terminal:
+            for t in group:
+                _callbacks.pop(t, None)
+    fn(*(args or []))
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Timers, logging, dialogs, clipboard
+# ---------------------------------------------------------------------------
+
+def set_timeout(callback, delay=0):
+    """Run ``callback`` on the main thread after ``delay`` milliseconds."""
+    _hl_ipc.dispatcher.schedule(delay, callback, False)
+
+
+def set_timeout_async(callback, delay=0):
+    """Run ``callback`` on the async worker thread after ``delay`` ms."""
+    _hl_ipc.dispatcher.schedule(delay, callback, True)
+
+
+def status_message(string):
+    """Show a message in the status bar."""
+    _hl_ipc.call("app.status_message", message=str(string))
+
+
+def error_message(string):
+    """Show an error (status bar + log)."""
+    _hl_ipc.call("app.error_message", message=str(string))
+
+
+def message_dialog(string):
+    """Show a message dialog."""
+    _hl_ipc.call("app.message_dialog", message=str(string))
+
+
+def ok_cancel_dialog(msg, ok_title="", title=""):
+    """STUB: logs the message and returns False (cancelled)."""
+    _hl_ipc.log("ok_cancel_dialog (stub, answering cancel): %s" % msg)
+    return False
+
+
+def yes_no_cancel_dialog(msg, yes_title="", no_title="", title=""):
+    """STUB: logs the message and returns DIALOG_CANCEL."""
+    _hl_ipc.log("yes_no_cancel_dialog (stub, answering cancel): %s" % msg)
+    return DIALOG_CANCEL
+
+
+def open_dialog(*args, **kwargs):
+    """STUB: file dialogs are not available; the callback gets no files."""
+    _hl_ipc.log("open_dialog is not supported")
+
+
+save_dialog = select_folder_dialog = open_dialog
+
+
+def get_clipboard(size_limit=16777216):
+    """Return the clipboard text (truncated to ``size_limit`` characters)."""
+    text = _hl_ipc.call("app.get_clipboard") or ""
+    return text[:size_limit]
+
+
+def get_clipboard_async(callback, size_limit=16777216):
+    """Callback form of :func:`get_clipboard`; ``callback`` runs on the main
+    thread."""
+    text = get_clipboard(size_limit)
+    set_timeout(lambda: callback(text), 0)
+
+
+def set_clipboard(text):
+    """Replace the clipboard text."""
+    _hl_ipc.call("app.set_clipboard", text=str(text))
+
+
+def run_command(cmd, args=None):
+    """Run an application command."""
+    _hl_ipc.call("app.run_command", name=cmd, args=args)
+
+
+def log_commands(flag):
+    _hl_ipc.call("app.log_commands", flag=bool(flag))
+
+
+def log_input(flag):
+    _hl_ipc.call("app.log_input", flag=bool(flag))
+
+
+def log_result_regex(flag):
+    """No-op (no editor equivalent)."""
+
+
+def log_indexing(flag):
+    """No-op."""
+
+
+def log_build_systems(flag):
+    """No-op."""
+
+
+def windows():
+    """All open windows."""
+    return [Window(i) for i in _hl_ipc.call("app.windows") or []]
+
+
+def active_window():
+    """The frontmost window, or None."""
+    wid = _hl_ipc.call("app.active_window")
+    return Window(wid) if wid else None
+
+
+def score_selector(scope, selector):
+    """Score of ``selector`` against ``scope`` (0 = no match)."""
+    return _hl_ipc.call("app.score_selector", scope=scope, selector=selector)
+
+
+def find_resources(pattern):
+    """Resource paths (``Packages/...``) whose file name matches ``pattern``."""
+    return list(_hl_ipc.call("app.find_resources", pattern=pattern) or [])
+
+
+def load_resource(name):
+    """Load a text resource. Raises ``FileNotFoundError`` if missing."""
+    try:
+        return _hl_ipc.call("app.load_resource", name=name)
+    except RuntimeError as exc:
+        raise FileNotFoundError("%s: %s" % (name, exc))
+
+
+def load_binary_resource(name):
+    """Load a resource as bytes (read from the packages directory).
+
+    Raises ``FileNotFoundError`` if missing.
+    """
+    parts = name.replace("\\", "/").split("/")
+    if parts and parts[0] == "Packages":
+        path = os.path.join(packages_path(), *parts[1:])
+        try:
+            with open(path, "rb") as fh:
+                return fh.read()
+        except OSError:
+            pass
+    raise FileNotFoundError(name)
+
+
+def load_settings(base_name):
+    """Settings object for ``<base_name>`` (``X.sublime-settings``)."""
+    return Settings({"file": base_name})
+
+
+def save_settings(base_name):
+    """Persist the user layer of ``base_name``."""
+    _hl_ipc.call("settings.save", file=base_name)
+
+
+# -- syntaxes / color schemes (stubs) ---------------------------------------
+
+class Syntax(object):
+    """Description of a syntax definition."""
+
+    def __init__(self, path="", name="", hidden=False, scope=""):
+        self.path = path
+        self.name = name
+        self.hidden = hidden
+        self.scope = scope
+
+    def __eq__(self, other):
+        return isinstance(other, Syntax) and self.path == other.path
+
+    def __hash__(self):
+        return hash(self.path)
+
+    def __repr__(self):
+        return "Syntax(%r)" % (self.path,)
+
+
+def list_syntaxes():
+    """STUB: no syntax index in the host."""
+    return []
+
+
+def find_syntax_by_name(name):
+    return []
+
+
+def find_syntax_for_file(path, first_line=""):
+    return None
+
+
+def syntax_from_path(path):
+    return None
+
+
+def list_color_schemes():
+    return []
+
+
+def load_color_scheme(name):
+    return None
+
+
+def get_macro():
+    return []
+
+
+# -- value encoding ----------------------------------------------------------
+
+def _strip_json_extras(text):
+    """Remove ``//`` / ``/* */`` comments and trailing commas outside strings."""
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == '"':
+                    break
+                j += 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif c == "/" and text[i + 1:i + 2] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+        elif c == "/" and text[i + 1:i + 2] == "*":
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+        else:
+            out.append(c)
+            i += 1
+    cleaned = "".join(out)
+    # trailing commas: re-scan outside strings
+    res = []
+    i, n = 0, len(cleaned)
+    while i < n:
+        c = cleaned[i]
+        if c == '"':
+            j = i + 1
+            while j < n:
+                if cleaned[j] == "\\":
+                    j += 2
+                    continue
+                if cleaned[j] == '"':
+                    break
+                j += 1
+            res.append(cleaned[i:j + 1])
+            i = j + 1
+        elif c == ",":
+            k = i + 1
+            while k < n and cleaned[k] in " \t\r\n":
+                k += 1
+            if k < n and cleaned[k] in "]}":
+                i += 1
+            else:
+                res.append(c)
+                i += 1
+        else:
+            res.append(c)
+            i += 1
+    return "".join(res)
+
+
+def decode_value(string):
+    """Decode JSON that may contain comments and trailing commas."""
+    return json.loads(_strip_json_extras(string))
+
+
+def encode_value(value, pretty=False):
+    """Encode ``value`` as JSON."""
+    if pretty:
+        return json.dumps(value, indent=4, ensure_ascii=False)
+    return json.dumps(value, ensure_ascii=False)
+
+
+_VAR_RE = re.compile(r"\$\{(\w+)(?::([^}]*))?\}|\$(\w+)")
+
+
+def expand_variables(value, variables):
+    """Expand ``${name}``, ``${name:default}`` and ``$name`` in ``value``
+    (a string, list or dict, recursively)."""
+    if isinstance(value, str):
+        def repl(m):
+            name = m.group(1) or m.group(3)
+            if name in variables:
+                return str(variables[name])
+            if m.group(2) is not None:
+                return m.group(2)
+            return m.group(0)
+        return _VAR_RE.sub(repl, value)
+    if isinstance(value, list):
+        return [expand_variables(v, variables) for v in value]
+    if isinstance(value, dict):
+        return dict((k, expand_variables(v, variables)) for k, v in value.items())
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Region
+# ---------------------------------------------------------------------------
+
+class Region(object):
+    """A range of text from ``a`` to ``b``; ``a > b`` means reversed."""
+
+    __slots__ = ("a", "b", "xpos")
+
+    def __init__(self, a, b=None, xpos=-1):
+        self.a = int(a)
+        self.b = self.a if b is None else int(b)
+        self.xpos = xpos
+
+    def begin(self):
+        return self.a if self.a < self.b else self.b
+
+    def end(self):
+        return self.b if self.a < self.b else self.a
+
+    def size(self):
+        return abs(self.b - self.a)
+
+    def empty(self):
+        return self.a == self.b
+
+    def to_tuple(self):
+        return (self.a, self.b)
+
+    def contains(self, x):
+        """Whether the point or region ``x`` lies within this region
+        (end points inclusive)."""
+        if isinstance(x, Region):
+            return self.begin() <= x.begin() and x.end() <= self.end()
+        return self.begin() <= x <= self.end()
+
+    def intersects(self, region):
+        """Whether the regions overlap. An empty region intersects when it
+        lies within the other (end points inclusive)."""
+        if self.empty() or region.empty():
+            e, o = (self, region) if self.empty() else (region, self)
+            return o.begin() <= e.a <= o.end()
+        return self.begin() < region.end() and region.begin() < self.end()
+
+    def intersection(self, region):
+        """The overlapping part (an empty region if they do not overlap)."""
+        start = max(self.begin(), region.begin())
+        stop = min(self.end(), region.end())
+        if start > stop:
+            return Region(start, start)
+        return Region(start, stop)
+
+    def cover(self, region):
+        """The smallest region covering both."""
+        return Region(min(self.begin(), region.begin()), max(self.end(), region.end()))
+
+    def cut(self, region):
+        """This region minus ``region``: a list of 0, 1 or 2 regions."""
+        if not self.intersects(region) or region.empty():
+            return [Region(self.a, self.b)]
+        pieces = []
+        if region.begin() > self.begin():
+            pieces.append(Region(self.begin(), region.begin()))
+        if region.end() < self.end():
+            pieces.append(Region(region.end(), self.end()))
+        return pieces
+
+    def __eq__(self, other):
+        return isinstance(other, Region) and self.a == other.a and self.b == other.b
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+    def __lt__(self, other):
+        return (self.begin(), self.end()) < (other.begin(), other.end())
+
+    def __le__(self, other):
+        return (self.begin(), self.end()) <= (other.begin(), other.end())
+
+    def __gt__(self, other):
+        return (self.begin(), self.end()) > (other.begin(), other.end())
+
+    def __ge__(self, other):
+        return (self.begin(), self.end()) >= (other.begin(), other.end())
+
+    def __hash__(self):
+        return hash((self.a, self.b))
+
+    def __len__(self):
+        return self.size()
+
+    def __bool__(self):
+        # An empty region is still a region (``if region:`` must not be
+        # False for a cursor).
+        return True
+
+    def __contains__(self, x):
+        return self.contains(x)
+
+    def __iter__(self):
+        return iter((self.a, self.b))
+
+    def __repr__(self):
+        return "(%d, %d)" % (self.a, self.b)
+
+
+def _rg(x):
+    """Region / (a, b) / point -> JSON ``[a, b]``."""
+    if isinstance(x, Region):
+        return [x.begin(), x.end()] if x.a <= x.b else [x.a, x.b]
+    if isinstance(x, (tuple, list)):
+        return [int(x[0]), int(x[1])]
+    return [int(x), int(x)]
+
+
+def _region_of(pair):
+    return Region(pair[0], pair[1])
+
+
+def _regions_of(pairs):
+    return [Region(p[0], p[1]) for p in pairs or []]
+
+
+# ---------------------------------------------------------------------------
+# Selection
+# ---------------------------------------------------------------------------
+
+def _merge_regions(regions):
+    """Sort and merge overlapping regions (touching cursors included)."""
+    ordered = sorted(regions, key=lambda r: (r.begin(), r.end()))
+    out = []
+    for r in ordered:
+        if out:
+            p = out[-1]
+            if r.begin() < p.end() or (r.begin() == p.end() and (r.empty() or p.empty())):
+                lo, hi = min(p.begin(), r.begin()), max(p.end(), r.end())
+                source = r if p.empty() and not r.empty() else p
+                out[-1] = Region(lo, hi) if source.a <= source.b else Region(hi, lo)
+                continue
+        out.append(Region(r.a, r.b))
+    return out
+
+
+class Selection(object):
+    """The selection of a view: a sorted set of non-overlapping regions.
+
+    Every mutating method reads ``view.sel``, computes the new list and writes
+    it back with ``view.sel_set``.
+    """
+
+    def __init__(self, view_id):
+        self._view_id = view_id
+
+    def _get(self):
+        return _regions_of(_hl_ipc.call("view.sel", view_id=self._view_id))
+
+    def _set(self, regions):
+        _hl_ipc.call("view.sel_set", view_id=self._view_id,
+                     regions=[[r.a, r.b] for r in regions])
+
+    def __len__(self):
+        return len(self._get())
+
+    def __getitem__(self, index):
+        return self._get()[index]
+
+    def __iter__(self):
+        return iter(self._get())
+
+    def __contains__(self, region):
+        return self.contains(region)
+
+    def __repr__(self):
+        return "Selection(%r)" % (self._get(),)
+
+    def is_valid(self):
+        return True
+
+    def clear(self):
+        """Remove all regions."""
+        self._set([])
+
+    def add(self, x):
+        """Add a region or point, merging overlaps."""
+        if not isinstance(x, Region):
+            x = Region(x)
+        self._set(_merge_regions(self._get() + [x]))
+
+    def add_all(self, regions):
+        """Add several regions or points."""
+        extra = [r if isinstance(r, Region) else Region(r) for r in regions]
+        self._set(_merge_regions(self._get() + extra))
+
+    def subtract(self, region):
+        """Remove ``region`` from the selection, splitting regions."""
+        if not isinstance(region, Region):
+            region = Region(region)
+        out = []
+        for r in self._get():
+            if region.empty():
+                if not (r.empty() and r.a == region.a):
+                    out.append(r)
+            else:
+                out.extend(r.cut(region))
+        self._set(out)
+
+    def contains(self, region):
+        """Whether the point / region lies within one selected region."""
+        if not isinstance(region, Region):
+            region = Region(region)
+        return any(r.contains(region) for r in self._get())
+
+
+# ---------------------------------------------------------------------------
+# Edit, Settings
+# ---------------------------------------------------------------------------
+
+class Edit(object):
+    """Opaque handle for a running text command's undo group."""
+
+    def __init__(self, token):
+        self.edit_token = token
+
+    def __repr__(self):
+        return "Edit(%r)" % (self.edit_token,)
+
+
+def _target_key(target):
+    return json.dumps(target, sort_keys=True)
+
+
+# target key -> {setting key: [callback, last value]}
+_settings_listeners = {}
+
+
+class Settings(object):
+    """Settings of a view, a window (project) or a ``.sublime-settings`` file."""
+
+    def __init__(self, target):
+        self._target = target
+
+    def _c(self, method, **params):
+        return _hl_ipc.call(method, target=self._target, **params)
+
+    def get(self, key, default=None):
+        value = self._c("settings.get", key=key)
+        return default if value is None else value
+
+    def has(self, key):
+        return bool(self._c("settings.has", key=key))
+
+    __contains__ = has
+
+    def set(self, key, value):
+        self._c("settings.set", key=key, value=value)
+
+    def erase(self, key):
+        self._c("settings.erase", key=key)
+
+    def setdefault(self, key, value):
+        if not self.has(key):
+            self.set(key, value)
+            return value
+        return self.get(key)
+
+    def to_dict(self):
+        return self._c("settings.to_dict") or {}
+
+    def add_on_change(self, key, callback):
+        """Call ``callback()`` when ``key`` changes (host-side comparison driven
+        by the editor's ``settings_changed`` event)."""
+        entries = _settings_listeners.setdefault(_target_key(self._target), {})
+        try:
+            last = self.get(key)
+        except RuntimeError:
+            last = None
+        entries.setdefault(key, []).append([callback, last])
+
+    def clear_on_change(self, key):
+        _settings_listeners.get(_target_key(self._target), {}).pop(key, None)
+
+    def __repr__(self):
+        return "Settings(%r)" % (self._target,)
+
+
+def _settings_changed(target):
+    """Handle the editor's ``settings_changed`` event."""
+    entries = _settings_listeners.get(_target_key(target))
+    if not entries:
+        return
+    current = Settings(target).to_dict()
+    for key, listeners in list(entries.items()):
+        value = current.get(key)
+        for entry in list(listeners):
+            if entry[1] != value:
+                entry[1] = value
+                try:
+                    entry[0]()
+                except Exception:
+                    _hl_ipc.log_exception("on_change callback failed:")
+
+
+# ---------------------------------------------------------------------------
+# Quick panel items, completions, input items
+# ---------------------------------------------------------------------------
+
+class QuickPanelItem(object):
+    def __init__(self, trigger, details="", annotation="", kind=KIND_AMBIGUOUS):
+        self.trigger = trigger
+        self.details = details
+        self.annotation = annotation
+        self.kind = kind
+
+    def to_json(self):
+        details = self.details
+        if isinstance(details, (list, tuple)):
+            details = list(details)
+        return {"trigger": self.trigger, "details": details,
+                "annotation": self.annotation, "kind": list(self.kind)}
+
+
+class ListInputItem(object):
+    def __init__(self, text, value=None, details="", annotation="", kind=KIND_AMBIGUOUS):
+        self.text = text
+        self.value = text if value is None else value
+        self.details = details
+        self.annotation = annotation
+        self.kind = kind
+
+
+class CompletionItem(object):
+    def __init__(self, trigger, annotation="", completion="", completion_format=0,
+                 kind=KIND_AMBIGUOUS, details=""):
+        self.trigger = trigger
+        self.annotation = annotation
+        self.completion = completion
+        self.completion_format = completion_format
+        self.kind = kind
+        self.details = details
+
+    @classmethod
+    def snippet_completion(cls, trigger, snippet, annotation="", kind=KIND_SNIPPET, details=""):
+        return cls(trigger, annotation, snippet, 1, kind, details)
+
+    @classmethod
+    def command_completion(cls, trigger, command, args=None, annotation="",
+                           kind=KIND_AMBIGUOUS, details=""):
+        return cls(trigger, annotation, "%s %s" % (command, json.dumps(args or {})), 2,
+                   kind, details)
+
+
+class CompletionList(object):
+    def __init__(self, completions=None, flags=0):
+        self.completions = list(completions or [])
+        self.flags = flags
+
+    def set_completions(self, completions, flags=0):
+        self.completions = list(completions)
+        self.flags = flags
+
+
+def _quick_item(item):
+    if isinstance(item, QuickPanelItem):
+        return item.to_json()
+    if isinstance(item, (list, tuple)):
+        return [str(s) for s in item]
+    return str(item)
+
+
+# ---------------------------------------------------------------------------
+# Phantoms (stubs)
+# ---------------------------------------------------------------------------
+
+class Phantom(object):
+    """A block of HTML anchored to a region. STUB: kept but not displayed."""
+
+    def __init__(self, region, content, layout, on_navigate=None):
+        self.region = region
+        self.content = content
+        self.layout = layout
+        self.on_navigate = on_navigate
+
+    def __eq__(self, other):
+        return (isinstance(other, Phantom) and self.region == other.region
+                and self.content == other.content and self.layout == other.layout)
+
+    def __hash__(self):
+        return hash((self.region, self.content, self.layout))
+
+    def to_tuple(self):
+        return (self.region.a, self.region.b)
+
+
+class PhantomSet(object):
+    """A keyed set of phantoms. STUB: remembers the phantoms only."""
+
+    def __init__(self, view, key=""):
+        self.view = view
+        self.key = key
+        self.phantoms = []
+
+    def update(self, phantoms):
+        self.phantoms = list(phantoms)
+
+
+# ---------------------------------------------------------------------------
+# View
+# ---------------------------------------------------------------------------
+
+_FMT_REF = re.compile(r"\$(?:(\d+)|\{(\d+)\})")
+
+
+def _compile(pattern, flags):
+    if flags & LITERAL:
+        pattern = re.escape(pattern)
+    rflags = re.MULTILINE
+    if flags & IGNORECASE:
+        rflags |= re.IGNORECASE
+    return re.compile(pattern, rflags)
+
+
+class View(object):
+    """A text buffer view. All state lives in the editor."""
+
+    def __init__(self, view_id):
+        self.view_id = view_id
+
+    def _c(self, method, **params):
+        return _hl_ipc.call(method, view_id=self.view_id, **params)
+
+    def __eq__(self, other):
+        return isinstance(other, View) and other.view_id == self.view_id
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+    def __hash__(self):
+        return hash(("view", self.view_id))
+
+    def __repr__(self):
+        return "View(%d)" % self.view_id
+
+    # -- identity ---------------------------------------------------------
+
+    def id(self):
+        return self.view_id
+
+    def buffer_id(self):
+        return self._c("view.buffer_id")
+
+    def is_valid(self):
+        return bool(self._c("view.is_valid"))
+
+    def window(self):
+        wid = self._c("view.window")
+        return Window(wid) if wid else None
+
+    def is_primary(self):
+        return True
+
+    def clones(self):
+        return []
+
+    def sheet(self):
+        return None
+
+    def element(self):
+        return self._c("view.element")
+
+    # -- file state -------------------------------------------------------
+
+    def file_name(self):
+        return self._c("view.file_name")
+
+    def name(self):
+        return self._c("view.name") or ""
+
+    def set_name(self, name):
+        self._c("view.set_name", name=name)
+
+    def is_dirty(self):
+        return bool(self._c("view.is_dirty"))
+
+    def is_read_only(self):
+        return bool(self._c("view.is_read_only"))
+
+    def set_read_only(self, value):
+        self._c("view.set_read_only", flag=bool(value))
+
+    def is_scratch(self):
+        return bool(self._c("view.is_scratch"))
+
+    def set_scratch(self, value):
+        self._c("view.set_scratch", flag=bool(value))
+
+    def is_loading(self):
+        return bool(self._c("view.is_loading"))
+
+    def encoding(self):
+        return self._c("view.encoding")
+
+    def set_encoding(self, encoding):
+        self._c("view.set_encoding", encoding=encoding)
+
+    def line_endings(self):
+        return self._c("view.line_endings")
+
+    def set_line_endings(self, line_endings):
+        self._c("view.set_line_endings", line_endings=line_endings)
+
+    def change_count(self):
+        return self._c("view.change_count")
+
+    def size(self):
+        return self._c("view.size")
+
+    def close(self):
+        return bool(self._c("view.close"))
+
+    def settings(self):
+        return Settings({"view": self.view_id})
+
+    def meta_info(self, key, pt):
+        return None
+
+    # -- text -------------------------------------------------------------
+
+    def substr(self, x):
+        """Text of a region, or the single character at a point."""
+        if isinstance(x, Region):
+            return self._c("view.substr", region=[x.begin(), x.end()])
+        return self._c("view.substr", region=[x, x + 1])
+
+    def insert(self, edit, point, text):
+        """Insert ``text`` at ``point``; returns the number of characters."""
+        return self._c("view.insert", edit_token=edit.edit_token, point=point, text=text)
+
+    def erase(self, edit, region):
+        self._c("view.erase", edit_token=edit.edit_token, region=[region.begin(), region.end()])
+
+    def replace(self, edit, region, text):
+        self._c("view.replace", edit_token=edit.edit_token,
+                region=[region.begin(), region.end()], text=text)
+
+    def run_command(self, cmd, args=None):
+        self._c("view.run_command", name=cmd, args=args)
+
+    def sel(self):
+        return Selection(self.view_id)
+
+    def has_non_empty_selection_region(self):
+        return any(not r.empty() for r in self.sel())
+
+    # -- geometry / navigation -------------------------------------------
+
+    def line(self, x):
+        return _region_of(self._c("view.line", region=_rg(x)))
+
+    def full_line(self, x):
+        return _region_of(self._c("view.full_line", region=_rg(x)))
+
+    def lines(self, region):
+        return _regions_of(self._c("view.lines", region=_rg(region)))
+
+    def split_by_newlines(self, region):
+        return _regions_of(self._c("view.split_by_newlines", region=_rg(region)))
+
+    def word(self, x):
+        return _region_of(self._c("view.word", region=_rg(x)))
+
+    def classify(self, point):
+        return self._c("view.classify", point=point)
+
+    def find_by_class(self, point, forward, classes, separators="", sub_word_boundaries=None):
+        """Next point (in the given direction) whose class matches ``classes``."""
+        size = self.size()
+        pt = point
+        step = 1 if forward else -1
+        while True:
+            pt += step
+            if pt <= 0:
+                return 0
+            if pt >= size:
+                return size
+            if self.classify(pt) & classes:
+                if separators:
+                    ch = self.substr(Region(pt, pt + 1)) if forward else self.substr(Region(pt - 1, pt))
+                    if ch and ch in separators:
+                        continue
+                return pt
+
+    def expand_by_class(self, x, classes, separators=""):
+        """Grow a point/region outward until both ends land on a point whose
+        class matches ``classes`` (characters in ``separators`` are skipped)."""
+        region = x if isinstance(x, Region) else Region(x)
+        begin, end = region.begin(), region.end()
+        size = self.size()
+
+        def stop(pt, forward):
+            if not self.classify(pt) & classes:
+                return False
+            if separators:
+                ch = self.substr(Region(pt, pt + 1)) if forward else self.substr(Region(pt - 1, pt))
+                if ch and ch in separators:
+                    return False
+            return True
+
+        while begin > 0 and not stop(begin, False):
+            begin -= 1
+        while end < size and not stop(end, True):
+            end += 1
+        return Region(begin, end)
+
+    def find(self, pattern, start_pt, flags=0):
+        """First match at or after ``start_pt``; ``Region(-1, -1)`` if none."""
+        return _region_of(self._c("view.find", pattern=pattern, start_point=start_pt, flags=flags))
+
+    def find_all(self, pattern, flags=0, fmt=None, extractions=None):
+        """All matches. If ``fmt`` is given (``$1`` style references) the
+        expansion of each match is appended to ``extractions``."""
+        regions = _regions_of(self._c("view.find_all", pattern=pattern, flags=flags))
+        if fmt is None or extractions is None:
+            return regions
+        text = self.substr(Region(0, self.size()))
+        rx = _compile(pattern, flags)
+        template = _FMT_REF.sub(lambda m: "\\g<%s>" % (m.group(1) or m.group(2)), fmt)
+        for r in regions:
+            m = rx.match(text, r.begin())
+            if m is None or m.end() != r.end():
+                m = rx.fullmatch(text, r.begin(), r.end())
+            if m is None:
+                extractions.append(text[r.begin():r.end()])
+                continue
+            try:
+                extractions.append(m.expand(template))
+            except (re.error, IndexError):
+                extractions.append(text[r.begin():r.end()])
+        return regions
+
+    def rowcol(self, point):
+        row, col = self._c("view.rowcol", point=point)
+        return (row, col)
+
+    def text_point(self, row, col, clamp_column=False):
+        pt = self._c("view.text_point", row=row, col=col)
+        if clamp_column:
+            line = self.line(pt)
+            pt = min(pt, line.end())
+        return pt
+
+    # -- scopes / syntax ---------------------------------------------------
+
+    def scope_name(self, point):
+        return self._c("view.scope_name", point=point)
+
+    def match_selector(self, point, selector):
+        return bool(self._c("view.match_selector", point=point, selector=selector))
+
+    def score_selector(self, point, selector):
+        return self._c("view.score_selector", point=point, selector=selector)
+
+    def extract_scope(self, point):
+        """Region around ``point`` with the same scope (searched within the
+        line only)."""
+        scope = self.scope_name(point)
+        line = self.full_line(point)
+        begin = end = point
+        while begin > line.begin() and self.scope_name(begin - 1) == scope:
+            begin -= 1
+        while end < line.end() and self.scope_name(end) == scope:
+            end += 1
+        return Region(begin, end)
+
+    def find_by_selector(self, selector):
+        """STUB: returns no regions."""
+        return []
+
+    def syntax(self):
+        d = self._c("view.syntax")
+        if not d:
+            return None
+        return Syntax(d.get("path", ""), d.get("name", ""), d.get("hidden", False),
+                      d.get("scope", ""))
+
+    def assign_syntax(self, syntax):
+        if isinstance(syntax, Syntax):
+            syntax = syntax.path
+        self._c("view.assign_syntax", syntax=syntax)
+
+    # -- status / regions ---------------------------------------------------
+
+    def set_status(self, key, value):
+        self._c("view.set_status", key=key, value=value)
+
+    def erase_status(self, key):
+        self._c("view.erase_status", key=key)
+
+    def get_status(self, key):
+        return self._c("view.get_status", key=key) or ""
+
+    def add_regions(self, key, regions, scope="", icon="", flags=0, annotations=None,
+                    annotation_color="", on_navigate=None, on_close=None):
+        self._c("view.add_regions", key=key, regions=[_rg(r) for r in regions], scope=scope,
+                icon=icon, flags=flags)
+
+    def get_regions(self, key):
+        return _regions_of(self._c("view.get_regions", key=key))
+
+    def erase_regions(self, key):
+        self._c("view.erase_regions", key=key)
+
+    # -- viewport -------------------------------------------------------------
+
+    def show(self, location, show_surrounds=True):
+        self._c("view.show", region=_rg(location), show_surrounds=bool(show_surrounds))
+
+    def show_at_center(self, location):
+        self._c("view.show_at_center", region=_rg(location))
+
+    def visible_region(self):
+        return _region_of(self._c("view.visible_region"))
+
+    def viewport_position(self):
+        x, y = self._c("view.viewport_position")
+        return (x, y)
+
+    def set_viewport_position(self, xy, animate=True):
+        self._c("view.set_viewport_position", xy=list(xy), animate=bool(animate))
+
+    def viewport_extent(self):
+        w, h = self._c("view.viewport_extent")
+        return (w, h)
+
+    def line_height(self):
+        return self._c("view.line_height")
+
+    def em_width(self):
+        return self._c("view.em_width")
+
+    def text_to_layout(self, point):
+        x, y = self._c("view.text_to_layout", point=point)
+        return (x, y)
+
+    def layout_to_text(self, xy):
+        return self._c("view.layout_to_text", xy=list(xy))
+
+    def fold(self, x):
+        regions = list(x) if isinstance(x, (list, tuple)) and x and isinstance(x[0], Region) \
+            else [x]
+        return bool(self._c("view.fold", regions=[_rg(r) for r in regions]))
+
+    def unfold(self, x):
+        regions = list(x) if isinstance(x, (list, tuple)) and x and isinstance(x[0], Region) \
+            else [x]
+        return _regions_of(self._c("view.unfold", regions=[_rg(r) for r in regions]))
+
+    # -- stubs ----------------------------------------------------------------
+
+    def command_history(self, index, modifying_only=False):
+        return ("", None, 0)
+
+    def add_phantom(self, key, region, content, layout, on_navigate=None):
+        """STUB: phantoms are not displayed."""
+        return 0
+
+    def erase_phantoms(self, key):
+        pass
+
+    def erase_phantom_by_id(self, pid):
+        pass
+
+    def show_popup(self, content, flags=0, location=-1, max_width=320, max_height=240,
+                   on_navigate=None, on_hide=None):
+        """STUB: popups are not displayed."""
+
+    def update_popup(self, content):
+        pass
+
+    def hide_popup(self):
+        pass
+
+    def is_popup_visible(self):
+        return False
+
+    def is_auto_complete_visible(self):
+        return False
+
+    def style(self):
+        return {}
+
+    def style_for_scope(self, scope):
+        return {}
+
+
+# ---------------------------------------------------------------------------
+# Window
+# ---------------------------------------------------------------------------
+
+def _view_or_none(vid):
+    return View(vid) if vid else None
+
+
+class Window(object):
+    """A top-level editor window."""
+
+    def __init__(self, window_id):
+        self.window_id = window_id
+
+    def _c(self, method, **params):
+        return _hl_ipc.call(method, window_id=self.window_id, **params)
+
+    def __eq__(self, other):
+        return isinstance(other, Window) and other.window_id == self.window_id
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+    def __hash__(self):
+        return hash(("window", self.window_id))
+
+    def __repr__(self):
+        return "Window(%d)" % self.window_id
+
+    def id(self):
+        return self.window_id
+
+    def is_valid(self):
+        return self.window_id in (_hl_ipc.call("app.windows") or [])
+
+    def settings(self):
+        return Settings({"window": self.window_id})
+
+    def active_view(self):
+        return _view_or_none(self._c("window.active_view"))
+
+    def views(self):
+        return [View(v) for v in self._c("window.views") or []]
+
+    def num_groups(self):
+        return self._c("window.num_groups")
+
+    def active_group(self):
+        return self._c("window.active_group")
+
+    def active_view_in_group(self, group):
+        return _view_or_none(self._c("window.active_view_in_group", group=group))
+
+    def views_in_group(self, group):
+        return [View(v) for v in self._c("window.views_in_group", group=group) or []]
+
+    def get_view_index(self, view):
+        group, index = self._c("window.get_view_index", view_id=view.id())
+        return (group, index)
+
+    def focus_view(self, view):
+        self._c("window.focus_view", view_id=view.id())
+
+    def focus_group(self, group):
+        self._c("window.focus_group", group=group)
+
+    def new_file(self, flags=0, syntax=""):
+        params = {}
+        if syntax:
+            params["syntax"] = syntax
+        return View(self._c("window.new_file", **params))
+
+    def open_file(self, fname, flags=0, group=-1):
+        return View(self._c("window.open_file", path=fname, flags=flags))
+
+    def find_open_file(self, fname, group=-1):
+        return _view_or_none(self._c("window.find_open_file", path=fname))
+
+    def run_command(self, cmd, args=None):
+        self._c("window.run_command", name=cmd, args=args)
+
+    def folders(self):
+        return list(self._c("window.folders") or [])
+
+    def project_file_name(self):
+        return self._c("window.project_file_name")
+
+    def project_data(self):
+        return self._c("window.project_data")
+
+    def set_project_data(self, data):
+        self._c("window.set_project_data", data=data)
+
+    def extract_variables(self):
+        return dict(self._c("window.extract_variables") or {})
+
+    def status_message(self, msg):
+        self._c("window.status_message", message=str(msg))
+
+    def show_quick_panel(self, items, on_select, flags=0, selected_index=-1,
+                         on_highlight=None, placeholder=None):
+        """Show a quick panel. ``on_select(index)`` runs on the main thread
+        with ``-1`` when cancelled."""
+        group = []
+        select_token = _new_token(lambda *a: on_select(*a) if on_select else None, group, True)
+        params = {
+            "items": [_quick_item(i) for i in items],
+            "flags": flags,
+            "selected_index": selected_index,
+            "placeholder": placeholder,
+            "token": select_token,
+        }
+        if on_highlight is not None:
+            params["highlight_token"] = _new_token(on_highlight, group, False)
+        self._c("window.show_quick_panel", **params)
+
+    def show_input_panel(self, caption, initial_text, on_done, on_change, on_cancel):
+        """Show an input panel; returns the input view (or None)."""
+        group = []
+        params = {
+            "caption": caption,
+            "initial_text": initial_text,
+            "done_token": _new_token(lambda *a: on_done(*a) if on_done else None, group, True),
+            "cancel_token": _new_token(lambda *a: on_cancel(*a) if on_cancel else None, group, True),
+        }
+        if on_change is not None:
+            params["change_token"] = _new_token(on_change, group, False)
+        return _view_or_none(self._c("window.show_input_panel", **params))
+
+    def create_output_panel(self, name, unlisted=False):
+        return View(self._c("window.create_output_panel", name=name, unlisted=bool(unlisted)))
+
+    def get_output_panel(self, name):
+        return self.create_output_panel(name)
+
+    def find_output_panel(self, name):
+        return _view_or_none(self._c("window.find_output_panel", name=name))
+
+    def destroy_output_panel(self, name):
+        self._c("window.destroy_output_panel", name=name)
+
+    # -- stubs --------------------------------------------------------------
+
+    def active_panel(self):
+        return None
+
+    def panels(self):
+        return []
+
+    def get_layout(self):
+        return {"cols": [0.0, 1.0], "rows": [0.0, 1.0], "cells": [[0, 0, 1, 1]]}
+
+    def set_layout(self, layout):
+        pass
+
+    def is_sidebar_visible(self):
+        return False
+
+    def is_minimap_visible(self):
+        return False
+
+    def is_status_bar_visible(self):
+        return True
+
+    def is_menu_visible(self):
+        return True
+
+    def lookup_symbol_in_index(self, symbol):
+        return []
+
+    def lookup_symbol_in_open_files(self, symbol):
+        return []
+
+    def symbol_locations(self, sym, source=0, type=0, kind_id=0, kind_letter=""):
+        return []
+
+    def bring_to_front(self):
+        pass

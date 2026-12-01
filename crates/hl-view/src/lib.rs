@@ -115,6 +115,7 @@ pub mod folds;
 mod indent_rules;
 mod line_commands;
 mod motion;
+mod plugin_edit;
 pub mod testing;
 mod transpose;
 mod wrap;

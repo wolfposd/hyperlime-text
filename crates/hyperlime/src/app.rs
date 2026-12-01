@@ -138,6 +138,50 @@ struct App {
     autosave: hot_exit::Autosaver,
     /// The native menu bar (macOS), created once the loop runs.
     menubar: Option<MenuBar>,
+    /// Python plugins (started with the first window; see [`crate::plugins`]).
+    plugins: Option<std::rc::Rc<std::cell::RefCell<crate::plugins::PluginHost>>>,
+}
+
+/// The windows as the plugin API sees them, most recently focused first.
+struct AppWorkspace<'a> {
+    windows: &'a mut [WindowState],
+    order: Vec<usize>,
+}
+
+impl<'a> AppWorkspace<'a> {
+    fn new(windows: &'a mut [WindowState], focus_order: &[WindowId]) -> Self {
+        let mut order: Vec<usize> = focus_order
+            .iter()
+            .filter_map(|id| windows.iter().position(|w| w.id() == *id))
+            .collect();
+        for i in 0..windows.len() {
+            if !order.contains(&i) {
+                order.push(i);
+            }
+        }
+        AppWorkspace { windows, order }
+    }
+}
+
+impl crate::plugins::Workspace for AppWorkspace<'_> {
+    fn window_keys(&self) -> Vec<u64> {
+        self.order
+            .iter()
+            .map(|&i| self.windows[i].shell.session.key())
+            .collect()
+    }
+    fn shell(&mut self, key: u64) -> Option<&mut Shell> {
+        self.windows
+            .iter_mut()
+            .find(|w| w.shell.session.key() == key)
+            .map(|w| &mut w.shell)
+    }
+    fn shell_ref(&self, key: u64) -> Option<&Shell> {
+        self.windows
+            .iter()
+            .find(|w| w.shell.session.key() == key)
+            .map(|w| &w.shell)
+    }
 }
 
 /// Run the editor on `session`; `restore` is the hot exit session of the
@@ -170,6 +214,7 @@ pub fn run(session: Session, restore: Option<SessionFile>, launch: crate::startu
         launch,
         autosave: hot_exit::Autosaver::new(dirs, hot_exit::AUTOSAVE_INTERVAL, Instant::now()),
         menubar: None,
+        plugins: None,
     };
     el.run_app(&mut app).expect("run");
 }
@@ -609,6 +654,9 @@ impl App {
         geometry: Option<crate::workspace::Geometry>,
     ) -> WindowId {
         wake_on_highlights(&mut session, &self.proxy);
+        if let Some(h) = &self.plugins {
+            session.set_context_hook(Some(crate::plugins::context_hook(h)));
+        }
         let mut shell = Shell::new(session);
         let mut attrs = Window::default_attributes()
             .with_title(shell.title())
@@ -687,6 +735,7 @@ impl App {
     /// Carries out what the window at `idx` asked for after its input:
     /// new windows, closing itself, quitting.
     fn after_input(&mut self, el: &ActiveEventLoop, idx: usize) {
+        self.run_plugins(idx);
         let id = self.windows[idx].id();
         let reqs = self.windows[idx].shell.take_app_requests();
         for r in reqs {
@@ -770,6 +819,84 @@ impl App {
         self.sync_menus();
     }
 
+    /// Starts the plugin host (once, after the first window opened) unless
+    /// `HL_NO_PLUGINS` is set.
+    fn start_plugins(&mut self) {
+        if self.plugins.is_some()
+            || self.windows.is_empty()
+            || std::env::var_os("HL_NO_PLUGINS").is_some_and(|v| !v.is_empty())
+        {
+            return;
+        }
+        let ses = &self.windows[0].shell.session;
+        let setting = ses
+            .settings_store()
+            .load_settings("Preferences")
+            .get_str("python_interpreter", "");
+        let proxy = std::sync::Mutex::new(self.proxy.clone());
+        let wake: hl_ipc::Wake = std::sync::Arc::new(move || {
+            if let Ok(p) = proxy.lock() {
+                let _ = p.send_event(AppEvent::Plugins);
+            }
+        });
+        let mut host = crate::plugins::PluginHost::new(
+            ses.dirs().clone(),
+            crate::plugins::interpreter(Some(&setting)),
+            wake,
+        );
+        let mut ws = AppWorkspace::new(&mut self.windows, &self.focus_order);
+        host.start(&mut ws);
+        let host = std::rc::Rc::new(std::cell::RefCell::new(host));
+        for w in &mut self.windows {
+            w.shell
+                .session
+                .set_context_hook(Some(crate::plugins::context_hook(&host)));
+        }
+        self.plugins = Some(host);
+    }
+
+    /// Hands commands no native handler knew (in window `idx`) to plugins,
+    /// then tells plugins what changed.
+    fn run_plugins(&mut self, idx: usize) {
+        let unknown = self.windows[idx].shell.session.take_unknown_commands();
+        let key = self.windows[idx].shell.session.key();
+        let Some(host) = self.plugins.clone() else {
+            for (name, ..) in unknown {
+                app_event::log(&format!("unimplemented command {name}"));
+            }
+            return;
+        };
+        let mut host = host.borrow_mut();
+        let mut ws = AppWorkspace::new(&mut self.windows, &self.focus_order);
+        for (name, args, doc) in unknown {
+            if !host.run_command(&mut ws, key, Some(doc), &name, &args) {
+                app_event::log(&format!("unimplemented command {name}"));
+            }
+        }
+        host.after_input(&mut ws);
+        for w in self.windows.iter_mut() {
+            if w.shell.take_plugin_redraw() {
+                w.request_redraw();
+            }
+        }
+    }
+
+    /// Serves the plugin host after its reader thread woke the loop.
+    fn poll_plugins(&mut self) {
+        let Some(host) = self.plugins.clone() else {
+            return;
+        };
+        let mut host = host.borrow_mut();
+        let mut ws = AppWorkspace::new(&mut self.windows, &self.focus_order);
+        host.poll(&mut ws);
+        host.after_input(&mut ws);
+        for w in self.windows.iter_mut() {
+            if w.shell.take_plugin_redraw() {
+                w.request_redraw();
+            }
+        }
+    }
+
     /// Closes the window `id`; the app exits with its last window.
     fn close_window(&mut self, el: &ActiveEventLoop, id: WindowId) {
         self.autosave.mark_changed(Instant::now());
@@ -830,6 +957,7 @@ impl ApplicationHandler<AppEvent> for App {
                 self.autosave.mark_changed(Instant::now());
                 self.run_menu_item(el, &id);
             }
+            AppEvent::Plugins => self.poll_plugins(),
             AppEvent::SettingsChanged => {
                 for w in &mut self.windows {
                     if w.shell.reload_settings() {
@@ -868,11 +996,18 @@ impl ApplicationHandler<AppEvent> for App {
         });
     }
 
+    fn exiting(&mut self, _el: &ActiveEventLoop) {
+        if let Some(p) = &self.plugins {
+            p.borrow_mut().shutdown();
+        }
+    }
+
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if let Some(session) = self.initial.take() {
             let restore = self.restore.take();
             let launch = std::mem::take(&mut self.launch);
             self.open_initial_windows(el, session, restore, &launch);
+            self.start_plugins();
             let proxy = std::sync::Mutex::new(self.proxy.clone());
             self.menubar = Some(MenuBar::new(move |id| {
                 if let Ok(p) = proxy.lock() {

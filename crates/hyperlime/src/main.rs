@@ -26,6 +26,7 @@ mod mouse;
 mod paths;
 #[cfg(test)]
 mod perf_bench;
+mod plugins;
 mod project;
 mod session;
 mod shell;

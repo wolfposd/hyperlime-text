@@ -28,8 +28,13 @@ const TEXT_CAP: usize = 65_536;
 /// start (`eol_selector`: at its line's end) with a short timeout (see
 /// [`crate::highlight_worker`]). When the worker does not answer in time the
 /// key is *unknown* and the binding does not match, whatever the operator.
+/// Asks plugins about a context key nothing built in knows
+/// (`on_query_context`).
+pub type PluginQuery<'a> = &'a dyn Fn(&str, Operator, &Value, bool) -> Option<bool>;
+
 pub struct DocContext<'a> {
     doc: &'a Document,
+    plugins: Option<PluginQuery<'a>>,
     last_command: &'a str,
     popup: bool,
     base: OnceCell<StandardContext<'static>>,
@@ -41,11 +46,18 @@ impl<'a> DocContext<'a> {
     pub fn new(doc: &'a Document, last_command: &'a str) -> Self {
         Self {
             doc,
+            plugins: None,
             last_command,
             popup: false,
             base: OnceCell::new(),
             with_text: OnceCell::new(),
         }
+    }
+
+    /// Unknown keys go to `q` (plugins' `on_query_context`).
+    pub fn with_plugins(mut self, q: PluginQuery<'a>) -> Self {
+        self.plugins = Some(q);
+        self
     }
 
     /// Declares whether the completion popup is showing
@@ -138,5 +150,6 @@ impl ContextQuery for DocContext<'_> {
             self.base.get_or_init(|| self.build(false))
         };
         ctx.query(key, op, operand, match_all)
+            .or_else(|| self.plugins.and_then(|q| q(key, op, operand, match_all)))
     }
 }

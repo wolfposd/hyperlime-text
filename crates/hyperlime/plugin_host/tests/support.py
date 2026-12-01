@@ -1,0 +1,84 @@
+"""Shared test scaffolding: fake editor wiring, temp packages dir."""
+
+import os
+import shutil
+import sys
+import tempfile
+import textwrap
+import threading
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PLUGIN_HOST = os.path.dirname(HERE)
+if PLUGIN_HOST not in sys.path:
+    sys.path.insert(0, PLUGIN_HOST)
+
+import _hl_ipc  # noqa: E402
+import host  # noqa: E402
+import sublime  # noqa: E402
+import sublime_plugin  # noqa: E402
+
+from tests.fake_editor import FakeEditor  # noqa: E402
+
+
+class HostTestCase(unittest.TestCase):
+    """Fresh fake editor, dispatcher threads, host and temp Packages dir."""
+
+    def setUp(self):
+        sublime_plugin.unload_all(call_hook=False)
+        self.editor = FakeEditor()
+        _hl_ipc.set_backend(self.editor)
+        self.dispatcher = _hl_ipc.Dispatcher()
+        _hl_ipc.set_dispatcher(self.dispatcher)
+        self.dispatcher.start_main_thread()
+        self.dispatcher.start_async_thread()
+        self.host = host.Host()
+        self.editor.host = self.host
+        self.packages = os.path.realpath(tempfile.mkdtemp(prefix="hl-packages-"))
+        sublime._init(packages_path=self.packages, installed_packages_path="", cache_path="",
+                      user_dir=os.path.join(self.packages, "User"), platform="linux",
+                      arch="x64", version=4200, channel="stable")
+        self._modules_before = set(sys.modules)
+        self._path_before = list(sys.path)
+
+    def tearDown(self):
+        sublime_plugin.unload_all(call_hook=False)
+        self.dispatcher.stop()
+        _hl_ipc.set_backend(None)
+        sys.path[:] = self._path_before
+        for name in set(sys.modules) - self._modules_before:
+            sys.modules.pop(name, None)
+        shutil.rmtree(self.packages, ignore_errors=True)
+
+    # -- helpers -----------------------------------------------------------
+
+    def write(self, rel, source):
+        path = os.path.join(self.packages, *rel.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(textwrap.dedent(source))
+        return path
+
+    def load(self):
+        return self.host.handle_request("plugins.load_all", {})
+
+    def on_main(self, fn, timeout=5):
+        """Run ``fn`` on the dispatcher's main thread and return its result."""
+        box = {}
+        done = threading.Event()
+
+        def run():
+            try:
+                box["r"] = fn()
+            except BaseException as exc:  # noqa: B902
+                box["e"] = exc
+            done.set()
+        self.dispatcher.post_main(run)
+        self.assertTrue(done.wait(timeout), "main thread did not run the task")
+        if "e" in box:
+            raise box["e"]
+        return box.get("r")
+
+    def command_names(self):
+        notes = [p for m, p in self.editor.notifications if m == "commands.changed"]
+        return notes[-1] if notes else None

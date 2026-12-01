@@ -367,6 +367,8 @@ pub struct Shell {
     drop_node: Option<NodeId>,
     /// Requests for the application, taken by [`Shell::take_app_requests`].
     app_requests: Vec<AppRequest>,
+    /// Plugins changed something; the window needs a redraw.
+    plugin_redraw: bool,
     message_deadline: Option<Instant>,
     goto_cache: Option<(Vec<PathBuf>, Vec<PathBuf>)>,
     /// The pattern currently outlined in the editor (find panel open).
@@ -608,6 +610,7 @@ impl Shell {
             tab_drag_abandoned: false,
             drop_node: None,
             app_requests: Vec::new(),
+            plugin_redraw: false,
             message_deadline: None,
             goto_cache: None,
             outline: None,
@@ -1533,6 +1536,18 @@ impl Shell {
         let r = self.session.run_command(name, args);
         self.drain_session();
         r
+    }
+
+    /// Plugins changed documents, settings or messages of this window
+    /// outside its own input handling.
+    pub fn plugin_changed(&mut self) {
+        self.drain_session();
+        self.plugin_redraw = true;
+    }
+
+    /// Whether plugins changed something since the last call.
+    pub fn take_plugin_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.plugin_redraw)
     }
 
     fn drain_session(&mut self) {

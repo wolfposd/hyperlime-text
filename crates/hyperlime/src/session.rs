@@ -213,7 +213,22 @@ pub struct Session {
     popup: Option<Popup>,
     /// Project, find history and window count (see [`projects`]).
     pw: projects::ProjectState,
+    /// Process-unique id of this window, for plugin handles.
+    key: u64,
+    /// Commands no native handler knew, with the document they ran on (taken
+    /// by the app, which offers them to plugins).
+    unknown: Vec<(String, Value, DocId)>,
+    /// Answers keymap context keys nothing built in knows (plugins).
+    context_hook: Option<ContextHook>,
 }
+
+/// See [`Session::set_context_hook`]: `(view id, document, key, operator,
+/// operand, match_all)`.
+pub type ContextHook =
+    Rc<dyn Fn(u64, &Document, &str, hl_keymap::Operator, &Value, bool) -> Option<bool>>;
+
+/// Source of [`Session::key`]s.
+static NEXT_WINDOW_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -309,6 +324,9 @@ impl Session {
         let active_id = window.alloc_id();
         window.add_sheet(active_id, false);
         let mut s = Session {
+            key: NEXT_WINDOW_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            unknown: Vec::new(),
+            context_hook: None,
             doc,
             scroll: (0.0, 0.0),
             active_id,
@@ -386,7 +404,6 @@ impl Session {
     }
 
     /// The active document's id.
-    #[cfg(test)]
     pub fn active_id(&self) -> DocId {
         self.active_id
     }
@@ -601,7 +618,15 @@ impl Session {
             .map(|(n, _)| n.to_owned())
             .unwrap_or_default();
         let m = {
-            let ctx = DocContext::new(&self.doc, &last).with_popup(self.popup.is_some());
+            let hook = self.context_hook.clone();
+            let vid = crate::plugins::view_id(self.key, self.active_id);
+            let doc = &self.doc;
+            let q = |k: &str, op, operand: &Value, all| {
+                hook.as_ref().and_then(|h| h(vid, doc, k, op, operand, all))
+            };
+            let ctx = DocContext::new(&self.doc, &last)
+                .with_popup(self.popup.is_some())
+                .with_plugins(&q);
             self.matcher.feed(&self.keymap, press, &ctx)
         };
         match m {
@@ -643,7 +668,8 @@ impl Session {
         };
         let result = match d {
             Dispatch::Unknown => {
-                app_event::log(&format!("unimplemented command {name}"));
+                self.unknown
+                    .push((name.to_owned(), args.clone(), self.active_id));
                 RunResult::Unimplemented
             }
             Dispatch::Cancelled => RunResult::Ran,
@@ -1010,6 +1036,49 @@ impl Session {
     /// The document with `id`.
     pub fn document(&self, id: DocId) -> Option<&Document> {
         self.doc_ref(id)
+    }
+
+    /// The document with `id`, mutably (plugin edits). Call
+    /// [`after_external_edits`](Self::after_external_edits) when done.
+    pub fn document_mut(&mut self, id: DocId) -> Option<&mut Document> {
+        self.doc_mut(id)
+    }
+
+    /// Brings derived state up to date after documents were changed from
+    /// outside the command path (plugins): highlighting, popups, settings.
+    pub fn after_external_edits(&mut self) {
+        self.doc.sync_highlighter();
+        for p in self.parked.values_mut() {
+            p.doc.sync_highlighter();
+        }
+        self.refresh_transient();
+        self.sync_settings();
+    }
+
+    /// Installs the plugins' answer to unknown keymap context keys.
+    pub fn set_context_hook(&mut self, hook: Option<ContextHook>) {
+        self.context_hook = hook;
+    }
+
+    /// The settings store (plugins' `load_settings`).
+    pub fn settings_store(&self) -> &SettingsStore {
+        &self.store
+    }
+
+    /// Shows `m` in the status bar.
+    pub fn push_message(&mut self, m: String) {
+        self.messages.push(m);
+    }
+
+    /// Process-unique id of this window (stable for its lifetime).
+    pub fn key(&self) -> u64 {
+        self.key
+    }
+
+    /// Commands that had no native handler since the last call, with the
+    /// document they were run on.
+    pub fn take_unknown_commands(&mut self) -> Vec<(String, Value, DocId)> {
+        std::mem::take(&mut self.unknown)
     }
 
     /// Ids of every open document, in tab order.

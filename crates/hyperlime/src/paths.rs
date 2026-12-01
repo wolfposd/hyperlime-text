@@ -64,6 +64,12 @@ impl DataDirs {
         self.root.join("Local")
     }
 
+    /// `Cache`: files Hyperlime can recreate at any time (the plugin host's
+    /// Python files).
+    pub fn cache(&self) -> PathBuf {
+        self.root.join("Cache")
+    }
+
     /// `Local/Session.hyperlime_session`: the hot exit state of all windows.
     pub fn session_file(&self) -> PathBuf {
         self.local().join("Session.hyperlime_session")

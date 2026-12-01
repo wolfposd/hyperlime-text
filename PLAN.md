@@ -224,7 +224,7 @@ Wave B integration (done): a `Session` owns document, command registry, settings
 - Split layouts and multiple windows (done): `set_layout` / `focus_group` / `move_to_group` with per-group tab bars, embeds and scroll; draggable splitters; closing groups merges their tabs; each window has its own `Session` + `Shell` (`new_window` / `close_window`), sharing the settings store, keymap, syntaxes, snippets and clipboard; the app quits with its last window. A document lives in one group / window at a time (no cloned views), and tabs cannot be dragged between groups or windows yet (`move_to_group` and `Session::move_doc_to` exist).
 - Menus (done): `menu_model` (pure, tested) turns the merged `Main`/`Context.sublime-menu` files and fixed tab / sidebar / status-bar menus into entries (caption, shortcut text, command, enabled / checked). macOS gets a native menu bar via `muda` (`menus.rs`, no accelerators so the keymap stays the only key path; states refreshed after input). Context menus are drawn in the window as quick-panel popups (muda's pop-up API is `unsafe`); sidebar New File / New Folder / Rename use a small input panel, Delete uses the system trash. New commands: `close_others`, `close_to_right`, `reveal_in_side_bar`, `set_line_endings`, `set_encoding`, `reopen_with_encoding`, `set_file_type`, `expand_tabs`, `unexpand_tabs`, `about`, `toggle_full_screen`, `sidebar_*`. Gaps: no native menu bar on Windows / Linux (muda needs `unsafe` or GTK there); changing line endings / encoding does not mark the tab modified.
 - Batch 2b done: split layouts and multiple windows; `.sublime-project` projects, `.sublime-workspace` and hot exit (unsaved buffers restored); native macOS menu bar (muda, captions show shortcuts, no accelerators so the keymap stays the only key path) and in-window context menus for editor, tabs, sidebar (new/rename/trash/reveal/copy path) and status bar (indentation, line endings, encoding, syntax).
-- Next: Phase 2 exit check (use Hyperlime for a real task), then Phase 3 (plugin host).
+- Next: Phase 2 exit check (use Hyperlime for a real task); Phase 3 (plugin host) is under way, see below.
 - (original batch 2 scope:) wire the above into the app (comment tokens/indent rules from metadata, `selector` contexts, bracket highlight, completion popup, Tab triggers, build output panel + error navigation, Goto `@symbol`, theme switching), then folding/minimap, split layouts/multiple windows, projects/hot exit, menus.
 
 **Wave D plan (original)**
@@ -236,6 +236,52 @@ Wave B integration (done): a `Session` owns document, command registry, settings
 
 **Wave E: theme engine (engine and themes done in `hl-theme`; app wiring in Wave D batch 2)**
 - `.sublime-theme` engine and an original Hyperlime default theme (light, dark, adaptive).
+
+### Phase 3: plugin host
+
+**Design change (2026-12-01):** the plugin host is a plain **Python 3.8+ process** running Hyperlime's own pure-Python `host.py`, `sublime.py` and `sublime_plugin.py`. It speaks newline-delimited JSON over stdin/stdout. CPython is not embedded through PyO3, and there is no separate `hl-plugin-host` binary. Reasons:
+- no libpython linking or ABI juggling, and still no `unsafe`;
+- a crashing or hanging plugin cannot take the editor down;
+- it works with any installed Python, and bundling one can come with Phase 4 packaging.
+
+The contract is `docs/plugin-protocol.md`. The interpreter comes from the `python_interpreter` setting, then `$HL_PYTHON`, then `python3`. `HL_NO_PLUGINS=1` disables plugins.
+
+**Wave F1: foundation (done, uncommitted)**
+- `hl-ipc`: the message types and `Peer`. A `Peer` keeps serving the other side's requests while it waits on a call, has timeouts, and lets the event loop poll for traffic. `HostProcess` spawns the child and logs its stderr.
+- `crates/hyperlime/plugin_host/` (Sonnet), written clean-room from the public API docs:
+  - `host.py` with main, async and timer threads;
+  - `sublime.py` (Region, Selection, View, Window, Settings, Edit, constants);
+  - `sublime_plugin.py`: command classes, event listeners and view listeners, plus loading packages as Python packages (relative imports), reload, and `plugin_loaded` / `plugin_unloaded`;
+  - 45 stdlib unittest tests, also run in CI on 3.8 and 3.13.
+- Editor bridge, `crates/hyperlime/src/plugins/`:
+  - embedded host files, written to `Cache/plugin_host`;
+  - commands with no native handler are routed to plugins;
+  - each text command is one undo group (`View::begin_edit` / `edit_replace` / `end_edit`) with edit tokens;
+  - editor events come from a snapshot diff after each input: `on_new`, `on_load`, `on_modified`, `on_selection_modified`, `on_activated` / `on_deactivated`, `on_post_save`, `on_close`, `on_new_window`, `on_pre_close_window`;
+  - `on_query_context` for unknown keymap context keys, with a 200 ms limit and read-only API access meanwhile;
+  - the host's async API calls are served from the event loop;
+  - saving a `.py` file under `Packages` reloads it;
+  - one automatic restart if the host dies.
+- API served so far:
+  - `app.*`: windows, run_command, status/error messages, clipboard, score_selector, find/load_resource;
+  - `settings.*`: view and named settings, save;
+  - `window.*`: views, groups, focus, new/open/find file with `ENCODED_POSITION`, run_command, folders, project data, extract_variables;
+  - `view.*`: text, selection, edits, lines, rowcol, scope / selector, syntax, encoding, line endings, status, regions (mapped through edits).
+- Known gaps:
+  - a plugin command run from inside another plugin call is queued and runs after it;
+  - view ids change when a tab moves to another window;
+  - `on_text_command`, `on_window_command` and `on_pre_save` are not sent yet.
+
+**Wave F2: next**
+- UI-facing API:
+  - `show_quick_panel` and `show_input_panel` (callbacks);
+  - output panels (`create_output_panel`, `exec`);
+  - `view.set_status` shown in the status bar;
+  - `add_regions` drawn (outline / fill / underline, gutter icons);
+  - `find` / `find_all`, `classify` / `word`, `show` / `show_at_center` / `visible_region`, viewport and layout calls.
+- Command hooks: `on_text_command` / `on_window_command` rewriting, `on_post_*`, `on_pre_save`, `is_enabled` / `is_visible` / `is_checked` / `description` for menus and palette entries of plugin commands.
+- Packages: `.sublime-package` zips in `Installed Packages`, `.python-version`, and a Package Control install smoke test.
+- Phantoms, popups and minihtml (`hl-minihtml`).
 
 ### Working method
 - Sonnet subagents build crates and features; Haiku does config, docs and small fixes; the lead writes interface-heavy code (`hl-ui`, shared types) and reviews every hand-back with tests, snapshots and spot reads.
