@@ -1961,14 +1961,15 @@ impl Shell {
         let path = &crate::session::canon(path);
         for f in folders {
             if let Ok(rel) = path.strip_prefix(f) {
-                let rel = rel.to_string_lossy();
+                // Labels use `/` separators on every platform.
+                let rel = rel.to_string_lossy().replace('\\', "/");
                 return if folders.len() > 1 {
                     let name = f
                         .file_name()
                         .map_or_else(String::new, |n| format!("{}/", n.to_string_lossy()));
                     format!("{name}{rel}")
                 } else {
-                    rel.into_owned()
+                    rel
                 };
             }
         }
@@ -3696,7 +3697,14 @@ mod tests {
 
     #[test]
     fn build_streams_output_parses_errors_and_f4_opens_them() {
-        let mut f = build_fx(r"printf 'x.rs:3:5: error: boom\n'; exit 2");
+        let script = if cfg!(windows) {
+            // cmd's `echo` keeps a trailing space before `&`; put it right
+            // after the text so the output line matches the Unix one.
+            r"echo x.rs:3:5: error: boom& exit /b 2"
+        } else {
+            r"printf 'x.rs:3:5: error: boom\n'; exit 2"
+        };
+        let mut f = build_fx(script);
         f.run("build", json!({}));
         assert!(f.s.output_panel_visible());
         wait_build(&mut f);
@@ -3732,7 +3740,12 @@ mod tests {
 
     #[test]
     fn double_click_on_an_error_line_opens_it() {
-        let mut f = build_fx(r"printf 'x.rs:2:1: warning: hmm\n'");
+        let script = if cfg!(windows) {
+            r"echo x.rs:2:1: warning: hmm"
+        } else {
+            r"printf 'x.rs:2:1: warning: hmm\n'"
+        };
+        let mut f = build_fx(script);
         f.run("build", json!({}));
         wait_build(&mut f);
         f.s.paint();

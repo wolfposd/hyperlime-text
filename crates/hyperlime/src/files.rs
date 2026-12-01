@@ -324,10 +324,11 @@ mod tests {
         let rel: Vec<_> = all
             .iter()
             .map(|p| {
+                // Compare with `/` separators on every platform.
                 p.strip_prefix(t.path())
                     .unwrap()
                     .to_string_lossy()
-                    .into_owned()
+                    .replace('\\', "/")
             })
             .collect();
         assert_eq!(rel, ["a.txt", "sub/b.txt", "sub/c.txt"]);
@@ -410,7 +411,7 @@ mod tests {
                 p.strip_prefix(t.path())
                     .unwrap()
                     .to_string_lossy()
-                    .into_owned()
+                    .replace('\\', "/")
             })
             .collect();
         assert_eq!(rel, ["a.rs", "sub/d.rs"]);

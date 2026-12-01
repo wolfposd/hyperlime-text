@@ -1,0 +1,8 @@
+# Text files always check out with LF so that assets embedded with
+# include_str!/include_bytes! (snippets, keymaps, menus) are identical on
+# every platform; CRLF on Windows would corrupt snippet contents.
+* text=auto eol=lf
+
+# Binary assets.
+*.png binary
+*.icns binary

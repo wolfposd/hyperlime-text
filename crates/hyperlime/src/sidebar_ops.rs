@@ -135,7 +135,10 @@ mod tests {
         assert!(validate_name("sub/a.txt").is_ok());
         assert!(validate_name("  ").is_err());
         assert!(validate_name("../x").is_err());
-        assert!(validate_name("/etc/x").is_err());
+        // Absolute paths are rejected; which prefix is absolute depends on
+        // the platform.
+        let abs = if cfg!(windows) { "C:\\x" } else { "/etc/x" };
+        assert!(validate_name(abs).is_err());
     }
 
     #[test]
