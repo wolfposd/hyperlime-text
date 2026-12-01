@@ -117,7 +117,8 @@ fn zip_files(path: &Path) -> std::result::Result<BTreeMap<String, Source>, Error
         if entry.is_dir() {
             continue;
         }
-        let raw = entry.name().replace('\\', "/");
+        let name = entry.name().map_err(|e| zerr(e.to_string()))?;
+        let raw = name.replace('\\', "/");
         let rel = raw.trim_start_matches('/').to_owned();
         if rel.is_empty() || rel.split('/').any(|c| c == "..") {
             continue;
@@ -126,7 +127,7 @@ fn zip_files(path: &Path) -> std::result::Result<BTreeMap<String, Source>, Error
             rel,
             Source::Zip {
                 archive: path.to_owned(),
-                entry: entry.name().to_owned(),
+                entry: name.into_owned(),
             },
         );
     }

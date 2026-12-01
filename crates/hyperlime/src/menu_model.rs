@@ -110,6 +110,9 @@ impl Entry {
 
     /// The caption with the shortcut appended (two spaces apart), for
     /// native menus that cannot show a display-only shortcut column.
+    /// Only the macOS menu bar ([`crate::menus`]) uses this; the popup
+    /// menus of the shell show the shortcut column separately.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn caption_with_shortcut(&self) -> String {
         match &self.shortcut {
             Some(s) => format!("{}    {s}", self.caption),

@@ -6,7 +6,11 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-rust-version = "1.85"
+rust-version = "1.89"
+# Application workspace: the crates are never published, so path
+# dependencies without a version requirement are fine (cargo-deny's
+# allow-wildcard-paths applies to private crates only).
+publish = false
 
 [workspace.dependencies]
 hl-text = { path = "crates/hl-text" }
