@@ -3120,7 +3120,6 @@ mod tests {
     use super::*;
     use crate::paths::DataDirs;
     use hl_render::{FrameLine, WrapRows};
-    use hl_resources::Platform;
     use hl_ui::MonoMeasure;
     use hl_ui::widgets::tree_view::TreeView;
 
@@ -3189,7 +3188,9 @@ mod tests {
 
     impl Fx {
         fn key(&mut self, k: &str) {
-            let p = KeyPress::parse(k, Platform::Osx).unwrap();
+            // Parse with the session's (host) platform: "primary" is ⌘ on
+            // macOS and Ctrl elsewhere, and the keymap binds accordingly.
+            let p = KeyPress::parse(k, self.s.session.platform()).unwrap();
             let text = (k.chars().count() == 1).then_some(k);
             self.s.key(p, text);
         }
@@ -3283,7 +3284,12 @@ mod tests {
             .iter()
             .find(|i| i.trigger == "File: Save")
             .unwrap();
-        assert_eq!(save.annotation, "⌘S");
+        let want_annotation = if cfg!(target_os = "macos") {
+            "⌘S"
+        } else {
+            "Ctrl+S"
+        };
+        assert_eq!(save.annotation, want_annotation);
         f.typ("new file");
         assert_eq!(f.s.overlay_rows()[0], "File: New File");
         f.key("enter");
@@ -3368,7 +3374,7 @@ mod tests {
     #[test]
     fn goto_symbol_binding_and_goto_definition_message() {
         let mut f = fx(RS, false);
-        f.key("super+r");
+        f.key("primary+r"); // ⌘R on macOS, Ctrl+R elsewhere; both bound
         assert!(f.s.overlay_visible());
         assert_eq!(f.s.overlay_rows().len(), 3);
         f.key("escape");

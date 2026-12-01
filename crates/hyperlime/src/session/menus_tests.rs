@@ -45,7 +45,14 @@ fn main_menu_has_the_top_level_menus_with_shortcuts() {
     let save = find(&file.children, "Save");
     assert_eq!(save.command.as_deref(), Some("save"));
     assert!(save.enabled);
-    assert_eq!(save.shortcut.as_deref(), Some("\u{2318}S"));
+    // The shortcut is displayed for the host platform: ⌘S on macOS, Ctrl+S
+    // on Windows and Linux.
+    let want_shortcut = if cfg!(target_os = "macos") {
+        "\u{2318}S"
+    } else {
+        "Ctrl+S"
+    };
+    assert_eq!(save.shortcut.as_deref(), Some(want_shortcut));
     assert_eq!(
         file.children.iter().filter(|e| e.caption == "Save").count(),
         1

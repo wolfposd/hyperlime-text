@@ -424,7 +424,9 @@ mod tests {
         let sys = system(json!({ "shell_cmd": script }));
         let handle = BuildRunner::start(&sys, &ctx()).unwrap();
         let events = collect(&handle);
-        let mut lines = outputs(&events);
+        // cmd's `echo` keeps the space before `&`/`1>&2`, so compare
+        // right-trimmed lines.
+        let mut lines: Vec<&str> = outputs(&events).iter().map(|l| l.trim_end()).collect();
         lines.sort_unstable();
         assert_eq!(lines, vec!["err", "out"]);
     }
@@ -469,11 +471,11 @@ mod tests {
         let handle = BuildRunner::start(&sys, &ctx()).unwrap();
         let events = collect(&handle);
         let out = outputs(&events);
-        assert_eq!(out.len(), 1);
+        // cmd may append an empty line after `set PATH`; join before checking.
+        let joined = out.join("\n");
         assert!(
-            out[0].contains("/opt/hl/bin"),
-            "custom path missing from PATH: {}",
-            out[0]
+            joined.contains("/opt/hl/bin"),
+            "custom path missing from PATH: {joined}"
         );
     }
 
@@ -506,7 +508,10 @@ mod tests {
         handle.cancel();
         let events = collect(&handle);
         let (code, elapsed) = last_finished(&events);
-        assert_eq!(code, None, "killed process has no exit code");
+        // A killed process has no exit code on Unix; on Windows the
+        // terminated shell reports exit code 1.
+        let want_code = if cfg!(windows) { Some(1) } else { None };
+        assert_eq!(code, want_code, "killed process exit code");
         assert!(
             elapsed < Duration::from_secs(5),
             "cancel took too long: {elapsed:?}"
