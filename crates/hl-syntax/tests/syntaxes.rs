@@ -82,3 +82,44 @@ fn name_falls_back_to_path_hint_and_bad_yaml_errors() {
     // A failed add leaves the registry usable.
     assert_eq!(s.for_path(Path::new("a.qq")), Some(id));
 }
+
+#[test]
+fn path_hidden_and_by_path() {
+    let s = Syntaxes::with_defaults();
+    let rust = s.by_name("Rust").unwrap();
+    assert_eq!(s.path(rust), "Packages/Rust/Rust.sublime-syntax");
+    assert!(!s.hidden(rust));
+    assert_eq!(s.by_path("Packages/Rust/Rust.sublime-syntax"), Some(rust));
+    assert_eq!(s.by_path("Rust.sublime-syntax"), Some(rust));
+    assert_eq!(s.by_path("nope/Nope.sublime-syntax"), None);
+    let plain = s.plain_text();
+    assert_eq!(s.name(plain), "Plain Text");
+    // The bundled plain text syntax has no path in the dump.
+    assert!(s.path(plain).is_empty() || s.path(plain).ends_with(".sublime-syntax"));
+
+    // Added syntaxes report their path hint and are found by it.
+    let mut s2 = s.clone();
+    let id = s2
+        .add_sublime_syntax(FOO, "Packages/Foo Lang/Foo Lang.sublime-syntax")
+        .unwrap();
+    assert_eq!(s2.name(id), "Foo Lang");
+    assert_eq!(s2.path(id), "Packages/Foo Lang/Foo Lang.sublime-syntax");
+    assert_eq!(
+        s2.by_path("Packages/Foo Lang/Foo Lang.sublime-syntax"),
+        Some(id)
+    );
+    assert_eq!(s2.by_path("Foo Lang.sublime-syntax"), Some(id));
+    assert!(!s2.hidden(id));
+    // A clone that cannot extend in place still sees the extra.
+    let shared = s2.clone();
+    let mut s3 = shared.clone();
+    let id2 = s3
+        .add_sublime_syntax(FOO, "Packages/Other/Other.sublime-syntax")
+        .unwrap();
+    assert_eq!(s3.path(id2), "Packages/Other/Other.sublime-syntax");
+    assert_eq!(s3.path(id), "Packages/Foo Lang/Foo Lang.sublime-syntax");
+    assert_eq!(
+        s2.by_path("Packages/Foo Lang/Foo Lang.sublime-syntax"),
+        Some(id)
+    );
+}

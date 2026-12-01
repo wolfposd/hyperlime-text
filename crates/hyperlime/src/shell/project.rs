@@ -55,6 +55,7 @@ impl Shell {
                 symbols: None,
                 saved: None,
                 previewed: false,
+                input: None,
             },
             QuickPanel::new(items),
             "",

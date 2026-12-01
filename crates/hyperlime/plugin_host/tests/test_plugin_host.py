@@ -154,6 +154,8 @@ class Rec(sublime_plugin.EventListener):
         LOG.append(("sync", "new_window", window.id()))
     def on_close(self, view):
         LOG.append(("sync", "close", view.id()))
+    def on_hover(self, view, point, hover_zone):
+        LOG.append(("sync", "hover", view.id(), point, hover_zone))
     def on_query_context(self, view, key, operator, operand, match_all):
         if key == "hl_a":
             return operand == 1
@@ -239,6 +241,11 @@ class EventTests(HostTestCase):
         self.host.handle_notification("event", {"name": "on_new_window", "window_id": 5})
         self.assertIn(("sync", "post_text", "foo", {"a": 1}), self.mod.LOG)
         self.assertIn(("sync", "new_window", 5), self.mod.LOG)
+
+    def test_on_hover(self):
+        self.host.handle_notification("event", {
+            "name": "on_hover", "view_id": self.v1, "point": 3, "hover_zone": 1})
+        self.assertIn(("sync", "hover", self.v1, 3, 1), self.mod.LOG)
 
     def test_query_context(self):
         def q(key, operand=True, view=None):
@@ -450,6 +457,37 @@ class CallbackTests(HostTestCase):
         self.host.handle_notification("callback", {"token": ip["done_token"], "args": ["xyz"]})
         self.host.handle_notification("callback", {"token": ip["cancel_token"], "args": []})
         self.assertEqual((done, change, cancel), (["xyz"], ["xy"], []))
+
+    def test_popup_navigate_and_hide(self):
+        view = sublime.View(self.editor.add_view("pop"))
+        nav, hid = [], []
+        self.assertFalse(view.is_popup_visible())
+        view.show_popup("<b>Hi</b>", sublime.HIDE_ON_CHARACTER_EVENT,
+                        on_navigate=nav.append, on_hide=lambda: hid.append(1))
+        self.assertTrue(view.is_popup_visible())
+        pop = self.editor.popups[0]
+        self.assertEqual(pop["content"], "<b>Hi</b>")
+        self.assertEqual(pop["flags"], sublime.HIDE_ON_CHARACTER_EVENT)
+        self.assertEqual((pop["location"], pop["max_width"], pop["max_height"]), (-1, 320, 240))
+        self.host.handle_notification("callback",
+                                      {"token": pop["navigate_token"], "args": ["subl:go"]})
+        self.assertEqual(nav, ["subl:go"])
+        # navigate is non-terminal, so the token still fires
+        self.host.handle_notification("callback",
+                                      {"token": pop["navigate_token"], "args": ["again"]})
+        self.assertEqual(nav, ["subl:go", "again"])
+        self.host.handle_notification("callback", {"token": pop["hide_token"], "args": []})
+        self.assertEqual(hid, [1])
+        # the terminal hide token dropped the whole group
+        self.host.handle_notification("callback",
+                                      {"token": pop["navigate_token"], "args": ["x"]})
+        self.assertEqual(nav, ["subl:go", "again"])
+        view.update_popup("<i>new</i>")
+        self.assertEqual(self.editor.popups[0]["content"], "<i>new</i>")
+        view.hide_popup()
+        self.assertFalse(view.is_popup_visible())
+        view.update_popup("<i>gone</i>")   # no visible popup: must not crash
+        self.assertFalse(view.is_popup_visible())
 
 
 class TimerTests(HostTestCase):
@@ -736,3 +774,220 @@ class ZipPackageTests(HostTestCase):
         res = self.load()
         self.assertEqual(res["loaded"], ["Good.ok"])
         self.assertEqual(self.command_names()["application"], ["loose"])
+
+
+INPUT_CHAIN = '''
+import sublime, sublime_plugin
+
+CONFIRMED = []
+
+class PickCommand(sublime_plugin.WindowCommand):
+    def input(self, args):
+        return StageListInputHandler()
+
+    def input_description(self):
+        return "Pick a stage"
+
+    def run(self, stage=None, note_text=None):
+        sublime.set_clipboard("ran:%s:%s" % (stage, note_text))
+
+
+class NoInputCommand(sublime_plugin.WindowCommand):
+    def run(self):
+        pass
+
+
+class StageListInputHandler(sublime_plugin.ListInputHandler):
+    def placeholder(self):
+        return "Stage"
+
+    def list_items(self):
+        return [("One", 1),
+                sublime.ListInputItem("Two", 2, details="the second", annotation="b"),
+                sublime.QuickPanelItem("Three", "detail line", "c", sublime.KIND_TYPE),
+                (["Row", "second line"], "row"),
+                "plain"]
+
+    def preview(self, item):
+        return "you chose %r" % (item,)
+
+    def validate(self, item):
+        return item != 2
+
+    def confirm(self, item):
+        CONFIRMED.append(("stage", item))
+
+    def next_input(self, args):
+        if args.get("stage") == 9:
+            return None
+        return NoteTextInputHandler()
+
+
+class NoteTextInputHandler(sublime_plugin.TextInputHandler):
+    def placeholder(self):
+        return "Note"
+
+    def initial_text(self):
+        return "hi"
+
+    def initial_selection(self):
+        return [(0, 2)]
+
+    def description(self, text):
+        return "Note: " + str(text)
+
+    def preview(self, text):
+        return sublime.Html("<b>%d</b> chars &amp; more" % len(text))
+
+    def validate(self, text):
+        return len(text) > 0
+
+    def next_input(self, args):
+        if args.get("note_text") == "back":
+            return sublime_plugin.BackInputHandler()
+        return None
+'''
+
+
+class InputHandlerTests(HostTestCase):
+    def setUp(self):
+        super().setUp()
+        self.write("Chain/chain.py", INPUT_CHAIN)
+        self.wid = self.editor.api_app_active_window()
+        self.load()
+
+    def query_input(self, name="pick", args=None):
+        return self.host.handle_request("command.query", {
+            "kind": "window", "name": name, "args": args, "window_id": self.wid,
+            "view_id": 0, "what": "input"})
+
+    def call(self, hid, method, arg=None):
+        params = {"id": hid, "method": method}
+        if arg is not None:
+            params["arg"] = arg
+        return self.host.handle_request("input.call", params)
+
+    def test_query_input_returns_a_descriptor(self):
+        desc = self.query_input()
+        self.assertEqual(desc["name"], "stage_list")
+        self.assertEqual(desc["type"], "list")
+        self.assertEqual(desc["placeholder"], "Stage")
+        self.assertEqual(desc["command_description"], "Pick a stage")
+        self.assertIsInstance(desc["id"], int)
+        # a command without input() answers None
+        self.assertIsNone(self.query_input("no_input"))
+        # ... also inside a what-list
+        r = self.host.handle_request("command.query", {
+            "kind": "window", "name": "pick", "args": None, "window_id": self.wid,
+            "view_id": 0, "what": ["is_enabled", "input"]})
+        self.assertEqual(r["is_enabled"], True)
+        self.assertEqual(r["input"]["type"], "list")
+
+    def test_list_items_normalisation(self):
+        desc = self.query_input()
+        r = self.call(desc["id"], "list_items")
+        self.assertEqual(r["selected_index"], -1)
+        items = r["items"]
+        self.assertEqual([i["trigger"] for i in items],
+                         ["One", "Two", "Three", "Row", "plain"])
+        self.assertEqual(items[0]["value"], 1)
+        self.assertEqual(items[1]["details"], ["the second"])
+        self.assertEqual(items[1]["annotation"], "b")
+        self.assertEqual(items[2]["value"], "Three")
+        self.assertEqual(items[2]["kind"][1:], ["", ""])  # KIND_TYPE letter/name
+        self.assertEqual(items[3]["details"], ["second line"])
+        self.assertEqual(items[3]["value"], "row")
+        self.assertEqual(items[4]["value"], "plain")
+
+    def test_list_items_tuple_form_selects_an_index(self):
+        self.write("Chain/tup.py", '''
+import sublime_plugin
+
+class TupCommand(sublime_plugin.WindowCommand):
+    def input(self, args):
+        return TupListInputHandler()
+
+class TupListInputHandler(sublime_plugin.ListInputHandler):
+    def list_items(self):
+        return (["a", "b"], 1)
+''')
+        self.load()
+        desc = self.query_input("tup")
+        r = self.call(desc["id"], "list_items")
+        self.assertEqual(r, {"items": [
+            {"trigger": "a", "details": [], "annotation": "", "kind": None, "value": "a"},
+            {"trigger": "b", "details": [], "annotation": "", "kind": None, "value": "b"}],
+            "selected_index": 1})
+
+    def test_preview_validate_confirm_next_chain(self):
+        desc = self.query_input()
+        hid = desc["id"]
+        self.assertEqual(self.call(hid, "preview", 1), "you chose 1")
+        self.assertIs(self.call(hid, "validate", 2), False)
+        self.assertIs(self.call(hid, "validate", 1), True)
+        self.assertIsNone(self.call(hid, "confirm", 1))
+        # confirm merged the value into the args next_input sees
+        nxt = self.call(hid, "next", 1)
+        self.assertEqual(nxt["name"], "note_text")
+        self.assertEqual(nxt["type"], "text")
+        self.assertEqual(nxt["initial_text"], "hi")
+        self.assertEqual(nxt["initial_selection"], [[0, 2]])
+        nid = nxt["id"]
+        # Html preview is stripped to plain text
+        self.assertEqual(self.call(nid, "preview", "ab"), "2 chars & more")
+        self.assertEqual(self.call(nid, "description", "ab"), "Note: ab")
+        self.assertIsNone(self.call(nid, "confirm", "yo"))
+        self.assertIsNone(self.call(nid, "next", "yo"))  # chain over
+        import sys
+        chain_mod = sys.modules["Chain.chain"]
+        self.assertEqual(chain_mod.CONFIRMED, [("stage", 1)])
+        # the finished handlers can be dropped
+        self.assertIsNone(self.call(hid, "drop"))
+        with self.assertRaises(ValueError):
+            self.call(hid, "preview", 1)
+
+    def test_next_can_return_a_back_handler(self):
+        desc = self.query_input()
+        hid = desc["id"]
+        self.call(hid, "confirm", 1)
+        nxt = self.call(hid, "next", 1)
+        self.call(nxt["id"], "confirm", "back")
+        back = self.call(nxt["id"], "next", "back")
+        self.assertEqual(back["type"], "back")
+        self.assertIsNone(self.call(back["id"], "drop"))
+
+    def test_cancel_calls_cancel_and_forgets(self):
+        desc = self.query_input()
+        self.write("Chain/cancel.py", '''
+import sublime_plugin
+
+CANCELLED = []
+
+class CancelCommand(sublime_plugin.WindowCommand):
+    def input(self, args):
+        return CancelListInputHandler()
+
+class CancelListInputHandler(sublime_plugin.ListInputHandler):
+    def cancel(self):
+        CANCELLED.append(1)
+''')
+        self.load()
+        desc = self.query_input("cancel")
+        self.assertIsNone(self.call(desc["id"], "cancel"))
+        import sys
+        self.assertEqual(sys.modules["Chain.cancel"].CANCELLED, [1])
+        with self.assertRaises(ValueError):
+            self.call(desc["id"], "cancel")
+
+    def test_unknown_method_and_id_are_errors(self):
+        desc = self.query_input()
+        with self.assertRaises(ValueError):
+            self.call(desc["id"], "frobnicate")
+        with self.assertRaises(ValueError):
+            self.call(424242, "preview", "x")
+
+    def test_handler_name_default_strips_input_handler(self):
+        class MyWidgetInputHandler(sublime_plugin.TextInputHandler):
+            pass
+        self.assertEqual(MyWidgetInputHandler().name(), "my_widget")
+        self.assertEqual(sublime_plugin.BackInputHandler().type(), "back")

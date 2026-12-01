@@ -30,6 +30,7 @@ hl-search = { path = "../hl-search" }
 hl-fuzzy = { path = "../hl-fuzzy" }
 hl-build = { path = "../hl-build" }
 hl-snippets = { path = "../hl-snippets" }
+hl-minihtml = { path = "../hl-minihtml" }
 ignore = "0.4"
 dirs = "6"
 serde = { version = "1", features = ["derive"] }

@@ -136,6 +136,7 @@ impl Shell {
             symbols: None,
             saved: None,
             previewed: false,
+            input: None,
         };
         self.open_overlay_at(
             overlay,

@@ -19,6 +19,7 @@ use hl_text::Region;
 use serde_json::{Value, json};
 
 use crate::document::Document;
+use crate::phantoms::PhantomExtras;
 
 /// Horizontal padding between gutter and text, in DIPs (as `hl-render`).
 const TEXT_PAD: f32 = 4.0;
@@ -52,6 +53,9 @@ pub struct ViewGeom {
     pub gutter: bool,
     /// Fold arrows are shown in the gutter.
     pub fold_buttons: bool,
+    /// Extra vertical space reserved below visible rows (phantoms), per
+    /// visible row, in physical pixels.
+    pub extras: PhantomExtras,
 }
 
 impl ViewGeom {
@@ -96,14 +100,20 @@ pub fn headless_geom(doc: &Document) -> ViewGeom {
     let font = doc
         .layout_env()
         .map_or_else(FontConfig::default, |e| e.font.clone());
+    // Phantom heights need a width; without a window, approximate the text
+    // width as 80 columns of the monospace cell.
+    let mut m = hl_ui::MonoMeasure;
+    let width = font.size_pt * CELL_EM * 80.0;
+    let extras = doc.phantom_extras_ref(width, &font, 1.0, &mut m);
     ViewGeom {
         font,
         scale: 1.0,
         scroll_px: (0.0, 0.0),
         size_px: (0, 0),
         origin_px: (0.0, 0.0),
-        gutter: true,
+        gutter: doc.show_gutter(),
         fold_buttons: doc.fold_buttons(),
+        extras,
     }
 }
 
@@ -131,7 +141,8 @@ pub fn text_to_layout(doc: &Document, g: &ViewGeom, pt: usize) -> (f32, f32) {
     let pt = pt.min(buf.len());
     let idx = doc.view().fold_index();
     let row = idx.visible_index(buf.line_of(pt));
-    (layout_x(doc, g, pt), row as f32 * g.line_height())
+    let lh = g.line_height();
+    (layout_x(doc, g, pt), g.extras.top_of(row, lh))
 }
 
 /// The char boundary nearest to layout `(x, y)` (DIPs).
@@ -141,7 +152,7 @@ pub fn layout_to_text(doc: &Document, g: &ViewGeom, xy: (f32, f32)) -> usize {
     let idx = doc.view().fold_index();
     let nvis = idx.visible_count(n);
     let lh = g.line_height();
-    let row = ((xy.1 / lh).floor().max(0.0) as usize).min(nvis.saturating_sub(1));
+    let row = g.extras.row_at_y(xy.1.max(0.0), lh, nvis);
     let line = idx.line_at_visible(row);
     let col = ((xy.0 - g.gutter_dip(n) - TEXT_PAD) / g.cell())
         .round()
@@ -162,9 +173,15 @@ pub fn visible_region(doc: &Document, g: &ViewGeom) -> Region {
     let nvis = idx.visible_count(buf.line_count()).max(1);
     let lh = g.line_height_px();
     let h = g.size_px.1 as f32;
-    let first = ((g.scroll_px.1 / lh).floor().max(0.0) as usize).min(nvis - 1);
+    let first = g.extras.row_at_y(g.scroll_px.1.max(0.0), lh, nvis);
     let rows = if h > 0.0 {
-        (h / lh).ceil() as usize + 1
+        let mut acc = 0.0f32;
+        let mut rows = 0;
+        while first + rows < nvis && acc < h {
+            acc += g.extras.height_of(first + rows, lh);
+            rows += 1;
+        }
+        rows + 1
     } else {
         doc.view().settings().viewport_lines.max(1)
     };
@@ -192,7 +209,8 @@ pub fn viewport_extent(doc: &Document, g: &ViewGeom) -> (f32, f32) {
 /// The size of the whole layout in DIPs.
 pub fn layout_extent(doc: &Document, g: &ViewGeom) -> (f32, f32) {
     let buf = doc.view().buffer();
-    let h = doc.view().fold_index().visible_count(buf.line_count()) as f32 * g.line_height();
+    let nvis = doc.view().fold_index().visible_count(buf.line_count());
+    let h = nvis as f32 * g.line_height() + g.extras.total();
     (layout_width_dip(doc, g), h)
 }
 
@@ -226,7 +244,7 @@ pub fn clamp_viewport_scroll(doc: &Document, g: &ViewGeom, xy: (f32, f32)) -> (f
     let lh = g.line_height_px();
     let h = g.size_px.1 as f32;
     let x = xy.0.max(0.0) * g.scale;
-    let y = crate::frame::clamp_scroll_y(xy.1.max(0.0) * g.scale, nvis, lh, h);
+    let y = crate::frame::clamp_scroll_y(xy.1.max(0.0) * g.scale, nvis, lh, h, &g.extras);
     (x, y)
 }
 
@@ -262,9 +280,9 @@ pub fn scroll_to_reveal(
     };
     let v1 = idx.visible_index(l1).saturating_sub(m);
     let v2 = (idx.visible_index(l2) + m).min(nvis - 1);
-    let mut y = crate::frame::scroll_y_to_reveal(v1, g.scroll_px.1, lh, h);
-    y = crate::frame::scroll_y_to_reveal(v2, y, lh, h);
-    y = crate::frame::clamp_scroll_y(y, nvis, lh, h);
+    let mut y = crate::frame::scroll_y_to_reveal(v1, g.scroll_px.1, lh, h, &g.extras);
+    y = crate::frame::scroll_y_to_reveal(v2, y, lh, h, &g.extras);
+    y = crate::frame::clamp_scroll_y(y, nvis, lh, h, &g.extras);
     // Horizontal: reveal the region's span in the text area.
     let text_left = (g.gutter_dip(n) + TEXT_PAD) * g.scale;
     let w_text = if g.size_px.0 > 0 {
@@ -299,7 +317,13 @@ pub fn scroll_to_center(doc: &Document, g: &ViewGeom, region: Region) -> (f32, f
     let h = g.size_px.1 as f32;
     let tab = doc.view().settings().tab_size;
     let v = idx.visible_index(buf.line_of(r.begin()));
-    let y = crate::frame::clamp_scroll_y((v as f32 + 0.5) * lh - h / 2.0, nvis, lh, h);
+    let y = crate::frame::clamp_scroll_y(
+        g.extras.top_of(v, lh) + g.extras.height_of(v, lh) / 2.0 - h / 2.0,
+        nvis,
+        lh,
+        h,
+        &g.extras,
+    );
     let w_text = if g.size_px.0 > 0 {
         doc.text_area(g.size_px, g.scale).0 as f32
     } else {

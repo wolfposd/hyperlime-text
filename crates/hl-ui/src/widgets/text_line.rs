@@ -166,6 +166,11 @@ impl TextLine {
         &self.placeholder
     }
 
+    /// Replace the placeholder text (shown while the input is empty).
+    pub fn set_placeholder(&mut self, text: impl Into<String>) {
+        self.placeholder = text.into();
+    }
+
     /// Replace the text; the caret goes to the end and the selection clears.
     /// Bumps the generation but never emits `on_change`.
     pub fn set_text(&mut self, text: impl Into<String>) {

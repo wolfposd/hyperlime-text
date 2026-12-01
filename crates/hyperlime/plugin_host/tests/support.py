@@ -38,6 +38,7 @@ class HostTestCase(unittest.TestCase):
         self.installed = os.path.realpath(tempfile.mkdtemp(prefix="hl-installed-"))
         sublime._init(packages_path=self.packages, installed_packages_path=self.installed,
                       cache_path="", user_dir=os.path.join(self.packages, "User"),
+                      executable_path="/usr/bin/hyperlime",
                       platform="linux", arch="x64", version=4200, channel="stable")
         self._modules_before = set(sys.modules)
         self._path_before = list(sys.path)

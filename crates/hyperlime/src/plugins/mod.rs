@@ -52,10 +52,6 @@ pub trait Workspace {
     fn shell(&mut self, _key: u64) -> Option<&mut crate::shell::Shell> {
         None
     }
-    /// The window UI of window `key`, read-only.
-    fn shell_ref(&self, _key: u64) -> Option<&crate::shell::Shell> {
-        None
-    }
 }
 
 /// A one-window workspace over a single session. Used while the session
@@ -102,6 +98,22 @@ pub fn view_ids(s: &Session) -> Vec<u64> {
         .map(|d| view_id(s.key(), d))
         .collect()
 }
+
+/// `sublime` popup flags for `view.show_popup` (values from
+/// `plugin_host/sublime.py`, per the public docs).
+pub const POPUP_COOPERATE_WITH_AUTO_COMPLETE: u32 = 2;
+pub const POPUP_HIDE_ON_MOUSE_MOVE: u32 = 4;
+pub const POPUP_HIDE_ON_MOUSE_MOVE_AWAY: u32 = 8;
+pub const POPUP_KEEP_ON_SELECTION_MODIFIED: u32 = 16;
+pub const POPUP_HIDE_ON_CHARACTER_EVENT: u32 = 32;
+
+/// `sublime.HOVER_*` zones for the `on_hover` event.
+pub const HOVER_TEXT: u8 = 1;
+pub const HOVER_GUTTER: u8 = 2;
+pub const HOVER_MARGIN: u8 = 3;
+
+/// How long the mouse must rest over the text before `on_hover` fires.
+pub const HOVER_DELAY: Duration = Duration::from_millis(300);
 
 /// How long the editor waits for the host.
 pub const RUN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -168,6 +180,84 @@ impl ApiState {
     fn new_token(&mut self) -> u64 {
         self.next_token += 1;
         self.next_token
+    }
+}
+
+/// The kind of a command input handler (`TextInputHandler` / `ListInputHandler`
+/// / `BackInputHandler`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputHandlerKind {
+    Text,
+    List,
+    /// Pops back to the previous argument of the chain.
+    Back,
+}
+
+/// A plugin command's `input()` handler, as the host described it (the
+/// `input` field of a `command.query` answer). The handler object stays alive
+/// in the host under `id`, driven by [`PluginHost::input_call_doc`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct InputHandlerInfo {
+    /// The host-side id of the live handler object.
+    pub id: u64,
+    /// The arg key: the handler's `name()`.
+    pub name: String,
+    pub kind: InputHandlerKind,
+    pub placeholder: String,
+    pub initial_text: String,
+    /// Initial selection ranges in the initial text, as `(a, b)`.
+    pub initial_selection: Vec<(usize, usize)>,
+    /// The command's `input_description()`: the palette's initial breadcrumb.
+    pub description: String,
+}
+
+impl InputHandlerInfo {
+    /// Parses the `input` field of a `command.query` answer; `None` when the
+    /// command has no input handler for the queried args.
+    pub fn from_value(v: &Value) -> Option<InputHandlerInfo> {
+        let id = v.get("id")?.as_u64()?;
+        let name = v.get("name")?.as_str()?.to_owned();
+        let kind = match v.get("type").and_then(Value::as_str) {
+            Some("list") => InputHandlerKind::List,
+            Some("back") => InputHandlerKind::Back,
+            _ => InputHandlerKind::Text,
+        };
+        let initial_selection = v
+            .get("initial_selection")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| {
+                        let pair = e.as_array()?;
+                        Some((
+                            pair.first()?.as_u64()? as usize,
+                            pair.get(1)?.as_u64()? as usize,
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(InputHandlerInfo {
+            id,
+            name,
+            kind,
+            placeholder: v
+                .get("placeholder")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            initial_text: v
+                .get("initial_text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            initial_selection,
+            description: v
+                .get("command_description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        })
     }
 }
 
@@ -285,6 +375,9 @@ impl PluginHost {
             "installed_packages_path": self.dirs.installed(),
             "cache_path": self.dirs.cache(),
             "user_dir": self.dirs.user(),
+            "executable_path": std::env::current_exe()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
             "platform": platform_name(),
             "arch": arch_name(),
             "version": 4200,
@@ -549,6 +642,53 @@ impl PluginHost {
             Ok(v) => Some(v),
             Err(e) => {
                 app_event::log(&format!("command.query {name}: {e}"));
+                None
+            }
+        }
+    }
+
+    /// `command.query` with `what: "input"` for a plugin command, from a
+    /// place that only has the document (the palette): the command's
+    /// `input(args)` runs in the host and, when it returns a handler, the
+    /// answer is its descriptor (see [`InputHandlerInfo`]). `None` when the
+    /// command has no input handler, the host is down or slow.
+    pub fn query_input_doc(
+        &mut self,
+        doc: &crate::document::Document,
+        view: u64,
+        kind: &str,
+        key: u64,
+        name: &str,
+        args: &Value,
+    ) -> Option<InputHandlerInfo> {
+        let r = self.query_command_doc(doc, view, kind, key, name, args, &json!("input"))?;
+        InputHandlerInfo::from_value(&r)
+    }
+
+    /// `input.call {id, method, arg}`: drives a live input handler in the
+    /// host (list_items / preview / validate / confirm / next / cancel /
+    /// drop / ...; see `docs/plugin-protocol.md`). `fast` uses the
+    /// [`FAST_TIMEOUT`] (for `preview` / `validate` on the typing path), else
+    /// [`RUN_TIMEOUT`]. While it waits, the host's API calls get read-only
+    /// access to `doc` (like `on_query_context`). `None` on error/timeout.
+    pub fn input_call_doc(
+        &mut self,
+        doc: &crate::document::Document,
+        view: u64,
+        id: u64,
+        method: &str,
+        arg: &Value,
+        fast: bool,
+    ) -> Option<Value> {
+        let proc = self.proc.as_mut()?;
+        let params = json!({"id": id, "method": method, "arg": arg});
+        let timeout = if fast { FAST_TIMEOUT } else { RUN_TIMEOUT };
+        match proc.peer.call("input.call", params, timeout, &mut |m, p| {
+            api::serve_doc(doc, view, m, p)
+        }) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                app_event::log(&format!("input.call {method}: {e}"));
                 None
             }
         }

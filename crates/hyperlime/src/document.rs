@@ -36,6 +36,103 @@ pub struct PluginRegions {
     pub icon: String,
     /// The `sublime.DRAW_*` flags (see [`frame::region_flags`]).
     pub flags: u32,
+    /// `annotations`: one minihtml string per region, drawn right-aligned at
+    /// the end of the region's last line (see [`Document::annotation_boxes`]).
+    pub annotations: Vec<String>,
+    /// `annotation_color`: the annotations' left border colour (`""` = none).
+    pub annotation_color: String,
+    /// The `callback` token for annotation link clicks `on_navigate(href)`.
+    pub navigate_token: Option<u64>,
+    /// The `callback` token for `on_close` (fires when the set is replaced or
+    /// erased).
+    pub close_token: Option<u64>,
+}
+
+/// A `view.add_phantom` phantom stored on the document.
+#[derive(Clone, Debug)]
+pub struct PluginPhantom {
+    /// The id the editor assigned (`view.add_phantom`'s result).
+    pub id: u64,
+    /// The anchor region (mapped through edits like plugin regions).
+    pub region: Region,
+    /// The minihtml content.
+    pub content: String,
+    /// The `sublime.LAYOUT_*` value (see [`crate::phantoms`]).
+    pub layout: u32,
+    /// The `callback` token for `on_navigate(href)`, if any.
+    pub navigate_token: Option<u64>,
+}
+
+/// A keyed set of phantoms (`view.add_phantom(key, ...)`), mapped forward
+/// lazily through edits like [`PluginRegions`].
+#[derive(Clone, Debug)]
+pub struct PluginPhantomSet {
+    /// The phantoms, in insertion order.
+    pub phantoms: Vec<PluginPhantom>,
+    /// The buffer change count the regions refer to.
+    pub change_count: u64,
+}
+
+/// A rendered minihtml box (phantom content or annotation), cached per
+/// anchor id / region key so a repaint does not re-render unchanged content.
+struct CachedBox {
+    content: String,
+    width_bits: u32,
+    font_bits: u32,
+    scale_bits: u32,
+    layout: std::rc::Rc<hl_minihtml::Layout>,
+}
+
+/// One phantom box to draw: its anchor and rendered layout (see
+/// [`Document::phantom_boxes`]).
+pub struct PhantomBox {
+    /// The phantom id.
+    pub id: u64,
+    /// The placement input for [`crate::phantoms::phantom_rects`].
+    pub place: crate::phantoms::PhantomPlace,
+    /// The rendered content.
+    pub layout: std::rc::Rc<hl_minihtml::Layout>,
+}
+
+/// One region annotation to draw: the `add_regions` key, the region index,
+/// the buffer line of the region's last line, the rendered minihtml and the
+/// border colour (see [`Document::annotation_boxes`]).
+pub struct AnnotationBox {
+    /// The `add_regions` key.
+    pub key: String,
+    /// The index into the set's `regions` / `annotations`.
+    pub index: usize,
+    /// The buffer line (display start) of the region's last line.
+    pub line: usize,
+    /// The rendered content.
+    pub layout: std::rc::Rc<hl_minihtml::Layout>,
+    /// The `annotation_color` border, parsed.
+    pub border: Option<hl_style::Rgba>,
+}
+
+/// A plugin's `view.show_popup` state on the document, drawn by the window
+/// as a floating box (see `crate::html_popup`).
+#[derive(Clone, Debug)]
+pub struct PluginPopup {
+    /// The minihtml content.
+    pub content: String,
+    /// `sublime.PopupFlags` bits (values from `plugin_host/sublime.py`).
+    pub flags: u32,
+    /// The text point to anchor at, or `-1` for the caret.
+    pub location: i64,
+    /// Maximum width in DIPs.
+    pub max_width: f32,
+    /// Maximum height in DIPs.
+    pub max_height: f32,
+    /// The `callback` token for `on_navigate(href)`, if any.
+    pub navigate_token: Option<u64>,
+    /// The `callback` token for `on_hide()`, if any (fires once, on hide).
+    pub hide_token: Option<u64>,
+    /// The selection when the popup was shown (hide on change unless
+    /// `KEEP_ON_SELECTION_MODIFIED`).
+    pub sel_at_show: Vec<(usize, usize)>,
+    /// Bumped on every `update_popup`, so the window re-renders the content.
+    pub version: u64,
 }
 
 /// What a document needs to measure wrapped rows while running a command:
@@ -45,6 +142,9 @@ pub struct PluginRegions {
 pub struct LayoutEnv {
     /// Text measurement (the window's renderer).
     pub metrics: Rc<RefCell<dyn Metrics>>,
+    /// UI text measurement (the same renderer, as a `TextMeasure`), for
+    /// minihtml (phantoms, annotations, popups).
+    pub text: Option<Rc<RefCell<dyn hl_ui::TextMeasure>>>,
     /// Font in use.
     pub font: FontConfig,
     /// View size in physical pixels.
@@ -88,6 +188,10 @@ pub struct Document {
     match_outline: Option<(String, hl_search::FindOptions)>,
     /// `scroll_past_end`: the last line may scroll to the middle.
     scroll_past_end: bool,
+    /// `view.set_read_only`: editing commands and plugin edits are refused.
+    read_only: bool,
+    /// The gutter is drawn: the `gutter` and `line_numbers` settings.
+    show_gutter: bool,
     /// Display name of a scratch document (Find Results); no save prompts.
     scratch_name: Option<String>,
     /// Snippets and completions (see [`crate::language`]).
@@ -108,6 +212,23 @@ pub struct Document {
     plugin_statuses: BTreeMap<String, String>,
     /// `view.add_regions` sets by key, mapped forward lazily.
     plugin_regions: BTreeMap<String, PluginRegions>,
+    /// `view.add_phantom` sets by key, mapped forward lazily.
+    plugin_phantoms: BTreeMap<String, PluginPhantomSet>,
+    /// The next phantom id (`view.add_phantom`'s result).
+    next_phantom_id: u64,
+    /// Bumped on every phantom change (a re-render trigger for the window).
+    phantom_version: u64,
+    /// Rendered phantom boxes by phantom id (see [`Document::phantom_boxes`]).
+    phantom_cache: RefCell<BTreeMap<u64, CachedBox>>,
+    /// Rendered annotation boxes by `(region key, index)`.
+    annotation_cache: RefCell<BTreeMap<(String, usize), CachedBox>>,
+    /// The phantom extras of the last layout (computed with the text area
+    /// width, so the frame and the geometry agree).
+    last_phantom_extras: crate::phantoms::PhantomExtras,
+    /// `view.set_name` override, shown in the tab before the file name.
+    view_name: Option<String>,
+    /// The plugin popup (`view.show_popup`), if visible.
+    plugin_popup: Option<PluginPopup>,
 }
 
 impl std::fmt::Debug for Document {
@@ -178,6 +299,8 @@ impl Document {
             highlight_line: true,
             match_outline: None,
             scroll_past_end: true,
+            read_only: false,
+            show_gutter: true,
             scratch_name: None,
             fold_buttons: true,
             fold_hover: false,
@@ -186,6 +309,14 @@ impl Document {
             minimap_layout: None,
             plugin_statuses: BTreeMap::new(),
             plugin_regions: BTreeMap::new(),
+            plugin_phantoms: BTreeMap::new(),
+            next_phantom_id: 0,
+            phantom_version: 0,
+            phantom_cache: RefCell::new(BTreeMap::new()),
+            annotation_cache: RefCell::new(BTreeMap::new()),
+            last_phantom_extras: crate::phantoms::PhantomExtras::default(),
+            view_name: None,
+            plugin_popup: None,
             library: None,
             match_brackets: true,
         };
@@ -206,6 +337,12 @@ impl Document {
     /// True for scratch documents.
     pub fn is_scratch(&self) -> bool {
         self.scratch_name.is_some()
+    }
+
+    /// `view.set_scratch`: `Some(name)` marks the document scratch (no save
+    /// prompts), `None` clears it.
+    pub fn set_scratch_name(&mut self, name: Option<String>) {
+        self.scratch_name = name;
     }
 
     /// True if closing needs a "save changes?" prompt.
@@ -324,8 +461,13 @@ impl Document {
         };
         let highlight_line = s.get_bool("highlight_line", true);
         let scroll_past_end = s.get_bool("scroll_past_end", true);
+        let show_gutter = s.get_bool("gutter", true) && s.get_bool("line_numbers", true);
         let match_brackets = s.get_bool("match_brackets", true);
         let mut changed = false;
+        if self.show_gutter != show_gutter {
+            self.show_gutter = show_gutter;
+            changed = true;
+        }
         if self.match_brackets != match_brackets {
             self.match_brackets = match_brackets;
             changed = true;
@@ -404,6 +546,9 @@ impl Document {
 
     /// Display name of the document.
     pub fn name(&self) -> String {
+        if let Some(n) = &self.view_name {
+            return n.clone();
+        }
         if let Some(n) = &self.scratch_name {
             return n.clone();
         }
@@ -412,6 +557,16 @@ impl Document {
         }
         // Like Sublime: an unsaved buffer is named after its first line.
         untitled_name(&self.view)
+    }
+
+    /// `view.set_name`: the name shown in the tab.
+    pub fn set_view_name(&mut self, name: Option<String>) {
+        self.view_name = name;
+    }
+
+    /// The `view.set_name` override, if any.
+    pub fn view_name(&self) -> Option<&str> {
+        self.view_name.as_deref()
     }
 
     /// Window title: `name — Hyperlime`, prefixed by `• ` when dirty.
@@ -435,10 +590,61 @@ impl Document {
         self.scheme.view_colors()
     }
 
+    /// `view.set_read_only`: while on, editing commands are refused.
+    pub fn set_read_only(&mut self, on: bool) {
+        self.read_only = on;
+    }
+
+    /// True while the view is read-only (`view.set_read_only(True)`).
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Whether the gutter (line numbers, fold arrows, icons) is drawn: the
+    /// `gutter` and `line_numbers` settings.
+    pub fn show_gutter(&self) -> bool {
+        self.show_gutter
+    }
+
+    /// Commands that modify the buffer: refused while the view is read-only.
+    // `append` is not listed: plugins fill read-only output panels with it
+    // (the build panel's runner does the same natively).
+    const MODIFYING: &[&str] = &[
+        "insert",
+        "left_delete",
+        "right_delete",
+        "delete_word",
+        "delete_line",
+        "cut",
+        "paste",
+        "indent",
+        "unindent",
+        "duplicate_line",
+        "swap_line_up",
+        "swap_line_down",
+        "join_lines",
+        "upper_case",
+        "lower_case",
+        "insert_line_after",
+        "insert_line_before",
+        "sort_lines",
+        "insert_snippet",
+        "commit_completion",
+        "toggle_comment",
+        "transpose",
+        "undo",
+        "redo",
+        "soft_undo",
+        "soft_redo",
+    ];
+
     /// Run a command and feed the resulting changes to the highlighter.
     /// With `word_wrap` on and a [`LayoutEnv`] set, motion follows the
     /// wrapped rows.
     pub fn run_command(&mut self, name: &str, args: &Value) -> CommandResult {
+        if self.read_only && Self::MODIFYING.contains(&name) {
+            return CommandResult::Error("view is read-only".into());
+        }
         let r = match self.layout_env.clone() {
             Some(env) if self.view.settings().word_wrap => {
                 let lines = self.view.buffer().line_count();
@@ -578,6 +784,7 @@ impl Document {
             preedit: self.preedit.as_ref(),
             fold_buttons: self.fold_buttons,
             fold_hover: self.fold_hover,
+            extras: self.last_phantom_extras.clone(),
             ..vp.clone()
         };
         frame::build_frame(view, &vp, &mut |r| {
@@ -734,6 +941,9 @@ impl Document {
         let lh = frame::line_height(font, scale_factor);
         let h = size_px.1 as f32;
         self.view.settings_mut().viewport_lines = ((h / lh).floor() as usize).max(1);
+        // Phantom space reserved below lines, rendered at the text width.
+        let extras = self.compute_phantom_extras(size_px.0 as f32, font, scale_factor);
+        self.last_phantom_extras = extras.clone();
         if self.view.settings().word_wrap {
             let mut f = self.layout_wrapped(
                 size_px,
@@ -750,17 +960,19 @@ impl Document {
         let idx = self.view.fold_index();
         if let Some(a) = self.wrap_anchor.take() {
             // Leaving word wrap: keep the top line.
-            *scroll = (0.0, idx.visible_index(a.line) as f32 * lh);
+            *scroll = (0.0, extras.top_of(idx.visible_index(a.line), lh));
         }
         let n = idx.visible_count(self.view.buffer().line_count());
         if follow_caret {
             let vis = idx.visible_index(self.view.caret_line());
-            scroll.1 = frame::scroll_y_to_reveal(vis, scroll.1, lh, h);
+            scroll.1 = frame::scroll_y_to_reveal(vis, scroll.1, lh, h, &extras);
         }
         scroll.1 = if self.scroll_past_end {
-            frame::clamp_scroll_y(scroll.1, n, lh, h)
+            frame::clamp_scroll_y(scroll.1, n, lh, h, &extras)
         } else {
-            scroll.1.clamp(0.0, (n as f32 * lh - h).max(0.0))
+            scroll
+                .1
+                .clamp(0.0, (n as f32 * lh + extras.total() - h).max(0.0))
         };
         let vp = Viewport {
             size_px,
@@ -768,10 +980,11 @@ impl Document {
             font,
             colors,
             scroll_px: *scroll,
-            gutter: true,
+            gutter: self.show_gutter,
             preedit: None,
             fold_buttons: false,
             fold_hover: false,
+            extras,
         };
         let mut f = self.build_frame(&vp);
         let (line, col) = self.caret_display();
@@ -822,8 +1035,10 @@ impl Document {
         &self.plugin_statuses
     }
 
-    /// `view.add_regions`: store the set `key`. The regions are mapped
-    /// forward through later edits (lazily, on read).
+    /// `view.add_regions`: store the set `key`, replacing any existing set
+    /// of that key (whose `on_close` token the caller fires). The regions
+    /// are mapped forward through later edits (lazily, on read).
+    #[allow(clippy::too_many_arguments)]
     pub fn add_plugin_regions(
         &mut self,
         key: String,
@@ -831,6 +1046,10 @@ impl Document {
         scope: String,
         icon: String,
         flags: u32,
+        annotations: Vec<String>,
+        annotation_color: String,
+        navigate_token: Option<u64>,
+        close_token: Option<u64>,
     ) {
         let change_count = self.view.buffer().change_count();
         self.plugin_regions.insert(
@@ -841,13 +1060,424 @@ impl Document {
                 scope,
                 icon,
                 flags,
+                annotations,
+                annotation_color,
+                navigate_token,
+                close_token,
             },
         );
     }
 
-    /// `view.erase_regions`.
-    pub fn erase_plugin_regions(&mut self, key: &str) {
-        self.plugin_regions.remove(key);
+    /// `view.erase_regions`: drops the set `key` and returns it, so the
+    /// caller can fire its `on_close` token.
+    pub fn erase_plugin_regions(&mut self, key: &str) -> Option<PluginRegions> {
+        self.plugin_regions.remove(key)
+    }
+
+    // ---- plugin popup (view.show_popup / update_popup / hide_popup) --------
+
+    /// `view.show_popup`: store the popup (replacing any visible one).
+    pub fn set_plugin_popup(&mut self, popup: PluginPopup) {
+        self.plugin_popup = Some(popup);
+    }
+
+    /// The visible plugin popup, if any.
+    pub fn plugin_popup(&self) -> Option<&PluginPopup> {
+        self.plugin_popup.as_ref()
+    }
+
+    /// `view.is_popup_visible`.
+    pub fn plugin_popup_visible(&self) -> bool {
+        self.plugin_popup.is_some()
+    }
+
+    /// `view.update_popup`: replace the content of the visible popup.
+    /// Returns false when no popup is visible.
+    pub fn update_plugin_popup(&mut self, content: &str) -> bool {
+        match &mut self.plugin_popup {
+            Some(p) => {
+                p.content = content.to_owned();
+                p.version += 1;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `view.hide_popup` (and every other hide path): drops the popup and
+    /// returns it, so the caller can fire the `on_hide` callback token.
+    pub fn hide_plugin_popup(&mut self) -> Option<PluginPopup> {
+        self.plugin_popup.take()
+    }
+
+    // ---- plugin phantoms (view.add_phantom / erase_phantoms / ...) --------
+
+    /// `view.add_phantom`: adds a phantom to the set `key` and returns its
+    /// id. Existing phantoms of the set are mapped to the current text
+    /// first, so all regions of a set share one change count.
+    pub fn add_plugin_phantom(
+        &mut self,
+        key: String,
+        region: Region,
+        content: String,
+        layout: u32,
+        navigate_token: Option<u64>,
+    ) -> u64 {
+        self.next_phantom_id += 1;
+        let id = self.next_phantom_id;
+        let now = self.view.buffer().change_count();
+        let set = self.plugin_phantoms.entry(key).or_insert(PluginPhantomSet {
+            phantoms: Vec::new(),
+            change_count: now,
+        });
+        let buf = self.view.buffer();
+        if set.change_count != now {
+            for p in &mut set.phantoms {
+                p.region = buf.transform_region(p.region, set.change_count);
+            }
+            set.change_count = now;
+        }
+        set.phantoms.push(PluginPhantom {
+            id,
+            region,
+            content,
+            layout,
+            navigate_token,
+        });
+        self.phantom_version += 1;
+        id
+    }
+
+    /// `view.erase_phantoms`: drops the whole set `key`.
+    pub fn erase_plugin_phantoms(&mut self, key: &str) {
+        if self.plugin_phantoms.remove(key).is_some() {
+            self.phantom_version += 1;
+        }
+    }
+
+    /// `view.erase_phantom_by_id`: erases one phantom; true when it existed.
+    pub fn erase_plugin_phantom_by_id(&mut self, id: u64) -> bool {
+        let mut erased = false;
+        for set in self.plugin_phantoms.values_mut() {
+            let before = set.phantoms.len();
+            set.phantoms.retain(|p| p.id != id);
+            erased |= set.phantoms.len() != before;
+        }
+        if erased {
+            self.phantom_version += 1;
+        }
+        erased
+    }
+
+    /// All phantoms of every set, mapped to the current text (also updates
+    /// the stored change counts).
+    pub fn plugin_phantoms_mapped(&mut self) -> Vec<PluginPhantom> {
+        let keys: Vec<String> = self.plugin_phantoms.keys().cloned().collect();
+        let mut out = Vec::new();
+        for k in keys {
+            let Some(set) = self.plugin_phantoms.get_mut(&k) else {
+                continue;
+            };
+            let buf = self.view.buffer();
+            let now = buf.change_count();
+            if set.change_count != now {
+                for p in &mut set.phantoms {
+                    p.region = buf.transform_region(p.region, set.change_count);
+                }
+                set.change_count = now;
+            }
+            out.extend(set.phantoms.iter().cloned());
+        }
+        out
+    }
+
+    /// All phantoms mapped to the current text, without updating the stored
+    /// change counts (for read-only contexts).
+    pub fn plugin_phantoms_mapped_ref(&self) -> Vec<PluginPhantom> {
+        let buf = self.view.buffer();
+        let now = buf.change_count();
+        let mut out = Vec::new();
+        for set in self.plugin_phantoms.values() {
+            out.extend(set.phantoms.iter().map(|p| {
+                let mut p = p.clone();
+                if set.change_count != now {
+                    p.region = buf.transform_region(p.region, set.change_count);
+                }
+                p
+            }));
+        }
+        out
+    }
+
+    /// `view.query_phantom`: the phantom `id`'s region mapped to the current
+    /// text, if it exists.
+    pub fn query_plugin_phantom(&mut self, id: u64) -> Option<Region> {
+        self.plugin_phantoms_mapped()
+            .into_iter()
+            .find(|p| p.id == id)
+            .map(|p| p.region)
+    }
+
+    /// The `on_navigate` token of phantom `id`, if it has one.
+    pub fn plugin_phantom_navigate_token(&self, id: u64) -> Option<u64> {
+        self.plugin_phantoms_mapped_ref()
+            .into_iter()
+            .find(|p| p.id == id)
+            .and_then(|p| p.navigate_token)
+    }
+
+    /// Bumped on every phantom change (a re-render trigger for the window).
+    pub fn phantom_version(&self) -> u64 {
+        self.phantom_version
+    }
+
+    /// Renders (cached) one phantom's content at `width_px` physical pixels.
+    fn phantom_layout_cached(
+        &self,
+        id: u64,
+        content: &str,
+        width_px: f32,
+        font_px: f32,
+        scale: f32,
+        m: &mut dyn hl_ui::TextMeasure,
+    ) -> std::rc::Rc<hl_minihtml::Layout> {
+        let cache_key = id;
+        {
+            let cache = self.phantom_cache.borrow();
+            if let Some(c) = cache.get(&cache_key)
+                && c.content == content
+                && c.width_bits == width_px.to_bits()
+                && c.font_bits == font_px.to_bits()
+                && c.scale_bits == scale.to_bits()
+            {
+                return c.layout.clone();
+            }
+        }
+        let vars = self.scheme.minihtml_vars();
+        let layout = std::rc::Rc::new(crate::phantoms::render_html(
+            content, width_px, font_px, vars, m,
+        ));
+        self.phantom_cache.borrow_mut().insert(
+            cache_key,
+            CachedBox {
+                content: content.to_owned(),
+                width_bits: width_px.to_bits(),
+                font_bits: font_px.to_bits(),
+                scale_bits: scale.to_bits(),
+                layout: layout.clone(),
+            },
+        );
+        layout
+    }
+
+    /// The extra height per visible line that the phantoms reserve below
+    /// their line (physical px), rendering their content at `width_px`
+    /// (the visible text width). All layouts (BELOW, BLOCK, and INLINE drawn
+    /// as BELOW) take vertical space.
+    fn extras_impl(
+        &self,
+        ps: &[PluginPhantom],
+        width_px: f32,
+        font: &FontConfig,
+        scale: f32,
+        m: &mut dyn hl_ui::TextMeasure,
+    ) -> crate::phantoms::PhantomExtras {
+        let buf = self.view.buffer();
+        let idx = self.view.fold_index();
+        let font_px = font.size_pt * scale;
+        let mut rows: Vec<(usize, f32)> = Vec::new();
+        for p in ps {
+            let pt = p.region.begin().min(buf.len());
+            let line = idx.display_start(buf.line_of(pt));
+            let v = idx.visible_index(line);
+            let l = self.phantom_layout_cached(p.id, &p.content, width_px, font_px, scale, m);
+            rows.push((v, l.size.h + 2.0 * crate::phantoms::BOX_PAD));
+        }
+        crate::phantoms::PhantomExtras::new(rows)
+    }
+
+    /// [`Self::extras_impl`] with the stored regions mapped to the current
+    /// text first.
+    pub fn phantom_extras(
+        &mut self,
+        width_px: f32,
+        font: &FontConfig,
+        scale: f32,
+        m: &mut dyn hl_ui::TextMeasure,
+    ) -> crate::phantoms::PhantomExtras {
+        let ps = self.plugin_phantoms_mapped();
+        self.extras_impl(&ps, width_px, font, scale, m)
+    }
+
+    /// [`Self::extras_impl`] read-only (regions mapped without storing).
+    pub fn phantom_extras_ref(
+        &self,
+        width_px: f32,
+        font: &FontConfig,
+        scale: f32,
+        m: &mut dyn hl_ui::TextMeasure,
+    ) -> crate::phantoms::PhantomExtras {
+        let ps = self.plugin_phantoms_mapped_ref();
+        self.extras_impl(&ps, width_px, font, scale, m)
+    }
+
+    /// The phantom extras for a layout at `width_px` physical pixels,
+    /// rendered with the window's text measurer when it provided one (else
+    /// the deterministic `MonoMeasure`).
+    fn compute_phantom_extras(
+        &mut self,
+        width_px: f32,
+        font: &FontConfig,
+        scale: f32,
+    ) -> crate::phantoms::PhantomExtras {
+        let text = self.layout_env.as_ref().and_then(|e| e.text.clone());
+        match text {
+            Some(t) => {
+                let mut b = t.borrow_mut();
+                self.phantom_extras(width_px, font, scale, &mut *b)
+            }
+            None => {
+                let mut m = hl_ui::MonoMeasure;
+                self.phantom_extras(width_px, font, scale, &mut m)
+            }
+        }
+    }
+
+    /// The phantom extras of the last layout (valid while the buffer,
+    /// phantoms, font and view size did not change).
+    pub fn last_phantom_extras(&self) -> &crate::phantoms::PhantomExtras {
+        &self.last_phantom_extras
+    }
+
+    /// Every phantom anchored in `frame`, with its rendered content
+    /// (width-limited to the visible text width).
+    pub fn phantom_boxes(
+        &self,
+        frame: &TextViewFrame,
+        font: &FontConfig,
+        scale: f32,
+        m: &mut dyn hl_ui::TextMeasure,
+    ) -> Vec<PhantomBox> {
+        let ps = self.plugin_phantoms_mapped_ref();
+        let buf = self.view.buffer();
+        let idx = self.view.fold_index();
+        let area_w = self.text_area(frame.size_px, scale).0 as f32;
+        let font_px = font.size_pt * scale;
+        let mut out = Vec::with_capacity(ps.len());
+        for p in &ps {
+            let pt = p.region.begin().min(buf.len());
+            let line = idx.display_start(buf.line_of(pt));
+            let col = pt - buf.line_region(line).a;
+            let layout = self.phantom_layout_cached(p.id, &p.content, area_w, font_px, scale, m);
+            out.push(PhantomBox {
+                id: p.id,
+                place: crate::phantoms::PhantomPlace {
+                    id: p.id,
+                    line,
+                    col,
+                    layout: p.layout,
+                    size: layout.size,
+                },
+                layout,
+            });
+        }
+        out
+    }
+
+    /// Every annotation of every region set, with rendered content
+    /// (width-limited to the visible text width). Regions are mapped
+    /// read-only.
+    pub fn annotation_boxes(
+        &self,
+        frame: &TextViewFrame,
+        font: &FontConfig,
+        scale: f32,
+        m: &mut dyn hl_ui::TextMeasure,
+    ) -> Vec<AnnotationBox> {
+        let buf = self.view.buffer();
+        let idx = self.view.fold_index();
+        let now = buf.change_count();
+        let area_w = self.text_area(frame.size_px, scale).0 as f32;
+        let font_px = font.size_pt * scale;
+        let mut out = Vec::new();
+        for (key, set) in &self.plugin_regions {
+            if set.annotations.is_empty() {
+                continue;
+            }
+            let regions: Vec<Region> = set
+                .regions
+                .iter()
+                .map(|r| {
+                    if set.change_count != now {
+                        buf.transform_region(*r, set.change_count)
+                    } else {
+                        *r
+                    }
+                })
+                .collect();
+            for (i, html) in set.annotations.iter().enumerate() {
+                let Some(r) = regions.get(i) else { continue };
+                let end = if r.end() > r.begin() {
+                    r.end() - 1
+                } else {
+                    r.end()
+                }
+                .min(buf.len());
+                let line = idx.display_start(buf.line_of(end));
+                let cache_key = (key.clone(), i);
+                let layout = {
+                    let cache = self.annotation_cache.borrow();
+                    if let Some(c) = cache.get(&cache_key)
+                        && c.content == *html
+                        && c.width_bits == area_w.to_bits()
+                        && c.font_bits == font_px.to_bits()
+                        && c.scale_bits == scale.to_bits()
+                    {
+                        c.layout.clone()
+                    } else {
+                        drop(cache);
+                        let vars = self.scheme.minihtml_vars();
+                        let layout = std::rc::Rc::new(crate::phantoms::render_html(
+                            html, area_w, font_px, vars, m,
+                        ));
+                        self.annotation_cache.borrow_mut().insert(
+                            cache_key.clone(),
+                            CachedBox {
+                                content: html.clone(),
+                                width_bits: area_w.to_bits(),
+                                font_bits: font_px.to_bits(),
+                                scale_bits: scale.to_bits(),
+                                layout: layout.clone(),
+                            },
+                        );
+                        layout
+                    }
+                };
+                let border = if set.annotation_color.is_empty() {
+                    None
+                } else {
+                    hl_syntax::parse_color(&set.annotation_color).ok()
+                };
+                out.push(AnnotationBox {
+                    key: key.clone(),
+                    index: i,
+                    line,
+                    layout,
+                    border,
+                });
+            }
+        }
+        out
+    }
+
+    /// The `on_navigate` token of the region set `key` (annotations).
+    pub fn plugin_region_navigate_token(&self, key: &str) -> Option<u64> {
+        self.plugin_regions.get(key).and_then(|s| s.navigate_token)
+    }
+
+    /// The `on_close` token of the region set `key`, if any.
+    pub fn plugin_region_close_token(&self, key: &str) -> Option<u64> {
+        self.plugin_regions.get(key).and_then(|s| s.close_token)
     }
 
     /// The stored set `key`, if any.
@@ -976,6 +1606,7 @@ impl Document {
             preedit: self.preedit.as_ref(),
             fold_buttons: self.fold_buttons,
             fold_hover: self.fold_hover,
+            extras: &self.last_phantom_extras,
         };
         wrap::layout(
             view,

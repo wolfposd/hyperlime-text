@@ -100,9 +100,14 @@ fn regions_param(p: &Value, k: &str) -> Vec<Region> {
         .unwrap_or_default()
 }
 
-// `sublime.LITERAL` / `sublime.IGNORECASE` (values from `sublime.py`).
+// `sublime.LITERAL` / `sublime.IGNORECASE` / `sublime.WHOLEWORD` /
+// `sublime.REVERSE` / `sublime.WRAP` (values from `sublime.py`, as in the
+// public API docs' FindFlags).
 const LITERAL: u64 = 1;
 const IGNORECASE: u64 = 2;
+const WHOLEWORD: u64 = 4;
+const REVERSE: u64 = 8;
+const WRAP: u64 = 16;
 
 // `sublime.CLASS_*` bits (values from `sublime.py`).
 const CLASS_WORD_START: u64 = 1;
@@ -170,8 +175,66 @@ fn app(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
                 .map_err(|e| e.to_string())
         }
         "app.log_commands" | "app.log_input" => Ok(Value::Null),
+        "app.list_syntaxes" => {
+            let sx = any_session(ws)?.syntaxes().clone();
+            Ok(json!(
+                sx.ids().map(|id| syntax_json(&sx, id)).collect::<Vec<_>>()
+            ))
+        }
+        "app.find_syntax_by_name" => {
+            let name = s(p, "name")?;
+            let sx = any_session(ws)?.syntaxes().clone();
+            Ok(json!(
+                sx.ids()
+                    .filter(|&id| sx.name(id) == name)
+                    .map(|id| syntax_json(&sx, id))
+                    .collect::<Vec<_>>()
+            ))
+        }
+        "app.find_syntax_by_scope" => {
+            let scope = s(p, "scope")?;
+            let sx = any_session(ws)?.syntaxes().clone();
+            Ok(json!(
+                sx.ids()
+                    .filter(|&id| sx.scope(id) == scope)
+                    .map(|id| syntax_json(&sx, id))
+                    .collect::<Vec<_>>()
+            ))
+        }
+        "app.find_syntax_for_file" => {
+            let path = s(p, "path")?;
+            let first_line = p.get("first_line").and_then(Value::as_str).unwrap_or("");
+            let sx = any_session(ws)?.syntaxes().clone();
+            let id = if !first_line.is_empty() {
+                sx.for_first_line(first_line)
+            } else {
+                None
+            }
+            .or_else(|| sx.for_path(Path::new(path)))
+            .unwrap_or_else(|| sx.plain_text());
+            Ok(syntax_json(&sx, id))
+        }
+        "app.syntax_from_path" => {
+            let path = s(p, "path")?;
+            let sx = any_session(ws)?.syntaxes().clone();
+            let id = sx
+                .for_path(Path::new(path))
+                .unwrap_or_else(|| sx.plain_text());
+            Ok(syntax_json(&sx, id))
+        }
         _ => Err(format!("not implemented: {m}")),
     }
+}
+
+/// One syntax of the registry as the `sublime.Syntax` dict (`path`, `name`,
+/// `scope`, `hidden`).
+fn syntax_json(sx: &hl_syntax::Syntaxes, id: hl_syntax::SyntaxId) -> Value {
+    json!({
+        "path": sx.path(id),
+        "name": sx.name(id),
+        "scope": sx.scope(id),
+        "hidden": sx.hidden(id),
+    })
 }
 
 // ---- settings -----------------------------------------------------------------------
@@ -421,6 +484,94 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             ses_of(ws, key)?.push_message(s(p, "message")?.to_owned());
             Ok(Value::Null)
         }
+        "window.layout" | "window.get_layout" => {
+            let l = &ses_of(ws, key)?.window().layout;
+            Ok(json!({
+                "cols": l.cols,
+                "rows": l.rows,
+                "cells": l.cells,
+            }))
+        }
+        "window.set_layout" => {
+            let args = p.get("layout").cloned().unwrap_or(Value::Null);
+            let layout = crate::window::Layout::from_json(&args)?;
+            ses_of(ws, key)?.set_layout(layout);
+            st.touched.insert(key);
+            Ok(Value::Null)
+        }
+        "window.sheets" => Ok(json!(
+            ses_of(ws, key)?
+                .window()
+                .all_docs()
+                .iter()
+                .map(|&d| vid(d))
+                .collect::<Vec<_>>()
+        )),
+        "window.select_sheets" => {
+            let ids: Vec<u64> = p
+                .get("sheet_ids")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_u64).collect())
+                .unwrap_or_default();
+            let ses = ses_of(ws, key)?;
+            for id in &ids {
+                let (_, d) = split_view_id(*id);
+                if let Some(g) = ses.window().group_of(d) {
+                    ses.window_mut().groups[g].active = Some(d);
+                    ses.window_mut().active_group = g;
+                }
+            }
+            if let Some(last) = ids.last() {
+                let (_, d) = split_view_id(*last);
+                ses.activate(d);
+            }
+            st.touched.insert(key);
+            Ok(Value::Null)
+        }
+        // The symbol index over the project is not built yet: both lookups
+        // scan the open files (see docs/plugin-protocol.md).
+        "window.lookup_symbol_in_index" | "window.lookup_symbol_in_open_files" => {
+            let symbol = s(p, "symbol")?;
+            let ses = ses_of(ws, key)?;
+            let folders = ses.window().folders.clone();
+            let mut out = Vec::new();
+            for d in ses.doc_ids() {
+                let Some(doc) = ses.document_mut(d) else {
+                    continue;
+                };
+                let Some(path) = doc.path().map(|p| p.to_path_buf()) else {
+                    continue;
+                };
+                let syntax = doc.syntax_name().to_owned();
+                for sym in doc.symbols() {
+                    if sym.name != symbol {
+                        continue;
+                    }
+                    let (row, col) = doc.view().buffer().rowcol(sym.region.start);
+                    // display_name is the path relative to the first folder
+                    // (paths may differ in symlinked prefixes, so try the
+                    // canonical form too).
+                    let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+                    let display = folders
+                        .first()
+                        .and_then(|f| {
+                            path.strip_prefix(f)
+                                .ok()
+                                .or_else(|| canon.strip_prefix(f).ok())
+                                .map(|r| r.to_string_lossy().into_owned())
+                        })
+                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                    out.push(json!({
+                        "path": path,
+                        "display_name": display,
+                        "row": row,
+                        "col": col,
+                        "syntax": syntax,
+                    }));
+                }
+            }
+            Ok(json!(out))
+        }
         "window.show_quick_panel" => {
             let items = quick_items(p.get("items").ok_or("missing items param")?)?;
             let selected_index = p
@@ -450,27 +601,35 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             let cancel = u(p, "cancel_token")?;
             sh(ws, key)?.open_plugin_input(&caption, &initial, done, change, cancel);
             st.touched.insert(key);
-            // No input view this wave: the panel is a widget, not a
-            // Document, so there is no view id to return.
+            // No input view: the input field is an hl-ui TextLine widget,
+            // not a Document, so there is no view id to return (0 → None).
             Ok(json!(0))
         }
         "window.create_output_panel" => {
             let name = s(p, "name")?.to_owned();
             let unlisted = p.get("unlisted").and_then(Value::as_bool).unwrap_or(false);
-            let d = sh(ws, key)?.create_output_panel(&name, unlisted);
+            let d = ses_of(ws, key)?.create_output_panel(&name, unlisted);
             st.touched.insert(key);
             Ok(json!(vid(d)))
         }
         "window.find_output_panel" => {
             let name = s(p, "name")?;
-            Ok(or_zero(sh(ws, key)?.panel_doc(name).map(vid)))
+            Ok(or_zero(ses_of(ws, key)?.find_output_panel(name).map(vid)))
         }
         "window.destroy_output_panel" => {
-            sh(ws, key)?.destroy_output_panel(s(p, "name")?);
+            let name = s(p, "name")?;
+            // Hide the panel first when it is shown (the shell knows).
+            if let Some(shell) = ws.shell(key)
+                && shell.active_panel().as_deref() == Some(format!("output.{name}").as_str())
+            {
+                shell.destroy_output_panel(name);
+            } else {
+                ses_of(ws, key)?.destroy_output_panel(name);
+            }
             st.touched.insert(key);
             Ok(Value::Null)
         }
-        "window.panels" => Ok(json!(sh(ws, key)?.panel_names())),
+        "window.panels" => Ok(json!(ses_of(ws, key)?.panel_names())),
         "window.active_panel" => Ok(sh(ws, key)?
             .active_panel()
             .map_or(Value::Null, Value::String)),
@@ -481,14 +640,14 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
 /// Parses `window.show_quick_panel` items: strings, `[trigger, details..]`
 /// rows and `{trigger, details, annotation, kind}` objects (as `sublime.py`
 /// sends them).
-pub(super) fn quick_items(v: &Value) -> Result<Vec<QuickPanelItem>, String> {
+pub(crate) fn quick_items(v: &Value) -> Result<Vec<QuickPanelItem>, String> {
     let arr = v
         .as_array()
         .ok_or_else(|| "items must be an array".to_string())?;
     arr.iter().map(quick_item).collect()
 }
 
-fn quick_item(v: &Value) -> Result<QuickPanelItem, String> {
+pub(crate) fn quick_item(v: &Value) -> Result<QuickPanelItem, String> {
     match v {
         Value::String(t) => Ok(QuickPanelItem::new(t.clone())),
         Value::Array(a) => {
@@ -688,7 +847,8 @@ fn find_options(doc: &Document, flags: u64) -> hl_search::FindOptions {
     hl_search::FindOptions {
         regex: flags & LITERAL == 0,
         case_sensitive: flags & IGNORECASE == 0,
-        wrap: false,
+        whole_word: flags & WHOLEWORD != 0,
+        wrap: flags & WRAP != 0,
         word_separators: word_separators(doc),
         ..hl_search::FindOptions::default()
     }
@@ -766,8 +926,8 @@ fn view(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
         }
         "view.element" => {
             // An output panel view's element is "output.NAME"; other views
-            // have none this wave.
-            let name = ws.shell_ref(key).and_then(|s| s.panel_name_of(d));
+            // have none.
+            let name = ws.session_ref(key).and_then(|ses| ses.panel_name_of(d));
             return Ok(name.map_or(Value::Null, |n| json!(format!("output.{n}"))));
         }
         "view.run_command" => {
@@ -779,6 +939,22 @@ fn view(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             } else if let Ok(doc) = doc_ref(ws, id) {
                 doc.run_command(&name, &args);
             }
+            st.touched.insert(key);
+            return Ok(Value::Null);
+        }
+        "view.set_read_only" => {
+            let doc = doc_ref(ws, id)?;
+            doc.set_read_only(bool_param(p, "flag", true));
+            st.touched.insert(key);
+            return Ok(Value::Null);
+        }
+        "view.assign_syntax" => {
+            let what = s(p, "syntax")?;
+            let syntax = ses_of(ws, key)?
+                .resolve_syntax(what)
+                .ok_or_else(|| format!("unknown syntax {what}"))?;
+            let doc = doc_ref(ws, id)?;
+            doc.set_syntax_id(syntax);
             st.touched.insert(key);
             return Ok(Value::Null);
         }
@@ -806,13 +982,43 @@ fn view(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             let scope = p.get("scope").and_then(Value::as_str).unwrap_or("");
             let icon = p.get("icon").and_then(Value::as_str).unwrap_or("");
             let flags = p.get("flags").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let annotations: Vec<String> = p
+                .get("annotations")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let annotation_color = p
+                .get("annotation_color")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let navigate_token = p.get("navigate_token").and_then(Value::as_u64);
+            let close_token = p.get("close_token").and_then(Value::as_u64);
+            let rkey = s(p, "key")?;
+            // Replacing an existing set fires its `on_close`.
+            let old_close = ws
+                .session_ref(key)
+                .and_then(|s| s.document(d))
+                .and_then(|doc| doc.plugin_region_close_token(rkey));
+            if let (Some(tok), Some(sh)) = (old_close, ws.shell(key)) {
+                sh.queue_plugin_callback(tok, json!([]));
+            }
             let doc = doc_ref(ws, id)?;
             doc.add_plugin_regions(
-                s(p, "key")?.to_owned(),
+                rkey.to_owned(),
                 rs,
                 scope.to_owned(),
                 icon.to_owned(),
                 flags,
+                annotations,
+                annotation_color,
+                navigate_token,
+                close_token,
             );
             st.touched.insert(key);
             return Ok(Value::Null);
@@ -823,10 +1029,196 @@ fn view(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             return Ok(json!(rs.iter().map(|r| reg(*r)).collect::<Vec<_>>()));
         }
         "view.erase_regions" => {
-            let doc = doc_ref(ws, id)?;
-            doc.erase_plugin_regions(s(p, "key")?);
+            let old = {
+                let doc = doc_ref(ws, id)?;
+                doc.erase_plugin_regions(s(p, "key")?)
+            };
+            // Erasing a set with annotations fires its `on_close`.
+            if let Some(pr) = old
+                && let (Some(tok), Some(sh)) = (pr.close_token, ws.shell(key))
+            {
+                sh.queue_plugin_callback(tok, json!([]));
+            }
             st.touched.insert(key);
             return Ok(Value::Null);
+        }
+        "view.set_name" => {
+            let doc = doc_ref(ws, id)?;
+            doc.set_view_name(Some(s(p, "name")?.to_owned()));
+            st.touched.insert(key);
+            return Ok(Value::Null);
+        }
+        "view.set_scratch" => {
+            let flag = bool_param(p, "flag", true);
+            let doc = doc_ref(ws, id)?;
+            if flag && !doc.is_scratch() {
+                let n = doc.name();
+                doc.set_scratch_name(Some(n));
+            } else if !flag {
+                doc.set_scratch_name(None);
+            }
+            st.touched.insert(key);
+            return Ok(Value::Null);
+        }
+        "view.retarget" => {
+            let doc = doc_ref(ws, id)?;
+            doc.set_path(PathBuf::from(s(p, "new_fname")?));
+            st.touched.insert(key);
+            return Ok(Value::Null);
+        }
+        "view.set_encoding" => {
+            let enc = s(p, "encoding")?;
+            let e = encoding_rs::Encoding::for_label(enc.as_bytes())
+                .ok_or_else(|| format!("unknown encoding {enc}"))?;
+            let doc = doc_ref(ws, id)?;
+            let mut f = *doc.format();
+            f.encoding = e;
+            doc.set_format(f);
+            st.touched.insert(key);
+            return Ok(Value::Null);
+        }
+        "view.set_line_endings" => {
+            let le = s(p, "line_endings")?;
+            let line_ending = match le {
+                "Unix" => hl_buffer::io::LineEnding::Unix,
+                "Windows" => hl_buffer::io::LineEnding::Windows,
+                "CR" => hl_buffer::io::LineEnding::Mac,
+                other => return Err(format!("unknown line endings {other}")),
+            };
+            let doc = doc_ref(ws, id)?;
+            let mut f = *doc.format();
+            f.line_ending = line_ending;
+            doc.set_format(f);
+            st.touched.insert(key);
+            return Ok(Value::Null);
+        }
+        "view.close" => {
+            let ok = ses_of(ws, key)?.close_tab(d);
+            st.touched.insert(key);
+            return Ok(json!(ok));
+        }
+        "view.sheet" => {
+            // A text sheet is identified by its view handle; hidden panel
+            // documents are in no sheet.
+            let in_sheet = ws.session_ref(key).is_some_and(|s| s.window().contains(d));
+            return Ok(json!(if in_sheet { id } else { 0 }));
+        }
+        // Plugin popups (view.show_popup / update_popup / hide_popup /
+        // is_popup_visible): stored on the document, drawn by the window.
+        "view.show_popup" => {
+            let content = s(p, "content")?.to_owned();
+            let flags = p.get("flags").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let location = p.get("location").and_then(Value::as_i64).unwrap_or(-1);
+            let max_width = p.get("max_width").and_then(Value::as_f64).unwrap_or(320.0) as f32;
+            let max_height = p.get("max_height").and_then(Value::as_f64).unwrap_or(240.0) as f32;
+            let navigate_token = p.get("navigate_token").and_then(Value::as_u64);
+            let hide_token = p.get("hide_token").and_then(Value::as_u64);
+            // A new popup hides the old one (its on_hide fires).
+            let old_hide = ws
+                .session_ref(key)
+                .and_then(|s| s.document(d))
+                .and_then(|doc| doc.plugin_popup().and_then(|p| p.hide_token));
+            if let (Some(tok), Some(sh)) = (old_hide, ws.shell(key)) {
+                sh.queue_plugin_callback(tok, json!([]));
+            }
+            let doc = doc_ref(ws, id)?;
+            let sel_at_show = doc
+                .view()
+                .selection()
+                .regions()
+                .iter()
+                .map(|r| (r.region.a, r.region.b))
+                .collect();
+            // The version keeps rising across popups, so the window
+            // re-renders the content of every new popup.
+            let version = doc.plugin_popup().map_or(1, |p| p.version + 1);
+            doc.set_plugin_popup(crate::document::PluginPopup {
+                content,
+                flags,
+                location,
+                max_width,
+                max_height,
+                navigate_token,
+                hide_token,
+                sel_at_show,
+                version,
+            });
+            st.touched.insert(key);
+            return Ok(Value::Null);
+        }
+        "view.update_popup" => {
+            let doc = doc_ref(ws, id)?;
+            doc.update_plugin_popup(s(p, "content")?);
+            st.touched.insert(key);
+            return Ok(Value::Null);
+        }
+        "view.hide_popup" => {
+            let old = {
+                let doc = doc_ref(ws, id)?;
+                doc.hide_plugin_popup()
+            };
+            if let Some(p) = old
+                && let (Some(tok), Some(sh)) = (p.hide_token, ws.shell(key))
+            {
+                sh.queue_plugin_callback(tok, json!([]));
+            }
+            st.touched.insert(key);
+            return Ok(Value::Null);
+        }
+        "view.is_popup_visible" => {
+            let doc = doc_ref(ws, id)?;
+            return Ok(json!(doc.plugin_popup_visible()));
+        }
+        // Plugin phantoms (view.add_phantom / erase_phantoms /
+        // erase_phantom_by_id / query_phantom / query_phantoms): stored on
+        // the document, drawn by the window (see `crate::phantoms`).
+        "view.add_phantom" => {
+            let pkey = s(p, "key")?.to_owned();
+            let region = region(p, "region")?;
+            let content = s(p, "content")?.to_owned();
+            let layout = p.get("layout").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let navigate_token = p.get("navigate_token").and_then(Value::as_u64);
+            let doc = doc_ref(ws, id)?;
+            let pid = doc.add_plugin_phantom(pkey, region, content, layout, navigate_token);
+            st.touched.insert(key);
+            return Ok(json!(pid));
+        }
+        "view.erase_phantoms" => {
+            let doc = doc_ref(ws, id)?;
+            doc.erase_plugin_phantoms(s(p, "key")?);
+            st.touched.insert(key);
+            return Ok(Value::Null);
+        }
+        "view.erase_phantom_by_id" => {
+            let pid = u(p, "id")?;
+            let doc = doc_ref(ws, id)?;
+            let ok = doc.erase_plugin_phantom_by_id(pid);
+            st.touched.insert(key);
+            return Ok(json!(ok));
+        }
+        "view.query_phantom" => {
+            let pid = u(p, "id")?;
+            let doc = doc_ref(ws, id)?;
+            return Ok(match doc.query_plugin_phantom(pid) {
+                Some(r) => reg(r),
+                None => json!([-1, -1]),
+            });
+        }
+        "view.query_phantoms" => {
+            let ids: Vec<u64> = p
+                .get("ids")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_u64).collect())
+                .unwrap_or_default();
+            let doc = doc_ref(ws, id)?;
+            let out: Vec<Value> = ids
+                .iter()
+                .map(|&pid| match doc.query_plugin_phantom(pid) {
+                    Some(r) => reg(r),
+                    None => json!([-1, -1]),
+                })
+                .collect();
+            return Ok(json!(out));
         }
         // Viewport / layout geometry: needs the window's frame state.
         "view.show"
@@ -893,6 +1285,9 @@ fn view(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
     let edit = matches!(m, "view.insert" | "view.erase" | "view.replace");
     if edit {
         check_edit(st, p, id)?;
+        if doc_ref(ws, id)?.is_read_only() {
+            return Err("view is read-only".into());
+        }
         st.touched.insert(key);
     }
     if m == "view.sel_set" {
@@ -951,6 +1346,9 @@ pub fn serve_doc_mut(doc: &mut Document, id: u64, st: &mut ApiState, m: &str, p:
     match m {
         "view.insert" | "view.erase" | "view.replace" if same_view(&p) => {
             check_edit(st, &p, id)?;
+            if doc.is_read_only() {
+                return Err("view is read-only".into());
+            }
             st.touched.insert(split_view_id(id).0);
             match m {
                 "view.insert" => {
@@ -1039,13 +1437,14 @@ fn view_read_inner(doc: &Document, id: u64, m: &str, p: &Value) -> R {
     match m {
         "view.buffer_id" => Ok(json!(id)),
         "view.file_name" => Ok(doc.path().map_or(Value::Null, |p| json!(p))),
-        "view.name" => Ok(json!(if doc.path().is_some() || !doc.is_scratch() {
-            String::new()
-        } else {
-            doc.name()
+        "view.name" => Ok(json!(match doc.view_name() {
+            Some(n) => n.to_owned(),
+            None if doc.path().is_none() && doc.is_scratch() => doc.name(),
+            None => String::new(),
         })),
         "view.is_dirty" => Ok(json!(doc.view().is_dirty())),
-        "view.is_read_only" | "view.is_loading" => Ok(json!(false)),
+        "view.is_read_only" => Ok(json!(doc.is_read_only())),
+        "view.is_loading" => Ok(json!(false)),
         "view.is_scratch" => Ok(json!(doc.is_scratch())),
         "view.size" => Ok(json!(doc.view().buffer().len())),
         "view.substr" => {
@@ -1127,12 +1526,7 @@ fn view_read_inner(doc: &Document, id: u64, m: &str, p: &Value) -> R {
                 json!(hl_syntax::score_selector(&scope, sel))
             })
         }
-        "view.syntax" => Ok(json!({
-            "path": "",
-            "name": doc.syntax_name(),
-            "scope": doc.syntax_scope(),
-            "hidden": false,
-        })),
+        "view.syntax" => Ok(syntax_json(&doc.syntaxes, doc.syntax)),
         "view.encoding" => {
             let f = doc.format();
             let name = f.encoding.name();
@@ -1241,8 +1635,10 @@ fn view_read_inner(doc: &Document, id: u64, m: &str, p: &Value) -> R {
             let flags = p.get("flags").and_then(Value::as_u64).unwrap_or(0);
             let buf = doc.view().buffer();
             let opts = find_options(doc, flags);
+            let reverse = flags & REVERSE != 0;
             Ok(
-                match hl_search::find::find_next(buf, pattern, start.min(buf.len()), &opts, false) {
+                match hl_search::find::find_next(buf, pattern, start.min(buf.len()), &opts, reverse)
+                {
                     Some(r) => reg(r),
                     None => json!([-1, -1]),
                 },
@@ -1279,6 +1675,33 @@ fn view_read_inner(doc: &Document, id: u64, m: &str, p: &Value) -> R {
             let pt = point_param(p, "point")?.min(buf.len());
             let scope = doc.scope_or_base(pt);
             Ok(json!(scope.split_whitespace().collect::<Vec<_>>()))
+        }
+        "view.find_by_selector" => {
+            // All regions whose scope matches the selector, scanned in one
+            // highlighter pass; adjacent matched tokens are merged (a
+            // matched token at a line's end takes the newline with it).
+            let sel = s(p, "selector")?;
+            let buf = doc.view().buffer();
+            let hl = hl_syntax::Highlighter::new(&doc.syntaxes, doc.syntax, doc.scheme());
+            let mut out: Vec<Region> = Vec::new();
+            for (line, range, scope) in hl.scope_ranges(buf, 0..buf.line_count()) {
+                if !hl_syntax::matches_selector(&scope, sel) {
+                    continue;
+                }
+                let lr = buf.line_region(line);
+                let mut end = lr.a + range.end;
+                if range.end == lr.size() {
+                    end = buf.full_line_region(line).b;
+                }
+                let r = Region::new(lr.a + range.start, end);
+                match out.last_mut() {
+                    Some(last) if last.end() == r.begin() => {
+                        *last = Region::new(last.begin(), r.end())
+                    }
+                    _ => out.push(r),
+                }
+            }
+            Ok(json!(out.iter().map(|r| reg(*r)).collect::<Vec<_>>()))
         }
         "view.style_for_scope" => {
             let style = doc.scheme().style_for_scope(s(p, "scope")?);

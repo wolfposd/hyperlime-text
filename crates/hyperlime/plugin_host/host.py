@@ -32,6 +32,7 @@ class Host(object):
             "plugins.reload": self._reload,
             "command.run": self._command_run,
             "command.query": self._command_query,
+            "input.call": self._input_call,
             "event.query_context": self._query_context,
             "event.on_text_command": self._on_text_command,
             "event.on_window_command": self._on_window_command,
@@ -86,6 +87,10 @@ class Host(object):
         return sublime_plugin.query_command(
             p.get("kind"), p.get("name"), p.get("args"), p.get("window_id") or 0,
             p.get("view_id") or 0, p.get("what"))
+
+    def _input_call(self, p):
+        import sublime_plugin
+        return sublime_plugin.input_call(p)
 
     def _query_context(self, p):
         import sublime_plugin

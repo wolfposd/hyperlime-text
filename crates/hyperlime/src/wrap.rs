@@ -21,6 +21,7 @@ use hl_style::{StyledSpan, ViewColors};
 use hl_view::{DisplayLine, FoldIndex, View, WrapLayout};
 
 use crate::frame::{Metrics, Preedit, apply_fold_buttons, display_spans, line_height};
+use crate::phantoms::PhantomExtras;
 
 /// Minimum digits reserved in the gutter (matches the renderer's default).
 const MIN_DIGITS: usize = 3;
@@ -54,6 +55,9 @@ pub struct Params<'a> {
     pub fold_buttons: bool,
     /// The pointer is over the gutter (open-fold arrows show).
     pub fold_hover: bool,
+    /// Extra vertical space reserved below visible lines (phantoms), per
+    /// visible row, in physical pixels.
+    pub extras: &'a PhantomExtras,
 }
 
 fn gutter_digits(line_count: usize) -> usize {
@@ -205,8 +209,11 @@ impl Ctx<'_> {
             .wrap_rows(self.p.font, self.p.scale, &text, self.width)
     }
 
+    /// The height of the displayed line starting at `line`: its wrapped
+    /// rows plus any phantom space reserved below it.
     fn height(&mut self, line: usize) -> f32 {
-        self.rows(line).len() as f32 * self.lh
+        let rows = self.rows(line).len();
+        rows as f32 * self.lh + self.p.extras.extra_of(self.idx.visible_index(line))
     }
 
     /// Move the anchor by `dy` pixels (positive scrolls down), staying in the
@@ -385,7 +392,8 @@ fn build(
     let lh = ctx.lh;
     let top_row = (a.y / lh).floor() as usize;
     let off = (a.y - top_row as f32 * lh).clamp(0.0, lh - 0.01);
-    let wanted = ((ctx.p.size_px.1 as f32 + off) / lh).ceil() as usize + 1;
+    let h = ctx.p.size_px.1 as f32;
+    let wanted = ((h + off) / lh).ceil() as usize + 1; // an upper bound of rows
     let hi = ctx
         .idx
         .line_at_visible(ctx.idx.visible_index(a.line) + wanted)
@@ -394,8 +402,12 @@ fn build(
 
     let mut lines: Vec<FrameLine> = Vec::with_capacity(wanted);
     let mut emitted: Vec<Emitted> = Vec::new();
+    // Emit rows until the viewport (plus the scroll offset inside the first
+    // row) is covered, counting the phantom space reserved below lines.
+    let need = h + off;
+    let mut px = 0.0f32;
     let mut l = a.line;
-    while l < n && lines.len() < wanted {
+    while l < n && px < need {
         let dl = ctx.display(l);
         let (start, end) = (buf.line_region(l).a, buf.line_region(dl.end_line).b);
         let text = ctx.text(l);
@@ -417,7 +429,7 @@ fn build(
         let first_idx = lines.len();
         let mut count = 0;
         for row in r0..rows.len() {
-            if lines.len() >= wanted {
+            if px >= need {
                 break;
             }
             let (s, e) = rows.range(row, chars.len());
@@ -438,7 +450,19 @@ fn build(
                 .copied()
                 .collect();
             lines.push(fl);
+            px += lh;
             count += 1;
+        }
+        if count > 0 && r0 + count == rows.len() {
+            // The line's last row is emitted: reserve the phantom space
+            // below the line on that row.
+            let e = ctx.p.extras.extra_of(ctx.idx.visible_index(l));
+            if e > 0.0 {
+                if let Some(fl) = lines.last_mut() {
+                    fl.extra_height_px = e;
+                }
+                px += e;
+            }
         }
         let next = dl.end_line + 1;
         emitted.push(Emitted {
@@ -568,6 +592,7 @@ mod tests {
         scroll: (f32, f32),
         preedit: Option<Preedit>,
         fold_buttons: bool,
+        extras: PhantomExtras,
     }
 
     impl Setup {
@@ -579,6 +604,7 @@ mod tests {
                 scroll: (0.0, 0.0),
                 preedit: None,
                 fold_buttons: false,
+                extras: PhantomExtras::default(),
             }
         }
 
@@ -592,6 +618,7 @@ mod tests {
                 preedit: self.preedit.as_ref(),
                 fold_buttons: self.fold_buttons,
                 fold_hover: false,
+                extras: &self.extras,
             };
             layout(
                 v,
@@ -817,6 +844,48 @@ mod tests {
         let mut s = Setup::new();
         let f = s.lay(&v, 100, true);
         assert!(f.lines.iter().any(|l| !l.carets.is_empty()));
+    }
+
+    #[test]
+    fn phantom_extras_shift_wrapped_rows() {
+        // A phantom below line 0 reserves 25px under its last wrapped row.
+        let v = wrapped_view("aaaa bbbb cccc dddd\nsecond line here\nthird\n");
+        let mut st = Setup::new();
+        st.extras = PhantomExtras::new(vec![(0, 25.0)]);
+        let f = st.lay(&v, 200, false);
+        let lh = st.lh();
+        let rows0 = f.lines.iter().filter(|l| l.number == 0).count();
+        assert!(rows0 > 1, "line 0 wraps");
+        let last0 = f.lines.iter().rfind(|l| l.number == 0).unwrap();
+        assert_eq!(last0.extra_height_px, 25.0);
+        assert_eq!(
+            f.lines
+                .iter()
+                .find(|l| l.number == 0)
+                .unwrap()
+                .extra_height_px,
+            0.0
+        );
+        // Line 1's first row sits below line 0's rows plus the phantom space.
+        let tops = f.row_tops();
+        let first1 = f.lines.iter().position(|l| l.number == 1).unwrap();
+        assert!((tops[first1] - (rows0 as f32 * lh + 25.0)).abs() < 0.01);
+        // Scrolling past line 0 and its phantom lands on line 1 (in a tall
+        // document, where the bottom clamp does not pull back to the top).
+        let text: String = std::iter::once("aaaa bbbb cccc dddd".to_string())
+            .chain((0..50).map(|i| format!("line {i}")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let v2 = wrapped_view(&text);
+        let mut st2 = Setup::new();
+        st2.extras = PhantomExtras::new(vec![(0, 25.0)]);
+        let _ = st2.lay(&v2, 200, false);
+        st2.scroll.1 = rows0 as f32 * lh + 25.0; // exactly line 0's height incl. the phantom
+        let f2 = st2.lay(&v2, 200, false);
+        assert_eq!(
+            f2.lines[0].number, 1,
+            "scrolled past line 0 and its phantom"
+        );
     }
 
     #[test]

@@ -170,12 +170,6 @@ impl crate::plugins::Workspace for AppWorkspace<'_> {
             .find(|w| w.shell.session.key() == key)
             .map(|w| &mut w.shell)
     }
-    fn shell_ref(&self, key: u64) -> Option<&crate::shell::Shell> {
-        self.windows
-            .iter()
-            .find(|w| w.shell.session.key() == key)
-            .map(|w| &w.shell)
-    }
     fn window_keys(&self) -> Vec<u64> {
         self.order
             .iter()

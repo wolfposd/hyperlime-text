@@ -19,9 +19,11 @@ class FakeEditor(object):
         self.status = []
         self.quick_panels = []
         self.input_panels = []
+        self.popups = []
         self.host = None
         self._ids = itertools.count(100)
         self._tokens = itertools.count(1)
+        self._phantom_ids = itertools.count(1)
         self.live_tokens = set()
         self.add_window()
 
@@ -29,15 +31,22 @@ class FakeEditor(object):
 
     def add_window(self):
         wid = next(self._ids)
-        self.windows[wid] = {"views": [], "active": 0}
+        self.windows[wid] = {"views": [], "active": 0,
+                             "layout": {"cols": [0.0, 1.0], "rows": [0.0, 1.0],
+                                        "cells": [[0, 0, 1, 1]]}}
         return wid
 
     def add_view(self, text="", window=None):
         wid = window or sorted(self.windows)[0]
         vid = next(self._ids)
         self.views[vid] = {"text": text, "sel": [[0, 0]], "settings": {}, "window": wid,
-                           "regions": {}, "status": {}, "name": None,
-                           "scroll": [0.0, 0.0], "folds": []}
+                           "regions": {}, "phantoms": {}, "status": {}, "name": None,
+                           "scroll": [0.0, 0.0], "folds": [],
+                           "scratch": False, "read_only": False, "encoding": "UTF-8",
+                           "line_endings": "Unix", "path": None,
+                           "syntax": {"path": "Packages/Plain Text/Plain Text.sublime-syntax",
+                                      "name": "Plain Text", "scope": "text.plain",
+                                      "hidden": False}}
         self.windows[wid]["views"].append(vid)
         self.windows[wid]["active"] = vid
         return vid
@@ -90,6 +99,41 @@ class FakeEditor(object):
 
     def api_app_score_selector(self, scope, selector):
         return 1 if selector in scope else 0
+
+    FAKE_SYNTAXES = [
+        {"path": "Packages/Plain Text/Plain Text.sublime-syntax", "name": "Plain Text",
+         "scope": "text.plain", "hidden": False},
+        {"path": "Packages/Python/Python.sublime-syntax", "name": "Python",
+         "scope": "source.python", "hidden": False},
+        {"path": "Packages/Rust/Rust.sublime-syntax", "name": "Rust",
+         "scope": "source.rust", "hidden": False},
+    ]
+
+    def api_app_list_syntaxes(self):
+        return [dict(s) for s in self.FAKE_SYNTAXES]
+
+    def api_app_find_syntax_by_name(self, name):
+        return [dict(s) for s in self.FAKE_SYNTAXES if s["name"] == name]
+
+    def api_app_find_syntax_by_scope(self, scope):
+        return [dict(s) for s in self.FAKE_SYNTAXES if s["scope"] == scope]
+
+    FAKE_EXTS = {"Python": "py", "Rust": "rs", "Plain Text": "txt"}
+
+    def _fake_syntax_for(self, path, first_line=""):
+        if first_line.startswith("#!") and "python" in first_line:
+            return dict(self.FAKE_SYNTAXES[1])
+        for s in self.FAKE_SYNTAXES:
+            ext = self.FAKE_EXTS[s["name"]]
+            if path.endswith("." + ext) or path.endswith(s["name"]):
+                return dict(s)
+        return dict(self.FAKE_SYNTAXES[0])
+
+    def api_app_find_syntax_for_file(self, path, first_line=""):
+        return self._fake_syntax_for(path, first_line)
+
+    def api_app_syntax_from_path(self, path):
+        return self._fake_syntax_for(path)
 
     # -- settings -------------------------------------------------------------------
 
@@ -144,6 +188,44 @@ class FakeEditor(object):
 
     def api_window_run_command(self, window_id, name, args=None):
         pass
+
+    def api_window_layout(self, window_id):
+        return dict(self.windows[window_id]["layout"])
+
+    def api_window_get_layout(self, window_id):
+        return dict(self.windows[window_id]["layout"])
+
+    def api_window_set_layout(self, window_id, layout):
+        self.windows[window_id]["layout"] = dict(layout)
+
+    def api_window_sheets(self, window_id):
+        return list(self.windows[window_id]["views"])
+
+    def api_window_select_sheets(self, window_id, sheet_ids):
+        for vid in sheet_ids:
+            if vid in self.windows[window_id]["views"]:
+                self.windows[window_id]["active"] = vid
+
+    def api_window_lookup_symbol_in_index(self, window_id, symbol):
+        return self._symbols(window_id, symbol)
+
+    def api_window_lookup_symbol_in_open_files(self, window_id, symbol):
+        return self._symbols(window_id, symbol)
+
+    def _symbols(self, window_id, symbol):
+        out = []
+        for vid in self.windows[window_id]["views"]:
+            v = self.views[vid]
+            if v["path"] is None:
+                continue
+            for m in re.finditer(r"\b(?:def|fn)\s+(\w+)", v["text"]):
+                if m.group(1) == symbol:
+                    row = v["text"].count("\n", 0, m.start(1))
+                    col = m.start(1) - (v["text"].rfind("\n", 0, m.start(1)) + 1)
+                    out.append({"path": v["path"], "display_name": v["path"],
+                                "row": row, "col": col,
+                                "syntax": v["syntax"]["name"]})
+        return out
 
     # -- view -------------------------------------------------------------------------
 
@@ -253,15 +335,62 @@ class FakeEditor(object):
     def _flags(self, pattern, flags):
         if flags & 1:
             pattern = re.escape(pattern)
-        return re.compile(pattern, re.M | (re.I if flags & 2 else 0))
+        rx = re.compile(pattern, re.M | (re.I if flags & 2 else 0))
+        if flags & 4:  # WHOLEWORD (approximated with \w boundaries here)
+            rx = re.compile(r"(?<!\w)(?:%s)(?!\w)" % rx.pattern, rx.flags)
+        return rx
 
     def api_view_find(self, view_id, pattern, start_point, flags):
-        m = self._flags(pattern, flags).search(self._v(view_id)["text"], start_point)
+        t = self._v(view_id)["text"]
+        rx = self._flags(pattern, flags)
+        if flags & 8:  # REVERSE
+            best = None
+            for m in rx.finditer(t):
+                if m.end() <= start_point:
+                    best = m
+                else:
+                    break
+            if best is None and flags & 16:  # WRAP
+                best = list(rx.finditer(t))[-1] if list(rx.finditer(t)) else None
+            return [best.start(), best.end()] if best else [-1, -1]
+        m = rx.search(t, start_point)
+        if m is None and flags & 16:  # WRAP
+            m = rx.search(t)
         return [m.start(), m.end()] if m else [-1, -1]
 
     def api_view_find_all(self, view_id, pattern, flags):
         rx = self._flags(pattern, flags)
         return [[m.start(), m.end()] for m in rx.finditer(self._v(view_id)["text"])]
+
+    def _line_scopes(self, view_id):
+        """Fake scope per line: plain text plus keyword / function markers."""
+        out = []
+        for line in self._lines(view_id):
+            text = self._v(view_id)["text"][line[0]:line[1]]
+            scope = "text.plain"
+            if re.search(r"\b(def|pass|return|if|else|fn)\b", text):
+                scope += " keyword"
+            m = re.match(r"\s*(?:def|fn)\s+(\w+)", text)
+            if m:
+                scope += " entity.name.function"
+            out.append(scope)
+        return out
+
+    def api_view_find_by_selector(self, view_id, selector):
+        # Regions of the lines whose fake scope contains the selector,
+        # merged when adjacent.
+        out = []
+        lines = self._lines(view_id)
+        for i, scope in enumerate(self._line_scopes(view_id)):
+            if selector not in scope:
+                continue
+            a, b = lines[i]
+            b = min(b + 1, len(self._v(view_id)["text"]))  # include the newline
+            if out and out[-1][1] == a:
+                out[-1][1] = b
+            else:
+                out.append([a, b])
+        return out
 
     def api_view_find_by_class(self, view_id, point, forward, classes, separators="",
                                sub_word_boundaries=None):
@@ -466,7 +595,119 @@ class FakeEditor(object):
         return self._v(view_id)["status"].get(key, "")
 
     def api_view_file_name(self, view_id):
-        return None
+        return self._v(view_id)["path"]
 
     def api_view_name(self, view_id):
         return self._v(view_id)["name"]
+
+    def api_view_set_name(self, view_id, name):
+        self._v(view_id)["name"] = name
+
+    def api_view_is_read_only(self, view_id):
+        return self._v(view_id)["read_only"]
+
+    def api_view_set_read_only(self, view_id, flag):
+        self._v(view_id)["read_only"] = bool(flag)
+
+    def api_view_is_scratch(self, view_id):
+        return self._v(view_id)["scratch"]
+
+    def api_view_set_scratch(self, view_id, flag):
+        self._v(view_id)["scratch"] = bool(flag)
+
+    def api_view_retarget(self, view_id, new_fname):
+        self._v(view_id)["path"] = new_fname
+
+    def api_view_close(self, view_id):
+        v = self._v(view_id)
+        self.windows[v["window"]]["views"].remove(view_id)
+        if self.windows[v["window"]]["active"] == view_id:
+            self.windows[v["window"]]["active"] = (
+                self.windows[v["window"]]["views"][0]
+                if self.windows[v["window"]]["views"] else 0)
+        del self.views[view_id]
+        return True
+
+    def api_view_sheet(self, view_id):
+        if view_id not in self.views:
+            return 0
+        v = self._v(view_id)
+        return view_id if view_id in self.windows[v["window"]]["views"] else 0
+
+    def api_view_encoding(self, view_id):
+        return self._v(view_id)["encoding"]
+
+    def api_view_set_encoding(self, view_id, encoding):
+        self._v(view_id)["encoding"] = encoding
+
+    def api_view_line_endings(self, view_id):
+        return self._v(view_id)["line_endings"]
+
+    def api_view_set_line_endings(self, view_id, line_endings):
+        if line_endings not in ("Unix", "Windows", "CR"):
+            raise RuntimeError("unknown line endings %s" % line_endings)
+        self._v(view_id)["line_endings"] = line_endings
+
+    def api_view_syntax(self, view_id):
+        return dict(self._v(view_id)["syntax"])
+
+    def api_view_assign_syntax(self, view_id, syntax):
+        for s in self.FAKE_SYNTAXES:
+            if syntax == s["path"] or syntax == "scope:" + s["scope"]:
+                self._v(view_id)["syntax"] = dict(s)
+                return None
+        raise RuntimeError("unknown syntax %s" % syntax)
+
+    def api_view_add_regions(self, view_id, key, regions, scope="", icon="", flags=0,
+                            annotations=None, annotation_color="", navigate_token=None,
+                            close_token=None):
+        self._v(view_id)["regions"][key] = {
+            "regions": [list(r) for r in regions], "scope": scope, "icon": icon,
+            "flags": flags, "annotations": list(annotations or []),
+            "annotation_color": annotation_color,
+            "navigate_token": navigate_token, "close_token": close_token}
+
+    def api_view_get_regions(self, view_id, key):
+        return [list(r) for r in self._v(view_id)["regions"].get(key, {}).get("regions", [])]
+
+    def api_view_erase_regions(self, view_id, key):
+        self._v(view_id)["regions"].pop(key, None)
+
+    def api_view_add_phantom(self, view_id, key, region, content, layout,
+                             navigate_token=None):
+        pid = next(self._phantom_ids)
+        self._v(view_id)["phantoms"].setdefault(key, []).append({
+            "id": pid, "region": list(region), "content": content,
+            "layout": layout, "navigate_token": navigate_token})
+        return pid
+
+    def api_view_erase_phantoms(self, view_id, key):
+        self._v(view_id)["phantoms"].pop(key, None)
+
+    def api_view_erase_phantom_by_id(self, view_id, id):
+        for key in list(self._v(view_id)["phantoms"]):
+            self._v(view_id)["phantoms"][key] = [
+                p for p in self._v(view_id)["phantoms"][key] if p["id"] != id]
+
+    def api_view_query_phantom(self, view_id, id):
+        for lst in self._v(view_id)["phantoms"].values():
+            for p in lst:
+                if p["id"] == id:
+                    return list(p["region"])
+        return [-1, -1]
+
+    def api_view_query_phantoms(self, view_id, ids):
+        return [self.api_view_query_phantom(view_id, pid) for pid in ids]
+
+    def api_view_show_popup(self, view_id, **params):
+        self.popups = [params]
+
+    def api_view_update_popup(self, view_id, **params):
+        if self.popups:
+            self.popups[0].update(params)
+
+    def api_view_hide_popup(self, view_id):
+        self.popups = []
+
+    def api_view_is_popup_visible(self, view_id):
+        return bool(self.popups)

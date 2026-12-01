@@ -44,6 +44,7 @@ use crate::window::{DocId, Layout, Window};
 mod build;
 mod ext;
 mod menus;
+mod panels;
 mod projects;
 
 /// Clipboard: the system one, or an in-memory stand-in for tests.
@@ -211,6 +212,12 @@ pub struct Session {
     find: FindState,
     find_scope: Option<Vec<Region>>,
     find_job: Option<FindJob>,
+    /// The document find commands work on when the bottom panel has focus
+    /// (`None`: the active document).
+    find_target: Option<DocId>,
+    /// The output panels by name (`window.create_output_panel`, the build
+    /// panel `exec`); see `session/panels.rs`.
+    panels: panels::Panels,
     build: build::BuildState,
     library: LibraryHandle,
     popup: Option<Popup>,
@@ -366,6 +373,8 @@ impl Session {
             find: FindState::default(),
             find_scope: None,
             find_job: None,
+            find_target: None,
+            panels: panels::Panels::default(),
             build: build::BuildState::default(),
             library,
             popup: None,
@@ -398,6 +407,11 @@ impl Session {
     /// The data directories.
     pub fn dirs(&self) -> &DataDirs {
         &self.dirs
+    }
+
+    /// The syntax registry shared by the documents.
+    pub fn syntaxes(&self) -> &Syntaxes {
+        &self.syntaxes
     }
 
     /// The window model (tabs, folders).
@@ -548,6 +562,10 @@ impl Session {
     /// Returns true if anything visible changed.
     pub fn sync_settings(&mut self) -> bool {
         let mut changed = self.doc.apply_settings();
+        // Hidden documents (output panels) follow their own view settings.
+        for p in self.parked.values_mut() {
+            changed |= p.doc.apply_settings();
+        }
         let Some(s) = self.doc.settings().cloned() else {
             return changed;
         };
@@ -636,29 +654,41 @@ impl Session {
 
     // ---- commands ---------------------------------------------------------
 
-    /// Feeds a key press to the keymap.
+    /// Feeds a key press to the keymap (for the active document).
     pub fn handle_press(&mut self, press: KeyPress) -> KeyOutcome {
+        let active = self.active_id;
+        self.handle_press_in(active, press)
+    }
+
+    /// Feeds a key press to the keymap for document `target` (the active
+    /// document, or the shown output panel while it has focus): the matched
+    /// text commands then run on `target`.
+    pub fn handle_press_in(&mut self, target: DocId, press: KeyPress) -> KeyOutcome {
         let was_pending = self.matcher.is_pending();
         let last = self
             .reg
-            .last_command(self.active_id)
+            .last_command(target)
             .map(|(n, _)| n.to_owned())
             .unwrap_or_default();
         let m = {
             let hook = self.context_hook.clone();
-            let vid = crate::plugins::view_id(self.key, self.active_id);
-            let doc = &self.doc;
+            let vid = crate::plugins::view_id(self.key, target);
+            let doc = if target == self.active_id {
+                &self.doc
+            } else {
+                self.parked.get(&target).map_or(&self.doc, |p| &p.doc)
+            };
             let q = |k: &str, op, operand: &Value, all| {
                 hook.as_ref().and_then(|h| h(vid, doc, k, op, operand, all))
             };
-            let ctx = DocContext::new(&self.doc, &last)
+            let ctx = DocContext::new(doc, &last)
                 .with_popup(self.popup.is_some())
                 .with_plugins(&q);
             self.matcher.feed(&self.keymap, press, &ctx)
         };
         match m {
             Match::Command { command, args } => {
-                self.run_command(&command, &args);
+                self.run_command_in(target, &command, &args);
                 KeyOutcome::Ran
             }
             Match::Pending => KeyOutcome::Pending,
@@ -667,9 +697,9 @@ impl Session {
         }
     }
 
-    /// Runs a command through the registry, then carries out queued window
-    /// requests and re-syncs settings. Unknown commands are consumed and
-    /// logged (`HL_LOG`).
+    /// Runs a command through the registry on the active document, then
+    /// carries out queued window requests and re-syncs settings. Unknown
+    /// commands are consumed and logged (`HL_LOG`).
     ///
     /// Before a text/window command runs, the plugins' `on_text_command` /
     /// `on_window_command` listeners may rewrite or cancel it; after it ran,
@@ -677,6 +707,13 @@ impl Session {
     /// commands (unknown here) are hooked where they run, in
     /// [`PluginHost::run_command`](crate::plugins::PluginHost::run_command).
     pub fn run_command(&mut self, name: &str, args: &Value) -> RunResult {
+        let active = self.active_id;
+        self.run_command_in(active, name, args)
+    }
+
+    /// Like [`run_command`](Self::run_command), but text commands run on
+    /// document `target` (the shown output panel) instead of the active one.
+    pub fn run_command_in(&mut self, target: DocId, name: &str, args: &Value) -> RunResult {
         if name == "commit_completion"
             && self.popup.is_some()
             && args.get("text").is_none()
@@ -692,7 +729,7 @@ impl Session {
         }
         let hooked = self.hook_kind(&name).map(str::to_owned);
         if let Some(kind) = &hooked {
-            match self.before_command_hook(kind, &name, &args) {
+            match self.before_command_hook(kind, &name, &args, target) {
                 crate::plugins::CommandRewrite::Unchanged => {}
                 crate::plugins::CommandRewrite::Replace(n, a) => {
                     name = n;
@@ -702,19 +739,23 @@ impl Session {
             }
         }
         let d = {
+            let view = if target == self.active_id {
+                Some(&mut self.doc)
+            } else {
+                self.parked.get_mut(&target).map(|p| &mut p.doc)
+            };
             let mut ctx = Ctx {
                 app: &mut (),
                 window: &mut self.win,
-                view: Some(&mut self.doc),
+                view,
                 window_id: 1,
-                view_id: Some(self.active_id),
+                view_id: Some(target),
             };
             self.reg.run(&mut ctx, &name, &args)
         };
         let result = match d {
             Dispatch::Unknown => {
-                self.unknown
-                    .push((name.to_owned(), args.clone(), self.active_id));
+                self.unknown.push((name.to_owned(), args.clone(), target));
                 RunResult::Unimplemented
             }
             Dispatch::Cancelled => RunResult::Ran,
@@ -731,7 +772,7 @@ impl Session {
                 if !matches!(outcome, CommandOutcome::Error(_))
                     && let Some(kind) = kind
                 {
-                    self.post_command_hook(kind, &ran, &args);
+                    self.post_command_hook(kind, &ran, &args, target);
                 }
                 match outcome {
                     CommandOutcome::Handled => RunResult::Ran,
@@ -1124,6 +1165,12 @@ impl Session {
         self.plugins = Some(host);
     }
 
+    /// The running plugin host, if any (for shell-detected events like
+    /// `on_hover`).
+    pub fn plugin_host(&self) -> Option<&crate::plugins::HostRef> {
+        self.plugins.as_ref()
+    }
+
     /// The scope a command resolves to, as the hook kind (`"text"` /
     /// `"window"`); `None` for application commands and unknown (plugin)
     /// commands, which are hooked where they run.
@@ -1136,12 +1183,13 @@ impl Session {
     }
 
     /// Asks the plugins' `on_text_command` / `on_window_command` listeners
-    /// about a command about to run natively.
+    /// about a command about to run natively on document `target`.
     fn before_command_hook(
         &mut self,
         kind: &str,
         name: &str,
         args: &Value,
+        target: DocId,
     ) -> crate::plugins::CommandRewrite {
         use crate::plugins::{CommandRewrite, SessionWs};
         let Some(host) = self.plugins.clone() else {
@@ -1152,21 +1200,20 @@ impl Session {
             return CommandRewrite::Unchanged;
         };
         let key = self.key;
-        let doc = self.active_id;
         let mut ws = SessionWs(self);
-        h.before_command(&mut ws, kind, key, Some(doc), name, args)
+        h.before_command(&mut ws, kind, key, Some(target), name, args)
     }
 
-    /// Tells the plugins a command ran (`on_post_text_command` /
-    /// `on_post_window_command`).
-    fn post_command_hook(&mut self, kind: &str, name: &str, args: &Value) {
+    /// Tells the plugins a command ran on document `target`
+    /// (`on_post_text_command` / `on_post_window_command`).
+    fn post_command_hook(&mut self, kind: &str, name: &str, args: &Value, target: DocId) {
         let Some(host) = self.plugins.clone() else {
             return;
         };
         let Ok(mut h) = host.try_borrow_mut() else {
             return;
         };
-        h.post_command(kind, self.key, Some(self.active_id), name, args);
+        h.post_command(kind, self.key, Some(target), name, args);
     }
 
     /// `on_pre_save` for document `id` before it is written: plugins may
@@ -1221,6 +1268,24 @@ impl Session {
         })();
         cache.insert(key, st.clone());
         st
+    }
+
+    /// If `name` is a plugin command whose `input(args)` returns a handler,
+    /// its kind and the handler descriptor (`command.query` `what: "input"`;
+    /// see [`crate::plugins::InputHandlerInfo`]). `None` when the host can't
+    /// answer (down, slow, not a plugin command, no handler). Used by the
+    /// command palette before running an entry.
+    pub fn plugin_input_handler(
+        &self,
+        name: &str,
+        args: &Value,
+    ) -> Option<(String, crate::plugins::InputHandlerInfo)> {
+        let host = self.plugins.as_ref()?;
+        let mut h = host.try_borrow_mut().ok()?;
+        let kind = h.commands().kind_of(name)?.to_owned();
+        let view = crate::plugins::view_id(self.key, self.active_id);
+        let info = h.query_input_doc(&self.doc, view, &kind, self.key, name, args)?;
+        Some((kind, info))
     }
 
     /// The settings store (plugins' `load_settings`).
@@ -1911,13 +1976,42 @@ impl Session {
         self.find_scope = None;
     }
 
+    /// Points the find commands at document `id` (the shown output panel
+    /// while it has focus); `None` is the active document.
+    pub fn set_find_target(&mut self, id: Option<DocId>) {
+        self.find_target = id.filter(|&t| t != self.active_id && self.doc_ref(t).is_some());
+        self.find_scope = None;
+    }
+
+    /// The find target's id, if any (the shown output panel).
+    pub fn find_doc_id(&self) -> Option<DocId> {
+        self.find_target
+    }
+
+    /// The document the find commands work on: the find target (a shown
+    /// panel) if any, else the active document.
+    pub fn find_doc_mut(&mut self) -> &mut Document {
+        if let Some(id) = self.find_target
+            && id != self.active_id
+            && let Some(p) = self.parked.get_mut(&id)
+        {
+            return &mut p.doc;
+        }
+        &mut self.doc
+    }
+
+    /// The selected text of the find document (`slurp_find_string`).
+    pub fn slurp_selection(&mut self) -> String {
+        find_ops::slurp(self.find_doc_mut())
+    }
+
     fn find_command(&mut self, name: &str, args: &Value) {
         let st = self.find.merged(args);
         if !st.opts.in_selection {
             self.find_scope = None;
         } else if self.find_scope.is_none() {
             let regs: Vec<Region> = self
-                .doc
+                .find_doc_mut()
                 .view()
                 .selection()
                 .iter()
@@ -1928,34 +2022,36 @@ impl Session {
         self.find = st.clone();
         let scope = self.find_scope.clone();
         let within = scope.as_deref();
+        let doc = self.find_doc_mut();
+        let read_only = doc.is_read_only();
         let msg = match name {
             "find_next" | "find_prev" => {
-                let found = find_ops::find_next(&mut self.doc, &st, name == "find_prev", within);
+                let found = find_ops::find_next(doc, &st, name == "find_prev", within);
                 (found.is_none() && !st.pattern.is_empty())
                     .then(|| format!("Can't find \"{}\"", st.pattern))
             }
             "find_incremental" => {
                 let origin = args.get("origin").and_then(Value::as_u64).map_or_else(
-                    || self.doc.view().selection().last().map_or(0, |r| r.begin()),
+                    || doc.view().selection().last().map_or(0, |r| r.begin()),
                     |o| o as usize,
                 );
-                find_ops::find_from(&mut self.doc, &st, origin);
+                find_ops::find_from(doc, &st, origin);
                 None
             }
             "find_all" => {
-                let n = find_ops::find_all_matches(&mut self.doc, &st, within);
+                let n = find_ops::find_all_matches(doc, &st, within);
                 Some(match n {
                     0 => format!("Can't find \"{}\"", st.pattern),
                     1 => "1 match".to_string(),
                     n => format!("{n} matches"),
                 })
             }
-            "replace_next" => match find_ops::replace_next(&mut self.doc, &st) {
+            "replace_next" if !read_only => match find_ops::replace_next(doc, &st) {
                 None if !st.pattern.is_empty() => Some(format!("Can't find \"{}\"", st.pattern)),
                 _ => None,
             },
-            "replace_all" => {
-                let n = find_ops::replace_all_matches(&mut self.doc, &st, within);
+            "replace_all" if !read_only => {
+                let n = find_ops::replace_all_matches(doc, &st, within);
                 Some(match n {
                     0 => format!("Can't find \"{}\"", st.pattern),
                     1 => "Replaced 1 occurrence".to_string(),

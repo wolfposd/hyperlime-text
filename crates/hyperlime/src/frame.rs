@@ -11,6 +11,8 @@ use hl_render::{
 use hl_style::{FontStyle, Rgba, Style, StyledSpan, ViewColors};
 use hl_view::{DisplayLine, Piece, View};
 
+use crate::phantoms::PhantomExtras;
+
 /// Everything besides the document needed to build a frame.
 #[derive(Clone, Debug)]
 pub struct Viewport<'a> {
@@ -33,6 +35,9 @@ pub struct Viewport<'a> {
     pub fold_buttons: bool,
     /// The pointer is over the gutter (open-fold arrows show).
     pub fold_hover: bool,
+    /// Extra vertical space reserved below visible rows (phantoms), in
+    /// physical pixels, per display-line index.
+    pub extras: crate::phantoms::PhantomExtras,
 }
 
 /// IME composition ("preedit", "marked") text, drawn inline at every caret
@@ -313,20 +318,34 @@ pub fn line_height(font: &FontConfig, scale: f32) -> f32 {
 }
 
 /// Largest vertical scroll: the last line may scroll up to the window middle.
-pub fn max_scroll_y(line_count: usize, lh: f32, height_px: f32) -> f32 {
-    ((line_count.saturating_sub(1)) as f32 * lh - height_px / 2.0).max(0.0)
+/// `ex` adds the phantom space reserved below lines (per visible row).
+pub fn max_scroll_y(line_count: usize, lh: f32, height_px: f32, ex: &PhantomExtras) -> f32 {
+    (ex.top_of(line_count.saturating_sub(1), lh) - height_px / 2.0).max(0.0)
 }
 
 /// Clamp a vertical scroll offset to the document.
-pub fn clamp_scroll_y(y: f32, line_count: usize, lh: f32, height_px: f32) -> f32 {
-    y.clamp(0.0, max_scroll_y(line_count, lh, height_px))
+pub fn clamp_scroll_y(
+    y: f32,
+    line_count: usize,
+    lh: f32,
+    height_px: f32,
+    ex: &PhantomExtras,
+) -> f32 {
+    y.clamp(0.0, max_scroll_y(line_count, lh, height_px, ex))
 }
 
-/// The vertical scroll that makes `line` fully visible, changing `current`
-/// as little as possible.
-pub fn scroll_y_to_reveal(line: usize, current: f32, lh: f32, height_px: f32) -> f32 {
-    let top = line as f32 * lh;
-    let bottom = top + lh;
+/// The vertical scroll that makes `line` (including any phantom space
+/// reserved below it) fully visible, changing `current` as little as
+/// possible.
+pub fn scroll_y_to_reveal(
+    line: usize,
+    current: f32,
+    lh: f32,
+    height_px: f32,
+    ex: &PhantomExtras,
+) -> f32 {
+    let top = ex.top_of(line, lh);
+    let bottom = top + ex.height_of(line, lh);
     if top < current {
         top
     } else if bottom > current + height_px {
@@ -599,10 +618,19 @@ pub fn build_frame(
     let idx = view.fold_index();
     let nvis = idx.visible_count(n);
     let lh = line_height(vp.font, vp.scale_factor);
-    let sy = clamp_scroll_y(vp.scroll_px.1, nvis, lh, vp.size_px.1 as f32);
-    let first_v = ((sy / lh).floor() as usize).min(nvis - 1);
-    let off = (sy - first_v as f32 * lh).clamp(0.0, lh - 0.01);
-    let count = ((vp.size_px.1 as f32 + off) / lh).ceil() as usize + 1;
+    let ex = &vp.extras;
+    let h = vp.size_px.1 as f32;
+    let sy = clamp_scroll_y(vp.scroll_px.1, nvis, lh, h, ex);
+    let first_v = ex.row_at_y(sy, lh, nvis);
+    let off = (sy - ex.top_of(first_v, lh)).clamp(0.0, ex.height_of(first_v, lh) - 0.01);
+    // Rows covering the viewport (a margin of one row, as before).
+    let mut count = 0;
+    let mut acc = 0.0f32;
+    while first_v + count < nvis && acc < h + off {
+        acc += ex.height_of(first_v + count, lh);
+        count += 1;
+    }
+    count += 1;
     let last_v = (first_v + count).min(nvis);
 
     let dls: Vec<DisplayLine> = (first_v..last_v)
@@ -612,7 +640,7 @@ pub fn build_frame(
     let last = dls.last().map_or(first, |d| d.end_line) + 1;
     let line_spans = spans(first..last);
     let mut lines: Vec<FrameLine> = Vec::with_capacity(dls.len());
-    for dl in &dls {
+    for (i, dl) in dls.iter().enumerate() {
         let mut fl = if dl.has_markers() {
             FrameLine::plain(dl.line, dl.text(buf))
         } else {
@@ -620,6 +648,8 @@ pub fn build_frame(
         };
         fl.spans = display_spans(buf, dl, &line_spans, first, vp.colors.foreground);
         fl.fold_markers = dl.markers().iter().map(|&(c, _)| c).collect();
+        // Phantom space reserved below this display line.
+        fl.extra_height_px = ex.extra_of(first_v + i);
         lines.push(fl);
     }
 
@@ -763,6 +793,7 @@ mod tests {
             preedit: None,
             fold_buttons: false,
             fold_hover: false,
+            extras: PhantomExtras::default(),
         }
     }
 
@@ -867,17 +898,35 @@ mod tests {
     #[test]
     fn scroll_clamps_to_middle() {
         let lh = 10.0;
-        assert_eq!(max_scroll_y(1, lh, 400.0), 0.0);
-        assert_eq!(max_scroll_y(100, lh, 400.0), 99.0 * 10.0 - 200.0);
-        assert_eq!(clamp_scroll_y(-5.0, 100, lh, 400.0), 0.0);
-        assert_eq!(clamp_scroll_y(1e9, 100, lh, 400.0), 790.0);
+        assert_eq!(max_scroll_y(1, lh, 400.0, &PhantomExtras::default()), 0.0);
+        assert_eq!(
+            max_scroll_y(100, lh, 400.0, &PhantomExtras::default()),
+            99.0 * 10.0 - 200.0
+        );
+        assert_eq!(
+            clamp_scroll_y(-5.0, 100, lh, 400.0, &PhantomExtras::default()),
+            0.0
+        );
+        assert_eq!(
+            clamp_scroll_y(1e9, 100, lh, 400.0, &PhantomExtras::default()),
+            790.0
+        );
     }
 
     #[test]
     fn reveal_scrolls_minimally() {
-        assert_eq!(scroll_y_to_reveal(5, 0.0, 10.0, 100.0), 0.0);
-        assert_eq!(scroll_y_to_reveal(20, 0.0, 10.0, 100.0), 110.0);
-        assert_eq!(scroll_y_to_reveal(2, 50.0, 10.0, 100.0), 20.0);
+        assert_eq!(
+            scroll_y_to_reveal(5, 0.0, 10.0, 100.0, &PhantomExtras::default()),
+            0.0
+        );
+        assert_eq!(
+            scroll_y_to_reveal(20, 0.0, 10.0, 100.0, &PhantomExtras::default()),
+            110.0
+        );
+        assert_eq!(
+            scroll_y_to_reveal(2, 50.0, 10.0, 100.0, &PhantomExtras::default()),
+            20.0
+        );
     }
 
     fn sp(start: usize, end: usize, bold: bool) -> StyledSpan {

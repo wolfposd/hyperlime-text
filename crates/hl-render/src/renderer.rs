@@ -74,6 +74,9 @@ struct Geometry {
     /// Width of the fold column inside the gutter (0 without fold buttons).
     fold_w: f32,
     text_left: f32,
+    /// The y (content coordinates) of each row's top; row `i` is
+    /// `tops[i] .. tops[i] + line_height + lines[i].extra_height_px`.
+    tops: Vec<f32>,
 }
 
 /// Draws a [`TextViewFrame`] with wgpu (rectangles) and glyphon (text).
@@ -236,8 +239,16 @@ impl TextViewRenderer {
         if rel < 0.0 {
             return None;
         }
-        let idx = (rel / g.line_height) as usize;
+        // The row whose [top, top + height) contains `rel` (a click inside a
+        // row's reserved phantom space still maps to that row).
+        let idx = g.tops.partition_point(|&t| t <= rel).saturating_sub(1);
         let line = frame.lines.get(idx)?;
+        if idx == frame.lines.len() - 1 {
+            let bottom = g.tops[idx] + g.line_height + line.extra_height_px;
+            if rel >= bottom {
+                return None;
+            }
+        }
         let key = self.shape_frame_line(frame, line);
         let b = &self.lines[&key].boundaries;
         let xx = x - g.text_left - line.indent_px;
@@ -431,8 +442,8 @@ impl TextViewRenderer {
         let gutter_fg = colors.gutter_foreground.unwrap_or(fg.with_alpha(128));
         let mut arrows: Vec<RectInstance> = Vec::new();
         for (i, line) in frame.lines.iter().enumerate() {
-            let top = i as f32 * g.line_height - frame.scroll_px.1;
-            let bottom = top + g.line_height;
+            let top = g.tops[i] - frame.scroll_px.1;
+            let bottom = top + g.line_height + line.extra_height_px;
             if bottom < 0.0 || top > h as f32 {
                 continue;
             }
@@ -684,7 +695,7 @@ impl TextViewRenderer {
             bottom: h as i32,
         };
         for (i, key) in keys.iter().enumerate() {
-            let top = i as f32 * g.line_height - frame.scroll_px.1;
+            let top = g.tops[i] - frame.scroll_px.1;
             areas.push(TextArea {
                 buffer: &self.lines[key].buffer,
                 left: g.text_left + frame.lines[i].indent_px,
@@ -801,6 +812,7 @@ impl TextViewRenderer {
             gutter_w,
             fold_w,
             text_left: gutter_w + (TEXT_PAD * scale).round() - frame.scroll_px.0,
+            tops: frame.row_tops(),
         }
     }
 

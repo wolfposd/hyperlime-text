@@ -220,6 +220,56 @@ impl Syntaxes {
         &self.reference(id).file_extensions
     }
 
+    /// Whether the syntax is hidden from the user (its `hidden:` flag).
+    pub fn hidden(&self, id: SyntaxId) -> bool {
+        self.reference(id).hidden
+    }
+
+    /// The packages path of the syntax (`Packages/Rust/Rust.sublime-syntax`),
+    /// or "" when unknown (the bundled Plain Text syntax has none).
+    ///
+    /// Syntaxes added through [`add_sublime_syntax`](Self::add_sublime_syntax)
+    /// report their `path_hint`; the bundled defaults carry the
+    /// `Packages/<Name>/<Name>.sublime-syntax` path of the original dump.
+    pub fn path(&self, id: SyntaxId) -> String {
+        let n = self.set.syntaxes().len();
+        let base = n - self.extras.len();
+        if id.0 >= base && id.0 < n {
+            return self.extras[id.0 - base].1.clone();
+        }
+        let name = self.name(id);
+        let cand = format!("Packages/{name}/{name}.sublime-syntax");
+        match self.set.find_syntax_by_path(&cand) {
+            Some(r) if std::ptr::eq(r, self.reference(id)) => cand,
+            _ => String::new(),
+        }
+    }
+
+    /// Looks a syntax up by its packages path, e.g.
+    /// `Packages/Rust/Rust.sublime-syntax` (a bare file name matches the
+    /// end of a path). Later-added syntaxes win.
+    pub fn by_path(&self, path: &str) -> Option<SyntaxId> {
+        let path = path.replace('\\', "/");
+        self.set
+            .find_syntax_by_path(&path)
+            .and_then(|r| self.id_of(r))
+            .or_else(|| {
+                // Syntaxes added through add_sublime_syntax are not in the
+                // set's path index: match their hint (also by file name).
+                let n = self.set.syntaxes().len();
+                let base = n - self.extras.len();
+                self.extras
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, (_, hint))| {
+                        hint.replace('\\', "/") == path
+                            || hint.replace('\\', "/").rsplit('/').next() == Some(path.as_str())
+                    })
+                    .map(|(i, _)| SyntaxId(base + i))
+            })
+    }
+
     /// All syntax ids, in registration order (hidden ones included).
     pub fn ids(&self) -> impl Iterator<Item = SyntaxId> + '_ {
         (0..self.set.syntaxes().len()).map(SyntaxId)

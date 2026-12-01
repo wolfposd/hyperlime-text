@@ -8,22 +8,24 @@
 //! [`Session::poll_background`], and a small timer thread wakes the event loop
 //! while a build runs.
 //!
-//! The output is kept as lines ([`BuildState::lines`]) with a version counter
-//! the shell compares to know when to refresh the output panel.
+//! The output is appended to the `exec` output panel's document (see
+//! `session/panels.rs`); `next_result` / `prev_result` parse that panel's
+//! `result_*` view settings against its text.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use hl_build::{
     BuildContext, BuildError, BuildEvent, BuildHandle, BuildRunner, BuildSystem, Platform,
-    parse_errors_with_lines, select_build_system,
+    select_build_system,
 };
 use serde_json::{Value, json};
 
 use super::Session;
 use crate::app_event;
+use crate::window::DocId;
 
 /// How often the wake thread nudges the event loop while a build runs.
 const WAKE_INTERVAL: Duration = Duration::from_millis(30);
@@ -52,9 +54,6 @@ struct Running {
     cancelled: bool,
     /// Tells the wake thread to stop.
     stop: Arc<AtomicBool>,
-    file_regex: Option<String>,
-    line_regex: Option<String>,
-    working_dir: Option<PathBuf>,
 }
 
 /// Everything the session knows about builds.
@@ -63,10 +62,12 @@ pub struct BuildState {
     systems: Vec<Known>,
     choice: Option<Choice>,
     running: Option<Running>,
-    lines: Vec<String>,
-    version: u64,
-    /// Parsed errors with the output line each one is on.
-    errors: Vec<(usize, BuildError)>,
+    /// The build output panel's document (`output.exec`); the runner's
+    /// lines are appended to it.
+    pub exec: Option<DocId>,
+    /// The panel `next_result` / `prev_result` navigate (the shown output
+    /// panel, else the build panel).
+    pub result_panel: Option<DocId>,
     /// The error F4 last visited.
     current: Option<usize>,
 }
@@ -81,27 +82,6 @@ impl std::fmt::Debug for BuildState {
 }
 
 impl BuildState {
-    /// The output lines so far.
-    pub fn lines(&self) -> &[String] {
-        &self.lines
-    }
-
-    /// Bumped whenever the lines or the errors change.
-    pub fn version(&self) -> u64 {
-        self.version
-    }
-
-    /// The output lines that hold a parsed error.
-    pub fn error_lines(&self) -> Vec<usize> {
-        self.errors.iter().map(|(l, _)| *l).collect()
-    }
-
-    /// The parsed errors, in output order.
-    #[cfg(test)]
-    pub fn errors(&self) -> Vec<&BuildError> {
-        self.errors.iter().map(|(_, e)| e).collect()
-    }
-
     /// True while a build runs.
     pub fn is_running(&self) -> bool {
         self.running.is_some()
@@ -193,6 +173,7 @@ fn secs(d: Duration) -> String {
 
 impl Session {
     /// Build systems and the running build.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn build_state(&self) -> &BuildState {
         &self.build
     }
@@ -337,12 +318,21 @@ impl Session {
 
     fn start_build(&mut self, system: BuildSystem, ctx: BuildContext) {
         self.cancel_build_quiet();
-        self.build.lines.clear();
-        self.build.errors.clear();
-        self.build.current = None;
-        self.build.version += 1;
         let expanded = system.expanded(&ctx);
         let label = system.name.clone().unwrap_or_default();
+        // The build output is the `exec` output panel's document; the
+        // system's regexes become its `result_*` view settings, so F4 and
+        // double-click navigation work on it like on any plugin panel.
+        let exec = self.create_output_panel("exec", true);
+        self.build.exec = Some(exec);
+        self.build.result_panel = Some(exec);
+        self.build.current = None;
+        self.reset_exec_panel(
+            exec,
+            expanded.file_regex.as_deref().unwrap_or(""),
+            expanded.line_regex.as_deref().unwrap_or(""),
+            expanded.working_dir.as_deref().unwrap_or(""),
+        );
         match BuildRunner::start(&system, &ctx) {
             Ok(handle) => {
                 let stop = Arc::new(AtomicBool::new(false));
@@ -362,16 +352,12 @@ impl Session {
                     handle,
                     cancelled: false,
                     stop,
-                    file_regex: expanded.file_regex.clone(),
-                    line_regex: expanded.line_regex.clone(),
-                    working_dir: expanded.working_dir.as_deref().map(PathBuf::from),
                 });
             }
             Err(e) => {
-                self.build
-                    .lines
-                    .push(format!("[Cannot start {label}: {e}]"));
-                self.build.version += 1;
+                if let Some(id) = self.build.exec {
+                    self.append_panel_line(id, &format!("[Cannot start {label}: {e}]"));
+                }
             }
         }
         self.shell_requests
@@ -449,16 +435,18 @@ impl Session {
         out
     }
 
-    /// Reads the running build's channel. True if anything changed.
+    /// Reads the running build's channel, appending to the `exec` panel's
+    /// document. True if anything changed.
     pub(super) fn poll_build(&mut self) -> bool {
         let mut changed = false;
         let mut done: Option<(Option<i32>, Duration)> = None;
+        let mut out: Vec<String> = Vec::new();
         if let Some(r) = &self.build.running {
             while let Ok(ev) = r.handle.events().try_recv() {
                 changed = true;
                 match ev {
-                    BuildEvent::Output(l) => self.build.lines.push(l),
-                    BuildEvent::Error(e) => self.build.lines.push(e),
+                    BuildEvent::Output(l) => out.push(l),
+                    BuildEvent::Error(e) => out.push(e),
                     BuildEvent::Finished { exit_code, elapsed } => {
                         done = Some((exit_code, elapsed));
                         break;
@@ -466,45 +454,62 @@ impl Session {
                 }
             }
         }
+        if let Some(id) = self.build.exec {
+            for l in &out {
+                self.append_panel_line(id, l);
+            }
+        }
         if let Some((code, elapsed)) = done
             && let Some(r) = self.build.running.take()
         {
             r.stop.store(true, Ordering::Relaxed);
-            self.build.lines.push(String::new());
-            self.build.lines.push(if r.cancelled {
-                "[Cancelled]".into()
-            } else {
-                match code {
-                    Some(c) if c != 0 => {
-                        format!("[Finished in {} with exit code {c}]", secs(elapsed))
+            if let Some(id) = self.build.exec {
+                self.append_panel_line(id, "");
+                let tail = if r.cancelled {
+                    "[Cancelled]".to_string()
+                } else {
+                    match code {
+                        Some(c) if c != 0 => {
+                            format!("[Finished in {} with exit code {c}]", secs(elapsed))
+                        }
+                        _ => format!("[Finished in {}]", secs(elapsed)),
                     }
-                    _ => format!("[Finished in {}]", secs(elapsed)),
-                }
-            });
-            self.parse_build_errors(&r);
-        }
-        if changed {
-            self.build.version += 1;
+                };
+                self.append_panel_line(id, &tail);
+            }
         }
         changed
     }
 
-    fn parse_build_errors(&mut self, r: &Running) {
-        let Some(re) = &r.file_regex else { return };
-        match parse_errors_with_lines(
-            &self.build.lines,
-            re,
-            r.line_regex.as_deref(),
-            r.working_dir.as_deref(),
-        ) {
-            Ok(errors) => self.build.errors = errors,
-            Err(e) => self.messages.push(format!("Build: {e}")),
-        }
+    /// The build output panel's lines (the `exec` panel document's text).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn build_lines(&self) -> Vec<String> {
+        let Some(id) = self.build.exec else {
+            return Vec::new();
+        };
+        let Some(doc) = self.document(id) else {
+            return Vec::new();
+        };
+        doc.view()
+            .buffer()
+            .text()
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+            .collect()
     }
 
-    /// `next_result` / `prev_result`: visit the next error, wrapping.
+    /// The parsed results of the current result panel, in output order.
+    pub fn build_errors(&self) -> Vec<(usize, BuildError)> {
+        self.current_result_panel()
+            .map(|id| self.panel_errors(id))
+            .unwrap_or_default()
+    }
+
+    /// `next_result` / `prev_result`: visit the next result of the shown
+    /// output panel (the build panel unless a plugin panel is shown), wrapping.
     pub(super) fn step_result(&mut self, forward: bool) {
-        let n = self.build.errors.len();
+        let errors = self.build_errors();
+        let n = errors.len();
         if n == 0 {
             self.messages.push("No build results".into());
             return;
@@ -515,36 +520,39 @@ impl Session {
             (Some(i), true) => (i + 1) % n,
             (Some(i), false) => (i + n - 1) % n,
         };
-        self.goto_result(next);
+        self.goto_result(&errors[next].1);
     }
 
-    /// Opens the error on output line `line` (a click in the panel).
+    /// Opens the result on output line `line` (a double click in the panel).
     pub fn open_result_at_line(&mut self, line: usize) -> bool {
-        let Some(i) = self.build.errors.iter().position(|(l, _)| *l == line) else {
+        let errors = self.build_errors();
+        let Some(err) = errors
+            .iter()
+            .find(|(l, _)| *l == line)
+            .map(|(_, e)| e.clone())
+        else {
             return false;
         };
-        self.goto_result(i);
+        self.goto_result(&err);
         true
     }
 
-    fn goto_result(&mut self, index: usize) {
-        let Some((_, err)) = self.build.errors.get(index).cloned() else {
-            return;
-        };
-        self.build.current = Some(index);
+    fn goto_result(&mut self, err: &BuildError) {
+        self.build.current = self
+            .build_errors()
+            .iter()
+            .position(|(_, e)| e.file == err.file && e.line == err.line && e.column == err.column)
+            .or(Some(0));
         if !err.file.is_file() {
             self.messages
                 .push(format!("Cannot open {}", err.file.display()));
             return;
         }
-        let _id = match self.open_path_result(&err.file, false) {
-            Ok(id) => id,
-            Err(e) => {
-                self.messages
-                    .push(format!("Cannot open {}: {e}", err.file.display()));
-                return;
-            }
-        };
+        if let Err(e) = self.open_path_result(&err.file, false) {
+            self.messages
+                .push(format!("Cannot open {}: {e}", err.file.display()));
+            return;
+        }
         let row = err.line.unwrap_or(1).saturating_sub(1);
         let col = err.column.unwrap_or(1).saturating_sub(1);
         let pt = self.doc.view().buffer().text_point(row, col);
@@ -556,7 +564,7 @@ impl Session {
         self.messages.push(if err.message.is_empty() {
             format!("{}:{}", err.file.display(), err.line.unwrap_or(1))
         } else {
-            err.message
+            err.message.clone()
         });
     }
 }

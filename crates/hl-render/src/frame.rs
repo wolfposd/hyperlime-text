@@ -2,6 +2,8 @@
 
 use hl_style::{Rgba, StyledSpan, ViewColors};
 
+use crate::renderer::TextViewRenderer;
+
 /// Font selection for a text view.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontConfig {
@@ -155,6 +157,11 @@ pub struct FrameLine {
     /// The gutter icon of a plugin region starting on this buffer line
     /// (first row only), drawn in the gutter left of the line number.
     pub gutter_icon: Option<(GutterIcon, Rgba)>,
+    /// Extra vertical space reserved below this row, in physical pixels
+    /// (phantoms drawn below the row, region annotations). Rows are laid out
+    /// at cumulative tops, so this pushes every following row down; `0.0`
+    /// for a plain row. Only ever set on the last row of a buffer line.
+    pub extra_height_px: f32,
 }
 
 impl FrameLine {
@@ -178,6 +185,7 @@ impl FrameLine {
             fold_button: FoldButton::None,
             decorations: Vec::new(),
             gutter_icon: None,
+            extra_height_px: 0.0,
         }
     }
 
@@ -204,8 +212,9 @@ pub struct TextViewFrame {
     pub font: FontConfig,
     /// `(horizontal, vertical)` scroll in physical pixels. `vertical` is the
     /// number of pixels the *first* line in `lines` is scrolled up past the
-    /// top edge (so `0 <= vertical < line height`); horizontal shifts the
-    /// text (not the gutter) left.
+    /// top edge (so `0 <= vertical < the first row's height`, which includes
+    /// any [`FrameLine::extra_height_px`]); horizontal shifts the text (not
+    /// the gutter) left.
     pub scroll_px: (f32, f32),
     /// Show line numbers.
     pub gutter: bool,
@@ -223,6 +232,22 @@ pub struct TextViewFrame {
     /// A minimap drawn at the right edge of the view, or `None`. The text
     /// area then ends where the minimap begins.
     pub minimap: Option<MinimapFrame>,
+}
+
+impl TextViewFrame {
+    /// The y (content coordinates, physical pixels, scroll not applied) of
+    /// each row's top: row `i` occupies
+    /// `tops[i] .. tops[i] + line_height + lines[i].extra_height_px`.
+    pub fn row_tops(&self) -> Vec<f32> {
+        let lh = TextViewRenderer::line_height_px(&self.font, self.scale_factor);
+        let mut tops = Vec::with_capacity(self.lines.len());
+        let mut y = 0.0;
+        for l in &self.lines {
+            tops.push(y);
+            y += lh + l.extra_height_px;
+        }
+        tops
+    }
 }
 
 /// One buffer (display) line of the minimap: coloured runs in columns.

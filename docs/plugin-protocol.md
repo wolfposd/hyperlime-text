@@ -55,11 +55,12 @@ plugins of every package. This document is the contract between the editor
 
 | Method | Params | Result |
 |---|---|---|
-| `host.init` | `packages_path`, `installed_packages_path`, `cache_path`, `user_dir`, `platform` (`osx`/`linux`/`windows`), `arch`, `version` (int), `channel` | `{}` |
+| `host.init` | `packages_path`, `installed_packages_path`, `cache_path`, `user_dir`, `executable_path`, `platform` (`osx`/`linux`/`windows`), `arch`, `version` (int), `channel` | `{}` |
 | `plugins.load_all` | — | `{"loaded": [module names], "errors": [str], "hooks": [str]}` |
 | `plugins.reload` | `path` (a `.py` under the packages path) | `{"loaded": [...], "errors": [...], "hooks": [...]}` |
 | `command.run` | `kind` (`text`/`window`/`application`), `name`, `args` (object or null), `window_id`, `view_id`, `edit_token` (text commands only) | `{"ran": bool}` |
-| `command.query` | `kind`, `name`, `args`, `window_id`, `view_id`, `what` (`is_enabled`/`is_visible`/`is_checked`/`description`, or a list of them, answered as an object) | bool / str / null, or an object |
+| `command.query` | `kind`, `name`, `args`, `window_id`, `view_id`, `what` (`is_enabled`/`is_visible`/`is_checked`/`description`/`input`, or a list of them, answered as an object) | bool / str / null, or an object |
+| `input.call` | `id` (a live handler id from a `command.query` `input` answer), `method`, `arg`? | see below |
 | `event.query_context` | `view_id`, `key`, `operator` (int, `sublime.OP_*`), `operand`, `match_all` | `true`/`false`/`null` (null: no listener knows the key) |
 | `event.on_text_command` | `view_id`, `window_id`, `name`, `args` | `null` or `[name, args]` (rewrite; an empty `name` cancels the command) |
 | `event.on_window_command` | `view_id`, `window_id`, `name`, `args` | `null` or `[name, args]` (same) |
@@ -75,6 +76,43 @@ cheap guard for the per-keystroke hooks): `event.on_text_command` /
 `on_window_command` is in the list, and `event.on_pre_save` only when
 `on_pre_save` is.
 
+### Command input handlers (`input()`)
+
+`command.query` with `what: "input"` runs the command's `input(args)`. When
+it returns a handler (`TextInputHandler` / `ListInputHandler` /
+`BackInputHandler`), the host keeps the object alive under an id and answers
+a descriptor:
+
+```json
+{"id": 3, "name": "stage_list", "type": "list",
+ "placeholder": "Stage", "initial_text": "", "initial_selection": [[0, 2]],
+ "want_event": false, "command_description": "Pick a stage"}
+```
+
+`name` is the arg key (the handler's `name()`, the snake_case class name
+without `_input_handler`), `type` is `text` / `list` / `back`, and
+`command_description` is the command's `input_description()` (the palette's
+initial breadcrumb). `null` when the command has no handler for these args.
+
+`input.call` then drives the live handler; `method` is one of:
+
+| Method | `arg` | Result |
+|---|---|---|
+| `name` / `type` / `placeholder` / `initial_text` / `initial_selection` / `want_event` | — | the descriptor field |
+| `list_items` | — | `{"items": [{"trigger", "details", "annotation", "kind", "value"}], "selected_index"}` (items: str, `(caption, value)` tuple, `ListInputItem` / `QuickPanelItem`; the whole result may be `([items], index)`) |
+| `description` | value | str (the breadcrumb for this step) |
+| `preview` | value | str (`sublime.Html` is stripped to plain text host-side) |
+| `validate` | value | bool |
+| `confirm` | value | `null`; the value joins the command args under `name` (as Sublime does before `next_input`) and `confirm(value)` runs |
+| `next` | value | `null` (chain over) or the descriptor of the `next_input` handler (a `back` type pops to the previous argument) |
+| `cancel` | — | `null`; `cancel()` runs and the id is forgotten |
+| `drop` | — | `null`; the id is forgotten without `cancel()` (chain finished) |
+
+The editor uses the 200 ms fast timeout for `preview` / `validate` (they run
+on the typing path) and the normal timeout for the rest; while it waits, the
+host's API calls get read-only access to the queried view, like
+`event.query_context`.
+
 ### Notifications
 
 - `commands.list_request` is not needed: the host *pushes* its commands (see
@@ -84,14 +122,19 @@ cheap guard for the per-keystroke hooks): `event.on_text_command` /
   `_async` variants on its async thread. Names (all with `view_id` unless
   noted): `on_new`, `on_load`, `on_pre_save`, `on_post_save`, `on_modified`,
   `on_selection_modified`, `on_activated`, `on_deactivated`, `on_close`
-  (sent before the view handle dies), `on_pre_close`, `on_post_text_command`
+  (sent before the view handle dies), `on_pre_close`, `on_hover`
+  (+`point`,`hover_zone`: 1 = text, 2 = gutter, 3 = margin; sent after the
+  mouse rests ~300 ms over the view), `on_post_text_command`
   (+`name`,`args`), `on_new_window` (`window_id`), `on_pre_close_window`
   (`window_id`), `on_post_window_command` (`window_id`,`name`,`args`),
   `on_exit`.
 - `callback` `{"token": <int>, "args": [..]}`: runs a Python callback the host
   registered earlier (quick panel `on_select`/`on_highlight`, input panel
-  `on_done`/`on_change`/`on_cancel`). The host drops a token after its
-  terminal call (`on_select`, `on_done`, `on_cancel`).
+  `on_done`/`on_change`/`on_cancel`, popup `on_navigate`/`on_hide`, phantom
+  `on_navigate`, annotation `on_navigate`/`on_close`). The host drops a token
+  after its terminal call (`on_select`, `on_done`, `on_cancel`, popup
+  `on_hide`, annotation `on_close`; the popup's sibling tokens share its
+  group).
 
 ## Host → editor
 
@@ -124,6 +167,11 @@ Every method answers a JSON value. `view.*` take `view_id`, `window.*` take
 | `app.find_resources` | `pattern` (file name glob) | `["Packages/..."]` |
 | `app.load_resource` | `name` | str (error if missing; Python raises `FileNotFoundError`) |
 | `app.log_commands` / `app.log_input` | `flag` | `null` |
+| `app.list_syntaxes` | — | `[{path, name, scope, hidden}]` (every registered syntax) |
+| `app.find_syntax_by_name` | `name` | `[{...}]` (exact name match) |
+| `app.find_syntax_by_scope` | `scope` | `[{...}]` (exact base scope match) |
+| `app.find_syntax_for_file` | `path`, `first_line`? | `{...}` (first line, then extension; `Plain Text` as fallback) |
+| `app.syntax_from_path` | `path` | `{...}` (by file name / extension only) |
 
 **Settings**
 
@@ -159,20 +207,40 @@ Every method answers a JSON value. `view.*` take `view_id`, `window.*` take
 | `window.project_file_name` | — | str or `null` |
 | `window.project_data` / `window.set_project_data` | — / `data` | object or `null` / `null` |
 | `window.extract_variables` | — | object (`file`, `file_path`, `file_name`, `file_base_name`, `file_extension`, `folder`, `packages`, `platform`, `project*`) |
+| `window.layout` / `window.get_layout` | — | `{"cols": [..], "rows": [..], "cells": [[x1,y1,x2,y2], ..]}` (the group layout) |
+| `window.set_layout` | `layout` | `null` (validated like the native `set_layout`; tabs of removed groups move to the last group) |
+| `window.sheets` | — | `[view_id]` (every tab, group by group; a text sheet is identified by its view handle) |
+| `window.select_sheets` | `sheet_ids` | `null` (each sheet's group selects it; the last one becomes the active view) |
+| `window.lookup_symbol_in_index` | `symbol` | `[{path, display_name, row, col, syntax}]` — the project index is not built yet, so this scans the open files |
+| `window.lookup_symbol_in_open_files` | `symbol` | same, over the open files |
 | `window.show_quick_panel` | `items` (str, `[str,..]` rows or `{trigger, details, annotation, kind}`), `flags` (`MONOSPACE_FONT`/`KEEP_OPEN_ON_FOCUS_LOST` accepted, not rendered yet), `selected_index`, `placeholder`, `token` | `null`; later `callback` notifications with `[index]` (`-1` = cancelled) on the select token and, if `highlight_token` is set, `[index]` per highlight. Opening a new panel cancels the open one (its token fires `-1`) |
-| `window.show_input_panel` | `caption`, `initial_text`, `done_token`, `change_token`?, `cancel_token`? | `0` this wave (the input panel is a widget without a Document behind it, so there is no input view id); later `callback`s with `[text]` on done/change and `[]` on cancel |
-| `window.create_output_panel` | `name`, `unlisted` | `view_id` of a hidden scratch document (no tab, not in `window.views()`); an existing panel of that name is returned as is |
+| `window.show_input_panel` | `caption`, `initial_text`, `done_token`, `change_token`?, `cancel_token`? | `0` (the input field is an `hl-ui` widget, not a Document, so there is no input view id; Python gets `None`); later `callback`s with `[text]` on done/change and `[]` on cancel |
+| `window.create_output_panel` | `name`, `unlisted` | `view_id` of a hidden scratch document (no tab, not in `window.views()`), shown as a real editor view while its panel is visible; an existing panel of that name is returned as is. Works during command hooks too (panels live in the session) |
 | `window.find_output_panel` | `name` | `view_id` or 0 |
-| `window.destroy_output_panel` | `name` | `null` (hides the panel if shown) |
+| `window.destroy_output_panel` | `name` | `null` (hides the panel if shown, drops the document) |
 | `window.panels` | — | `["output.NAME", ..]` (listed panels only) |
 | `window.active_panel` | — | `"output.NAME"` / `"find"` / … of the shown panel, or `null` |
 | `window.status_message` | `message` | `null` |
 
-Panels are displayed with `show_panel {"panel": "output.NAME", "toggle"?}` /
-`hide_panel`: the panel's document text is shown read-only in the output
-panel widget at the bottom of the window and refreshed when the document
-changes (`output.exec` without a plugin panel of that name still shows the
-build output).
+**Output panels are real views.** `show_panel {"panel": "output.NAME",
+"toggle"?}` / `hide_panel` show and hide the panel area at the bottom of
+the window, which renders the panel's Document through the same text view
+as the editor groups (syntax highlighting, selection, copy, scrolling,
+word wrap, gutter, find-in-panel; the `word_wrap`, `gutter`, `line_numbers`
+and `scroll_past_end` view settings are honoured — output panels usually
+turn the gutter and line numbers off). Showing a panel focuses its view;
+Escape in the panel hides it and returns focus to the editor, and a click
+in the editor moves the focus back. While a panel is shown it is the find
+target (find commands and `slurp_find_string` work on it) and the
+`next_result` / `prev_result` target: the panel's `result_file_regex`,
+`result_line_regex` and `result_base_dir` view settings are parsed against
+its text, a double click on an output line opens that result, and F4 /
+shift+F4 step through the results (opening the file at the line in the
+editor). The built-in build output is the output panel `exec`: a build
+creates it (unlisted), fills its document and sets its `result_*` settings
+from the build system's `file_regex` / `line_regex` / `working_dir`, so
+`output.exec` without a plugin panel of that name still shows the build
+output and gets the same navigation.
 
 **View**
 
@@ -184,7 +252,7 @@ build output).
 | `view.file_name` | — | str or `null` |
 | `view.name` / `view.set_name` | — / `name` | str / `null` |
 | `view.is_dirty`, `view.is_read_only`, `view.is_scratch`, `view.is_loading` | — | bool |
-| `view.set_read_only`, `view.set_scratch` | `flag` | `null` |
+| `view.set_read_only`, `view.set_scratch` | `flag` | `null` (`set_read_only` is real: editing commands and `view.insert`/`erase`/`replace` on a read-only view answer `"view is read-only"`; `append` still works, so plugins can fill read-only panels) |
 | `view.size` | — | int |
 | `view.substr` | `region` (`[a,b]`) | str |
 | `view.change_count` | — | int |
@@ -200,8 +268,9 @@ build output).
 | `view.classify` | `point` | int (`CLASS_*` bits: word/punctuation/sub-word start/end, line start/end, empty line) |
 | `view.find_by_class` | `point`, `forward`, `classes`, `separators`?, `sub_word_boundaries`? | int point (`0` / `size` at the edges) |
 | `view.expand_by_class` | `region`, `classes`, `separators`?, `sub_word_boundaries`? | region |
-| `view.find` | `pattern`, `start_point`, `flags` | region (`[-1,-1]` when not found; no wrap) |
+| `view.find` | `pattern`, `start_point`, `flags` | region (`[-1,-1]` when not found) |
 | `view.find_all` | `pattern`, `flags` | `[region]` (the Python side handles `fmt`/`extractions` itself) |
+| `view.find_by_selector` | `selector` | `[region]` (all regions whose scope matches, adjacent matched tokens merged; one highlighter pass over the buffer) |
 | `view.rowcol` | `point` | `[row, col]` |
 | `view.text_point` | `row`, `col` | int |
 | `view.scope_name` | `point` | str |
@@ -210,14 +279,19 @@ build output).
 | `view.style_for_scope` | `scope` | `{"foreground": "#rrggbb", "background"?, "bold"?, "italic"?}` from the active color scheme |
 | `view.match_selector` | `point`, `selector` | bool |
 | `view.score_selector` | `point`, `selector` | int |
-| `view.syntax` | — | `{"path", "name", "scope", "hidden"}` or `null` |
-| `view.assign_syntax` | `syntax` (resource path or `scope:...`) | `null` |
+| `view.syntax` | — | `{"path", "name", "scope", "hidden"}` (`path` is the packages path, `""` when unknown) or `null` |
+| `view.assign_syntax` | `syntax` (a `Syntax`'s path, a resource path like `Packages/Rust/Rust.sublime-syntax`, a syntax name, or `scope:...`) | `null` (error if no syntax matches; Python's `View.set_syntax_file` sends the same call) |
 | `view.encoding` / `view.set_encoding` | — / `encoding` | str / `null` |
 | `view.line_endings` / `view.set_line_endings` | — / `line_endings` | str / `null` |
 | `view.set_status` / `view.erase_status` / `view.get_status` | `key`, `value`? | `null` / `null` / str |
-| `view.add_regions` | `key`, `regions`, `scope`, `icon`, `flags` | `null` |
+| `view.add_regions` | `key`, `regions`, `scope`, `icon`, `flags`, `annotations`?, `annotation_color`?, `navigate_token`?, `close_token`? | `null` (replacing a set with a `close_token` fires it with `[]`) |
 | `view.get_regions` | `key` | `[region]` (kept up to date across edits) |
-| `view.erase_regions` | `key` | `null` |
+| `view.erase_regions` | `key` | `null` (fires the set's `close_token` with `[]`) |
+| `view.add_phantom` | `key`, `region`, `content`, `layout` (0=INLINE, 1=BELOW, 2=BLOCK), `navigate_token`? | phantom id (int) |
+| `view.erase_phantoms` | `key` | `null` |
+| `view.erase_phantom_by_id` | `id` | bool |
+| `view.query_phantom` | `id` | region (`[-1,-1]` when not found), mapped to the current text |
+| `view.query_phantoms` | `ids` | `[region]` aligned to `ids` (`[-1,-1]` per missing id) |
 | `view.show` | `region`, `show_surrounds`?, `keep_to_left`?, `animate`? | `null` |
 | `view.show_at_center` | `region`, `animate`? | `null` |
 | `view.visible_region` | — | region (full lines, newline included) |
@@ -230,7 +304,19 @@ build output).
 | `view.folded_regions` / `view.is_folded` | — / `region` | `[region]` / bool (a fold covers the region) |
 | `view.indentation_level` / `view.indented_region` | `point` | int (indent columns / `tab_size`) / region (the indented run, full lines) |
 | `view.close` | — | bool |
-| `view.element` | — | str or `null` (`"output.NAME"` for an output panel view; other views have none yet) |
+| `view.sheet` | — | `view_id` (text sheets are identified by their view handle) or `0` (hidden panel documents) |
+| `view.retarget` | `new_fname` | `null` (the buffer now saves to `new_fname`) |
+| `view.element` | — | str or `null` (`"output.NAME"` for an output panel view; other views have none) |
+| `view.show_popup` | `content` (minihtml), `flags`, `location` (point, `-1` = caret), `max_width`, `max_height` (DIPs), `navigate_token`?, `hide_token`? | `null`; link clicks later fire `callback` `[href]` on `navigate_token`, hiding fires `[]` on `hide_token` |
+| `view.update_popup` | `content` | `null` (no-op when no popup is visible) |
+| `view.hide_popup` | — | `null` (fires `hide_token`) |
+| `view.is_popup_visible` | — | bool |
+
+Panel views also get the `event` notifications (`on_new`, `on_modified`,
+`on_selection_modified`, `on_close`, …): the watcher snapshots the hidden
+panel documents as well as the tab documents. Their geometry
+(`view.viewport_*` etc.) uses the panel area's rectangle while the panel is
+shown, the editor's otherwise.
 
 ### Display of statuses and regions
 
@@ -263,9 +349,36 @@ windows and are dropped when it closes):
   `"circle"`, `"bookmark"`, `"cross"` (drawn as a simple shape in the
   gutter); any other icon path is ignored.
 
-**`view.find` flags**: `LITERAL = 1` (no regex), `IGNORECASE = 2`; matching uses
-`hl-search` with the view's `word_separators`, `^`/`$` per line, no wrap. An
-empty or invalid pattern finds nothing.
+  `annotations` is one minihtml string per region (same count as `regions`),
+  drawn right-aligned at the end of the region's last line, with a left
+  border in `annotation_color` (a CSS color). Link clicks in an annotation
+  fire `navigate_token` with `[href]`; `close_token` fires with `[]` when
+  the set is replaced by a new `add_regions` of the same key or erased.
+
+### Phantoms
+
+`view.add_phantom` stores the phantom on the document (per `key`, ids unique
+per document, regions mapped through edits like `view.add_regions`); the
+window draws each phantom as a rendered minihtml box (`hl-minihtml`, width
+limited to the visible text width) in the text view:
+
+- `LAYOUT_BELOW` (1): below the line holding the region's start, at the
+  region's start column; `LAYOUT_BLOCK` (2): below the line, at the left edge
+  of the text area. Both reserve vertical space below the line (the frame
+  carries it as per-row extra height, so wrap, scrolling and
+  `view.text_to_layout` / `layout_to_text` / `visible_region` /
+  `layout_extent` account for it).
+- `LAYOUT_INLINE` (0) is drawn as `LAYOUT_BELOW`: Hyperlime does not shift a
+  line's text sideways for inline phantoms.
+
+Link clicks in a phantom fire `navigate_token` with `[href]`, like popups.
+
+**`view.find` flags** (`FindFlags` in the public API docs): `LITERAL = 1`
+(no regex), `IGNORECASE = 2`, `WHOLEWORD = 4` (only at word boundaries, word
+chars per the view's `word_separators`), `REVERSE = 8` (search backwards from
+`start_point`; for `find_all` it changes nothing), `WRAP = 16` (wrap around
+the end/beginning). Matching uses `hl-search`, `^`/`$` per line. An empty or
+invalid pattern finds nothing.
 
 **Geometry units** are DIPs (device-independent pixels), as in Sublime. Layout
 coordinates cover the whole document with `(0,0)` at the gutter's top-left;
@@ -276,6 +389,25 @@ inside `on_query_context`) the monospace cell is `0.6 * em_width` and a
 viewport of unknown height reports `viewport_lines * line_height` rows
 (`viewport_extent` width `0.0`). `animate` is accepted but scrolling is not
 animated yet.
+
+### Popups
+
+`view.show_popup` stores the popup on the document; the window draws it as a
+floating box of rendered minihtml (the `hl-minihtml` crate: HTML subset +
+CSS subset + `var()`/`color()`, with the colour scheme's predefined variables
+`--foreground`, `--background`, `--accent`, `--redish` ... injected) below
+the anchor line — above when there is no room — clamped to
+`max_width`/`max_height` (DIPs), with the scheme's background/foreground as
+chrome. Clicks on `<a href>` links send `on_navigate(href)`.
+
+The popup hides (and `on_hide` fires) on Escape, when the selection changes
+unless `KEEP_ON_SELECTION_MODIFIED` (16), on a typed character when
+`HIDE_ON_CHARACTER_EVENT` (32), and on mouse move/click/scroll when
+`HIDE_ON_MOUSE_MOVE` (4) or `HIDE_ON_MOUSE_MOVE_AWAY` (8, unless the pointer
+moves towards the popup); `COOPERATE_WITH_AUTO_COMPLETE` (2) keeps it while
+the auto-complete menu is up instead of hiding it. Showing a new popup hides
+the old one (its `on_hide` fires). Flag values are the `sublime` popup flags;
+`HTML` (1) is accepted and implicit (content is always minihtml).
 
 ## Edit tokens
 
@@ -306,7 +438,21 @@ plugin commands get their `is_enabled` / `is_visible` / `is_checked` /
 `description` from `command.query` (one call per entry with a list `what`,
 cached while the palette is open / the menus are resolved); while it waits
 the host may only read the queried view (`on_query_context`-style access).
-Entries of commands with an `input()` handler are not supported yet.
+
+Selecting a palette entry whose command has an `input()` handler (asked
+with `command.query` `what: "input"` — this is also how `.sublime-commands`
+entries that omit args get their arguments) switches the palette into input
+mode instead of running the command: a breadcrumb (the command's
+`input_description()`, then each step's `description(arg)`), a text field
+(`placeholder`, `initial_text`, `initial_selection`) and, for a list step,
+the fuzzy-filtered `list_items` rows. Typing asks `preview` (fast timeout;
+shown as the single unfiltered row for a text step, or as the highlighted
+row's detail line for a list step); Enter asks `validate` then `confirm` and
+`next`, and either advances the chain (pushing the next handler's step),
+pops back (`back` type or Escape, dropping the popped step's argument) or,
+when `next` is null, runs the command with every collected argument merged
+into its args. Escape at the first step (or closing the palette) sends
+`cancel` to the live handler.
 
 ## Packages
 

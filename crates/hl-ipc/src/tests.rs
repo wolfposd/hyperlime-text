@@ -369,7 +369,9 @@ for line in sys.stdin:
     .unwrap();
     let r = host
         .peer
-        .call("add", json!(20), Duration::from_secs(10), &mut |m, p| {
+        // Generous: a cold Python start on a CI runner (Windows with virus
+        // scanning) can take well over 10 s.
+        .call("add", json!(20), Duration::from_secs(60), &mut |m, p| {
             assert_eq!(m, "twice");
             Ok(json!(p.as_i64().unwrap() * 2))
         })

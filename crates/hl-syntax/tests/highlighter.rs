@@ -345,3 +345,53 @@ fn perf_50k_lines() {
         n as f64 / full.as_secs_f64() / 1000.0
     );
 }
+
+#[test]
+fn scope_ranges_tiles_lines_and_matches_per_line() {
+    let e = env();
+    let buf = Buffer::from_str("fn main() {\n    let s = \"hi\";\n}\n");
+    let h = Highlighter::new(&e.syntaxes, e.rust, &e.scheme);
+    let n = buf.line_count();
+    let all = h.scope_ranges(&buf, 0..n);
+    // Every line's content is tiled exactly, adjacent equal scopes merged.
+    for line in 0..n {
+        let mut pos = 0;
+        for (l, range, scope) in &all {
+            if *l != line {
+                continue;
+            }
+            assert_eq!(range.start, pos, "line {line}");
+            assert!(range.end > range.start);
+            pos = range.end;
+            assert!(scope.starts_with("source.rust "), "{scope}");
+        }
+        let len = line_text(&buf, line).chars().count();
+        assert_eq!(pos, len, "line {line} not covered");
+    }
+    // The keyword and the string have their own scopes.
+    assert!(
+        all.iter()
+            .any(|(l, r, s)| *l == 0 && r.start == 0 && s.contains("storage.type.function.rust"))
+    );
+    assert!(
+        all.iter()
+            .any(|(l, _, s)| *l == 1 && s.contains("string.quoted.double.rust"))
+    );
+    // Per-line view agrees with the batched one.
+    for line in 0..n {
+        let one: Vec<_> = h
+            .scope_ranges(&buf, line..line + 1)
+            .into_iter()
+            .map(|(_, r, s)| (r, s))
+            .collect();
+        let batched: Vec<_> = all
+            .iter()
+            .filter(|(l, _, _)| *l == line)
+            .map(|(_, r, s)| (r.clone(), s.clone()))
+            .collect();
+        assert_eq!(one, batched, "line {line}");
+        assert_eq!(one, h.scope_ranges_for_line(&buf, line));
+    }
+    // Clamped range.
+    assert!(h.scope_ranges(&buf, 100..200).is_empty());
+}

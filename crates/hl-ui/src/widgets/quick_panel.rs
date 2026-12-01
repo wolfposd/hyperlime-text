@@ -133,6 +133,9 @@ pub struct QuickPanel {
     items: Vec<QuickPanelItem>,
     matcher: Matcher,
     use_paths: bool,
+    /// When false, the query does not filter the rows (a command input
+    /// handler's free-text step shows one live preview row instead).
+    filter: bool,
     query: String,
     filtered: Vec<Row>,
     selected: usize,
@@ -142,12 +145,18 @@ pub struct QuickPanel {
     max_rows: usize,
     input: Option<NodeId>,
     input_height: f32,
+    /// A breadcrumb line painted between the input and the rows (a command
+    /// input handler's `description()`); height 0 hides it.
+    breadcrumb: String,
+    breadcrumb_h: f32,
     row_height: f32,
     detail_height: f32,
     max_details: usize,
     has_kinds: bool,
     seen_generation: u64,
     dirty: bool,
+    /// Rows changed in place: refit the height without refiltering.
+    needs_fit: bool,
     last_highlight: Option<usize>,
     scroll_acc: f32,
     scale: f32,
@@ -206,6 +215,7 @@ impl QuickPanel {
             items: Vec::new(),
             matcher: Matcher::for_text(),
             use_paths: false,
+            filter: true,
             query: String::new(),
             filtered: Vec::new(),
             selected: 0,
@@ -215,12 +225,15 @@ impl QuickPanel {
             max_rows: 12,
             input: None,
             input_height: 28.0,
+            breadcrumb: String::new(),
+            breadcrumb_h: 0.0,
             row_height: 26.0,
             detail_height: 18.0,
             max_details: 0,
             has_kinds: false,
             seen_generation: 0,
             dirty: true,
+            needs_fit: false,
             last_highlight: None,
             scroll_acc: 0.0,
             scale: 1.0,
@@ -254,6 +267,86 @@ impl QuickPanel {
         self.row_height = row_height;
         self.detail_height = detail_height;
         self
+    }
+
+    /// Reserve a breadcrumb line of `h` logical px between the input and the
+    /// rows (a command input handler's description).
+    pub fn with_breadcrumb(mut self, h: f32) -> Self {
+        self.breadcrumb_h = h.max(0.0);
+        self
+    }
+
+    /// Set the breadcrumb text (empty hides the line's text).
+    pub fn set_breadcrumb(&mut self, text: impl Into<String>) {
+        self.breadcrumb = text.into();
+        self.needs_fit = true;
+    }
+
+    /// Whether the query filters the rows (default true; a free-text input
+    /// step turns it off and shows one live row instead).
+    pub fn with_filtering(mut self, on: bool) -> Self {
+        self.filter = on;
+        self.dirty = true;
+        self
+    }
+
+    /// Turn filtering on/off now (keeps the current rows and query).
+    pub fn set_filtering(&mut self, on: bool) {
+        self.filter = on;
+        self.dirty = true;
+    }
+
+    /// Replace one item in place (a live preview row or preview details),
+    /// keeping the filter and the selection. Call [`QuickPanel::sync`]
+    /// afterwards to refit the height.
+    pub fn set_item(&mut self, index: usize, item: QuickPanelItem) {
+        if index >= self.items.len() {
+            return;
+        }
+        self.items[index] = item;
+        self.max_details = self
+            .items
+            .iter()
+            .map(|i| i.details.len())
+            .max()
+            .unwrap_or(0);
+        self.has_kinds = self.items.iter().any(|i| i.kind.is_some());
+        self.metrics.remove(&index);
+        self.needs_fit = true;
+    }
+
+    /// The breadcrumb text.
+    pub fn breadcrumb(&self) -> &str {
+        &self.breadcrumb
+    }
+
+    /// Replace the text of the filter input (keeps focus; the next
+    /// [`sync`](Self::sync) re-reads it).
+    pub fn set_input_text(ui: &mut Ui, panel: NodeId, text: &str) {
+        if let Some(input) = ui.widget::<QuickPanel>(panel).and_then(|p| p.input)
+            && let Some(tl) = ui.widget_mut::<TextLine>(input)
+        {
+            tl.set_text(text);
+        }
+    }
+
+    /// Replace the placeholder of the filter input.
+    pub fn set_input_placeholder(ui: &mut Ui, panel: NodeId, text: &str) {
+        if let Some(input) = ui.widget::<QuickPanel>(panel).and_then(|p| p.input)
+            && let Some(tl) = ui.widget_mut::<TextLine>(input)
+        {
+            tl.set_placeholder(text);
+        }
+    }
+
+    /// Select `(a, b)` (character offsets) in the filter input — a text
+    /// input handler's `initial_selection()`.
+    pub fn select_input(ui: &mut Ui, panel: NodeId, a: usize, b: usize) {
+        if let Some(input) = ui.widget::<QuickPanel>(panel).and_then(|p| p.input)
+            && let Some(tl) = ui.widget_mut::<TextLine>(input)
+        {
+            tl.select(a, b);
+        }
     }
 
     /// Logical height of the filter input.
@@ -317,26 +410,37 @@ impl QuickPanel {
         self.row_height + self.max_details as f32 * self.detail_height
     }
 
-    /// Logical height of the input plus visible rows (without theme margins).
+    /// Logical height of the breadcrumb, input and visible rows (without
+    /// theme margins).
     pub fn content_height(&self) -> f32 {
-        self.input_height + self.visible_rows() as f32 * self.row_h()
+        self.breadcrumb_h + self.input_height + self.visible_rows() as f32 * self.row_h()
     }
 
     fn refilter(&mut self) {
-        let keys: Vec<(usize, &str)> = self
-            .items
-            .iter()
-            .enumerate()
-            .map(|(i, it)| (i, it.trigger.as_str()))
-            .collect();
-        let ranked = self.matcher.rank(&self.query, &keys, |t| t.1, usize::MAX);
-        self.filtered = ranked
-            .into_iter()
-            .map(|r| Row {
-                index: r.item.0,
-                indices: r.indices,
-            })
-            .collect();
+        if !self.filter {
+            // No filtering: every row stays, in original order.
+            self.filtered = (0..self.items.len())
+                .map(|index| Row {
+                    index,
+                    indices: Vec::new(),
+                })
+                .collect();
+        } else {
+            let keys: Vec<(usize, &str)> = self
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| (i, it.trigger.as_str()))
+                .collect();
+            let ranked = self.matcher.rank(&self.query, &keys, |t| t.1, usize::MAX);
+            self.filtered = ranked
+                .into_iter()
+                .map(|r| Row {
+                    index: r.item.0,
+                    indices: r.indices,
+                })
+                .collect();
+        }
         self.selected = 0;
         self.scroll = 0;
         self.hover = None;
@@ -353,6 +457,7 @@ impl QuickPanel {
             self.refilter();
         }
         self.dirty = false;
+        self.needs_fit = false;
     }
 
     fn ensure_visible(&mut self) {
@@ -391,7 +496,7 @@ impl QuickPanel {
     }
 
     fn row_at(&self, content: Rect, scale: f32, p: Point) -> Option<usize> {
-        let top = content.y + self.input_height * scale;
+        let top = content.y + (self.breadcrumb_h + self.input_height) * scale;
         let rh = self.row_h() * scale;
         let list = Rect::new(content.x, top, content.w, rh * self.visible_rows() as f32);
         if !list.contains(p) {
@@ -413,7 +518,7 @@ impl QuickPanel {
         };
         let pending = {
             let p = ui.widget::<QuickPanel>(panel)?;
-            p.dirty || p.seen_generation != generation || p.highlight_pending()
+            p.dirty || p.needs_fit || p.seen_generation != generation || p.highlight_pending()
         };
         if !pending {
             return None;
@@ -568,7 +673,6 @@ impl Widget for QuickPanel {
         let ts = cx.text_style();
         let size = ts.size_px;
         let c = cx.content;
-        let top = c.y + self.input_height * s;
         let rh = self.row_h() * s;
         let first_h = self.row_height * s;
         let pad = 8.0 * s;
@@ -580,6 +684,20 @@ impl Widget for QuickPanel {
             .unwrap_or(ts.color.with_alpha((ts.color.a as f32 * 0.6) as u8));
         let annot_fg = extra_color(cx.style, "annotation_fg").unwrap_or(detail_fg);
         let line_h = size * 1.25;
+        let mut top = c.y + self.input_height * s;
+        if self.breadcrumb_h > 0.0 && !self.breadcrumb.is_empty() {
+            let bc_h = self.breadcrumb_h * s;
+            cx.list.text(
+                Point::new(c.x + pad, top + (bc_h - line_h) / 2.0),
+                self.breadcrumb.clone(),
+                TextStyle {
+                    color: detail_fg,
+                    size_px: size * 0.85,
+                    ..ts.clone()
+                },
+            );
+            top += bc_h;
+        }
         let gutter = if self.has_kinds { size * 1.8 } else { 0.0 };
         let hovering = cx.attrs.has("hover");
         let end = (self.scroll + self.max_rows).min(self.filtered.len());

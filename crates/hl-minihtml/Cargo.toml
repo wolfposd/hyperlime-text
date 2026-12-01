@@ -1,0 +1,15 @@
+[package]
+name = "hl-minihtml"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hl-style.workspace = true
+hl-ui = { path = "../hl-ui" }
+hl-syntax = { path = "../hl-syntax" }

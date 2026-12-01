@@ -13,6 +13,7 @@ found in a module's namespace are registered, including imported ones.
 
 import importlib
 import inspect
+import itertools
 import os
 import platform
 import re
@@ -166,6 +167,14 @@ class ListInputHandler(CommandInputHandler):
 
     def type(self):
         return "list"
+
+
+class BackInputHandler(CommandInputHandler):
+    """Input handler that makes the palette go back to the previous
+    argument when it is the `next_input` of another handler."""
+
+    def type(self):
+        return "back"
 
 
 # ---------------------------------------------------------------------------
@@ -418,6 +427,7 @@ def unload_all(call_hook=True):
         _unload_module(modname, call_hook)
     _view_listeners.clear()
     _instances.clear()
+    _input_handlers.clear()
 
 
 def _finish_load(new_modules, errors):
@@ -578,11 +588,12 @@ def _call_filtered(fn, kwargs):
 
 
 _QUERY_DEFAULTS = {"is_enabled": False, "is_visible": True, "is_checked": False,
-                   "description": None}
+                   "description": None, "input": None}
 
 
 def query_command(kind, name, args, window_id, view_id, what):
-    """``command.query``: is_enabled / is_visible / is_checked / description.
+    """``command.query``: is_enabled / is_visible / is_checked / description,
+    plus ``input`` (see :func:`_query_input`).
 
     ``what`` may also be a list of those, answered as an object.
     """
@@ -592,6 +603,8 @@ def query_command(kind, name, args, window_id, view_id, what):
     entry = _commands.get(kind, {}).get(name)
     if entry is None or what not in _QUERY_DEFAULTS:
         return None
+    if what == "input":
+        return _query_input(entry, kind, name, args, window_id, view_id)
     try:
         inst = _instance(kind, entry[0], window_id, view_id)
         if inst is None:
@@ -607,12 +620,190 @@ def query_command(kind, name, args, window_id, view_id, what):
 
 
 # ---------------------------------------------------------------------------
+# Command input handlers (the command palette's `input()` chain)
+# ---------------------------------------------------------------------------
+
+# Live input handlers by id: id -> {"handler", "kind", "command", "args"}.
+# The editor drives them with `input.call` requests; `args` accumulates the
+# confirmed values under each handler's `name()` (as Sublime does before
+# calling `next_input`).
+_input_handlers = {}
+_input_seq = itertools.count(1)
+
+_TAG_RE = re.compile(r"<[^>]*>")
+_ENTITIES = (("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"'), ("&#39;", "'"),
+             ("&nbsp;", " "), ("&amp;", "&"))
+
+
+def _preview_text(res):
+    """A `preview()` result as plain text (Html is stripped of its tags)."""
+    if res is None:
+        return ""
+    if isinstance(res, sublime.Html):
+        text = _TAG_RE.sub("", res.text)
+        for ent, ch in _ENTITIES:
+            text = text.replace(ent, ch)
+        return text
+    return str(res)
+
+
+def _str_list(v):
+    if isinstance(v, (list, tuple)):
+        return [str(x) for x in v]
+    return [str(v)] if v else []
+
+
+def _input_item_json(item):
+    """One `list_items()` entry as a JSON object with its `value`."""
+    if isinstance(item, sublime.ListInputItem):
+        return {"trigger": str(item.text), "details": _str_list(item.details),
+                "annotation": str(item.annotation or ""), "kind": list(item.kind),
+                "value": item.value}
+    if isinstance(item, sublime.QuickPanelItem):
+        return {"trigger": str(item.trigger), "details": _str_list(item.details),
+                "annotation": str(item.annotation or ""), "kind": list(item.kind),
+                "value": str(item.trigger)}
+    if isinstance(item, tuple) and len(item) == 2:
+        caption, value = item
+        if isinstance(caption, (list, tuple)):
+            parts = [str(c) for c in caption]
+            trigger, details = (parts[0] if parts else ""), parts[1:]
+        else:
+            trigger, details = str(caption), []
+        return {"trigger": trigger, "details": details, "annotation": "",
+                "kind": None, "value": value}
+    if isinstance(item, (list, tuple)):
+        parts = [str(x) for x in item]
+        return {"trigger": parts[0] if parts else "", "details": parts[1:],
+                "annotation": "", "kind": None, "value": parts[0] if parts else ""}
+    return {"trigger": str(item), "details": [], "annotation": "", "kind": None,
+            "value": str(item)}
+
+
+def _handler_descriptor(handler):
+    """The JSON descriptor of a live input handler for the editor."""
+    type_fn = getattr(handler, "type", None)
+    sel = []
+    for entry in (handler.initial_selection() or []):
+        if isinstance(entry, (list, tuple)) and len(entry) == 2:
+            sel.append([entry[0], entry[1]])
+        else:
+            sel.append([entry, entry])
+    return {
+        "name": str(handler.name()),
+        "type": str(type_fn()) if callable(type_fn) else "text",
+        "placeholder": str(handler.placeholder() or ""),
+        "initial_text": str(handler.initial_text() or ""),
+        "initial_selection": sel,
+        "want_event": bool(handler.want_event()),
+    }
+
+
+def _register_input_handler(handler, kind, command, args):
+    hid = next(_input_seq)
+    _input_handlers[hid] = {
+        "handler": handler,
+        "kind": kind,
+        "command": command,
+        "args": dict(args) if isinstance(args, dict) else {},
+    }
+    desc = _handler_descriptor(handler)
+    desc["id"] = hid
+    return desc
+
+
+def _query_input(entry, kind, name, args, window_id, view_id):
+    """``command.query`` with ``what: "input"``: run the command's
+    ``input(args)``; if it returns a handler, keep it alive under an id and
+    answer its descriptor (plus the command's ``input_description()``), else
+    None."""
+    try:
+        inst = _instance(kind, entry[0], window_id, view_id)
+        if inst is None:
+            return None
+        handler = inst.input(dict(args) if isinstance(args, dict) else {})
+        if not isinstance(handler, CommandInputHandler):
+            return None
+        desc = _register_input_handler(handler, kind, name, args)
+        desc["command_description"] = str(inst.input_description() or "")
+        return desc
+    except Exception:
+        _hl_ipc.log_exception("Error in %s.input:" % (name,))
+        return None
+
+
+def input_call(params):
+    """``input.call``: call one method of a live input handler.
+
+    ``params``: ``id`` (the handler id), ``method`` and optionally ``arg``.
+    Methods: ``name``, ``type``, ``placeholder``, ``initial_text``,
+    ``initial_selection``, ``want_event``, ``list_items``, ``description``,
+    ``preview``, ``validate``, ``confirm``, ``next``, ``cancel`` (calls
+    ``cancel()`` and forgets the handler) and ``drop`` (forgets it without
+    calling ``cancel()``, for a chain that completed).
+    """
+    hid = params.get("id")
+    method = params.get("method")
+    step = _input_handlers.get(hid)
+    if step is None:
+        raise ValueError("unknown input handler id %r" % (hid,))
+    handler = step["handler"]
+    arg = params.get("arg")
+    try:
+        if method in ("name", "type", "placeholder", "initial_text",
+                      "initial_selection", "want_event"):
+            return _handler_descriptor(handler)[method]
+        if method == "list_items":
+            items = handler.list_items()
+            selected = -1
+            if (isinstance(items, tuple) and len(items) == 2
+                    and isinstance(items[0], (list, tuple))):
+                items, selected = items
+                try:
+                    selected = int(selected)
+                except (TypeError, ValueError):
+                    selected = -1
+            return {"items": [_input_item_json(i) for i in (items or [])],
+                    "selected_index": selected}
+        if method == "description":
+            res = handler.description(arg)
+            return None if res is None else str(res)
+        if method == "preview":
+            return _preview_text(handler.preview(arg))
+        if method == "validate":
+            return bool(handler.validate(arg))
+        if method == "confirm":
+            # As in Sublime, the confirmed value joins the command args
+            # (under the handler's name) before next_input sees them.
+            step["args"][str(handler.name())] = arg
+            handler.confirm(arg)
+            return None
+        if method == "next":
+            res = handler.next_input(dict(step["args"]))
+            if not isinstance(res, CommandInputHandler):
+                return None
+            return _register_input_handler(res, step["kind"], step["command"],
+                                           step["args"])
+        if method == "cancel":
+            handler.cancel()
+            _input_handlers.pop(hid, None)
+            return None
+        if method == "drop":
+            _input_handlers.pop(hid, None)
+            return None
+    except Exception:
+        _hl_ipc.log_exception("Error in input handler %r.%s:" % (handler, method))
+        raise
+    raise ValueError("unknown input method %r" % (method,))
+
+
+# ---------------------------------------------------------------------------
 # Events
 # ---------------------------------------------------------------------------
 
 _VIEW_EVENTS = ("on_new", "on_load", "on_pre_save", "on_post_save", "on_modified",
                 "on_selection_modified", "on_activated", "on_deactivated", "on_close",
-                "on_pre_close")
+                "on_pre_close", "on_hover")
 _WINDOW_EVENTS = ("on_new_window", "on_pre_close_window")
 
 
@@ -687,6 +878,8 @@ def dispatch_event(params):
         view = sublime.View(vid)
         if name == "on_post_text_command":
             view_args = (_command_param(params), params.get("args"))
+        elif name == "on_hover":
+            view_args = (params.get("point", 0), params.get("hover_zone", 1))
         el_args = (view,) + view_args
     elif name in _WINDOW_EVENTS or name == "on_post_window_command":
         if not wid:

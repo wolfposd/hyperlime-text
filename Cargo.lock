@@ -1323,6 +1323,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hl-minihtml"
+version = "0.1.0"
+dependencies = [
+ "hl-style",
+ "hl-syntax",
+ "hl-ui",
+]
+
+[[package]]
 name = "hl-render"
 version = "0.1.0"
 dependencies = [
@@ -1473,6 +1482,7 @@ dependencies = [
  "hl-ipc",
  "hl-keymap",
  "hl-macos",
+ "hl-minihtml",
  "hl-render",
  "hl-resources",
  "hl-search",

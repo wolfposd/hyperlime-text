@@ -2,7 +2,6 @@
 
 mod app;
 mod app_event;
-mod build_panel;
 mod commands;
 mod completion_popup;
 mod context;
@@ -16,6 +15,7 @@ mod ghost;
 mod headless;
 mod highlight_worker;
 mod hot_exit;
+mod html_popup;
 mod input_panel;
 mod keymap;
 mod language;
@@ -26,6 +26,7 @@ mod mouse;
 mod paths;
 #[cfg(test)]
 mod perf_bench;
+mod phantoms;
 mod plugins;
 mod project;
 mod session;

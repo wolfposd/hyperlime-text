@@ -307,12 +307,56 @@ Four Mistral Vibe agents worked in parallel worktrees; the lead reviewed the bra
   - panel documents get no `on_modified` events;
   - no Package Control smoke test yet.
 
-**Wave F3: next**
-- Phantoms, popups and minihtml (`hl-minihtml`): `add_phantom`, `PhantomSet`, `show_popup`, region annotations.
-- Palette `input()` handlers (TextInputHandler / ListInputHandler, `CommandInputHandler` chains).
-- Output panels as real embedded editor views (selection, `result_regex`, `exec` on plugin panels).
-- The missing find flags, `find_by_selector`, `show_input_panel` returning its view, events for panel views.
-- A Package Control install smoke test, run against a local fixture, not the network, in CI.
+**Wave F3: popups, phantoms, input handlers, panel views (done)**
+Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top of the merged F3 work. The lead merged them and resolved overlaps.
+- minihtml and popups (F3-A):
+  - the new `hl-minihtml` crate: a forgiving HTML parser, a CSS subset with cascade, `var()` and `color()`, block and inline layout with wrapping, and link hit testing; the colour scheme supplies `--foreground`, `--background`, `--accent` and `--*ish` variables;
+  - `show_popup`, `update_popup`, `hide_popup` and `is_popup_visible`, with every documented hide flag and `on_navigate` / `on_hide`;
+  - `on_hover` after the pointer rests for 300 ms;
+  - not yet: `<img>`, because the renderer has no texture draw.
+- Phantoms (F3-B):
+  - `add_phantom`, `erase_phantoms`, `query_phantom(s)` and a diffing `PhantomSet`;
+  - BELOW and BLOCK layouts reserve extra line height, which frame, wrap, scrolling and geometry account for;
+  - INLINE is drawn as BELOW for now;
+  - region `annotations` are drawn right-aligned, with `on_navigate` / `on_close`.
+- Input handlers (F3-C): TextInputHandler, ListInputHandler and BackInputHandler in the palette, with breadcrumbs, preview, validate, `next_input` chains and Escape to go back; `command.query` reports `input`, and `input.call` drives the handlers.
+- Panel views (F3-D): see below.
+- API gaps (F3-E):
+  - the WHOLEWORD / REVERSE / WRAP find flags;
+  - `find_by_selector`;
+  - syntax lookups and `view.syntax()` objects;
+  - layout and sheets;
+  - `set_name`, `set_scratch`, `retarget`, `close`, encoding and line endings;
+  - symbol lookups over open files;
+  - an opt-in Package Control smoke test (`HL_PC_SMOKE=1`): Package Control 4.2.8 loads with no errors and no unserved API calls.
+
+**Wave F3-D (done): output panels as real editor views**
+- The bottom panel area renders the shown panel's Document through the same
+  text view as the editor groups (new embed + frame in
+  `Shell::editor_frames`; the `build_panel` widget is retired): selection,
+  copy, scrolling, find-in-panel, syntax highlighting, `word_wrap`,
+  `gutter` / `line_numbers`, `scroll_past_end`. Showing a panel focuses its
+  view; Escape hides it and returns focus to the editor.
+- The panel registry moved to the `Session` (`session/panels.rs`), so
+  `window.create_output_panel` & co. also work during command hooks.
+- `exec` is an unlisted output panel whose document the build runner fills;
+  the system's `file_regex` / `line_regex` / `working_dir` become the
+  panel's `result_*` view settings, which drive `next_result` /
+  `prev_result` and double-click navigation for build *and* plugin panels.
+- `view.set_read_only` / `view.is_read_only` are real (edits refused, but
+  `append` still fills read-only panels); `view.assign_syntax` (and Python's
+  `set_syntax_file`) is served; panel views get `on_new` / `on_modified` /
+  `on_selection_modified` / `on_close` from the watcher.
+- `show_input_panel` still returns 0: the input field is an `hl-ui`
+  `TextLine`, not a Document, so there is no view id for it yet.
+
+**Wave F4: next (finish Phase 3)**
+- Completions: `on_query_completions`, `CompletionItem` (kinds, details, annotations) and `CompletionList`, merged into the completion popup.
+- Our own versions of the Default package's Python commands: `side_bar`, `transform`, `kill_ring`, `indentation` and others.
+- `HtmlSheet` and the quick-panel kinds and annotations not drawn yet; `<img>` in minihtml (texture draw).
+- INLINE phantoms, which shift the text on their line.
+- A compatibility suite in CI: Package Control, LSP, GitGutter, SublimeLinter, Emmet, A File Icon and Terminus against the host, with a pass rate.
+- Phase 3 exit test: Package Control installs a package in the real app, and LSP works with rust-analyzer and pyright.
 
 ### Working method
 - Sonnet subagents build crates and features; Haiku does config, docs and small fixes; the lead writes interface-heavy code (`hl-ui`, shared types) and reviews every hand-back with tests, snapshots and spot reads.

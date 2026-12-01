@@ -133,9 +133,12 @@ impl Session {
         }
     }
 
-    /// The syntax a `set_file_type` argument names: a base scope, a syntax
-    /// name, or a path whose file stem is a syntax name (case-insensitive).
-    fn resolve_syntax(&self, s: &str) -> Option<SyntaxId> {
+    /// The syntax an argument names: a base scope (`scope:...` or a bare
+    /// scope), a syntax name, or a path whose file stem is a syntax name
+    /// (case-insensitive) — as `set_file_type` and `view.assign_syntax`
+    /// accept.
+    pub fn resolve_syntax(&self, s: &str) -> Option<SyntaxId> {
+        let s = s.strip_prefix("scope:").unwrap_or(s);
         let syn = &self.syntaxes;
         if let Some(id) = syn.by_scope(s).or_else(|| syn.by_name(s)) {
             return Some(id);

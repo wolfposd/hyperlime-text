@@ -9,7 +9,8 @@
 //! │     ├─ editor_area (one absolutely placed `editor_group` per group)
 //! │     │  └─ editor_group (vertical): tabset_control (TabBar) + embed
 //! │     ├─ find_panel (FindPanel; hidden until shown)
-//! │     └─ output_panel (build output; replaces the find panel while shown)
+//! │     └─ output_panel (an output panel's document in a real editor view;
+//! │        replaces the find panel while shown)
 //! ├─ status_bar
 //! └─ quick_panel (absolute overlay; only while shown)
 //! ```
@@ -65,16 +66,15 @@ use hl_ui::widgets::tree_view::{Entry, TreeView};
 use hl_ui::widgets::{Container, Embed, Splitter};
 use hl_ui::{
     Action, Axis, DisplayList, Event, KeyCode, KeyInput, LayoutEnv, LayoutStyle, Length, Mods,
-    MouseButton, NodeId, Point, Size, TextMeasure, Ui,
+    MonoMeasure, MouseButton, NodeId, Point, Rect, Size, TextMeasure, Ui,
 };
 use serde_json::{Value, json};
 
 use crate::app_event;
-use crate::build_panel::OutputView;
 use crate::document::LayoutEnv as DocLayoutEnv;
 use crate::files::{self, DirEntryInfo};
-use crate::find_ops;
 use crate::frame::{self, Metrics};
+use crate::html_popup::{self, HtmlPopup};
 use crate::input_panel;
 use crate::menu_model::Entry as MenuEntry;
 use crate::mouse::{
@@ -136,6 +136,11 @@ pub struct DropTarget {
 /// size, the focused group and the scale factor (as bits).
 type SideSig = (Vec<(Option<DocId>, (u32, u32))>, usize, u32);
 
+/// What the panel frame was built from: the shown panel's document, the
+/// panel embed's size, the scale factor (as bits) and the document's change
+/// count (plugin edits rebuild the frame).
+type PanelSig = (Option<DocId>, Option<(u32, u32)>, u32, u64);
+
 /// Logical pixels of background left visible between two groups.
 const GROUP_GAP: f32 = 1.0;
 /// How near (logical px) the pointer must be to a splitter to grab it.
@@ -154,7 +159,10 @@ struct Nodes {
     /// The focused group's embed.
     embed: NodeId,
     find: NodeId,
+    /// The output panel area (hidden unless a panel is shown).
     output: NodeId,
+    /// The embed showing the shown panel's document.
+    panel_embed: NodeId,
     status: NodeId,
 }
 
@@ -199,23 +207,6 @@ enum OverlayKind {
 struct PluginQuick {
     select_token: u64,
     highlight_token: Option<u64>,
-}
-
-/// One plugin output panel (`window.create_output_panel`): a hidden scratch
-/// document shown at the bottom of the window while its panel is visible.
-#[derive(Clone, Copy, Debug)]
-struct PanelEntry {
-    id: DocId,
-    unlisted: bool,
-}
-
-/// What the output panel widget (`n.output`) currently shows.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum OutputSource {
-    /// The build output (`output.exec`).
-    Build,
-    /// A plugin output panel's document (`output.NAME`).
-    Panel(String),
 }
 
 /// State of a settings picker overlay: which setting it writes, and the
@@ -314,6 +305,70 @@ struct Overlay {
     saved: Option<(Selection, (f32, f32))>,
     /// A symbol preview moved the caret.
     previewed: bool,
+    /// Set while the palette collects a plugin command's arguments through
+    /// its `input()` handlers (input mode).
+    input: Option<InputFlow>,
+}
+
+/// The kind of one step of an input chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputKind {
+    Text,
+    List,
+    Back,
+}
+
+/// One live `input()` handler of the chain: the host-side id, the arg key
+/// (the handler's `name()`) and, in list mode, the rows and their values.
+#[derive(Clone, Debug)]
+struct InputStep {
+    id: u64,
+    arg: String,
+    kind: InputKind,
+    placeholder: String,
+    initial_text: String,
+    initial_selection: Vec<(usize, usize)>,
+    breadcrumb: String,
+    /// List mode: `(row, value)` per original item.
+    items: Vec<(QuickPanelItem, Value)>,
+    /// List mode: the initially highlighted original item (`-1`: the first).
+    selected: i64,
+    /// Whether `confirm` already ran for this step.
+    confirmed: bool,
+}
+
+/// The palette's input mode: a plugin command whose arguments are collected
+/// step by step through its `input()` handlers.
+#[derive(Clone, Debug)]
+struct InputFlow {
+    command: String,
+    /// The args collected so far (confirmed values merged under their key).
+    args: Value,
+    /// The chain, oldest first; the last one is being asked now.
+    steps: Vec<InputStep>,
+    /// The query the live preview was last computed for.
+    last_query: String,
+}
+
+impl InputFlow {
+    /// Records a confirmed value under the current step's arg key.
+    fn confirm_current(&mut self, value: Value) {
+        if let Some(step) = self.steps.last_mut() {
+            step.confirmed = true;
+            if let Some(obj) = self.args.as_object_mut() {
+                obj.insert(step.arg.clone(), value);
+            }
+        }
+    }
+
+    /// Pops the current step, dropping its arg (BackInputHandler / Escape).
+    fn pop_step(&mut self) -> Option<InputStep> {
+        let step = self.steps.pop()?;
+        if let Some(obj) = self.args.as_object_mut() {
+            obj.remove(&step.arg);
+        }
+        Some(step)
+    }
 }
 
 /// The sidebar's folder model.
@@ -338,6 +393,8 @@ struct EditorInput {
     mouse_pos: (f32, f32),
     clicks: ClickTracker,
     drag: Option<Drag>,
+    /// The drag started in the output panel (it selects there).
+    drag_panel: bool,
     autoscroll_last: Option<Instant>,
     last_ime: Option<(i32, i32)>,
     /// A drag that started on the minimap.
@@ -403,25 +460,46 @@ pub struct Shell {
     goto_cache: Option<(Vec<PathBuf>, Vec<PathBuf>)>,
     /// The pattern currently outlined in the editor (find panel open).
     outline: Option<(String, hl_search::FindOptions)>,
-    /// The build output version last copied into the output panel.
-    output_version: Option<u64>,
+    /// The document the outline was last applied to (the find target).
+    outline_doc: Option<DocId>,
     /// The completion popup node and what it was last built from.
     popup_node: Option<NodeId>,
     popup_state: Option<(crate::language::Popup, hl_ui::Rect)>,
+    /// The plugin HTML popup node, and `(doc, content version, rect)` it was
+    /// last laid out for.
+    html_popup_node: Option<NodeId>,
+    html_popup_state: Option<(DocId, u64, hl_ui::Rect)>,
+    /// The phantom / annotation box nodes by anchor, with the document,
+    /// content version and rect they were last synced to.
+    phantom_nodes:
+        std::collections::BTreeMap<crate::phantoms::BoxAnchor, (NodeId, DocId, u64, hl_ui::Rect)>,
+    /// Whether the pointer is currently over the HTML popup (for
+    /// `HIDE_ON_MOUSE_MOVE_AWAY`).
+    html_popup_over: bool,
+    /// The pointer position when the popup was last seen, for
+    /// `HIDE_ON_MOUSE_MOVE_AWAY`'s "moving towards the popup" test.
+    html_popup_prev_pos: (f32, f32),
+    /// A pending `on_hover`: pointer pos, zone, deadline.
+    hover_pending: Option<((f32, f32), u8, Instant)>,
+    /// The `(pos, zone)` an `on_hover` was last fired for (fires once per
+    /// rest position).
+    hover_fired: Option<((f32, f32), u8)>,
     /// The input panel (sidebar prompts); see `menus`.
     input: Option<menus::InputState>,
     /// `callback` notifications waiting for the plugin host:
     /// `(token, args)` (quick panel / input panel results).
     plugin_callbacks: Vec<(u64, Value)>,
-    /// The plugin output panels by name (`create_output_panel`).
-    panels: HashMap<String, PanelEntry>,
     /// The panel currently shown (`show_panel`), e.g. `"find"` or
     /// `"output.exec"`; `window.active_panel`.
     active_panel: Option<String>,
-    /// What the output panel widget shows (see [`OutputSource`]).
-    output_source: OutputSource,
-    /// The plugin panel document version last copied into the output panel.
-    panel_version: Option<(DocId, u64)>,
+    /// The shown output panel's frame (built at the panel embed's size).
+    panel_frame: Option<TextViewFrame>,
+    /// What `panel_frame` was built from (see [`PanelSig`]).
+    panel_sig: Option<PanelSig>,
+    /// The panel frame must be rebuilt.
+    panel_dirty: bool,
+    /// Scroll the panel to its caret (new output) until the user scrolls up.
+    panel_follow: bool,
     /// The last path `sidebar_reveal` was asked for (tests do not spawn the
     /// file manager).
     #[cfg(test)]
@@ -591,9 +669,18 @@ impl Shell {
                     clip: true,
                     ..LayoutStyle::default()
                 },
-                OutputView::new(),
+                Container,
             )
             .expect("column");
+        // The shown output panel's document, as a real editor view.
+        let panel_embed = ui
+            .add(
+                output,
+                "editor_view",
+                LayoutStyle::fill(Axis::Vertical),
+                Embed::default(),
+            )
+            .expect("output panel");
         ui.set_hidden(output, true);
         let status = StatusBar::build(&mut ui, root);
         ui.set_focus(Some(embed));
@@ -606,6 +693,7 @@ impl Shell {
             embed,
             find,
             output,
+            panel_embed,
             status,
         };
         let colors = session.doc.colors();
@@ -631,6 +719,7 @@ impl Shell {
                 mouse_pos: (0.0, 0.0),
                 clicks: ClickTracker::default(),
                 drag: None,
+                drag_panel: false,
                 autoscroll_last: None,
                 last_ime: None,
                 minimap_drag: false,
@@ -656,19 +745,30 @@ impl Shell {
             message_deadline: None,
             goto_cache: None,
             outline: None,
-            output_version: None,
+            outline_doc: None,
             popup_node: None,
             popup_state: None,
+            html_popup_node: None,
+            html_popup_state: None,
+            phantom_nodes: std::collections::BTreeMap::new(),
+            html_popup_over: false,
+            html_popup_prev_pos: (0.0, 0.0),
+            hover_pending: None,
+            hover_fired: None,
             input: None,
             plugin_callbacks: Vec::new(),
-            panels: HashMap::new(),
             active_panel: None,
-            output_source: OutputSource::Build,
-            panel_version: None,
+            panel_frame: None,
+            panel_sig: None,
+            panel_dirty: true,
+            panel_follow: true,
             #[cfg(test)]
             revealed_in_finder: None,
         };
         if let Some(e) = shell.ui.widget_mut::<Embed>(embed) {
+            e.bg = Some(colors.background);
+        }
+        if let Some(e) = shell.ui.widget_mut::<Embed>(panel_embed) {
             e.bg = Some(colors.background);
         }
         shell.load_find_history();
@@ -713,10 +813,11 @@ impl Shell {
         self.session.exit_requested()
     }
 
-    /// Forget the built editor frame (the document or scroll changed).
+    /// Forget the built editor frames (the document or scroll changed).
     pub fn invalidate(&mut self) {
         self.frame = None;
         self.side_dirty = true;
+        self.panel_dirty = true;
     }
 
     /// Requests for the application (open a new window), queued by commands.
@@ -933,6 +1034,7 @@ impl Shell {
         };
         let env = DocLayoutEnv {
             metrics,
+            text: self.text.clone(),
             font: self.session.font().clone(),
             size_px: self.session.doc.text_area(self.editor_size(), self.scale),
             scale: self.scale,
@@ -965,6 +1067,10 @@ impl Shell {
     fn ensure_frame(&mut self) {
         self.ensure_layout();
         let spec = self.outline_spec();
+        let target = self
+            .session
+            .find_doc_id()
+            .unwrap_or(self.session.active_id());
         let same = match (&spec, &self.outline) {
             (Some((p, o)), Some((q, r))) => {
                 p == q
@@ -974,15 +1080,26 @@ impl Shell {
             (None, None) => true,
             _ => false,
         };
-        if !same {
-            self.session.doc.set_match_outline(spec.clone());
+        if !same || self.outline_doc != Some(target) {
+            if let Some(old) = self.outline_doc
+                && old != target
+                && let Some(d) = self.session.document_mut(old)
+            {
+                d.set_match_outline(None);
+            }
+            if let Some(d) = self.session.document_mut(target) {
+                d.set_match_outline(spec.clone());
+            }
             self.outline = spec;
+            self.outline_doc = Some(target);
             self.frame = None;
+            self.panel_dirty = true;
         }
         let want = self.session.window().minimap;
         self.session.doc.set_minimap_override(want);
         if self.frame.is_some() {
             self.ensure_side_frames();
+            self.ensure_panel_frame();
             return;
         }
         let Some(metrics) = self.metrics.clone() else {
@@ -1008,6 +1125,84 @@ impl Shell {
         ));
         drop(m);
         self.ensure_side_frames();
+        self.ensure_panel_frame();
+    }
+
+    /// The document of the shown output panel, if an output panel is shown.
+    fn shown_doc(&self) -> Option<DocId> {
+        self.active_panel
+            .as_deref()
+            .and_then(|p| p.strip_prefix("output."))
+            .and_then(|name| self.session.find_output_panel(name))
+    }
+
+    /// The panel embed's rectangle in window pixels, when shown.
+    fn panel_embed_rect(&self) -> Option<hl_ui::Rect> {
+        self.ui
+            .rect(self.n.panel_embed)
+            .filter(|r| r.w >= 1.0 && r.h >= 1.0)
+    }
+
+    /// Builds the shown panel's frame at the panel embed's size, if it
+    /// changed. The panel's document keeps its own scroll offset.
+    fn ensure_panel_frame(&mut self) {
+        if self.ui.is_hidden(self.n.output) {
+            if self.panel_frame.is_some() {
+                self.panel_frame = None;
+                self.panel_sig = None;
+            }
+            return;
+        }
+        let doc = self.shown_doc();
+        let size = self
+            .panel_embed_rect()
+            .map(|r| (r.w.round() as u32, r.h.round() as u32));
+        let cc = doc
+            .and_then(|d| self.session.document(d))
+            .map_or(0, |d| d.view().buffer().change_count());
+        let key = (doc, size, self.scale.to_bits(), cc);
+        if !self.panel_dirty
+            && self.panel_sig == Some(key)
+            && self.panel_frame.is_some()
+            && doc.is_some()
+        {
+            return;
+        }
+        let Some(metrics) = self.metrics.clone() else {
+            return;
+        };
+        let Some(size) = size else {
+            return;
+        };
+        let Some(doc) = doc else {
+            self.panel_frame = None;
+            self.panel_sig = Some(key);
+            self.panel_dirty = false;
+            return;
+        };
+        // Wrap-aware motion needs the panel's own layout env.
+        let area = self
+            .session
+            .document(doc)
+            .map_or(size, |d| d.text_area(size, self.scale));
+        self.session.set_doc_layout_env(
+            doc,
+            Some(DocLayoutEnv {
+                metrics: metrics.clone(),
+                text: self.text.clone(),
+                font: self.session.font().clone(),
+                size_px: area,
+                scale: self.scale,
+            }),
+        );
+        let follow = std::mem::take(&mut self.panel_follow);
+        let mut m = metrics.borrow_mut();
+        self.panel_frame = self
+            .session
+            .layout_doc(doc, size, self.scale, follow, &mut *m);
+        drop(m);
+        self.panel_sig = Some(key);
+        self.panel_dirty = false;
     }
 
     /// The physical size of group `g`'s embed.
@@ -1055,6 +1250,8 @@ impl Shell {
     pub fn paint(&mut self) -> DisplayList {
         self.ensure_frame();
         self.sync_popup();
+        self.sync_html_popup();
+        self.sync_phantoms();
         self.ui.paint()
     }
 
@@ -1071,7 +1268,7 @@ impl Shell {
             &frame.lines[l],
             col.saturating_sub(prefix_chars),
         );
-        let y = l as f32 * lh - frame.scroll_px.1;
+        let y = frame.row_tops()[l] - frame.scroll_px.1;
         let (ox, oy) = self.origin();
         Some((ox + x, oy + y, lh))
     }
@@ -1081,6 +1278,14 @@ impl Shell {
     fn sync_popup(&mut self) {
         use crate::completion_popup::CompletionList;
         let want = self.session.popup().cloned();
+        // The auto-complete menu hides the plugin popup unless it
+        // cooperates with it.
+        if want.is_some()
+            && let Some(p) = self.session.doc.plugin_popup()
+            && p.flags & crate::plugins::POPUP_COOPERATE_WITH_AUTO_COMPLETE == 0
+        {
+            self.hide_html_popup();
+        }
         let anchor = match &want {
             Some(p) if self.overlay.is_none() => self.popup_anchor(p.prefix.chars().count()),
             _ => None,
@@ -1146,6 +1351,420 @@ impl Shell {
         self.popup_node.is_some_and(|n| self.ui.contains(n))
     }
 
+    // ---- plugin HTML popup (view.show_popup) -----------------------------------
+
+    /// Creates, moves, updates or removes the HTML popup node to match the
+    /// active document's plugin popup. Called from [`paint`](Self::paint).
+    fn sync_html_popup(&mut self) {
+        let want = self.session.doc_ids().into_iter().find_map(|d| {
+            self.session
+                .document(d)
+                .and_then(|doc| doc.plugin_popup().map(|p| (d, p.clone())))
+        });
+        let Some((d, p)) = want else {
+            self.remove_html_popup_node();
+            self.html_popup_state = None;
+            return;
+        };
+        let node = match self.html_popup_node.filter(|n| self.ui.contains(*n)) {
+            Some(n) => n,
+            None => {
+                let Some(n) = self.ui.add(
+                    self.n.root,
+                    "html_popup",
+                    LayoutStyle {
+                        position: hl_ui::Position::Absolute(hl_ui::Rect::new(0.0, 0.0, 10.0, 10.0)),
+                        clip: true,
+                        ..LayoutStyle::default()
+                    },
+                    HtmlPopup::new(self.colors),
+                ) else {
+                    return;
+                };
+                self.html_popup_node = Some(n);
+                self.html_popup_state = None;
+                n
+            }
+        };
+        // (Re)render the content when it changed.
+        let rerender = match &self.html_popup_state {
+            Some((sd, v, _)) => *sd != d || *v != p.version,
+            None => true,
+        };
+        if rerender {
+            let vars = self
+                .session
+                .document(d)
+                .map(|doc| doc.scheme().minihtml_vars())
+                .unwrap_or_default();
+            let mut measurer;
+            let m: &mut dyn TextMeasure = match &self.text {
+                Some(t) => {
+                    measurer = t.borrow_mut();
+                    &mut *measurer
+                }
+                None => &mut MonoMeasure,
+            };
+            let layout = html_popup::render_popup(
+                &p.content,
+                p.max_width,
+                UI_FONT_SIZE,
+                self.scale,
+                vars,
+                m,
+            );
+            if let Some(w) = self.ui.widget_mut::<HtmlPopup>(node) {
+                w.set_layout(layout);
+            }
+        }
+        // Position: below the anchor line, above when there is no room,
+        // clamped to the window and to max_width/max_height (DIPs).
+        let Some(g) = self.view_geom(d) else {
+            self.remove_html_popup_node();
+            self.html_popup_state = None;
+            return;
+        };
+        let doc = match self.session.document(d) {
+            Some(doc) => doc,
+            None => return,
+        };
+        let pt = if p.location >= 0 {
+            p.location as usize
+        } else {
+            doc.view()
+                .selection()
+                .regions()
+                .first()
+                .map_or(0, |r| r.region.b)
+        };
+        let (ax, ay) = crate::plugins::geom::text_to_window(doc, &g, pt);
+        let lh = g.line_height();
+        let (win_w, win_h) = (
+            self.size_px.0 as f32 / self.scale,
+            self.size_px.1 as f32 / self.scale,
+        );
+        let want_px = self
+            .ui
+            .widget::<HtmlPopup>(node)
+            .map(|w| w.wanted_size())
+            .unwrap_or_default();
+        let w = (want_px.w / self.scale).min(p.max_width).max(1.0);
+        let h = (want_px.h / self.scale).min(p.max_height).max(1.0);
+        let x = ax.min(win_w - w - 4.0).max(0.0);
+        let below = ay + lh + 2.0;
+        let y = if below + h > win_h - 4.0 {
+            (ay - h - 2.0).max(0.0)
+        } else {
+            below
+        };
+        let rect = hl_ui::Rect::new(x, y, w, h);
+        if self.html_popup_state.as_ref() == Some(&(d, p.version, rect)) {
+            return;
+        }
+        if let Some(l) = self.ui.layout_mut(node) {
+            l.position = hl_ui::Position::Absolute(rect);
+        }
+        self.html_popup_state = Some((d, p.version, rect));
+        self.ensure_layout();
+    }
+
+    /// Removes the HTML popup node, if any.
+    fn remove_html_popup_node(&mut self) {
+        if let Some(n) = self.html_popup_node.take() {
+            self.ui.remove(n);
+        }
+    }
+
+    // ---- phantoms and region annotations (view.add_phantom / add_regions
+    //      annotations) ---------------------------------------------------------
+
+    /// Syncs the phantom/annotation box nodes with the documents shown in
+    /// the editor groups and the panel: creates, moves, updates and removes
+    /// the [`crate::phantoms::HtmlBox`] nodes. Called from
+    /// [`paint`](Self::paint).
+    fn sync_phantoms(&mut self) {
+        use crate::phantoms::{BoxAnchor, HtmlBox, PhantomPlace};
+        // Every visible text view: (document, frame, embed rect in window DIPs).
+        let mut views: Vec<(DocId, &TextViewFrame, Rect)> = Vec::new();
+        if let Some(f) = self.frame.as_ref()
+            && let Some(r) = self
+                .ui
+                .rect(self.n.embed)
+                .filter(|r| r.w >= 1.0 && r.h >= 1.0)
+        {
+            views.push((self.session.active_id(), f, r));
+        }
+        let ag = self.session.window().active_group;
+        for (g, gn) in self.groups.iter().enumerate() {
+            if g == ag {
+                continue;
+            }
+            if let (Some(f), Some(r)) = (
+                self.side_frames.get(g).and_then(|f| f.as_ref()),
+                self.ui.rect(gn.embed).filter(|r| r.w >= 1.0 && r.h >= 1.0),
+            ) && let Some(d) = self.session.group_active(g)
+            {
+                views.push((d, f, r));
+            }
+        }
+        if let (Some(f), Some(r)) = (self.panel_frame.as_ref(), self.panel_embed_rect())
+            && let Some(d) = self.shown_doc()
+        {
+            views.push((d, f, r));
+        }
+
+        let font = self.session.font().clone();
+        let scale = self.scale;
+        // The boxes each view wants: (anchor, doc, window rect, layout, border).
+        type WantBox = (
+            BoxAnchor,
+            DocId,
+            Rect,
+            std::rc::Rc<hl_minihtml::Layout>,
+            Option<hl_style::Rgba>,
+        );
+        let mut want: Vec<WantBox> = Vec::new();
+        for (d, frame, embed) in &views {
+            let Some(doc) = self.session.document(*d) else {
+                continue;
+            };
+            let mut measurer;
+            let m: &mut dyn TextMeasure = match &self.text {
+                Some(t) => {
+                    measurer = t.borrow_mut();
+                    &mut *measurer
+                }
+                None => &mut MonoMeasure,
+            };
+            let metrics = self.metrics.clone();
+            // Phantoms below their line.
+            let boxes = doc.phantom_boxes(frame, &font, scale, m);
+            let places: Vec<PhantomPlace> = boxes.iter().map(|b| b.place.clone()).collect();
+            let rects = match &metrics {
+                Some(mt) => {
+                    let mut mt = mt.borrow_mut();
+                    let text_left = mt.gutter_width_px(frame) + crate::phantoms::TEXT_PAD * scale
+                        - frame.scroll_px.0;
+                    let mut x_of = |line: usize, col: usize| {
+                        let row = frame::caret_row(frame, line, col).unwrap_or(0);
+                        mt.x_for_col(frame, &frame.lines[row], col)
+                    };
+                    crate::phantoms::phantom_rects(frame, &places, &mut x_of, text_left)
+                }
+                None => Vec::new(),
+            };
+            for (b, (id, r)) in boxes.iter().zip(rects.iter()) {
+                debug_assert_eq!(b.id, *id);
+                let wr = Rect::new(
+                    embed.x + r.x / scale,
+                    embed.y + r.y / scale,
+                    r.w / scale,
+                    r.h / scale,
+                );
+                want.push((BoxAnchor::Phantom(b.id), *d, wr, b.layout.clone(), None));
+            }
+            // Region annotations, right-aligned at the region's last line.
+            let anns = doc.annotation_boxes(frame, &font, scale, m);
+            let lh = frame::line_height(&font, scale);
+            let tops = frame.row_tops();
+            let area_w = doc.text_area(frame.size_px, scale).0 as f32;
+            for ann in &anns {
+                let Some(row) = frame
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, l)| l.number == ann.line)
+                    .map(|(i, _)| i)
+                else {
+                    continue;
+                };
+                let bw = (ann.layout.size.w + 2.0 * crate::phantoms::BOX_PAD).min(area_w);
+                let bh = ann.layout.size.h + 2.0 * crate::phantoms::BOX_PAD;
+                let x = (area_w - bw - frame.scroll_px.0).max(0.0);
+                let y = tops[row] - frame.scroll_px.1;
+                let wr = Rect::new(
+                    embed.x + x / scale,
+                    embed.y + y / scale,
+                    bw / scale,
+                    bh / scale,
+                );
+                want.push((
+                    BoxAnchor::Annotation(ann.key.clone(), ann.index),
+                    *d,
+                    wr,
+                    ann.layout.clone(),
+                    ann.border,
+                ));
+                let _ = lh;
+            }
+        }
+
+        // Remove stale nodes.
+        let stale: Vec<BoxAnchor> = self
+            .phantom_nodes
+            .keys()
+            .filter(|a| !want.iter().any(|(wa, ..)| wa == *a))
+            .cloned()
+            .collect();
+        let had_stale = !stale.is_empty();
+        for a in stale {
+            if let Some((n, ..)) = self.phantom_nodes.remove(&a) {
+                self.ui.remove(n);
+            }
+        }
+        // Add or update.
+        let mut changed = false;
+        for (anchor, d, wr, layout, border) in want {
+            let version = self
+                .session
+                .document(d)
+                .map_or(0, |doc| doc.phantom_version());
+            let clip = views
+                .iter()
+                .find(|(vd, ..)| *vd == d)
+                .map_or_else(|| Rect::new(0.0, 0.0, 0.0, 0.0), |(_, _, r)| *r);
+            match self.phantom_nodes.get_mut(&anchor) {
+                Some((n, nd, ver, rect)) => {
+                    if *nd != d || *ver != version || *rect != wr {
+                        if let Some(w) = self.ui.widget_mut::<HtmlBox>(*n) {
+                            w.set_layout((*layout).clone());
+                            w.border = border;
+                            w.clip = clip;
+                        }
+                        if let Some(l) = self.ui.layout_mut(*n) {
+                            l.position = hl_ui::Position::Absolute(wr);
+                        }
+                        *nd = d;
+                        *ver = version;
+                        *rect = wr;
+                        changed = true;
+                    }
+                }
+                None => {
+                    let mut w = HtmlBox::new(anchor.clone(), clip);
+                    w.set_layout((*layout).clone());
+                    w.border = border;
+                    let Some(n) = self.ui.add(
+                        self.n.root,
+                        "html_box",
+                        LayoutStyle {
+                            position: hl_ui::Position::Absolute(wr),
+                            clip: true,
+                            ..LayoutStyle::default()
+                        },
+                        w,
+                    ) else {
+                        continue;
+                    };
+                    self.phantom_nodes.insert(anchor, (n, d, version, wr));
+                    changed = true;
+                }
+            }
+        }
+        if changed || had_stale {
+            self.ensure_layout();
+        }
+    }
+
+    /// The phantom/annotation boxes shown in the last paint, for tests:
+    /// `(anchor, rect in window DIPs)`.
+    #[cfg(test)]
+    pub fn phantom_shown(&self) -> Vec<(crate::phantoms::BoxAnchor, Rect)> {
+        self.phantom_nodes
+            .iter()
+            .map(|(a, (_, _, _, r))| (a.clone(), *r))
+            .collect()
+    }
+
+    /// The window-DIPs point of the link `href` in the box `anchor`, for
+    /// tests.
+    #[cfg(test)]
+    pub fn box_link_point(
+        &self,
+        anchor: &crate::phantoms::BoxAnchor,
+        href: &str,
+    ) -> Option<(f32, f32)> {
+        let (n, ..) = self.phantom_nodes.get(anchor)?;
+        let rect = self.ui.rect(*n)?;
+        let w = self.ui.widget::<crate::phantoms::HtmlBox>(*n)?;
+        let l = w.layout()?;
+        let (lr, _) = l.links.iter().find(|(_, h)| h == href)?;
+        Some((
+            rect.x + crate::phantoms::BOX_PAD + lr.x + 1.0,
+            rect.y + crate::phantoms::BOX_PAD + lr.y + 1.0,
+        ))
+    }
+
+    /// Hides the plugin popup of `doc` (if visible) and fires its `on_hide`
+    /// callback token. All hide paths (Escape, typing, caret move, mouse,
+    /// scroll, a newer popup, auto-complete) go through here.
+    pub fn hide_html_popup(&mut self) {
+        let d = self
+            .html_popup_state
+            .map(|(d, _, _)| d)
+            .unwrap_or_else(|| self.session.active_id());
+        let Some(doc) = self.session.document_mut(d) else {
+            return;
+        };
+        if let Some(p) = doc.hide_plugin_popup()
+            && let Some(tok) = p.hide_token
+        {
+            self.queue_plugin_callback(tok, json!([]));
+        }
+        self.remove_html_popup_node();
+        self.html_popup_state = None;
+    }
+
+    /// The plugin popup's node rect in logical DIPs, for tests.
+    #[cfg(test)]
+    pub fn html_popup_rect(&self) -> Option<hl_ui::Rect> {
+        self.html_popup_state.map(|(_, _, r)| r)
+    }
+
+    /// True while a plugin popup node is shown, for tests.
+    #[cfg(test)]
+    pub fn html_popup_visible(&self) -> bool {
+        self.html_popup_node.is_some_and(|n| self.ui.contains(n))
+    }
+
+    /// The rendered popup layout (links in content coordinates), for tests.
+    #[cfg(test)]
+    pub fn html_popup_layout(&self) -> Option<&hl_minihtml::Layout> {
+        self.html_popup_node
+            .and_then(|n| self.ui.widget::<HtmlPopup>(n))
+            .and_then(|w| w.layout())
+    }
+
+    /// The popup flags of the visible popup (0 when none), for tests and
+    /// input handling.
+    fn html_popup_flags(&self) -> u32 {
+        self.session.doc.plugin_popup().map_or(0, |p| p.flags)
+    }
+
+    /// Hides the popup when the selection moved since it was shown, unless
+    /// `KEEP_ON_SELECTION_MODIFIED` is set. Called after input.
+    fn html_popup_selection_changed(&mut self) {
+        let Some(p) = self.session.doc.plugin_popup() else {
+            return;
+        };
+        if p.flags & crate::plugins::POPUP_KEEP_ON_SELECTION_MODIFIED != 0 {
+            return;
+        }
+        let sel: Vec<(usize, usize)> = self
+            .session
+            .doc
+            .view()
+            .selection()
+            .regions()
+            .iter()
+            .map(|r| (r.region.a, r.region.b))
+            .collect();
+        if sel != p.sel_at_show {
+            self.hide_html_popup();
+        }
+    }
+
     /// The editor's embed node and its frame, valid after [`paint`](Self::paint).
     #[cfg(test)]
     pub fn editor_frame(&self) -> Option<(NodeId, &TextViewFrame)> {
@@ -1160,7 +1779,8 @@ impl Shell {
             return Vec::new();
         };
         let ag = self.session.window().active_group;
-        self.groups
+        let mut out: Vec<(NodeId, &TextViewFrame)> = self
+            .groups
             .iter()
             .enumerate()
             .filter_map(|(g, gn)| {
@@ -1170,7 +1790,21 @@ impl Shell {
                     self.side_frames.get(g)?.as_ref().map(|f| (gn.embed, f))
                 }
             })
-            .collect()
+            .collect();
+        // The shown output panel's view, drawn into the panel embed.
+        if let Some(f) = self.panel_frame.as_ref()
+            && !self.ui.is_hidden(self.n.output)
+        {
+            out.push((self.n.panel_embed, f));
+        }
+        out
+    }
+
+    /// The shown output panel's embed node and frame, valid after
+    /// [`paint`](Self::paint).
+    #[cfg(test)]
+    pub fn panel_frame(&self) -> Option<(NodeId, &TextViewFrame)> {
+        self.panel_frame.as_ref().map(|f| (self.n.panel_embed, f))
     }
 
     /// What to clear the window to.
@@ -1188,12 +1822,17 @@ impl Shell {
                 waited |= self.session.wait_group_highlighted(g);
             }
         }
+        if let Some(doc) = self.shown_doc() {
+            waited |= self.session.wait_doc_highlighted(doc);
+        }
         if waited {
             self.frame = None;
             self.side_dirty = true;
+            self.panel_dirty = true;
             self.ensure_frame();
         }
         self.sync_popup();
+        self.sync_html_popup();
         self.ui.paint()
     }
 
@@ -1237,7 +1876,20 @@ impl Shell {
             s.set_syntax(info.syntax);
             s.set_status_entries(&info.statuses);
         }
-        self.sync_output_panel();
+        // The panel area shows the shown output panel's document.
+        if let Some(doc) = self.shown_doc()
+            && let Some(d) = self.session.document(doc)
+        {
+            let bg = d.colors().background;
+            if self
+                .ui
+                .widget::<Embed>(self.n.panel_embed)
+                .is_some_and(|e| e.bg != Some(bg))
+                && let Some(e) = self.ui.widget_mut::<Embed>(self.n.panel_embed)
+            {
+                e.bg = Some(bg);
+            }
+        }
         // Sidebar.
         let shown = self.session.window().sidebar_shown();
         self.ui.set_hidden(self.n.sidebar, !shown);
@@ -1437,7 +2089,135 @@ impl Shell {
         } else {
             self.ed.autoscroll_last = None;
         }
+        // on_hover: the mouse rested over the text for HOVER_DELAY.
+        if let Some((pos, zone, deadline)) = self.hover_pending
+            && now >= deadline
+            && self.hover_fired != Some((pos, zone))
+        {
+            self.hover_fired = Some((pos, zone));
+            self.fire_on_hover(pos, zone);
+            redraw = false;
+        }
+        if let Some((_, _, deadline)) = self.hover_pending {
+            next = Some(next.map_or(deadline, |n: Instant| n.min(deadline)));
+        }
         Tick { redraw, next }
+    }
+
+    /// Records where the mouse rests, for `on_hover` (see [`Self::tick`]).
+    fn update_hover_pending(&mut self, x: f32, y: f32) {
+        if self.overlay.is_some() || !self.over_editor(x, y) {
+            self.hover_pending = None;
+            return;
+        }
+        let (lx, ly) = self.local((x, y));
+        let zone = if lx < self.gutter_width() {
+            crate::plugins::HOVER_GUTTER
+        } else {
+            match self.point_at(lx, ly) {
+                Some(pt) => {
+                    let buf = self.session.doc.view().buffer();
+                    let line = buf.line_region(buf.line_of(pt));
+                    let col = pt - line.a;
+                    let x_end = self.metrics.as_ref().map_or(f32::MAX, |m| {
+                        self.frame.as_ref().map_or(f32::MAX, |f| {
+                            f.lines
+                                .iter()
+                                .find(|l| l.number == buf.line_of(pt))
+                                .map_or(f32::MAX, |l| m.borrow_mut().x_for_col(f, l, col))
+                        })
+                    });
+                    if lx >= x_end {
+                        crate::plugins::HOVER_MARGIN
+                    } else {
+                        crate::plugins::HOVER_TEXT
+                    }
+                }
+                None => crate::plugins::HOVER_TEXT,
+            }
+        };
+        let pos = (x, y);
+        if self.hover_pending.map(|(p, _, _)| p) == Some(pos) {
+            return;
+        }
+        self.hover_pending = Some((pos, zone, Instant::now() + crate::plugins::HOVER_DELAY));
+        self.hover_fired = None;
+    }
+
+    /// Sends the `on_hover` event notification to the host, if a listener
+    /// implements it.
+    fn fire_on_hover(&mut self, pos: (f32, f32), zone: u8) {
+        let Some(host) = self.session.plugin_host().cloned() else {
+            return;
+        };
+        if !host.borrow().has_hook("on_hover") {
+            return;
+        }
+        let (lx, ly) = self.local(pos);
+        let point = self.point_at(lx, ly).unwrap_or(0);
+        let view = crate::plugins::view_id(self.session.key(), self.session.active_id());
+        host.borrow_mut().notify(
+            "event",
+            json!({
+                "name": "on_hover",
+                "view_id": view,
+                "window_id": self.session.key(),
+                "point": point,
+                "hover_zone": zone,
+            }),
+        );
+    }
+
+    /// `HIDE_ON_MOUSE_MOVE` / `HIDE_ON_MOUSE_MOVE_AWAY` on a pointer move.
+    fn html_popup_mouse_moved(&mut self, x: f32, y: f32) {
+        let flags = self.html_popup_flags();
+        if flags == 0 {
+            return;
+        }
+        let rect = self.html_popup_state.map(|(_, _, r)| r);
+        let over = rect.is_some_and(|r| r.contains(Point::new(x / self.scale, y / self.scale)));
+        self.html_popup_over = over;
+        if flags & crate::plugins::POPUP_HIDE_ON_MOUSE_MOVE != 0 {
+            self.hide_html_popup();
+            return;
+        }
+        if flags & crate::plugins::POPUP_HIDE_ON_MOUSE_MOVE_AWAY != 0 {
+            if let Some(r) = rect {
+                let rp = Rect::new(
+                    r.x * self.scale,
+                    r.y * self.scale,
+                    r.w * self.scale,
+                    r.h * self.scale,
+                );
+                let dist = |p: (f32, f32)| {
+                    let dx = if p.0 < rp.x {
+                        rp.x - p.0
+                    } else if p.0 > rp.right() {
+                        p.0 - rp.right()
+                    } else {
+                        0.0
+                    };
+                    let dy = if p.1 < rp.y {
+                        rp.y - p.1
+                    } else if p.1 > rp.bottom() {
+                        p.1 - rp.bottom()
+                    } else {
+                        0.0
+                    };
+                    dx * dx + dy * dy
+                };
+                let now = (x, y);
+                let approaching = !over && dist(now) < dist(self.html_popup_prev_pos);
+                self.html_popup_prev_pos = now;
+                if !over && !approaching {
+                    self.hide_html_popup();
+                }
+            } else {
+                self.html_popup_prev_pos = (x, y);
+            }
+        } else {
+            self.html_popup_prev_pos = (x, y);
+        }
     }
 
     /// The OS asked us to open `paths` (Finder, Dock drop): each opens in a
@@ -1610,6 +2390,7 @@ impl Shell {
         self.app_requests.extend(reqs);
         self.follow = true;
         self.frame = None;
+        self.panel_dirty = true;
     }
 
     fn shell_command(&mut self, name: &str, args: &Value) {
@@ -1630,7 +2411,7 @@ impl Shell {
                 w.sidebar_visible = !w.sidebar_visible;
             }
             "slurp_find_string" => {
-                let t = find_ops::slurp(&self.session.doc);
+                let t = self.session.slurp_selection();
                 if !t.is_empty() {
                     self.session.set_find_pattern(&t);
                     FindPanel::set_pattern(&mut self.ui, self.n.find, &t);
@@ -1663,7 +2444,49 @@ impl Shell {
                     self.overlay_select(i as usize);
                 }
             }
-            "quick_panel_cancel" => self.hide_overlay(),
+            "quick_panel_cancel" => {
+                // In input mode, Escape goes back one argument first.
+                if !self.input_back() {
+                    self.hide_overlay();
+                }
+            }
+            "popup_navigate" => {
+                if let Some(href) = a.args.get("href").and_then(Value::as_str)
+                    && let Some(tok) = self
+                        .session
+                        .doc
+                        .plugin_popup()
+                        .and_then(|p| p.navigate_token)
+                {
+                    self.queue_plugin_callback(tok, json!([href]));
+                }
+            }
+            // A link click in a phantom or region annotation box.
+            "html_box_navigate" => {
+                let href = a.args.get("href").and_then(Value::as_str).unwrap_or("");
+                let tok = match a.args.get("kind").and_then(Value::as_str) {
+                    Some("phantom") => a.args.get("id").and_then(Value::as_u64).and_then(|id| {
+                        self.session.doc_ids().into_iter().find_map(|d| {
+                            self.session
+                                .document(d)
+                                .and_then(|doc| doc.plugin_phantom_navigate_token(id))
+                        })
+                    }),
+                    Some("annotation") => {
+                        a.args.get("key").and_then(Value::as_str).and_then(|key| {
+                            self.session.doc_ids().into_iter().find_map(|d| {
+                                self.session
+                                    .document(d)
+                                    .and_then(|doc| doc.plugin_region_navigate_token(key))
+                            })
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(tok) = tok {
+                    self.queue_plugin_callback(tok, json!([href]));
+                }
+            }
             "move_tab" if self.tab_drag_abandoned => {}
             "drag_tab_start" => {
                 if let Some(id) = a.args.get("id").and_then(Value::as_u64)
@@ -1695,6 +2518,35 @@ impl Shell {
                     if let Some(tok) = hl {
                         self.queue_plugin_callback(tok, json!([i]));
                     }
+                    // A list input handler previews the highlighted row as
+                    // its detail line.
+                    let preview = self
+                        .overlay
+                        .as_ref()
+                        .and_then(|o| o.input.as_ref())
+                        .and_then(|f| f.steps.last())
+                        .filter(|s| s.kind == InputKind::List)
+                        .and_then(|s| {
+                            s.items
+                                .get(i as usize)
+                                .map(|(_, v)| (s.id, v.clone(), i as usize))
+                        });
+                    if let Some((id, value, row)) = preview
+                        && let Some(prev) = self.input_host_call(id, "preview", &value, true)
+                        && let Some(text) = prev.as_str()
+                        && let Some(panel) = self.overlay.as_ref().map(|o| o.panel)
+                    {
+                        if let Some(p) = self.ui.widget_mut::<QuickPanel>(panel)
+                            && let Some(item) = p.items().get(row)
+                        {
+                            let mut item = item.clone();
+                            item.details = vec![text.to_string()];
+                            p.set_item(row, item);
+                        }
+                        if let Some(a) = QuickPanel::sync(&mut self.ui, panel) {
+                            self.ui.emit(a.source, a.command, a.args);
+                        }
+                    }
                 }
                 // Goto Symbol previews the highlighted symbol.
                 let target = a
@@ -1709,12 +2561,6 @@ impl Shell {
                     self.session.select_region(r);
                     self.follow = true;
                     self.frame = None;
-                }
-            }
-            "output_open_line" => {
-                if let Some(l) = a.args.get("line").and_then(Value::as_u64) {
-                    self.session.open_result_at_line(l as usize);
-                    self.drain_session();
                 }
             }
             "copy" | "cut" => {
@@ -1794,13 +2640,7 @@ impl Shell {
         self.hide_overlay();
         let panel = args.get("panel").and_then(Value::as_str).unwrap_or("find");
         if let Some(name) = panel.strip_prefix("output.") {
-            if self.panels.contains_key(name) {
-                self.show_plugin_output_panel(name, args);
-            } else if name == "exec" {
-                self.show_output_panel(args);
-            } else {
-                app_event::log(&format!("panel {panel} is not implemented yet"));
-            }
+            self.show_output_panel(name, args);
             return;
         }
         let (mode, incremental) = match panel {
@@ -1823,7 +2663,7 @@ impl Shell {
         }
         FindPanel::set_mode(&mut self.ui, self.n.find, mode);
         FindPanel::set_incremental(&mut self.ui, self.n.find, incremental);
-        let sel = find_ops::slurp(&self.session.doc);
+        let sel = self.session.slurp_selection();
         if !sel.is_empty() {
             FindPanel::set_pattern(&mut self.ui, self.n.find, &sel);
             self.session.set_find_pattern(&sel);
@@ -1837,7 +2677,9 @@ impl Shell {
         self.ui.set_hidden(self.n.output, true);
         self.ui.set_hidden(self.n.find, false);
         FindPanel::focus_find(&mut self.ui, self.n.find);
+        self.session.set_find_target(None);
         self.active_panel = Some(panel.to_string());
+        self.panel_dirty = true;
         self.frame = None;
     }
 
@@ -1846,12 +2688,17 @@ impl Shell {
         self.ui.set_hidden(self.n.output, true);
         self.ui.set_focus(Some(self.n.embed));
         self.active_panel = None;
+        self.session.set_find_target(None);
+        // F4 keeps working on the build panel after the panel is hidden.
+        let exec = self.session.find_output_panel("exec");
+        self.session.set_result_panel(exec);
+        self.panel_dirty = true;
         self.frame = None;
     }
 
-    // ---- build output panel -----------------------------------------------------------
+    // ---- output panels -----------------------------------------------------------
 
-    /// True while the build output panel is shown.
+    /// True while an output panel is shown in the bottom panel area.
     pub fn output_panel_visible(&self) -> bool {
         !self.ui.is_hidden(self.n.output)
     }
@@ -1864,110 +2711,36 @@ impl Shell {
         }
     }
 
-    /// `show_panel {"panel": "output.exec"}`: replaces the find panel.
-    fn show_output_panel(&mut self, args: &Value) {
-        let toggle = args.get("toggle").and_then(Value::as_bool).unwrap_or(false);
-        if toggle && self.output_panel_visible() {
-            self.hide_panel();
-            return;
-        }
-        self.ui.set_hidden(self.n.find, true);
-        self.size_output_panel();
-        self.output_source = OutputSource::Build;
-        self.output_version = None;
-        self.ui.set_hidden(self.n.output, false);
-        self.ui.set_focus(Some(self.n.embed));
-        self.active_panel = Some("output.exec".to_string());
-        self.frame = None;
-        self.sync_output_panel();
-    }
-
-    /// `show_panel {"panel": "output.NAME"}` for a plugin output panel:
-    /// shows its document's text in the output panel widget.
-    fn show_plugin_output_panel(&mut self, name: &str, args: &Value) {
+    /// `show_panel {"panel": "output.NAME"}`: shows the panel's document in
+    /// the panel area as a real editor view and focuses it. The build panel
+    /// `exec` is created on demand (before the first build). Unknown panels
+    /// are logged, as before.
+    fn show_output_panel(&mut self, name: &str, args: &Value) {
         let shown = self.active_panel.as_deref() == Some(format!("output.{name}").as_str());
         let toggle = args.get("toggle").and_then(Value::as_bool).unwrap_or(false);
         if toggle && shown && self.output_panel_visible() {
             self.hide_panel();
             return;
         }
-        self.ui.set_hidden(self.n.find, true);
-        self.size_output_panel();
-        self.output_source = OutputSource::Panel(name.to_string());
-        self.panel_version = None;
-        self.ui.set_hidden(self.n.output, false);
-        self.ui.set_focus(Some(self.n.embed));
-        self.active_panel = Some(format!("output.{name}"));
-        self.frame = None;
-        self.sync_output_panel();
-    }
-
-    /// The colours and font of the output panel widget, from the editor's.
-    fn output_look(&self) -> (Rgba, Rgba, Option<String>, f32) {
-        let colors = self.session.doc.colors();
-        let font = self.session.font();
-        let family = font.family.clone().unwrap_or_else(|| {
-            if cfg!(target_os = "macos") {
-                "Menlo"
-            } else {
-                "DejaVu Sans Mono"
-            }
-            .to_string()
-        });
-        let size = (font.size_pt - 1.0).max(8.0);
-        (
-            colors.background,
-            Rgba::WHITE.with_alpha(215).over(colors.background),
-            Some(family),
-            size,
-        )
-    }
-
-    /// Copies the shown output into the panel widget when it changed: the
-    /// build output for `output.exec`, a plugin panel's document text for
-    /// `output.NAME` (read-only display; refreshed on every change count).
-    pub(crate) fn sync_output_panel(&mut self) {
-        if self.output_source == OutputSource::Build {
-            let b = self.session.build_state();
-            if self.output_version == Some(b.version()) {
+        let id = match self.session.find_output_panel(name) {
+            Some(id) => id,
+            None if name == "exec" => self.session.create_output_panel("exec", true),
+            None => {
+                app_event::log(&format!("panel output.{name} is not implemented yet"));
                 return;
             }
-            self.output_version = Some(b.version());
-            let lines = b.lines().to_vec();
-            let errors = b.error_lines();
-            let look = self.output_look();
-            if let Some(v) = self.ui.widget_mut::<OutputView>(self.n.output) {
-                v.set_lines(lines);
-                v.set_error_lines(errors);
-                v.set_look(look.0, look.1, look.2, look.3);
-            }
-            return;
-        }
-        let OutputSource::Panel(name) = self.output_source.clone() else {
-            return;
         };
-        let Some(id) = self.panels.get(&name).map(|e| e.id) else {
-            return;
-        };
-        let Some(doc) = self.session.document(id) else {
-            return;
-        };
-        let cc = doc.view().buffer().change_count();
-        if self.panel_version == Some((id, cc)) {
-            return;
-        }
-        let text = doc.view().buffer().text();
-        let lines: Vec<String> = text
-            .split('\n')
-            .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
-            .collect();
-        let look = self.output_look();
-        self.panel_version = Some((id, cc));
-        if let Some(v) = self.ui.widget_mut::<OutputView>(self.n.output) {
-            v.set_lines(lines);
-            v.set_error_lines(std::iter::empty());
-            v.set_look(look.0, look.1, look.2, look.3);
-        }
+        self.ui.set_hidden(self.n.find, true);
+        self.size_output_panel();
+        self.ui.set_hidden(self.n.output, false);
+        self.active_panel = Some(format!("output.{name}"));
+        // While a panel is shown it is the find and result-navigation target.
+        self.session.set_result_panel(Some(id));
+        self.session.set_find_target(Some(id));
+        self.panel_dirty = true;
+        self.panel_follow = true;
+        self.ui.set_focus(Some(self.n.panel_embed));
+        self.frame = None;
     }
 
     /// `build {"select": true}`: a quick panel of systems and variants.
@@ -1996,6 +2769,7 @@ impl Shell {
                 symbols: None,
                 saved: None,
                 previewed: false,
+                input: None,
             },
             QuickPanel::new(items),
             "",
@@ -2039,6 +2813,14 @@ impl Shell {
         if let Some(o) = self.overlay.take() {
             if cancel && let OverlayKind::Plugin(p) = &o.kind {
                 self.queue_plugin_callback(p.select_token, json!([-1]));
+            }
+            if cancel && let Some(flow) = &o.input {
+                // Tell the host: confirmed steps are dropped, the live one
+                // gets cancel().
+                for step in &flow.steps {
+                    let method = if step.confirmed { "drop" } else { "cancel" };
+                    self.input_host_call(step.id, method, &Value::Null, false);
+                }
             }
             if let Some(p) = &o.picker {
                 // Dismissed without a selection: restore the view-local value
@@ -2122,6 +2904,7 @@ impl Shell {
                 symbols: None,
                 saved: None,
                 previewed: false,
+                input: None,
             },
             QuickPanel::new(items),
             "",
@@ -2226,6 +3009,7 @@ impl Shell {
                     self.session.scroll,
                 )),
                 previewed: false,
+                input: None,
             },
             QuickPanel::new(items).with_path_matching(true),
             initial,
@@ -2269,6 +3053,7 @@ impl Shell {
                 symbols: None,
                 saved: None,
                 previewed: false,
+                input: None,
             },
             QuickPanel::new(items),
             "",
@@ -2354,6 +3139,16 @@ impl Shell {
         let first = QuickPanel::sync(&mut self.ui, panel);
         if let Some(a) = first {
             self.ui.emit(a.source, a.command, a.args);
+        }
+        // Input mode: keep the live text preview up to date.
+        if self
+            .overlay
+            .as_ref()
+            .and_then(|o| o.input.as_ref())
+            .is_some()
+        {
+            self.sync_input_preview();
+            return;
         }
         let Some(o) = &self.overlay else { return };
         if o.kind != OverlayKind::Goto {
@@ -2453,6 +3248,20 @@ impl Shell {
     }
 
     fn overlay_select(&mut self, index: usize) {
+        // Input mode: Enter confirms the current argument.
+        if self
+            .overlay
+            .as_ref()
+            .and_then(|o| o.input.as_ref())
+            .is_some()
+        {
+            self.input_confirm(index);
+            return;
+        }
+        let palette = matches!(
+            self.overlay.as_ref().map(|o| &o.kind),
+            Some(OverlayKind::Palette)
+        );
         let plugin = match self.overlay.as_ref().map(|o| &o.kind) {
             Some(OverlayKind::Plugin(p)) => Some(*p),
             _ => None,
@@ -2462,6 +3271,14 @@ impl Shell {
             .as_ref()
             .and_then(|o| o.targets.get(index))
             .cloned();
+        // A palette entry naming a plugin command with an `input()` handler
+        // switches the palette into input mode instead of running now.
+        if palette
+            && let Some(Target::Command(name, args)) = &target
+            && self.palette_start_input(name, args)
+        {
+            return;
+        }
         self.close_overlay(false, false);
         if let Some(p) = plugin {
             // A plugin quick panel: the done token fires with the index.
@@ -2529,6 +3346,322 @@ impl Shell {
         self.frame = None;
     }
 
+    // ---- command input handlers (palette input mode) -----------------------------
+
+    /// `input.call` on the plugin host for the palette's input mode; while it
+    /// waits, the host's API calls get read-only access to the active
+    /// document (like `on_query_context`). `fast` is the 200 ms timeout for
+    /// `preview` / `validate`.
+    fn input_host_call(&mut self, id: u64, method: &str, arg: &Value, fast: bool) -> Option<Value> {
+        let host = self.session.plugin_host()?.clone();
+        let mut h = host.try_borrow_mut().ok()?;
+        let view = {
+            let s = &self.session;
+            crate::plugins::view_id(s.key(), s.active_id())
+        };
+        let doc = &self.session.doc;
+        h.input_call_doc(doc, view, id, method, arg, fast)
+    }
+
+    /// When a palette entry names a plugin command whose `input(args)` returns
+    /// a handler, switch the open palette into input mode for it (the command
+    /// runs once every argument is collected). False for native commands and
+    /// plugin commands without a handler.
+    fn palette_start_input(&mut self, name: &str, args: &Value) -> bool {
+        let Some((_kind, info)) = self.session.plugin_input_handler(name, args) else {
+            return false;
+        };
+        if let Some(o) = &mut self.overlay {
+            o.input = Some(InputFlow {
+                command: name.to_owned(),
+                args: args.clone(),
+                steps: Vec::new(),
+                last_query: String::new(),
+            });
+        }
+        self.push_input_step(info, None);
+        true
+    }
+
+    /// Pushes a new step onto the input chain and shows it. `prev_arg` is the
+    /// value just confirmed by the previous step (its `description(arg)` is
+    /// the breadcrumb); `None` for the first step, whose breadcrumb is the
+    /// command's `input_description()`.
+    fn push_input_step(&mut self, info: crate::plugins::InputHandlerInfo, prev_arg: Option<Value>) {
+        use crate::plugins::InputHandlerKind as K;
+        let kind = match info.kind {
+            K::Text => InputKind::Text,
+            K::List => InputKind::List,
+            K::Back => InputKind::Back,
+        };
+        let breadcrumb = match &prev_arg {
+            Some(arg) => self
+                .input_host_call(info.id, "description", arg, false)
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| info.placeholder.clone()),
+            None => info.description.clone(),
+        };
+        let mut step = InputStep {
+            id: info.id,
+            arg: info.name.clone(),
+            kind,
+            placeholder: info.placeholder.clone(),
+            initial_text: info.initial_text.clone(),
+            initial_selection: info.initial_selection.clone(),
+            breadcrumb,
+            items: Vec::new(),
+            selected: -1,
+            confirmed: false,
+        };
+        if kind == InputKind::List
+            && let Some(v) = self.input_host_call(info.id, "list_items", &Value::Null, false)
+        {
+            if let Some(items) = v.get("items").and_then(Value::as_array) {
+                for it in items {
+                    let value = it.get("value").cloned().unwrap_or(Value::Null);
+                    match crate::plugins::api::quick_item(it) {
+                        Ok(item) => step.items.push((item, value)),
+                        Err(e) => app_event::log(&format!("input list item: {e}")),
+                    }
+                }
+            }
+            step.selected = v
+                .get("selected_index")
+                .and_then(Value::as_i64)
+                .unwrap_or(-1);
+        }
+        if let Some(o) = &mut self.overlay
+            && let Some(flow) = &mut o.input
+        {
+            flow.steps.push(step);
+        }
+        self.apply_input_ui(None);
+    }
+
+    /// Reconfigures the palette panel for the current input step:
+    /// breadcrumb, placeholder, initial text / selection, rows and whether
+    /// the query filters them. `reseed` replaces the initial text (going
+    /// back re-asks an argument with its previous value).
+    fn apply_input_ui(&mut self, reseed: Option<Value>) {
+        let Some(o) = &self.overlay else { return };
+        let Some(flow) = &o.input else { return };
+        let Some(step) = flow.steps.last() else {
+            return;
+        };
+        let panel = o.panel;
+        let kind = step.kind;
+        let placeholder = step.placeholder.clone();
+        let mut initial_text = step.initial_text.clone();
+        if let Some(Value::String(s)) = &reseed {
+            initial_text = s.clone();
+        }
+        let initial_selection = step.initial_selection.clone();
+        let breadcrumb = step.breadcrumb.clone();
+        let selected = step.selected;
+        let items: Vec<QuickPanelItem> = if kind == InputKind::List {
+            step.items.iter().map(|(i, _)| i.clone()).collect()
+        } else {
+            // Free text: one unfiltered row carrying the live preview.
+            vec![QuickPanelItem::new("")]
+        };
+        if let Some(p) = self.ui.widget_mut::<QuickPanel>(panel) {
+            p.set_filtering(kind == InputKind::List);
+            p.set_breadcrumb(breadcrumb);
+            p.set_items(items);
+        }
+        QuickPanel::set_input_placeholder(&mut self.ui, panel, &placeholder);
+        QuickPanel::set_input_text(&mut self.ui, panel, &initial_text);
+        if kind == InputKind::Text
+            && let Some(&(a, b)) = initial_selection.first()
+        {
+            QuickPanel::select_input(&mut self.ui, panel, a, b);
+        }
+        if kind == InputKind::List
+            && selected >= 0
+            && let Some(p) = self.ui.widget_mut::<QuickPanel>(panel)
+        {
+            p.select_original(selected as usize);
+        }
+        self.sync_overlay();
+        self.frame = None;
+    }
+
+    /// Enter on an input-mode row: validate, confirm, then either run the
+    /// command (chain over) or advance to / pop back from the next handler.
+    fn input_confirm(&mut self, index: usize) {
+        let Some(o) = &self.overlay else { return };
+        let Some(flow) = &o.input else { return };
+        let Some(step) = flow.steps.last() else {
+            return;
+        };
+        let panel = o.panel;
+        let (id, kind, items) = (step.id, step.kind, step.items.clone());
+        let query = self
+            .ui
+            .widget::<QuickPanel>(panel)
+            .map(|p| p.query().to_string())
+            .unwrap_or_default();
+        let value = if kind == InputKind::List {
+            items
+                .get(index)
+                .map(|(_, v)| v.clone())
+                .unwrap_or(Value::Null)
+        } else {
+            Value::String(query)
+        };
+        if self.input_host_call(id, "validate", &value, true) == Some(json!(false)) {
+            self.set_message("Invalid input".to_string());
+            return;
+        }
+        self.input_host_call(id, "confirm", &value, false);
+        let next = self.input_host_call(id, "next", &value, false);
+        // A null answer (or a dead host) ends the chain.
+        if next.as_ref().is_none_or(Value::is_null) {
+            // Chain over: run the command with every collected argument.
+            let (command, args) = {
+                let Some(o) = &mut self.overlay else { return };
+                let Some(flow) = &mut o.input else { return };
+                flow.confirm_current(value);
+                (flow.command.clone(), flow.args.clone())
+            };
+            self.finish_input_flow();
+            self.close_overlay(false, false);
+            self.run_command(&command, &args);
+            return;
+        };
+        let Some(info) = next.and_then(|v| crate::plugins::InputHandlerInfo::from_value(&v)) else {
+            app_event::log("input handler next_input returned an unreadable descriptor");
+            return;
+        };
+        if info.kind == crate::plugins::InputHandlerKind::Back {
+            // Pop back to the previous argument.
+            self.input_host_call(info.id, "drop", &Value::Null, false);
+            let popped = self
+                .overlay
+                .as_mut()
+                .and_then(|o| o.input.as_mut())
+                .and_then(InputFlow::pop_step);
+            if let Some(p) = popped {
+                self.input_host_call(p.id, "drop", &Value::Null, false);
+            }
+            let reseed = self
+                .overlay
+                .as_ref()
+                .and_then(|o| o.input.as_ref())
+                .and_then(|f| f.steps.last().map(|s| s.arg.clone()))
+                .and_then(|arg| {
+                    self.overlay
+                        .as_ref()
+                        .and_then(|o| o.input.as_ref())
+                        .and_then(|f| f.args.get(&arg).cloned())
+                });
+            self.apply_input_ui(reseed);
+            return;
+        }
+        {
+            let Some(o) = &mut self.overlay else { return };
+            let Some(flow) = &mut o.input else { return };
+            flow.confirm_current(value.clone());
+        }
+        self.push_input_step(info, Some(value));
+    }
+
+    /// Escape in input mode: back to the previous argument, or (at the first
+    /// step) let the caller close the palette, which cancels the handler.
+    /// True while the palette stays in input mode.
+    fn input_back(&mut self) -> bool {
+        let Some(o) = &self.overlay else { return false };
+        let Some(flow) = &o.input else { return false };
+        if flow.steps.len() <= 1 {
+            return false;
+        }
+        let popped = self
+            .overlay
+            .as_mut()
+            .and_then(|o| o.input.as_mut())
+            .and_then(InputFlow::pop_step);
+        if let Some(p) = popped {
+            let method = if p.confirmed { "drop" } else { "cancel" };
+            self.input_host_call(p.id, method, &Value::Null, false);
+        }
+        let reseed = self
+            .overlay
+            .as_ref()
+            .and_then(|o| o.input.as_ref())
+            .and_then(|f| f.steps.last().map(|s| s.arg.clone()))
+            .and_then(|arg| {
+                self.overlay
+                    .as_ref()
+                    .and_then(|o| o.input.as_ref())
+                    .and_then(|f| f.args.get(&arg).cloned())
+            });
+        self.apply_input_ui(reseed);
+        true
+    }
+
+    /// Forgets every step's handler in the host (the chain completed).
+    fn finish_input_flow(&mut self) {
+        let steps = self
+            .overlay
+            .as_ref()
+            .and_then(|o| o.input.as_ref())
+            .map(|f| {
+                f.steps
+                    .iter()
+                    .map(|s| (s.id, s.confirmed))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for (id, confirmed) in steps {
+            self.input_host_call(
+                id,
+                if confirmed { "drop" } else { "cancel" },
+                &Value::Null,
+                false,
+            );
+        }
+    }
+
+    /// Live preview of a text input step: when the query changed, ask the
+    /// host for `preview(text)` and show it as the single unfiltered row.
+    fn sync_input_preview(&mut self) {
+        let Some(o) = &self.overlay else { return };
+        let Some(flow) = &o.input else { return };
+        let Some(step) = flow.steps.last() else {
+            return;
+        };
+        if step.kind != InputKind::Text {
+            return;
+        }
+        let panel = o.panel;
+        let id = step.id;
+        let last = flow.last_query.clone();
+        let query = self
+            .ui
+            .widget::<QuickPanel>(panel)
+            .map(|p| p.query().to_string())
+            .unwrap_or_default();
+        if query == last {
+            return;
+        }
+        if let Some(o) = &mut self.overlay
+            && let Some(f) = &mut o.input
+        {
+            f.last_query = query.clone();
+        }
+        if let Some(prev) = self.input_host_call(id, "preview", &Value::String(query.clone()), true)
+        {
+            let text = prev.as_str().unwrap_or("").to_string();
+            if let Some(p) = self.ui.widget_mut::<QuickPanel>(panel) {
+                p.set_item(0, QuickPanelItem::new(text));
+            }
+            if let Some(a) = QuickPanel::sync(&mut self.ui, panel) {
+                self.ui.emit(a.source, a.command, a.args);
+            }
+        }
+    }
+
     // ---- plugin panels -----------------------------------------------------------
 
     /// Queues a `callback` notification for the plugin host: `(token, args)`.
@@ -2575,6 +3708,7 @@ impl Shell {
                 symbols: None,
                 saved: None,
                 previewed: false,
+                input: None,
             },
             QuickPanel::new(items),
             "",
@@ -2588,54 +3722,15 @@ impl Shell {
         }
     }
 
-    /// `window.create_output_panel`: a hidden scratch document named `name`
-    /// (no tab, not in `window.views()`), shown while its panel is visible.
-    /// Returns its id; an existing panel of that name is returned as is.
-    pub fn create_output_panel(&mut self, name: &str, unlisted: bool) -> DocId {
-        if let Some(e) = self.panels.get(name) {
-            return e.id;
-        }
-        let doc = self.session.new_scratch_doc(name, "");
-        let id = self.session.add_hidden_doc(doc);
-        self.panels
-            .insert(name.to_owned(), PanelEntry { id, unlisted });
-        id
-    }
-
-    /// The document of the output panel `name`, if it exists.
-    pub fn panel_doc(&self, name: &str) -> Option<DocId> {
-        self.panels.get(name).map(|e| e.id)
-    }
-
-    /// The panel name (`"exec"`) whose document is `id`, if any.
-    pub fn panel_name_of(&self, id: DocId) -> Option<String> {
-        self.panels
-            .iter()
-            .find(|(_, e)| e.id == id)
-            .map(|(n, _)| n.clone())
-    }
-
     /// `window.destroy_output_panel`: drops the panel and its document (and
     /// hides the panel if it was shown).
     pub fn destroy_output_panel(&mut self, name: &str) {
-        if let Some(e) = self.panels.remove(name) {
-            if self.output_source == OutputSource::Panel(name.to_string()) {
-                self.hide_panel();
-            }
-            self.session.remove_hidden_doc(e.id);
+        if self.session.destroy_output_panel(name).is_some()
+            && self.active_panel.as_deref() == Some(format!("output.{name}").as_str())
+        {
+            self.hide_panel();
         }
-    }
-
-    /// `window.panels`: the listed panels, as `"output.NAME"`.
-    pub fn panel_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .panels
-            .iter()
-            .filter(|(_, e)| !e.unlisted)
-            .map(|(n, _)| format!("output.{n}"))
-            .collect();
-        names.sort();
-        names
+        self.panel_dirty = true;
     }
 
     /// `window.active_panel`: the shown panel's name, e.g. `"output.exec"`.
@@ -2643,12 +3738,12 @@ impl Shell {
         self.active_panel.clone()
     }
 
-    /// The lines the output panel widget currently shows (tests).
+    /// The lines the shown output panel's view displays (tests).
     #[cfg(test)]
     pub fn output_panel_lines(&self) -> Vec<String> {
-        self.ui
-            .widget::<OutputView>(self.n.output)
-            .map(|v| v.lines().to_vec())
+        self.panel_frame
+            .as_ref()
+            .map(|f| f.lines.iter().map(|l| l.text.clone()).collect())
             .unwrap_or_default()
     }
 
@@ -2658,6 +3753,30 @@ impl Shell {
         self.ui
             .focused()
             .is_none_or(|f| self.groups.iter().any(|g| g.embed == f))
+    }
+
+    /// True while the output panel's view has the keyboard focus.
+    fn panel_focused(&self) -> bool {
+        !self.ui.is_hidden(self.n.output) && self.ui.focused() == Some(self.n.panel_embed)
+    }
+
+    /// True if the pointer at `(x, y)` is over the output panel's view.
+    fn over_panel(&self, x: f32, y: f32) -> bool {
+        !self.ui.is_hidden(self.n.output)
+            && self.ui.hit_test(Point::new(x, y)) == Some(self.n.panel_embed)
+    }
+
+    /// The panel embed's origin in window pixels.
+    fn panel_origin(&self) -> (f32, f32) {
+        self.ui
+            .rect(self.n.panel_embed)
+            .map_or((0.0, 0.0), |r| (r.x.round(), r.y.round()))
+    }
+
+    /// Window point → panel-local point.
+    fn panel_local(&self, pos: (f32, f32)) -> (f32, f32) {
+        let (ox, oy) = self.panel_origin();
+        (pos.0 - ox, pos.1 - oy)
     }
 
     /// The group whose area (tab bar or text) contains the window point.
@@ -2908,6 +4027,8 @@ impl Shell {
     pub fn pointer_moved(&mut self, x: f32, y: f32) {
         self.ensure_layout();
         self.ed.mouse_pos = (x, y);
+        self.html_popup_mouse_moved(x, y);
+        self.update_hover_pending(x, y);
         let hot = self.splitter.or_else(|| self.splitter_at(x, y));
         self.update_divider_state(hot);
         if self.splitter.is_some() {
@@ -2990,6 +4111,7 @@ impl Shell {
             self.ensure_layout();
         }
         let over_editor = self.over_editor(x, y);
+        let over_panel = self.over_panel(x, y);
         self.ui.dispatch(&Event::PointerDown {
             pos,
             button,
@@ -2997,9 +4119,19 @@ impl Shell {
             mods: mods_from(mods),
         });
         self.process_actions();
+        if over_panel {
+            // Clicking the panel focuses its view; the editor regains focus
+            // on a click in its own area (and the find target with it).
+            self.ui.set_focus(Some(self.n.panel_embed));
+        } else if over_editor {
+            self.session.set_find_target(None);
+        }
         if over_editor && button == MouseButton::Right {
             self.editor_context_menu(x, y);
             return;
+        }
+        if over_panel && button == MouseButton::Left {
+            self.panel_mouse_down(mods_from(mods), u32::from(clicks));
         }
         if over_editor && button == MouseButton::Left {
             let (lx, ly) = self.local((x, y));
@@ -3010,6 +4142,17 @@ impl Shell {
                 self.editor_mouse_down(mods_from(mods), u32::from(clicks));
             }
         }
+        // A click hides the popup when a mouse flag asks for it (after the
+        // dispatch above, so a link click still navigates).
+        let flags = self.html_popup_flags();
+        if flags
+            & (crate::plugins::POPUP_HIDE_ON_MOUSE_MOVE
+                | crate::plugins::POPUP_HIDE_ON_MOUSE_MOVE_AWAY)
+            != 0
+        {
+            self.hide_html_popup();
+        }
+        self.html_popup_selection_changed();
     }
 
     /// A mouse button went up.
@@ -3039,6 +4182,7 @@ impl Shell {
         self.tab_drag = None;
         self.set_tab_drop(None);
         self.ed.drag = None;
+        self.ed.drag_panel = false;
         self.ed.minimap_drag = false;
         self.ed.autoscroll_last = None;
     }
@@ -3053,7 +4197,9 @@ impl Shell {
             delta: Point::new(-dx, -dy),
         });
         self.process_actions();
-        if !handled && self.over_editor(x, y) {
+        if !handled && self.over_panel(x, y) {
+            self.scroll_panel(dx, dy);
+        } else if !handled && self.over_editor(x, y) {
             // The group under the pointer scrolls, focused or not.
             let g = self
                 .group_at_point(pos)
@@ -3062,6 +4208,52 @@ impl Shell {
             self.frame = None;
             self.side_dirty = true;
         }
+        let flags = self.html_popup_flags();
+        if flags
+            & (crate::plugins::POPUP_HIDE_ON_MOUSE_MOVE
+                | crate::plugins::POPUP_HIDE_ON_MOUSE_MOVE_AWAY)
+            != 0
+        {
+            self.hide_html_popup();
+        }
+    }
+
+    /// Wheel scroll over the output panel: scrolls the panel's document and
+    /// stops following its caret unless the scroll reached the bottom.
+    fn scroll_panel(&mut self, dx: f32, dy: f32) {
+        let Some(doc) = self.shown_doc() else { return };
+        let mut sc = self.session.scroll_of(doc);
+        sc.0 -= dx;
+        sc.1 -= dy;
+        // Clamp like the frame build does, and follow only at the bottom.
+        let (lh, h) = match self.panel_frame.as_ref() {
+            Some(f) => (
+                frame::line_height(&f.font, f.scale_factor),
+                f.size_px.1 as f32,
+            ),
+            None => (self.line_height_px(), 1.0),
+        };
+        let lines = self
+            .session
+            .document(doc)
+            .map_or(1, |d| {
+                d.view()
+                    .fold_index()
+                    .visible_count(d.view().buffer().line_count())
+            })
+            .max(1);
+        let ex = self
+            .session
+            .document(doc)
+            .map_or(crate::phantoms::PhantomExtras::default(), |d| {
+                d.last_phantom_extras().clone()
+            });
+        let max = frame::max_scroll_y(lines, lh, h, &ex);
+        sc.1 = sc.1.clamp(0.0, max);
+        sc.0 = sc.0.max(0.0);
+        self.session.set_scroll_of(doc, sc);
+        self.panel_follow = sc.1 >= max - 1.0;
+        self.panel_dirty = true;
     }
 
     /// Scroll the editor by line-based wheel steps: `lines` of text lines.
@@ -3078,14 +4270,39 @@ impl Shell {
     pub fn view_geom(&self, doc: DocId) -> Option<crate::plugins::geom::ViewGeom> {
         let ses = &self.session;
         let d = ses.document(doc)?;
+        // The shown output panel's view is laid out in the panel embed.
+        let (size_px, origin_px) =
+            if self.shown_doc() == Some(doc) && self.panel_embed_rect().is_some() {
+                let r = self.panel_embed_rect().unwrap();
+                (
+                    (r.w.round() as u32, r.h.round() as u32),
+                    (r.x.round(), r.y.round()),
+                )
+            } else {
+                (self.editor_size(), self.origin())
+            };
+        // Phantom heights are rendered at the text width, with the window's
+        // measurer when it has one.
+        let font = ses.font().clone();
+        let width = d.text_area(size_px, self.scale).0 as f32;
+        let mut measurer;
+        let m: &mut dyn hl_ui::TextMeasure = match &self.text {
+            Some(t) => {
+                measurer = t.borrow_mut();
+                &mut *measurer
+            }
+            None => &mut hl_ui::MonoMeasure,
+        };
+        let extras = d.phantom_extras_ref(width, &font, self.scale, m);
         Some(crate::plugins::geom::ViewGeom {
-            font: ses.font().clone(),
+            font,
             scale: self.scale,
             scroll_px: ses.scroll_of(doc),
-            size_px: self.editor_size(),
-            origin_px: self.origin(),
-            gutter: true,
+            size_px,
+            origin_px,
+            gutter: d.show_gutter(),
             fold_buttons: d.fold_buttons(),
+            extras,
         })
     }
 
@@ -3096,6 +4313,9 @@ impl Shell {
         self.follow = false;
         self.frame = None;
         self.side_dirty = true;
+        if self.shown_doc() == Some(doc) {
+            self.panel_dirty = true;
+        }
     }
 
     /// `view.set_viewport_position`: scrolls `doc` to `xy` (DIPs).
@@ -3305,6 +4525,10 @@ impl Shell {
     }
 
     fn mouse_drag(&mut self) {
+        if self.ed.drag_panel {
+            self.panel_mouse_drag();
+            return;
+        }
         let Some(drag) = self.ed.drag.clone() else {
             return;
         };
@@ -3317,6 +4541,110 @@ impl Shell {
         let regions = drag.regions_at(view.buffer(), &view.settings().word_separators, p);
         if regions != view.selection().iter().collect::<Vec<_>>() {
             self.set_regions(regions);
+        }
+    }
+
+    // ---- input: output panel mouse -------------------------------------------------
+
+    /// Buffer position under a panel-local point.
+    fn panel_point_at(&mut self, x: f32, y: f32) -> Option<usize> {
+        self.ensure_frame();
+        let frame = self.panel_frame.as_ref()?;
+        let m = self.metrics.as_ref()?;
+        let doc = self.shown_doc()?;
+        let y = y.clamp(0.0, frame.size_px.1 as f32 - 1.0);
+        let d = self.session.document(doc)?;
+        let buf = d.view().buffer();
+        let view_has_folds = !d.view().folds().is_empty();
+        let hit = m.borrow_mut().hit_test(frame, x, y);
+        Some(match hit {
+            Some((i, col)) => {
+                let line = frame.lines[i].number;
+                if view_has_folds {
+                    d.view().display_line(line).pos_of(col)
+                } else {
+                    buf.line_region(line).a + col
+                }
+            }
+            None => buf.len(),
+        })
+    }
+
+    /// A click at panel-local `(x, y)`: sets the panel's selection (word /
+    /// line on repeated clicks, additive with primary, extending with
+    /// shift); a double click opens the result on that line, if any.
+    fn panel_mouse_down(&mut self, mods: Mods, count: u32) {
+        let (x, y) = self.panel_local(self.ed.mouse_pos);
+        let Some(p) = self.panel_point_at(x, y) else {
+            return;
+        };
+        let gran = Granularity::for_count(count);
+        let Some(doc) = self.shown_doc() else { return };
+        let (drag, regions, line) = {
+            let Some(d) = self.session.document(doc) else {
+                return;
+            };
+            let v = d.view();
+            let buf = v.buffer();
+            let seps = v.settings().word_separators.clone();
+            let existing: Vec<Region> = v.selection().iter().collect();
+            let drag = if mods.primary() {
+                Drag {
+                    base: existing,
+                    anchor: unit_at(buf, &seps, gran, p),
+                    gran,
+                }
+            } else if mods.shift && count == 1 && !existing.is_empty() {
+                let mut base = existing;
+                let last = base.pop().expect("non-empty");
+                Drag {
+                    base,
+                    anchor: Region::point(last.a),
+                    gran,
+                }
+            } else {
+                Drag {
+                    base: Vec::new(),
+                    anchor: unit_at(buf, &seps, gran, p),
+                    gran,
+                }
+            };
+            let regions = drag.regions_at(buf, &seps, p);
+            (drag, regions, buf.line_of(p))
+        };
+        self.ed.drag = Some(drag);
+        self.ed.drag_panel = true;
+        if let Some(d) = self.session.document_mut(doc) {
+            d.view_mut().set_selection(Selection::from_regions(regions));
+        }
+        self.panel_dirty = true;
+        if count >= 2 {
+            // A double click opens the result on that line, if any.
+            self.session.open_result_at_line(line);
+            self.drain_session();
+        }
+    }
+
+    /// Extends the panel's drag selection to the pointer.
+    fn panel_mouse_drag(&mut self) {
+        let Some(drag) = self.ed.drag.clone() else {
+            return;
+        };
+        let Some(doc) = self.shown_doc() else { return };
+        let (x, y) = self.panel_local(self.ed.mouse_pos);
+        let w = self.panel_embed_rect().map_or(0.0, |r| r.w);
+        let x = x.clamp(0.0, (w - 1.0).max(0.0));
+        let Some(p) = self.panel_point_at(x, y) else {
+            return;
+        };
+        let Some(d) = self.session.document_mut(doc) else {
+            return;
+        };
+        let view = d.view();
+        let regions = drag.regions_at(view.buffer(), &view.settings().word_separators, p);
+        if regions != view.selection().iter().collect::<Vec<_>>() {
+            d.view_mut().set_selection(Selection::from_regions(regions));
+            self.panel_dirty = true;
         }
     }
 
@@ -3364,7 +4692,7 @@ impl Shell {
             .as_ref()?
             .borrow_mut()
             .x_for_col(frame, &frame.lines[l], col);
-        let y = l as f32 * lh - frame.scroll_px.1;
+        let y = frame.row_tops()[l] - frame.scroll_px.1;
         let (ox, oy) = self.origin();
         let key = ((ox + x) as i32, (oy + y) as i32);
         if self.ed.last_ime == Some(key) {
@@ -3390,8 +4718,32 @@ impl Shell {
             self.abandon_tab_drag();
             return true;
         }
+        // Escape hides a visible plugin popup (and is consumed by it).
+        if press.key == Key::Escape
+            && press.mods == Modifiers::NONE
+            && self.session.doc.plugin_popup().is_some()
+        {
+            self.hide_html_popup();
+            return true;
+        }
+        // A typed character hides the popup when HIDE_ON_CHARACTER_EVENT.
+        let hide_on_char = text.is_some()
+            && self.html_popup_flags() & crate::plugins::POPUP_HIDE_ON_CHARACTER_EVENT != 0;
         self.ensure_layout();
         self.update_layout_env();
+        if self.panel_focused() {
+            // Keys go to the shown output panel's view; Escape hides the
+            // panel and returns the focus to the editor, as Sublime does.
+            if press.key == Key::Escape && press.mods == Modifiers::NONE {
+                self.hide_panel();
+                return true;
+            }
+            let target = self.shown_doc().unwrap_or(self.session.active_id());
+            let outcome = self.session.handle_press_in(target, press);
+            self.drain_session();
+            self.process_actions();
+            return !matches!(outcome, crate::session::KeyOutcome::Unbound);
+        }
         if !self.editor_focused() {
             let k = ui_key(&press);
             if k.code == KeyCode::Char('v')
@@ -3436,7 +4788,7 @@ impl Shell {
         let outcome = self.session.handle_press(press);
         self.drain_session();
         self.process_actions();
-        match outcome {
+        let handled = match outcome {
             crate::session::KeyOutcome::Ran
             | crate::session::KeyOutcome::Pending
             | crate::session::KeyOutcome::Consumed => true,
@@ -3448,11 +4800,19 @@ impl Shell {
                 {
                     let t = t.to_string();
                     self.run_command("insert", &json!({ "characters": t }));
-                    return true;
+                    true
+                } else {
+                    false
                 }
-                false
             }
+        };
+        // Hide rules that depend on the edit having landed: a typed
+        // character (HIDE_ON_CHARACTER_EVENT) or a selection change.
+        if hide_on_char {
+            self.hide_html_popup();
         }
+        self.html_popup_selection_changed();
+        handled
     }
 
     /// Committed text (IME): into the focused widget or the editor.
@@ -3757,42 +5117,310 @@ mod tests {
         assert_eq!(f.s.take_plugin_callbacks(), vec![(41, json!([-1]))]);
     }
 
+    /// A one-window `Workspace` over the test shell, for a real plugin host.
+    struct OneWs<'a>(&'a mut Shell);
+
+    impl crate::plugins::Workspace for OneWs<'_> {
+        fn window_keys(&self) -> Vec<u64> {
+            vec![self.0.session.key()]
+        }
+        fn session(&mut self, key: u64) -> Option<&mut Session> {
+            if key == self.0.session.key() {
+                Some(&mut self.0.session)
+            } else {
+                None
+            }
+        }
+        fn session_ref(&self, key: u64) -> Option<&Session> {
+            if key == self.0.session.key() {
+                Some(&self.0.session)
+            } else {
+                None
+            }
+        }
+        fn run_command(&mut self, _key: u64, name: &str, args: &Value) {
+            self.0.run_command(name, args);
+        }
+        fn shell(&mut self, _key: u64) -> Option<&mut Shell> {
+            Some(self.0)
+        }
+    }
+
+    #[test]
+    fn input_flow_records_and_pops_arguments() {
+        let mut flow = InputFlow {
+            command: "c".into(),
+            args: json!({"a": 1}),
+            steps: Vec::new(),
+            last_query: String::new(),
+        };
+        flow.steps.push(InputStep {
+            id: 1,
+            arg: "x".into(),
+            kind: InputKind::List,
+            placeholder: String::new(),
+            initial_text: String::new(),
+            initial_selection: Vec::new(),
+            breadcrumb: String::new(),
+            items: Vec::new(),
+            selected: -1,
+            confirmed: false,
+        });
+        flow.confirm_current(json!(2));
+        assert_eq!(flow.args, json!({"a": 1, "x": 2}));
+        assert!(flow.steps[0].confirmed);
+        let popped = flow.pop_step().unwrap();
+        assert_eq!(popped.arg, "x");
+        assert_eq!(flow.args, json!({"a": 1}));
+        assert!(flow.steps.is_empty());
+        assert!(flow.pop_step().is_none());
+    }
+
+    /// A plugin with a `ListInputHandler` chained into a `TextInputHandler`,
+    /// exposed in the palette by an args-less `.sublime-commands` entry.
+    const PICKER_PLUGIN: &str = r#"
+import sublime, sublime_plugin
+
+class PickThingCommand(sublime_plugin.WindowCommand):
+    def input(self, args):
+        return StageInputHandler()
+
+    def input_description(self):
+        return "Pick a stage"
+
+    def run(self, stage=None, note_text=None):
+        sublime.set_clipboard("ran:%s:%s" % (stage, note_text))
+
+class StageInputHandler(sublime_plugin.ListInputHandler):
+    def placeholder(self):
+        return "Stage"
+
+    def list_items(self):
+        return [("One", 1), ("Two", 2), "plain"]
+
+    def preview(self, item):
+        return "chose %r" % (item,)
+
+    def validate(self, item):
+        return item != 2
+
+    def next_input(self, args):
+        return NoteTextInputHandler()
+
+class NoteTextInputHandler(sublime_plugin.TextInputHandler):
+    def placeholder(self):
+        return "Note"
+
+    def description(self, text):
+        return "Note: %s" % (text,)
+
+    def preview(self, text):
+        return sublime.Html("<b>%d</b> chars" % len(text))
+
+    def validate(self, text):
+        return len(text) > 0
+
+    def next_input(self, args):
+        return None
+"#;
+
+    /// The real Python host: the palette switches into input mode for a
+    /// plugin command with an `input()` handler, walks the
+    /// ListInputHandler -> TextInputHandler chain (validate, preview,
+    /// breadcrumb, Escape-back) and runs the command with the collected args.
+    #[test]
+    fn real_host_palette_input_handler_chain_list_then_text() {
+        let has_python = std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_python {
+            eprintln!("python3 not found; skipping");
+            return;
+        }
+        // The package files must exist before the session scans Packages.
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("proj");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        for (n, c) in FILES {
+            std::fs::write(root.join(n), c).unwrap();
+        }
+        let data = t.path().join("data");
+        let pkg = data.join("Packages").join("Picker");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("picker.py"), PICKER_PLUGIN).unwrap();
+        std::fs::write(
+            pkg.join("Picker.sublime-commands"),
+            r#"[{"caption": "Pick thing", "command": "pick_thing"}]"#,
+        )
+        .unwrap();
+        let session = Session::with_args(
+            DataDirs::at(data.clone()),
+            &[root.join("a.txt"), root.join("b.txt")],
+            std::slice::from_ref(&root),
+            false,
+        )
+        .unwrap();
+        let mut s = Shell::new(session);
+        s.set_gfx(
+            Rc::new(RefCell::new(MonoMeasure)),
+            Rc::new(RefCell::new(Fake)),
+        );
+        s.resize((1000, 700), 1.0);
+        s.session
+            .run_command("select_by_index", &json!({ "index": 0 }));
+        s.ensure_layout();
+        let mut f = Fx { t, s };
+        let dirs = f.s.session.dirs().clone();
+        let host: crate::plugins::HostRef = Rc::new(RefCell::new(crate::plugins::PluginHost::new(
+            dirs,
+            "python3".into(),
+            std::sync::Arc::new(|| {}),
+        )));
+        {
+            let mut ws = OneWs(&mut f.s);
+            host.borrow_mut().start(&mut ws);
+        }
+        assert!(host.borrow_mut().is_running(), "host failed to start");
+        f.s.session.set_plugin_host(host.clone());
+        let key = f.s.session.key();
+
+        // Open the palette, pick the plugin entry (its file omits args).
+        f.run("show_overlay", json!({ "overlay": "command_palette" }));
+        assert!(f.s.overlay_visible());
+        f.typ("pick");
+        let rows = f.s.overlay_rows();
+        let at = rows
+            .iter()
+            .position(|r| r == "Pick thing")
+            .expect("entry listed");
+        for _ in 0..at {
+            f.key("down");
+        }
+        f.key("enter");
+        // Input mode: the list step, breadcrumb = input_description().
+        assert!(f.s.overlay_visible());
+        assert_eq!(f.s.overlay_rows(), ["One", "Two", "plain"]);
+        {
+            let o = f.s.overlay.as_ref().unwrap();
+            let flow = o.input.as_ref().unwrap();
+            assert_eq!(flow.command, "pick_thing");
+            assert_eq!(flow.steps.len(), 1);
+            assert_eq!(flow.steps[0].kind, InputKind::List);
+            assert_eq!(flow.steps[0].breadcrumb, "Pick a stage");
+            assert_eq!(flow.steps[0].placeholder, "Stage");
+        }
+        // Highlighting "Two" previews it as the row's detail line.
+        f.key("down");
+        {
+            let o = f.s.overlay.as_ref().unwrap();
+            let p = f.s.ui.widget::<QuickPanel>(o.panel).unwrap();
+            assert_eq!(p.items()[1].details, ["chose 2"]);
+        }
+        // "Two" fails validate: the palette stays in input mode.
+        f.key("enter");
+        assert!(f.s.overlay_visible());
+        assert_eq!(f.s.status_message(), Some("Invalid input"));
+        // Back up to "One" and confirm: the chain advances to the text step.
+        f.key("up");
+        f.key("enter");
+        {
+            let o = f.s.overlay.as_ref().unwrap();
+            let flow = o.input.as_ref().unwrap();
+            assert_eq!(flow.steps.len(), 2);
+            assert_eq!(flow.steps[1].kind, InputKind::Text);
+            assert_eq!(flow.steps[1].breadcrumb, "Note: 1");
+            assert_eq!(flow.steps[1].placeholder, "Note");
+            assert_eq!(flow.args, json!({ "stage": 1 }));
+        }
+        // Escape pops back to the list step (its arg is dropped).
+        f.key("escape");
+        {
+            let o = f.s.overlay.as_ref().unwrap();
+            let flow = o.input.as_ref().unwrap();
+            assert_eq!(flow.steps.len(), 1);
+            assert_eq!(flow.steps[0].kind, InputKind::List);
+            // The confirmed list arg survives; only the popped step's is dropped.
+            assert_eq!(flow.args, json!({ "stage": 1 }));
+        }
+        assert_eq!(f.s.overlay_rows(), ["One", "Two", "plain"]);
+        // Confirm "One" again, then type the note: the live preview row shows
+        // the Html preview stripped to plain text.
+        f.key("enter");
+        f.typ("ab");
+        assert_eq!(f.s.overlay_rows(), ["2 chars"]);
+        f.key("enter");
+        // The chain is over: the palette closed and the command was queued
+        // with both arguments.
+        assert!(!f.s.overlay_visible());
+        let unknown = f.s.session.take_unknown_commands();
+        assert_eq!(unknown.len(), 1);
+        let (name, args, doc) = &unknown[0];
+        assert_eq!(name, "pick_thing");
+        assert_eq!(*args, json!({ "stage": 1, "note_text": "ab" }));
+        let doc = *doc;
+        let mut ws = OneWs(&mut f.s);
+        assert!(
+            host.borrow_mut()
+                .run_command(&mut ws, key, Some(doc), name, args)
+        );
+        assert_eq!(f.s.session.clipboard_get(), "ran:1:ab");
+        host.borrow_mut().shutdown();
+    }
+
     #[test]
     fn plugin_output_panel_lifecycle_and_display() {
         let mut f = fx(FILES, true);
         let tabs = f.s.session.doc_ids();
-        let id = f.s.create_output_panel("log", false);
+        let id = f.s.session.create_output_panel("log", false);
         // A hidden document: no tab, not among the window's views.
         assert!(!f.s.session.window().contains(id));
         assert_eq!(f.s.session.doc_ids(), tabs);
-        assert_eq!(f.s.panel_doc("log"), Some(id));
-        assert_eq!(f.s.panel_doc("nope"), None);
-        assert_eq!(f.s.panel_names(), ["output.log"]);
+        assert_eq!(f.s.session.find_output_panel("log"), Some(id));
+        assert_eq!(f.s.session.find_output_panel("nope"), None);
+        assert_eq!(f.s.session.panel_names(), ["output.log"]);
         // Unlisted panels are not listed.
-        f.s.create_output_panel("secret", true);
-        assert_eq!(f.s.panel_names(), ["output.log"]);
+        f.s.session.create_output_panel("secret", true);
+        assert_eq!(f.s.session.panel_names(), ["output.log"]);
         // It is a writable scratch document.
         let doc = f.s.session.document_mut(id).unwrap();
         doc.view_mut().edit_replace(Region::point(0), "one\ntwo\n");
         assert!(doc.is_scratch());
-        // show_panel shows it in the output widget and reports active_panel.
+        // show_panel shows it as a real view in the panel area and focuses it.
         f.run("show_panel", json!({"panel": "output.log"}));
         assert!(f.s.output_panel_visible());
         assert_eq!(f.s.active_panel().as_deref(), Some("output.log"));
-        assert_eq!(f.s.output_panel_lines(), ["one", "two", ""]);
-        // Edits refresh the display (change count).
+        assert_eq!(f.s.ui.focused(), Some(f.s.n.panel_embed));
+        f.s.paint();
+        let (embed, frame) = f.s.panel_frame().expect("panel frame after paint");
+        assert_eq!(embed, f.s.n.panel_embed);
+        assert_eq!(
+            frame
+                .lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>(),
+            ["one", "two", ""]
+        );
+        assert!(
+            f.s.editor_frames()
+                .iter()
+                .any(|(n, _)| *n == f.s.n.panel_embed)
+        );
+        // Edits refresh the panel's view on the next paint.
         f.s.session
             .document_mut(id)
             .unwrap()
             .view_mut()
             .edit_replace(Region::point(8), "three\n");
-        f.s.sync_output_panel();
+        f.s.paint();
         assert_eq!(f.s.output_panel_lines(), ["one", "two", "three", ""]);
-        // toggle hides it again.
+        // toggle hides it again and returns the focus to the editor.
         f.run("show_panel", json!({"panel": "output.log", "toggle": true}));
         assert!(!f.s.output_panel_visible());
         assert_eq!(f.s.active_panel(), None);
-        // The build panel still works and takes over the widget.
+        assert_eq!(f.s.ui.focused(), Some(f.s.n.embed));
+        // The build panel takes over the same area.
         f.run("show_panel", json!({"panel": "output.exec"}));
         assert!(f.s.output_panel_visible());
         assert_eq!(f.s.active_panel().as_deref(), Some("output.exec"));
@@ -3804,13 +5432,105 @@ mod tests {
         f.run("show_panel", json!({"panel": "output.log"}));
         assert!(f.s.output_panel_visible());
         f.s.destroy_output_panel("log");
-        assert_eq!(f.s.panel_doc("log"), None);
+        assert_eq!(f.s.session.find_output_panel("log"), None);
         assert!(f.s.session.document(id).is_none());
         assert!(!f.s.output_panel_visible());
         assert_eq!(f.s.active_panel(), None);
         // An unknown output panel is a no-op with a log line.
         f.run("show_panel", json!({"panel": "output.unknown"}));
         assert!(!f.s.output_panel_visible());
+    }
+
+    #[test]
+    fn panel_view_selection_copy_and_escape() {
+        let mut f = fx(FILES, false);
+        let id = f.s.session.create_output_panel("log", false);
+        f.s.session
+            .document_mut(id)
+            .unwrap()
+            .view_mut()
+            .edit_replace(Region::point(0), "alpha beta\ngamma delta\n");
+        f.run("show_panel", json!({"panel": "output.log"}));
+        f.s.paint();
+        assert_eq!(f.s.ui.focused(), Some(f.s.n.panel_embed));
+        // A click in the panel selects in the panel's document (not the editor).
+        let r = f.s.ui.rect(f.s.n.panel_embed).unwrap();
+        click(&mut f, r.x + 60.0, r.y + 10.0); // row 0, col 3 with the fake metrics
+        let sel = f.s.session.document(id).unwrap().view().selection().clone();
+        assert_eq!(sel.iter().collect::<Vec<_>>(), vec![Region::point(3)]);
+        assert_eq!(
+            f.s.session
+                .doc
+                .view()
+                .selection()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Region::point(0)]
+        );
+        // Keys go to the panel while it is focused: "down" moves its caret.
+        f.key("down");
+        assert_eq!(
+            f.s.session
+                .document(id)
+                .unwrap()
+                .view()
+                .selection()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Region::point(14)]
+        );
+        // Copy (primary+c) copies the panel's selection.
+        f.key("primary+a");
+        f.key("primary+c");
+        assert_eq!(f.s.session.clipboard_get(), "alpha beta\ngamma delta\n");
+        // Escape hides the panel and returns focus to the editor.
+        f.key("escape");
+        assert!(!f.s.output_panel_visible());
+        assert_eq!(f.s.ui.focused(), Some(f.s.n.embed));
+        // Clicking the editor moves the focus (and the find target) back.
+        f.run("show_panel", json!({"panel": "output.log"}));
+        let e = f.s.ui.rect(f.s.n.embed).unwrap();
+        click(&mut f, e.x + 100.0, e.y + 100.0);
+        assert_eq!(f.s.ui.focused(), Some(f.s.n.embed));
+        assert_eq!(f.s.session.find_doc_id(), None);
+    }
+
+    #[test]
+    fn panel_view_result_navigation_and_read_only() {
+        let mut f = build_fx("true");
+        let id = f.s.session.create_output_panel("log", false);
+        {
+            let doc = f.s.session.document_mut(id).unwrap();
+            doc.view_mut()
+                .edit_replace(Region::point(0), "x.rs:2:1: warning: hmm\nplain line\n");
+            let vs = doc.settings().unwrap().clone();
+            vs.set(
+                "result_file_regex",
+                json!(r"^(?P<file>[^:]+):(?P<line>\d+):(?P<column>\d+): (?P<message>.*)$"),
+            );
+            vs.set("result_base_dir", json!(f.t.path().join("proj")));
+            vs.set("gutter", json!(false));
+            vs.set("line_numbers", json!(false));
+            doc.set_read_only(true);
+            doc.apply_settings();
+        }
+        f.run("show_panel", json!({"panel": "output.log"}));
+        f.s.paint();
+        // The panel's gutter settings are honoured in its frame.
+        let (_, frame) = f.s.panel_frame().unwrap();
+        assert!(!frame.gutter);
+        // The panel is the result-navigation target: F4 opens x.rs at 2:1.
+        f.run("next_result", json!({}));
+        assert!(f.s.session.doc.path().unwrap().ends_with("x.rs"));
+        assert_eq!(f.s.session.doc.caret(), (1, 0));
+        // A read-only panel refuses edits (user and plugin paths).
+        assert!(f.s.session.document(id).unwrap().is_read_only());
+        f.run("show_panel", json!({"panel": "output.log"}));
+        f.key("a");
+        assert_eq!(
+            f.s.session.document(id).unwrap().view().buffer().text(),
+            "x.rs:2:1: warning: hmm\nplain line\n"
+        );
     }
 
     const RS: &[(&str, &str)] = &[
@@ -4139,6 +5859,10 @@ mod tests {
                 "region.redish".into(),
                 "bookmark".into(),
                 0,
+                Vec::new(),
+                String::new(),
+                None,
+                None,
             );
             doc.add_plugin_regions(
                 "ghost".into(),
@@ -4146,6 +5870,10 @@ mod tests {
                 "".into(),
                 "".into(),
                 512 | 2, // HIDDEN | HIDE_ON_MINIMAP
+                Vec::new(),
+                String::new(),
+                None,
+                None,
             );
         }
         f.s.paint();
@@ -4271,26 +5999,34 @@ mod tests {
         let mut f = build_fx(script);
         f.run("build", json!({}));
         assert!(f.s.output_panel_visible());
+        // The build output is the `exec` panel's document now.
+        let exec = f.s.session.find_output_panel("exec").expect("exec panel");
         wait_build(&mut f);
-        let lines = f.s.session.build_state().lines().to_vec();
+        let lines = f.s.session.build_lines();
         assert_eq!(lines[0], "x.rs:3:5: error: boom");
         assert_eq!(lines[1], "");
         assert!(
             lines[2].starts_with("[Finished in ") && lines[2].ends_with("s with exit code 2]"),
             "{lines:?}"
         );
-        assert_eq!(f.s.session.build_state().error_lines(), vec![0]);
-        let errs = f.s.session.build_state().errors();
-        assert_eq!((errs[0].line, errs[0].column), (Some(3), Some(5)));
-        assert!(errs[0].file.ends_with("proj/x.rs"));
-        // The panel shows it after the next paint.
-        f.s.paint();
         assert_eq!(
-            f.s.ui
-                .widget::<OutputView>(f.s.n.output)
-                .unwrap()
-                .line_count(),
-            3
+            f.s.session.document(exec).unwrap().view().buffer().text(),
+            lines.join("\n")
+        );
+        let errs = f.s.session.build_errors();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, 0, "the error is on output line 0");
+        assert_eq!((errs[0].1.line, errs[0].1.column), (Some(3), Some(5)));
+        assert!(errs[0].1.file.ends_with("proj/x.rs"));
+        // The panel shows it after the next paint, as a real view.
+        f.s.paint();
+        let (_, frame) = f.s.panel_frame().expect("panel frame");
+        assert!(!frame.gutter, "output panels show no gutter");
+        assert_eq!(frame.lines[0].text.as_str(), "x.rs:3:5: error: boom");
+        assert!(
+            f.s.editor_frames()
+                .iter()
+                .any(|(n, _)| *n == f.s.n.panel_embed)
         );
         // F4 opens x.rs at line 3, column 5 and reports the message.
         f.run("next_result", json!({}));
@@ -4313,9 +6049,10 @@ mod tests {
         f.run("build", json!({}));
         wait_build(&mut f);
         f.s.paint();
-        let r = f.s.ui.rect(f.s.n.output).unwrap();
-        // The first output line sits just under the panel's top padding.
-        let (x, y) = (r.x + 40.0, r.y + 14.0);
+        let r = f.s.ui.rect(f.s.n.panel_embed).unwrap();
+        // The first output line is the first frame row (20 px with the fake
+        // metrics); a column inside the text area.
+        let (x, y) = (r.x + 60.0, r.y + 10.0);
         f.s.pointer_down(x, y, MouseButton::Left, Modifiers::NONE);
         f.s.pointer_up(x, y, MouseButton::Left, Modifiers::NONE);
         f.s.pointer_down(x, y, MouseButton::Left, Modifiers::NONE);
@@ -4331,9 +6068,10 @@ mod tests {
         assert!(f.s.session.build_state().is_running());
         f.run("cancel_build", json!({}));
         wait_build(&mut f);
-        assert_eq!(
-            f.s.session.build_state().lines().last().unwrap(),
-            "[Cancelled]"
+        assert!(
+            f.s.session.build_lines().iter().any(|l| l == "[Cancelled]"),
+            "{:?}",
+            f.s.session.build_lines()
         );
     }
 
@@ -4379,7 +6117,7 @@ mod tests {
         f.typ("// hi");
         f.run("build", json!({"system": "Tmp"}));
         wait_build(&mut f);
-        assert_eq!(f.s.session.build_state().lines()[0], "// hifn main() {");
+        assert_eq!(f.s.session.build_lines()[0], "// hifn main() {");
     }
 
     #[test]

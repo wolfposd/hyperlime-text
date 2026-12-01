@@ -22,9 +22,12 @@ import _hl_ipc
 # Hyperlime's own and form part of the editor/host protocol.
 # ---------------------------------------------------------------------------
 
-# find / find_all flags
+# find / find_all flags (FindFlags in the public API docs)
 LITERAL = 1
 IGNORECASE = 2
+WHOLEWORD = 4
+REVERSE = 8
+WRAP = 16
 
 # Selector / context operators
 OP_EQUAL = 0
@@ -79,6 +82,7 @@ COOPERATE_WITH_AUTO_COMPLETE = 2
 HIDE_ON_MOUSE_MOVE = 4
 HIDE_ON_MOUSE_MOVE_AWAY = 8
 KEEP_ON_SELECTION_MODIFIED = 16
+HIDE_ON_CHARACTER_EVENT = 32
 HOVER_TEXT = 1
 HOVER_GUTTER = 2
 HOVER_MARGIN = 3
@@ -142,6 +146,7 @@ _env = {
     "installed_packages_path": "",
     "cache_path": "",
     "user_dir": "",
+    "executable_path": "",
     "platform": "linux",
     "arch": "x64",
     "version": 4200,
@@ -150,12 +155,13 @@ _env = {
 
 
 def _init(packages_path="", installed_packages_path="", cache_path="", user_dir="",
-          platform="linux", arch="x64", version=4200, channel="stable", **_ignored):
+          executable_path="", platform="linux", arch="x64", version=4200,
+          channel="stable", **_ignored):
     """Record the values given by ``host.init``."""
     _env.update(
         packages_path=packages_path, installed_packages_path=installed_packages_path,
-        cache_path=cache_path, user_dir=user_dir, platform=platform, arch=arch,
-        version=version, channel=channel)
+        cache_path=cache_path, user_dir=user_dir, executable_path=executable_path,
+        platform=platform, arch=arch, version=version, channel=channel)
 
 
 # (view_id, edit_token) while the host serves an ``event.on_pre_save``
@@ -180,8 +186,8 @@ def cache_path():
 
 
 def executable_path():
-    """Path of the editor executable (unknown to the host: empty)."""
-    return ""
+    """Path of the editor executable."""
+    return _env["executable_path"]
 
 
 def platform():
@@ -379,7 +385,11 @@ def load_binary_resource(name):
 
 
 def load_settings(base_name):
-    """Settings object for ``<base_name>`` (``X.sublime-settings``)."""
+    """Settings object for ``<base_name>`` (``X.sublime-settings``).
+
+    The name is a file name, not a path: any directory part is dropped.
+    """
+    base_name = base_name.replace("\\", "/").rsplit("/", 1)[-1]
     return Settings({"file": base_name})
 
 
@@ -388,7 +398,7 @@ def save_settings(base_name):
     _hl_ipc.call("settings.save", file=base_name)
 
 
-# -- syntaxes / color schemes (stubs) ---------------------------------------
+# -- syntaxes / color schemes -------------------------------------------------
 
 class Syntax(object):
     """Description of a syntax definition."""
@@ -409,21 +419,102 @@ class Syntax(object):
         return "Syntax(%r)" % (self.path,)
 
 
+def _syntax_of(d):
+    """Editor syntax dict -> :class:`Syntax` (``None`` for a null answer)."""
+    if not d:
+        return None
+    return Syntax(d.get("path", ""), d.get("name", ""),
+                  bool(d.get("hidden", False)), d.get("scope", ""))
+
+
 def list_syntaxes():
-    """STUB: no syntax index in the host."""
-    return []
+    """All known syntaxes, as :class:`Syntax` objects."""
+    return [_syntax_of(d) for d in _hl_ipc.call("app.list_syntaxes") or []]
 
 
 def find_syntax_by_name(name):
-    return []
+    """Syntaxes whose name matches exactly."""
+    return [_syntax_of(d) for d in
+            _hl_ipc.call("app.find_syntax_by_name", name=name) or []]
+
+
+def find_syntax_by_scope(scope):
+    """Syntaxes whose base scope matches exactly."""
+    return [_syntax_of(d) for d in
+            _hl_ipc.call("app.find_syntax_by_scope", scope=scope) or []]
 
 
 def find_syntax_for_file(path, first_line=""):
-    return None
+    """The syntax a file would get (extension, settings, first line)."""
+    return _syntax_of(_hl_ipc.call("app.find_syntax_for_file", path=path,
+                                   first_line=first_line or ""))
 
 
 def syntax_from_path(path):
-    return None
+    """The syntax for a specific path."""
+    return _syntax_of(_hl_ipc.call("app.syntax_from_path", path=path))
+
+
+class SymbolLocation(object):
+    """A file that contains a symbol (see ``Window.symbol_locations``)."""
+
+    def __init__(self, path, display_name, row, col, syntax, type=0, kind=None):
+        self.path = path
+        self.display_name = display_name
+        self.row = row
+        self.col = col
+        self.syntax = syntax
+        self.type = type
+        self.kind = kind
+
+    def __repr__(self):
+        return "SymbolLocation(%r, %r, %d, %d)" % (
+            self.display_name, self.syntax, self.row, self.col)
+
+
+def _symbol_location_of(d):
+    return SymbolLocation(d.get("path", ""), d.get("display_name", ""),
+                          d.get("row", 0), d.get("col", 0), d.get("syntax", ""),
+                          d.get("type", 0), d.get("kind"))
+
+
+class Sheet(object):
+    """A content container (a tab) within a window.
+
+    Text sheets are identified by their view handle, so ``id()`` equals the
+    view's id and ``view()`` is that view.
+    """
+
+    def __init__(self, sheet_id):
+        self._id = sheet_id
+
+    def id(self):
+        return self._id
+
+    def window(self):
+        wid = View(self._id).window()
+        return Window(wid.id()) if wid else None
+
+    def view(self):
+        v = View(self._id)
+        return v if v.is_valid() else None
+
+    def name(self):
+        v = self.view()
+        return v.name() if v else None
+
+    def file_name(self):
+        v = self.view()
+        return v.file_name() if v else None
+
+    def __eq__(self, other):
+        return isinstance(other, Sheet) and other._id == self._id
+
+    def __hash__(self):
+        return hash(("sheet", self._id))
+
+    def __repr__(self):
+        return "Sheet(%d)" % self._id
 
 
 def list_color_schemes():
@@ -862,6 +953,20 @@ class ListInputItem(object):
         self.kind = kind
 
 
+class Html(object):
+    """A string of minihtml. Only the plain text is used for now: the
+    editor strips the tags when displaying it (e.g. a `preview()` result)."""
+
+    def __init__(self, text):
+        self.text = text
+
+    def __str__(self):
+        return self.text
+
+    def __repr__(self):
+        return "Html(%r)" % (self.text,)
+
+
 class CompletionItem(object):
     def __init__(self, trigger, annotation="", completion="", completion_format=0,
                  kind=KIND_AMBIGUOUS, details=""):
@@ -902,17 +1007,19 @@ def _quick_item(item):
 
 
 # ---------------------------------------------------------------------------
-# Phantoms (stubs)
+# Phantoms
 # ---------------------------------------------------------------------------
 
 class Phantom(object):
-    """A block of HTML anchored to a region. STUB: kept but not displayed."""
+    """A block of HTML anchored to a region. `id` is assigned by the editor
+    when the phantom is added (`View.add_phantom` / `PhantomSet.update`)."""
 
     def __init__(self, region, content, layout, on_navigate=None):
         self.region = region
         self.content = content
         self.layout = layout
         self.on_navigate = on_navigate
+        self.id = None
 
     def __eq__(self, other):
         return (isinstance(other, Phantom) and self.region == other.region
@@ -926,7 +1033,9 @@ class Phantom(object):
 
 
 class PhantomSet(object):
-    """A keyed set of phantoms. STUB: remembers the phantoms only."""
+    """A keyed set of phantoms on a view. `update` diffs the new list against
+    the current one by (region, content, layout) and only adds/erases what
+    changed, so unchanged phantoms keep their id (and position)."""
 
     def __init__(self, view, key=""):
         self.view = view
@@ -934,7 +1043,35 @@ class PhantomSet(object):
         self.phantoms = []
 
     def update(self, phantoms):
-        self.phantoms = list(phantoms)
+        new = list(phantoms)
+        old = self.phantoms
+        used = set()
+        kept = []
+        for p in new:
+            match = None
+            for i, q in enumerate(old):
+                if i in used:
+                    continue
+                if (q.region == p.region and q.content == p.content
+                        and q.layout == p.layout):
+                    match = i
+                    break
+            if match is not None:
+                used.add(match)
+                q = old[match]
+                q.region = p.region
+                q.content = p.content
+                q.layout = p.layout
+                q.on_navigate = p.on_navigate
+                kept.append(q)
+            else:
+                p.id = self.view.add_phantom(self.key, p.region, p.content,
+                                             p.layout, p.on_navigate)
+                kept.append(p)
+        for i, q in enumerate(old):
+            if i not in used and q.id is not None:
+                self.view.erase_phantom_by_id(q.id)
+        self.phantoms = kept
 
 
 # ---------------------------------------------------------------------------
@@ -996,7 +1133,10 @@ class View(object):
         return []
 
     def sheet(self):
-        return None
+        """The Sheet for this view, if displayed in one (text sheets are
+        identified by the view handle)."""
+        sid = self._c("view.sheet")
+        return Sheet(sid) if sid else None
 
     def element(self):
         return self._c("view.element")
@@ -1050,6 +1190,10 @@ class View(object):
 
     def close(self):
         return bool(self._c("view.close"))
+
+    def retarget(self, new_fname):
+        """Change the file path the buffer will save to."""
+        self._c("view.retarget", new_fname=new_fname)
 
     def settings(self):
         return Settings({"view": self.view_id})
@@ -1184,8 +1328,9 @@ class View(object):
         return list(self._c("view.context_backtrace", point=point) or [])
 
     def find_by_selector(self, selector):
-        """STUB: returns no regions."""
-        return []
+        """All regions in the file whose scope matches ``selector`` (adjacent
+        matched tokens are merged by the editor)."""
+        return _regions_of(self._c("view.find_by_selector", selector=selector))
 
     def syntax(self):
         d = self._c("view.syntax")
@@ -1195,9 +1340,15 @@ class View(object):
                       d.get("scope", ""))
 
     def assign_syntax(self, syntax):
+        """Sets the syntax of the view: a Syntax, a resource path
+        (``Packages/Rust/Rust.sublime-syntax``) or a scope (``scope:...``)."""
         if isinstance(syntax, Syntax):
             syntax = syntax.path
         self._c("view.assign_syntax", syntax=syntax)
+
+    def set_syntax_file(self, path):
+        """Sets the syntax from a syntax definition file's path."""
+        self._c("view.assign_syntax", syntax=path)
 
     # -- status / regions ---------------------------------------------------
 
@@ -1212,8 +1363,26 @@ class View(object):
 
     def add_regions(self, key, regions, scope="", icon="", flags=0, annotations=None,
                     annotation_color="", on_navigate=None, on_close=None):
-        self._c("view.add_regions", key=key, regions=[_rg(r) for r in regions], scope=scope,
-                icon=icon, flags=flags)
+        """Adds the regions under `key`, drawn per `flags`/`scope`/`icon`.
+        `annotations` is one minihtml string per region, drawn right-aligned
+        at the end of the region's last line with a left border in
+        `annotation_color`; `on_navigate(href)` fires on a link click in an
+        annotation and `on_close()` when the set is replaced or erased."""
+        params = {
+            "key": key,
+            "regions": [_rg(r) for r in regions],
+            "scope": scope,
+            "icon": icon,
+            "flags": flags,
+            "annotations": list(annotations) if annotations else [],
+            "annotation_color": annotation_color,
+        }
+        group = []
+        if on_navigate is not None:
+            params["navigate_token"] = _new_token(on_navigate, group, False)
+        if on_close is not None:
+            params["close_token"] = _new_token(on_close, group, True)
+        self._c("view.add_regions", **params)
 
     def get_regions(self, key):
         return _regions_of(self._c("view.get_regions", key=key))
@@ -1292,33 +1461,74 @@ class View(object):
     def indented_region(self, point):
         return _region_of(self._c("view.indented_region", point=point))
 
+    # -- phantoms ---------------------------------------------------------------
+
+    def add_phantom(self, key, region, content, layout, on_navigate=None):
+        """Adds a phantom under `key` and returns its id. The phantom is
+        drawn per `layout` (`LAYOUT_INLINE`/`BELOW`/`BLOCK`); link clicks
+        fire `on_navigate(href)`."""
+        params = {
+            "key": key,
+            "region": _rg(region),
+            "content": content,
+            "layout": layout,
+        }
+        if on_navigate is not None:
+            params["navigate_token"] = _new_token(on_navigate, [], False)
+        return self._c("view.add_phantom", **params)
+
+    def erase_phantoms(self, key):
+        """Erases every phantom registered under `key`."""
+        self._c("view.erase_phantoms", key=key)
+
+    def erase_phantom_by_id(self, phantom_id):
+        """Erases the phantom with the given id."""
+        self._c("view.erase_phantom_by_id", id=phantom_id)
+
+    def query_phantom(self, phantom_id):
+        """The region of the phantom `phantom_id`, mapped to the current
+        text (`Region(-1, -1)` when there is no such phantom)."""
+        return _region_of(self._c("view.query_phantom", id=phantom_id))
+
+    def query_phantoms(self, ids):
+        """The regions of the phantoms `ids`, in order (each `Region(-1,
+        -1)` when not found)."""
+        return _regions_of(self._c("view.query_phantoms", ids=list(ids)))
+
     # -- stubs ----------------------------------------------------------------
 
     def command_history(self, index, modifying_only=False):
         return ("", None, 0)
 
-    def add_phantom(self, key, region, content, layout, on_navigate=None):
-        """STUB: phantoms are not displayed."""
-        return 0
-
-    def erase_phantoms(self, key):
-        pass
-
-    def erase_phantom_by_id(self, pid):
-        pass
-
     def show_popup(self, content, flags=0, location=-1, max_width=320, max_height=240,
                    on_navigate=None, on_hide=None):
-        """STUB: popups are not displayed."""
+        """Show a popup of minihtml `content` at `location` (a point, or -1
+        for the caret). `on_navigate(href)` runs when a link is clicked;
+        `on_hide()` runs when the popup is hidden."""
+        group = []
+        params = {
+            "content": content,
+            "flags": flags,
+            "location": location,
+            "max_width": max_width,
+            "max_height": max_height,
+        }
+        if on_navigate is not None:
+            params["navigate_token"] = _new_token(on_navigate, group, False)
+        if on_hide is not None:
+            params["hide_token"] = _new_token(on_hide, group, True)
+        self._c("view.show_popup", **params)
 
     def update_popup(self, content):
-        pass
+        """Replace the content of the visible popup."""
+        self._c("view.update_popup", content=content)
 
     def hide_popup(self):
-        pass
+        """Hide the popup (fires `on_hide`)."""
+        self._c("view.hide_popup")
 
     def is_popup_visible(self):
-        return False
+        return bool(self._c("view.is_popup_visible"))
 
     def is_auto_complete_visible(self):
         return False
@@ -1449,7 +1659,9 @@ class Window(object):
         self._c("window.show_quick_panel", **params)
 
     def show_input_panel(self, caption, initial_text, on_done, on_change, on_cancel):
-        """Show an input panel; returns the input view (or None)."""
+        """Show an input panel; returns the input view. The input field is a
+        widget, not a Document, so there is no input view yet and this
+        returns None (handle 0)."""
         group = []
         params = {
             "caption": caption,
@@ -1462,6 +1674,10 @@ class Window(object):
         return _view_or_none(self._c("window.show_input_panel", **params))
 
     def create_output_panel(self, name, unlisted=False):
+        """Create (or get) an output panel: a hidden scratch view shown in
+        the bottom panel area by ``show_panel {"panel": "output.NAME"}``.
+        The panel is a real editor view (selection, copy, find, syntax,
+        ``result_*`` navigation); ``view.element`` is ``"output.NAME"``."""
         return View(self._c("window.create_output_panel", name=name, unlisted=bool(unlisted)))
 
     def get_output_panel(self, name):
@@ -1485,10 +1701,28 @@ class Window(object):
     # -- stubs --------------------------------------------------------------
 
     def get_layout(self):
-        return {"cols": [0.0, 1.0], "rows": [0.0, 1.0], "cells": [[0, 0, 1, 1]]}
+        """Deprecated alias of :meth:`layout`."""
+        return self.layout()
+
+    def layout(self):
+        """The group layout: ``{"cols", "rows", "cells"}``."""
+        return self._c("window.layout")
 
     def set_layout(self, layout):
-        pass
+        """Set the group layout (same shape as :meth:`layout`)."""
+        self._c("window.set_layout", layout=layout)
+
+    def sheets(self):
+        """All open sheets of the window, in order."""
+        return [Sheet(v) for v in self._c("window.sheets") or []]
+
+    def select_sheets(self, sheets):
+        """Change the selected sheets of the entire window."""
+        self._c("window.select_sheets", sheet_ids=[s.id() for s in sheets])
+
+    def active_sheet(self):
+        v = self.active_view()
+        return v.sheet() if v else None
 
     def is_sidebar_visible(self):
         return False
@@ -1503,13 +1737,18 @@ class Window(object):
         return True
 
     def lookup_symbol_in_index(self, symbol):
-        return []
+        """Locations of ``symbol`` across the project. The project index is
+        not built yet, so this scans the open files."""
+        return [_symbol_location_of(d) for d in
+                self._c("window.lookup_symbol_in_index", symbol=symbol) or []]
 
     def lookup_symbol_in_open_files(self, symbol):
-        return []
+        """Locations of ``symbol`` in the open files."""
+        return [_symbol_location_of(d) for d in
+                self._c("window.lookup_symbol_in_open_files", symbol=symbol) or []]
 
     def symbol_locations(self, sym, source=0, type=0, kind_id=0, kind_letter=""):
-        return []
+        return self.lookup_symbol_in_index(sym)
 
     def bring_to_front(self):
         pass

@@ -86,6 +86,23 @@ class ViewApiTests(HostTestCase):
         self.assertEqual(v.find("world", 0), Region(6, 11))
         self.assertEqual(v.find("nope", 0), Region(-1, -1))
 
+    def test_read_only_and_syntax_assignment(self):
+        v = self.view
+        self.assertFalse(v.is_read_only())
+        v.set_read_only(True)
+        self.assertTrue(v.is_read_only())
+        self.assertEqual(self.editor.called("view.set_read_only"),
+                         [{"view_id": self.vid, "flag": True}])
+        v.set_read_only(False)
+        v.assign_syntax(sublime.Syntax("Packages/Rust/Rust.sublime-syntax", "Rust",
+                                       False, "source.rust"))
+        self.assertEqual(self.editor.called("view.assign_syntax")[-1]["syntax"],
+                         "Packages/Rust/Rust.sublime-syntax")
+        v.set_syntax_file("Packages/Python/Python.sublime-syntax")
+        self.assertEqual(self.editor.called("view.assign_syntax")[-1]["syntax"],
+                         "Packages/Python/Python.sublime-syntax")
+        self.assertEqual(v.syntax().name, "Python")
+
     def test_handles_map_zero_to_none(self):
         wid = self.editor.add_window()  # empty window: no active view
         self.assertIsNone(sublime.Window(wid).active_view())
@@ -220,11 +237,194 @@ class ViewApiTests(HostTestCase):
                      "MONOSPACE_FONT", "HOVER_TEXT", "INHIBIT_WORD_COMPLETIONS"):
             self.assertTrue(hasattr(sublime, name), name)
 
-    def test_phantom_stubs(self):
-        ps = sublime.PhantomSet(self.view, "k")
-        ps.update([sublime.Phantom(Region(0, 1), "<b>x</b>", sublime.LAYOUT_INLINE)])
-        self.assertEqual(len(ps.phantoms), 1)
+    def test_phantoms_add_query_erase(self):
+        v = self.view
+        pid = v.add_phantom("k", Region(0, 1), "<b>x</b>", sublime.LAYOUT_BELOW,
+                            on_navigate=lambda href: None)
+        self.assertIsInstance(pid, int)
+        self.assertEqual(v.query_phantom(pid), Region(0, 1))
+        self.assertEqual(v.query_phantom(999), Region(-1, -1))
+        self.assertEqual(v.query_phantoms([pid, 999]), [Region(0, 1), Region(-1, -1)])
+        # The on_navigate callback got a token registered.
+        adds = self.editor.called("view.add_phantom")
+        self.assertEqual(adds[-1]["key"], "k")
+        self.assertEqual(adds[-1]["region"], [0, 1])
+        self.assertEqual(adds[-1]["layout"], sublime.LAYOUT_BELOW)
+        self.assertIn("navigate_token", adds[-1])
+        v.erase_phantom_by_id(pid)
+        self.assertEqual(v.query_phantom(pid), Region(-1, -1))
+        pid2 = v.add_phantom("k", Region(2), "y", sublime.LAYOUT_BLOCK)
+        v.erase_phantoms("k")
+        self.assertEqual(v.query_phantom(pid2), Region(-1, -1))
+
+    def test_phantom_set_update_diffs(self):
+        v = self.view
+        ps = sublime.PhantomSet(v, "k")
+        p1 = sublime.Phantom(Region(0, 1), "<b>a</b>", sublime.LAYOUT_BELOW)
+        p2 = sublime.Phantom(Region(2), "<i>b</i>", sublime.LAYOUT_BLOCK)
+        ps.update([p1, p2])
+        self.assertEqual(len(ps.phantoms), 2)
+        self.assertIsNotNone(p1.id)
+        self.assertIsNotNone(p2.id)
+        self.assertEqual(len(self.editor.called("view.add_phantom")), 2)
+        # Same (region, content, layout): nothing is re-added or erased.
+        ps.update([sublime.Phantom(Region(0, 1), "<b>a</b>", sublime.LAYOUT_BELOW), p2])
+        self.assertEqual(len(self.editor.called("view.add_phantom")), 2)
+        self.assertEqual(len(self.editor.called("view.erase_phantom_by_id")), 0)
+        self.assertEqual(ps.phantoms[0].id, p1.id)
+        # Changed content: the old phantom is erased, a new one added.
+        p3 = sublime.Phantom(Region(0, 1), "<b>c</b>", sublime.LAYOUT_BELOW)
+        ps.update([p3, p2])
+        self.assertEqual(len(self.editor.called("view.add_phantom")), 3)
+        self.assertEqual(len(self.editor.called("view.erase_phantom_by_id")), 1)
+        self.assertEqual(self.editor.called("view.erase_phantom_by_id")[-1]["id"], p1.id)
+        self.assertEqual(ps.phantoms[0].id, p3.id)
+        self.assertEqual(v.query_phantom(p1.id), Region(-1, -1))
+        self.assertEqual(v.query_phantom(p3.id), Region(0, 1))
+        # Empty update erases everything.
+        ps.update([])
+        self.assertEqual(ps.phantoms, [])
+        self.assertEqual(len(self.editor.called("view.erase_phantom_by_id")), 3)
+
+    def test_add_regions_annotations(self):
+        v = self.view
+        navs = []
+        closes = []
+        v.add_regions("ann", [Region(0, 5), Region(6, 9)], "region.redish", "dot",
+                      annotations=["<b>one</b>", "<a href='x'>two</a>"],
+                      annotation_color="#FF0000",
+                      on_navigate=navs.append, on_close=lambda: closes.append(1))
+        calls = self.editor.called("view.add_regions")
+        self.assertEqual(calls[-1]["annotations"], ["<b>one</b>", "<a href='x'>two</a>"])
+        self.assertEqual(calls[-1]["annotation_color"], "#FF0000")
+        self.assertIn("navigate_token", calls[-1])
+        self.assertIn("close_token", calls[-1])
+        self.assertEqual(v.get_regions("ann"), [Region(0, 5), Region(6, 9)])
+        v.erase_regions("ann")
+        self.assertEqual(v.get_regions("ann"), [])
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class F3ApiTests(HostTestCase):
+    """The F3 gaps: find flags, find_by_selector, syntaxes, sheets/layout,
+    view flags, symbol lookups — through sublime.py against the fake editor."""
+
+    def setUp(self):
+        super().setUp()
+        self.vid = self.editor.add_view("def foo():\n    pass\ncat scat\n")
+        self.view = sublime.View(self.vid)
+        self.win = self.view.window()
+
+    def test_find_flags_constants(self):
+        self.assertEqual((sublime.LITERAL, sublime.IGNORECASE, sublime.WHOLEWORD,
+                          sublime.REVERSE, sublime.WRAP), (1, 2, 4, 8, 16))
+
+    def test_find_flags(self):
+        v = self.view
+        # "cat scat" is at 20..28: "cat" 20..23, "scat" 24..28.
+        # WHOLEWORD skips the one inside "scat"
+        self.assertEqual(v.find("cat", 0, sublime.WHOLEWORD), Region(20, 23))
+        self.assertEqual(v.find("cat", 0), Region(20, 23))
+        self.assertEqual(v.find("cat", 24), Region(25, 28))  # inside "scat"
+        # REVERSE
+        self.assertEqual(v.find("cat", v.size(), sublime.REVERSE), Region(25, 28))
+        self.assertEqual(v.find("cat", 24, sublime.REVERSE), Region(20, 23))
+        self.assertEqual(v.find("cat", 20, sublime.REVERSE), Region(-1, -1))
+        # WRAP
+        self.assertEqual(v.find("cat", v.size(), sublime.WRAP), Region(20, 23))
+        self.assertEqual(v.find("cat", v.size(), 0), Region(-1, -1))
+        # find_all with WHOLEWORD
+        self.assertEqual(v.find_all("cat", sublime.WHOLEWORD), [Region(20, 23)])
+
+    def test_find_by_selector(self):
+        v = self.view
+        # The two keyword lines are adjacent, so they merge.
+        self.assertEqual(v.find_by_selector("keyword"), [Region(0, 20)])
+        self.assertEqual(v.find_by_selector("entity.name.function"), [Region(0, 11)])
+        self.assertEqual(v.find_by_selector("text.plain"), [Region(0, 29)])
+        self.assertEqual(v.find_by_selector("no.such.scope"), [])
+
+    def test_syntax_functions(self):
+        self.assertEqual([s.name for s in sublime.list_syntaxes()],
+                         ["Plain Text", "Python", "Rust"])
+        self.assertEqual([s.path for s in sublime.find_syntax_by_name("Rust")],
+                         ["Packages/Rust/Rust.sublime-syntax"])
+        self.assertEqual(sublime.find_syntax_by_name("Nope"), [])
+        self.assertEqual(sublime.find_syntax_by_scope("source.python")[0].name, "Python")
+        self.assertEqual(sublime.find_syntax_for_file("/x/main.rs").name, "Rust")
+        self.assertEqual(
+            sublime.find_syntax_for_file("/x/run", "#!/usr/bin/env python3").name,
+            "Python")
+        self.assertEqual(sublime.syntax_from_path("/x/a.py").scope, "source.python")
+        syn = self.view.syntax()
+        self.assertEqual((syn.name, syn.scope), ("Plain Text", "text.plain"))
+        self.view.assign_syntax("scope:source.python")
+        self.assertEqual(self.view.syntax().name, "Python")
+        self.view.assign_syntax("Packages/Rust/Rust.sublime-syntax")
+        self.assertEqual(self.view.syntax().name, "Rust")
+        with self.assertRaises(RuntimeError):
+            self.view.assign_syntax("Packages/Nope/Nope.sublime-syntax")
+
+    def test_window_layout_and_sheets(self):
+        w = self.win
+        self.assertEqual(w.get_layout()["cells"], [[0, 0, 1, 1]])
+        self.assertEqual(w.layout(), w.get_layout())
+        w.set_layout({"cols": [0.0, 0.5, 1.0], "rows": [0.0, 1.0],
+                      "cells": [[0, 0, 1, 1], [1, 0, 2, 1]]})
+        self.assertEqual(w.layout()["cols"], [0.0, 0.5, 1.0])
+        self.assertEqual([s.id() for s in w.sheets()], [self.vid])
+        v2 = sublime.View(self.editor.add_view("x"))
+        self.assertEqual([s.id() for s in w.sheets()], [self.vid, v2.id()])
+        w.select_sheets([v2.sheet()])
+        self.assertEqual(w.active_view().id(), v2.id())
+        self.assertEqual(w.active_sheet().id(), v2.id())
+        self.assertEqual(self.view.sheet().id(), self.vid)
+        self.assertEqual(self.view.sheet().view().id(), self.vid)
+        self.assertEqual(v2.sheet().window().id(), self.win.id())
+
+    def test_view_flags(self):
+        v = self.view
+        v.set_name("Tab Name")
+        self.assertEqual(v.name(), "Tab Name")
+        self.assertFalse(v.is_read_only())
+        v.set_read_only(True)
+        self.assertTrue(v.is_read_only())
+        self.assertFalse(v.is_scratch())
+        v.set_scratch(True)
+        self.assertTrue(v.is_scratch())
+        v.set_scratch(False)
+        self.assertFalse(v.is_scratch())
+        v.retarget("/tmp/other.py")
+        self.assertEqual(v.file_name(), "/tmp/other.py")
+        self.assertEqual(v.encoding(), "UTF-8")
+        v.set_encoding("UTF-16LE")
+        self.assertEqual(v.encoding(), "UTF-16LE")
+        v.set_line_endings("Windows")
+        self.assertEqual(v.line_endings(), "Windows")
+        with self.assertRaises(RuntimeError):
+            v.set_line_endings("Nope")
+        self.assertTrue(v.close())
+        self.assertFalse(v.is_valid())
+        self.assertIsNone(v.sheet())
+
+    def test_symbol_lookups(self):
+        v = self.view
+        v.retarget("/tmp/proj/main.py")
+        locs = self.win.lookup_symbol_in_open_files("foo")
+        self.assertEqual(len(locs), 1)
+        loc = locs[0]
+        self.assertEqual((loc.path, loc.row, loc.col, loc.syntax),
+                         ("/tmp/proj/main.py", 0, 4, "Plain Text"))
+        self.assertEqual(self.win.lookup_symbol_in_index("foo")[0].row, 0)
+        self.assertEqual(self.win.lookup_symbol_in_open_files("nope"), [])
+        self.assertEqual(self.win.symbol_locations("foo")[0].col, 4)
+
+    def test_env_and_settings_edges(self):
+        self.assertEqual(sublime.executable_path(), "/usr/bin/hyperlime")
+        s = sublime.load_settings("some/dir/Preferences.sublime-settings")
+        s.set("k", 7)
+        # The directory part is dropped: same object as the plain name.
+        self.assertEqual(sublime.load_settings("Preferences.sublime-settings").get("k"), 7)

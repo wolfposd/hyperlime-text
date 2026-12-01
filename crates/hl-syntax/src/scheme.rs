@@ -34,6 +34,11 @@ pub struct ColorScheme {
     view: ViewColors,
     theme: Arc<sh::Theme>,
     warnings: Vec<String>,
+    /// The scheme's raw `variables` map (`.sublime-color-scheme` only).
+    vars: HashMap<String, String>,
+    /// Foregrounds of the scope rules, for picking the minihtml `*ish`
+    /// colours.
+    rule_foregrounds: Vec<Rgba>,
 }
 
 impl ColorScheme {
@@ -58,7 +63,7 @@ impl ColorScheme {
                 }
             }
         }
-        let vars = VarTable::new(raw_vars);
+        let vars = VarTable::new(raw_vars.clone());
         let colour = |what: &str, v: &Value, warnings: &mut Vec<String>| -> Option<Rgba> {
             let Some(s) = v.as_str() else {
                 warnings.push(format!("{what}: colour must be a string"));
@@ -133,7 +138,7 @@ impl ColorScheme {
         }
 
         let name = obj.get("name").and_then(Value::as_str).map(str::to_owned);
-        Ok(Self::build(name, view, rules, warnings))
+        Ok(Self::build(name, view, rules, warnings, raw_vars))
     }
 
     /// Parses a TextMate `.tmTheme` property list.
@@ -204,7 +209,7 @@ impl ColorScheme {
             }
         }
         let name = obj.get("name").and_then(Value::as_str).map(str::to_owned);
-        Ok(Self::build(name, view, rules, warnings))
+        Ok(Self::build(name, view, rules, warnings, HashMap::new()))
     }
 
     /// Hyperlime's built-in dark scheme.
@@ -218,7 +223,9 @@ impl ColorScheme {
         view: ViewColors,
         rules: Vec<Rule>,
         mut warnings: Vec<String>,
+        vars: HashMap<String, String>,
     ) -> Self {
+        let rule_foregrounds = rules.iter().filter_map(|r| r.foreground).collect();
         let c = |c: Rgba| sh::Color {
             r: c.r,
             g: c.g,
@@ -282,6 +289,8 @@ impl ColorScheme {
             view,
             theme: Arc::new(theme),
             warnings,
+            vars,
+            rule_foregrounds,
         }
     }
 
@@ -312,6 +321,83 @@ impl ColorScheme {
     pub(crate) fn theme(&self) -> &Arc<sh::Theme> {
         &self.theme
     }
+
+    /// The predefined minihtml CSS variables of this scheme, as raw CSS
+    /// values with keys that include the leading `--` (`--foreground`,
+    /// `--background`, `--accent`, `--redish`, ...). Scheme `variables` win;
+    /// the `*ish` colours are otherwise the rule foregrounds closest in HSL
+    /// hue to the basic colour, as the minihtml docs describe.
+    pub fn minihtml_vars(&self) -> HashMap<String, String> {
+        let hex = |c: Rgba| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
+        let mut out = HashMap::new();
+        out.insert("--foreground".to_string(), hex(self.view.foreground));
+        out.insert("--background".to_string(), hex(self.view.background));
+        for (k, v) in &self.vars {
+            let key = if k.starts_with("--") {
+                k.clone()
+            } else {
+                format!("--{k}")
+            };
+            out.insert(key, v.clone());
+        }
+        let fgs: Vec<Rgba> = std::iter::once(self.view.foreground)
+            .chain(self.rule_foregrounds.iter().copied())
+            .collect();
+        const ISH: [(&str, f32, &str); 9] = [
+            ("--accent", 210.0, "#0a66d0"),
+            ("--redish", 0.0, "#c03030"),
+            ("--orangish", 30.0, "#c07020"),
+            ("--yellowish", 60.0, "#909000"),
+            ("--greenish", 130.0, "#208040"),
+            ("--cyanish", 180.0, "#208090"),
+            ("--bluish", 220.0, "#3050c0"),
+            ("--purplish", 270.0, "#7040b0"),
+            ("--pinkish", 330.0, "#c04080"),
+        ];
+        for (name, target, default) in ISH {
+            if out.contains_key(name) {
+                continue;
+            }
+            let pick = fgs
+                .iter()
+                .min_by(|a, b| {
+                    hue_dist(hue_of(**a), target)
+                        .partial_cmp(&hue_dist(hue_of(**b), target))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .copied();
+            out.insert(
+                name.to_string(),
+                pick.map_or_else(|| default.to_string(), hex),
+            );
+        }
+        out
+    }
+}
+
+/// The HSL hue of `c`, in degrees `[0, 360)`.
+fn hue_of(c: Rgba) -> f32 {
+    let [r, g, b] = [c.r, c.g, c.b].map(|v| v as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    if d == 0.0 {
+        return 0.0;
+    }
+    let h = if max == r {
+        (g - b) / d
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    (h * 60.0).rem_euclid(360.0)
+}
+
+/// Circular hue distance.
+fn hue_dist(a: f32, b: f32) -> f32 {
+    let d = (a - b).abs();
+    d.min(360.0 - d)
 }
 
 /// Converts a syntect style into the shared style type.
@@ -399,5 +485,79 @@ impl Vars for VarTable {
         self.stack.borrow_mut().pop();
         self.cache.borrow_mut().insert(name.to_owned(), res.clone());
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minihtml_vars_foreground_background_and_ish() {
+        let cs = ColorScheme::from_sublime_color_scheme(
+            r##"{
+            "variables": { "accent": "#ff8800" },
+            "globals": { "background": "#101014", "foreground": "#e0e0e8" },
+            "rules": [
+                { "scope": "comment", "foreground": "#777788" },
+                { "scope": "keyword", "foreground": "#ff4444" },
+                { "scope": "string", "foreground": "#44cc44" }
+            ]
+        }"##,
+        )
+        .unwrap();
+        let v = cs.minihtml_vars();
+        assert_eq!(v["--foreground"], "#e0e0e8");
+        assert_eq!(v["--background"], "#101014");
+        // A scheme variable wins over the computed accent.
+        assert_eq!(v["--accent"], "#ff8800");
+        // --redish picks the closest rule foreground by hue (the red keyword).
+        assert_eq!(v["--redish"], "#ff4444");
+        // --greenish picks the green string.
+        assert_eq!(v["--greenish"], "#44cc44");
+        // All predefined names are present.
+        for name in [
+            "--accent",
+            "--redish",
+            "--orangish",
+            "--yellowish",
+            "--greenish",
+            "--cyanish",
+            "--bluish",
+            "--purplish",
+            "--pinkish",
+        ] {
+            assert!(v.contains_key(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn minihtml_vars_defaults_without_rules() {
+        let cs = ColorScheme::default_dark();
+        let v = cs.minihtml_vars();
+        for name in [
+            "--foreground",
+            "--background",
+            "--accent",
+            "--redish",
+            "--orangish",
+            "--yellowish",
+            "--greenish",
+            "--cyanish",
+            "--bluish",
+            "--purplish",
+            "--pinkish",
+        ] {
+            assert!(v[name].starts_with('#'), "{name}: {}", v[name]);
+        }
+    }
+
+    #[test]
+    fn hue_helpers() {
+        assert_eq!(hue_of(Rgba::rgb(255, 0, 0)), 0.0);
+        assert_eq!(hue_of(Rgba::rgb(0, 255, 0)), 120.0);
+        assert_eq!(hue_of(Rgba::rgb(0, 0, 255)), 240.0);
+        assert_eq!(hue_dist(350.0, 10.0), 20.0);
+        assert_eq!(hue_dist(0.0, 180.0), 180.0);
     }
 }

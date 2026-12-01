@@ -84,7 +84,7 @@ enum Request {
         epoch: u64,
         syntaxes: Syntaxes,
         syntax: SyntaxId,
-        scheme: ColorScheme,
+        scheme: Box<ColorScheme>,
         snapshot: BufferSnapshot,
     },
     /// Highlight this line range next.
@@ -436,7 +436,7 @@ impl Highlights {
             epoch: self.epoch,
             syntaxes: syntaxes.clone(),
             syntax,
-            scheme: scheme.clone(),
+            scheme: Box::new(scheme.clone()),
             snapshot,
         });
     }

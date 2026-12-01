@@ -21,8 +21,11 @@ struct ViewSnap {
 }
 
 fn snap_session(s: &Session) -> BTreeMap<u64, ViewSnap> {
+    // Tab documents and the hidden ones (output panels), so panel views get
+    // on_new / on_modified / on_selection_modified / on_close too.
     s.doc_ids()
         .into_iter()
+        .chain(s.hidden_doc_ids())
         .filter_map(|d| {
             let doc = s.document(d)?;
             let v = doc.view();

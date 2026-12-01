@@ -18,9 +18,6 @@ impl Workspace for Ws {
     fn shell(&mut self, key: u64) -> Option<&mut crate::shell::Shell> {
         self.shells.iter_mut().find(|w| w.session.key() == key)
     }
-    fn shell_ref(&self, key: u64) -> Option<&crate::shell::Shell> {
-        self.shells.iter().find(|w| w.session.key() == key)
-    }
     fn window_keys(&self) -> Vec<u64> {
         self.shells.iter().map(|s| s.session.key()).collect()
     }
@@ -429,11 +426,207 @@ fn watcher_reports_changes_in_order() {
     assert_eq!(names, ["on_activated", "on_close"]);
 }
 
+/// Panel views are watched like tab documents: on_new / on_modified /
+/// on_selection_modified on the panel, on_close when it is destroyed.
+#[test]
+fn watcher_reports_panel_view_events() {
+    let mut f = fx("abc");
+    let k = f.key();
+    let mut w = watch::Watcher::default();
+    w.reset(&f.ws);
+    let pid = f
+        .ok(
+            "window.create_output_panel",
+            json!({"window_id": k, "name": "log"}),
+        )
+        .as_u64()
+        .unwrap();
+    let (d, _) = (split_view_id(pid).1, ());
+    let evs = w.diff(&f.ws);
+    let names: Vec<&str> = evs.iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["on_new"]);
+    assert_eq!(evs[0]["view_id"], json!(pid));
+    // A plugin edit of the panel: on_modified + on_selection_modified.
+    f.st.edit = Some((5, pid));
+    f.ws.shells[0]
+        .session
+        .document_mut(d)
+        .unwrap()
+        .view_mut()
+        .begin_edit("plugin_cmd");
+    f.ok(
+        "view.insert",
+        json!({"view_id": pid, "edit_token": 5, "point": 0, "text": "hi\n"}),
+    );
+    f.ws.shells[0]
+        .session
+        .document_mut(d)
+        .unwrap()
+        .view_mut()
+        .end_edit();
+    f.st.edit = None;
+    let evs = w.diff(&f.ws);
+    let names: Vec<&str> = evs.iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["on_modified", "on_selection_modified"]);
+    assert!(evs.iter().all(|e| e["view_id"] == json!(pid)));
+    // Destroying the panel closes its view.
+    f.ok(
+        "window.destroy_output_panel",
+        json!({"window_id": k, "name": "log"}),
+    );
+    let evs = w.diff(&f.ws);
+    let names: Vec<&str> = evs.iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["on_close"]);
+    assert_eq!(evs[0]["view_id"], json!(pid));
+}
+
+/// `view.set_read_only` / `view.is_read_only` / `view.assign_syntax` on a
+/// panel view, through the API.
+#[test]
+fn panel_read_only_and_assign_syntax_via_api() {
+    let mut f = fx("hello\n");
+    let k = f.key();
+    let pid = f
+        .ok(
+            "window.create_output_panel",
+            json!({"window_id": k, "name": "log"}),
+        )
+        .as_u64()
+        .unwrap();
+    let d = split_view_id(pid).1;
+    assert_eq!(
+        f.ok("view.is_read_only", json!({"view_id": pid})),
+        json!(false)
+    );
+    f.ok("view.set_read_only", json!({"view_id": pid, "flag": true}));
+    assert_eq!(
+        f.ok("view.is_read_only", json!({"view_id": pid})),
+        json!(true)
+    );
+    // Plugin edits are refused on a read-only view...
+    f.st.edit = Some((3, pid));
+    f.ws.shells[0]
+        .session
+        .document_mut(d)
+        .unwrap()
+        .view_mut()
+        .begin_edit("plugin_cmd");
+    let r = f.call(
+        "view.insert",
+        json!({"view_id": pid, "edit_token": 3, "point": 0, "text": "x"}),
+    );
+    assert_eq!(r, Err("view is read-only".into()));
+    f.ws.shells[0]
+        .session
+        .document_mut(d)
+        .unwrap()
+        .view_mut()
+        .end_edit();
+    f.st.edit = None;
+    assert_eq!(
+        f.ok("view.substr", json!({"view_id": pid, "region": [0, 100]})),
+        json!("")
+    );
+    // ...but `append` (how plugins fill read-only panels) still works.
+    f.ok(
+        "view.run_command",
+        json!({"view_id": pid, "name": "append", "args": {"characters": "a\nb\n"}}),
+    );
+    assert_eq!(
+        f.ok("view.substr", json!({"view_id": pid, "region": [0, 100]})),
+        json!("a\nb\n")
+    );
+    // `insert` as a command is refused while read-only.
+    f.ok(
+        "view.run_command",
+        json!({"view_id": pid, "name": "insert", "args": {"characters": "z"}}),
+    );
+    assert_eq!(
+        f.ok("view.substr", json!({"view_id": pid, "region": [0, 100]})),
+        json!("a\nb\n")
+    );
+    f.ok("view.set_read_only", json!({"view_id": pid, "flag": false}));
+    // assign_syntax switches the panel's syntax (path, name or scope).
+    f.ok(
+        "view.assign_syntax",
+        json!({"view_id": pid, "syntax": "Packages/Rust/Rust.sublime-syntax"}),
+    );
+    assert_eq!(
+        f.ok("view.syntax", json!({"view_id": pid}))["name"],
+        json!("Rust")
+    );
+    f.ok(
+        "view.assign_syntax",
+        json!({"view_id": pid, "syntax": "scope:source.python"}),
+    );
+    assert_eq!(
+        f.ok("view.syntax", json!({"view_id": pid}))["name"],
+        json!("Python")
+    );
+    assert!(
+        f.call(
+            "view.assign_syntax",
+            json!({"view_id": pid, "syntax": "No Such Syntax"})
+        )
+        .is_err()
+    );
+    // The panel view's element.
+    assert_eq!(
+        f.ok("view.element", json!({"view_id": pid})),
+        json!("output.log")
+    );
+}
+
 /// Sends a key press to the window's shell, as the window system would.
 fn press(f: &mut Fx, k: &str) {
     let p = hl_keymap::KeyPress::parse(k, f.ws.shells[0].session.platform()).unwrap();
     let text = (k.chars().count() == 1).then_some(k);
     f.ws.shells[0].key(p, text);
+}
+
+/// Fixed-pitch metrics for tests that paint: 8 px per column after a
+/// 40 px gutter (same fake as the shell tests).
+struct FakeMetrics;
+impl crate::frame::Metrics for FakeMetrics {
+    fn x_for_col(
+        &mut self,
+        f: &hl_render::TextViewFrame,
+        _l: &hl_render::FrameLine,
+        col: usize,
+    ) -> f32 {
+        40.0 + col as f32 * 8.0 - f.scroll_px.0
+    }
+    fn gutter_width_px(&mut self, _f: &hl_render::TextViewFrame) -> f32 {
+        40.0
+    }
+    fn wrap_rows(
+        &mut self,
+        _: &hl_render::FontConfig,
+        _: f32,
+        _: &str,
+        _: f32,
+    ) -> std::rc::Rc<hl_render::WrapRows> {
+        std::rc::Rc::new(hl_render::WrapRows::single())
+    }
+    fn wrap_width_px(&mut self, _f: &hl_render::TextViewFrame, _: usize) -> f32 {
+        800.0
+    }
+    fn char_x_offsets(&mut self, _: &hl_render::FontConfig, _: f32, t: &str) -> Vec<f32> {
+        (0..=t.chars().count()).map(|i| i as f32 * 8.0).collect()
+    }
+    fn hit_test(&mut self, f: &hl_render::TextViewFrame, x: f32, y: f32) -> Option<(usize, usize)> {
+        let row = (y / crate::frame::line_height(&f.font, f.scale_factor)) as usize;
+        (row < f.lines.len()).then(|| (row, ((x - 40.0) / 8.0 + 0.5).max(0.0) as usize))
+    }
+}
+
+/// Installs fake text metrics so the shell lays out and paints.
+fn gfx(f: &mut Fx) {
+    f.ws.shells[0].set_gfx(
+        std::rc::Rc::new(std::cell::RefCell::new(hl_ui::MonoMeasure)),
+        std::rc::Rc::new(std::cell::RefCell::new(FakeMetrics)),
+    );
+    f.ws.shells[0].resize((1000, 700), 1.0);
 }
 
 #[test]
@@ -616,7 +809,9 @@ fn output_panels_via_api() {
         f.ok("window.active_panel", json!({"window_id": k})),
         json!("output.log")
     );
-    assert_eq!(f.ws.shells[0].output_panel_lines(), ["line1", "line2", ""]);
+    // While shown, the panel is the window's find and result target.
+    assert_eq!(f.ws.shells[0].session.find_doc_id(), Some(d));
+    assert_eq!(f.ws.shells[0].session.current_result_panel(), Some(d));
     // toggle hides it.
     f.ok(
         "window.run_command",
@@ -1214,8 +1409,15 @@ class PickCommand(sublime_plugin.TextCommand):
 class PanelCommand(sublime_plugin.WindowCommand):
     def run(self):
         v = self.window.create_output_panel("log")
+        v.set_read_only(True)
+        v.assign_syntax("Packages/Rust/Rust.sublime-syntax")
+        v.settings().set("result_file_regex",
+                         r"^(?P<file>[^:]+):(?P<line>\d+):(?P<column>\d+): (?P<message>.*)$")
+        v.settings().set("result_base_dir", self.window.folders()[0])
         self.window.run_command("show_panel", {"panel": "output.log"})
-        sublime.set_clipboard("panel:%d:%s" % (v.id(), self.window.active_panel()))
+        v.run_command("append", {"characters": "a.txt:1:1: boom\n"})
+        sublime.set_clipboard("panel:%d:%s:%s" % (v.id(), self.window.active_panel(),
+                                                  v.syntax().name))
 
 
 class AskCommand(sublime_plugin.WindowCommand):
@@ -1257,12 +1459,72 @@ class AskCommand(sublime_plugin.WindowCommand):
     host.after_input(&mut f.ws);
     wait_clipboard(&mut host, &mut f, "picked:1");
 
-    // -- output panel through run_command("show_panel", ...) ------------------
+    // -- output panel through run_command("show_panel", ...): a real view --
     assert!(host.run_command(&mut f.ws, key, Some(doc), "panel", &Value::Null));
     {
         let sh = &f.ws.shells[0];
         assert!(sh.output_panel_visible(), "output panel did not open");
     }
+    // The plugin made the panel read-only, gave it the Rust syntax and
+    // appended an error line; the panel view is the result target.
+    let panel = api::serve(
+        &mut f.ws,
+        &mut host.api,
+        "window.find_output_panel",
+        json!({"window_id": key, "name": "log"}),
+    )
+    .unwrap();
+    let pd = split_view_id(panel.as_u64().unwrap()).1;
+    assert_eq!(
+        api::serve(
+            &mut f.ws,
+            &mut host.api,
+            "view.is_read_only",
+            json!({"view_id": panel})
+        ),
+        Ok(json!(true))
+    );
+    assert_eq!(
+        api::serve(
+            &mut f.ws,
+            &mut host.api,
+            "view.syntax",
+            json!({"view_id": panel})
+        )
+        .unwrap()["name"],
+        json!("Rust")
+    );
+    assert_eq!(
+        api::serve(
+            &mut f.ws,
+            &mut host.api,
+            "view.substr",
+            json!({"view_id": panel, "region": [0, 100]})
+        ),
+        Ok(json!("a.txt:1:1: boom\n"))
+    );
+    assert_eq!(f.ws.shells[0].session.current_result_panel(), Some(pd));
+    // F4 (next_result) navigates the plugin panel's result_*: opens a.txt.
+    f.ws.shells[0].run_command("next_result", &Value::Null);
+    assert!(
+        f.ws.shells[0]
+            .session
+            .doc
+            .path()
+            .unwrap()
+            .ends_with("a.txt"),
+        "next_result did not open a.txt"
+    );
+    assert_eq!(f.ws.shells[0].session.doc.caret(), (0, 0));
+    // Back to the editor; the panel is still shown (F4 does not hide it).
+    api::serve(
+        &mut f.ws,
+        &mut host.api,
+        "window.run_command",
+        json!({"window_id": key, "name": "focus_view", "args": {"view_id": view}}),
+    )
+    .unwrap();
+    assert!(f.ws.shells[0].output_panel_visible());
     // The panel view is not among the window's views.
     assert_eq!(
         api::serve(
@@ -1275,7 +1537,7 @@ class AskCommand(sublime_plugin.WindowCommand):
     );
     let cb = f.ws.shells[0].session.clipboard_get();
     assert!(
-        cb.starts_with("panel:") && cb.ends_with(":output.log"),
+        cb.starts_with("panel:") && cb.ends_with(":output.log:Rust"),
         "{cb}"
     );
     assert_eq!(
@@ -1592,6 +1854,1382 @@ class Hooks(sublime_plugin.EventListener):
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert_eq!(saved_status, json!("yes"));
+
+    host.borrow_mut().shutdown();
+    assert!(!host.borrow_mut().is_running());
+}
+
+/// Like [`fx`], but the opened file has another name (its syntax follows).
+fn fx_as(name: &str, text: &str) -> Fx {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join(name);
+    std::fs::write(&file, text).unwrap();
+    let session = Session::with_args(
+        DataDirs::at(t.path().join("data")),
+        &[file],
+        std::slice::from_ref(&root),
+        false,
+    )
+    .unwrap();
+    Fx {
+        _t: t,
+        root,
+        ws: Ws {
+            shells: vec![Shell::new(session)],
+        },
+        st: ApiState::default(),
+    }
+}
+
+#[test]
+fn find_flags_wholeword_reverse_wrap() {
+    // "cat concatenate cat\nscat\n"
+    let mut f = fx("cat concatenate cat\nscat\n");
+    let v = f.view();
+    let find = |f: &mut Fx, pat: &str, start: u64, flags: u64| {
+        f.ok(
+            "view.find",
+            json!({"view_id": v, "pattern": pat, "start_point": start, "flags": flags}),
+        )
+    };
+    let ww = sublime_flag_wholeword();
+    assert_eq!(find(&mut f, "cat", 0, ww), json!([0, 3])); // whole word
+    assert_eq!(find(&mut f, "cat", 4, ww), json!([16, 19])); // skips "concatenate"
+    assert_eq!(find(&mut f, "cat", 4, 0), json!([7, 10])); // inside "concatenate"
+    assert_eq!(find(&mut f, "cat", 20, ww), json!([-1, -1])); // "scat" is not whole
+    // REVERSE searches backwards from start_point (matches ending at or
+    // before it).
+    assert_eq!(find(&mut f, "cat", 24, 8), json!([21, 24])); // REVERSE ("scat")
+    assert_eq!(find(&mut f, "cat", 20, 8), json!([16, 19]));
+    assert_eq!(find(&mut f, "cat", 2, 8), json!([-1, -1])); // nothing before
+    // WRAP wraps around the end (forward) / start (reverse).
+    assert_eq!(find(&mut f, "cat", 24, 16), json!([0, 3])); // WRAP: back to the start
+    assert_eq!(find(&mut f, "cat", 0, 8 | 16), json!([21, 24])); // REVERSE|WRAP
+    assert_eq!(find(&mut f, "cat", 24, 0), json!([-1, -1])); // no wrap: nothing after
+    // find_all honours WHOLEWORD; REVERSE/WRAP do not change the set.
+    assert_eq!(
+        f.ok(
+            "view.find_all",
+            json!({"view_id": v, "pattern": "cat", "flags": ww})
+        ),
+        json!([[0, 3], [16, 19]])
+    );
+    assert_eq!(
+        f.ok(
+            "view.find_all",
+            json!({"view_id": v, "pattern": "cat", "flags": 8 | 16})
+        ),
+        json!([[0, 3], [7, 10], [16, 19], [21, 24]])
+    );
+}
+
+/// `sublime.WHOLEWORD` (the value sublime.py sends).
+fn sublime_flag_wholeword() -> u64 {
+    4
+}
+
+#[test]
+fn find_by_selector_and_syntax_objects() {
+    let mut f = fx_as("a.py", "def foo():\n    pass\n");
+    let v = f.view();
+    // The file's syntax was detected from the extension.
+    let syn = f.ok("view.syntax", json!({"view_id": v}));
+    assert_eq!(syn["name"], json!("Python"));
+    assert_eq!(syn["scope"], json!("source.python"));
+    assert_eq!(syn["path"], json!("Packages/Python/Python.sublime-syntax"));
+    assert_eq!(syn["hidden"], json!(false));
+
+    // find_by_selector: matched regions, adjacent tokens merged.
+    let all = f.ok(
+        "view.find_by_selector",
+        json!({"view_id": v, "selector": "source.python"}),
+    );
+    assert_eq!(all, json!([[0, 20]])); // the whole buffer, one merged region
+    assert_eq!(
+        f.ok(
+            "view.find_by_selector",
+            json!({"view_id": v, "selector": "entity.name.function"})
+        ),
+        json!([[4, 7]])
+    );
+    assert_eq!(
+        f.ok(
+            "view.find_by_selector",
+            json!({"view_id": v, "selector": "keyword"})
+        ),
+        json!([[15, 20]]) // "pass", newline included (last token of the line)
+    );
+    assert_eq!(
+        f.ok(
+            "view.find_by_selector",
+            json!({"view_id": v, "selector": "storage.type"})
+        ),
+        json!([[0, 3]]) // "def"
+    );
+    assert_eq!(
+        f.ok(
+            "view.find_by_selector",
+            json!({"view_id": v, "selector": "no.such.scope"})
+        ),
+        json!([])
+    );
+
+    // assign_syntax by path and by scope:.
+    f.ok(
+        "view.assign_syntax",
+        json!({"view_id": v, "syntax": "scope:source.rust"}),
+    );
+    let syn = f.ok("view.syntax", json!({"view_id": v}));
+    assert_eq!(syn["name"], json!("Rust"));
+    f.ok(
+        "view.assign_syntax",
+        json!({"view_id": v, "syntax": "Packages/Python/Python.sublime-syntax"}),
+    );
+    assert_eq!(
+        f.ok("view.syntax", json!({"view_id": v}))["name"],
+        json!("Python")
+    );
+    assert!(
+        f.call(
+            "view.assign_syntax",
+            json!({"view_id": v, "syntax": "Packages/Nope/Nope.sublime-syntax"})
+        )
+        .unwrap_err()
+        .contains("unknown syntax")
+    );
+
+    // The application-level syntax queries.
+    let all = f.ok("app.list_syntaxes", json!({}));
+    let arr = all.as_array().unwrap();
+    assert!(arr.len() > 50);
+    assert!(
+        arr.iter().any(|s| s["name"] == json!("Rust")
+            && s["path"] == json!("Packages/Rust/Rust.sublime-syntax"))
+    );
+    let by_name = f.ok("app.find_syntax_by_name", json!({"name": "Rust"}));
+    assert_eq!(by_name.as_array().unwrap().len(), 1);
+    assert_eq!(
+        f.ok("app.find_syntax_by_name", json!({"name": "No Such Syntax"})),
+        json!([])
+    );
+    let by_scope = f.ok(
+        "app.find_syntax_by_scope",
+        json!({"scope": "source.python"}),
+    );
+    assert_eq!(by_scope[0]["name"], json!("Python"));
+    let for_file = f.ok(
+        "app.find_syntax_for_file",
+        json!({"path": "/tmp/x/main.rs"}),
+    );
+    assert_eq!(for_file["name"], json!("Rust"));
+    let shebang = f.ok(
+        "app.find_syntax_for_file",
+        json!({"path": "/tmp/x/run", "first_line": "#!/usr/bin/env python3"}),
+    );
+    assert_eq!(shebang["name"], json!("Python"));
+    assert_eq!(
+        f.ok("app.syntax_from_path", json!({"path": "/tmp/x/Makefile"}))["name"],
+        f.ok(
+            "app.find_syntax_for_file",
+            json!({"path": "/tmp/x/Makefile"})
+        )["name"]
+    );
+    // Unknown extensions fall back to Plain Text.
+    assert_eq!(
+        f.ok(
+            "app.find_syntax_for_file",
+            json!({"path": "/tmp/x/file.unknownext"})
+        )["name"],
+        json!("Plain Text")
+    );
+}
+
+#[test]
+fn window_layout_sheets_and_symbols() {
+    let mut f = fx_as(
+        "main.rs",
+        "fn main() {\n    let x = 1;\n}\n\nfn helper() {}\n",
+    );
+    let k = f.key();
+    let v = f.view();
+    // The default layout: one group filling the area.
+    assert_eq!(
+        f.ok("window.get_layout", json!({"window_id": k})),
+        json!({"cols": [0.0, 1.0], "rows": [0.0, 1.0], "cells": [[0, 0, 1, 1]]})
+    );
+    assert_eq!(
+        f.ok("window.layout", json!({"window_id": k})),
+        json!({
+            "cols": [0.0, 1.0], "rows": [0.0, 1.0], "cells": [[0, 0, 1, 1]]
+        })
+    );
+    // Split into two columns.
+    f.ok(
+        "window.set_layout",
+        json!({"window_id": k, "layout": {
+            "cols": [0.0, 0.5, 1.0], "rows": [0.0, 1.0],
+            "cells": [[0, 0, 1, 1], [1, 0, 2, 1]]
+        }}),
+    );
+    assert_eq!(f.ok("window.num_groups", json!({"window_id": k})), json!(2));
+    assert_eq!(
+        f.ok("window.get_layout", json!({"window_id": k})),
+        json!({"cols": [0.0, 0.5, 1.0], "rows": [0.0, 1.0],
+               "cells": [[0, 0, 1, 1], [1, 0, 2, 1]]})
+    );
+    // Bad layouts are rejected.
+    assert!(
+        f.call(
+            "window.set_layout",
+            json!({"window_id": k, "layout": {"cols": [0.0, 0.2], "rows": [0.0, 1.0],
+                   "cells": [[0, 0, 1, 1], [0, 0, 1, 1]]}})
+        )
+        .is_err()
+    );
+    // Sheets: one per tab, in order; the view's sheet is its own handle.
+    assert_eq!(f.ok("window.sheets", json!({"window_id": k})), json!([v]));
+    assert_eq!(f.ok("view.sheet", json!({"view_id": v})), json!(v));
+    // A second document, then select_sheets focuses it.
+    let b = f.root.join("b.rs");
+    std::fs::write(&b, "fn other() {}\n").unwrap();
+    let v2 = f.ok("window.open_file", json!({"window_id": k, "path": b}));
+    assert_eq!(
+        f.ok("window.sheets", json!({"window_id": k})),
+        json!([v, v2])
+    );
+    f.ok(
+        "window.select_sheets",
+        json!({"window_id": k, "sheet_ids": [v]}),
+    );
+    assert_eq!(
+        f.ok("window.active_view", json!({"window_id": k})),
+        json!(v)
+    );
+    f.ok(
+        "window.select_sheets",
+        json!({"window_id": k, "sheet_ids": [v2]}),
+    );
+    assert_eq!(
+        f.ok("window.active_view", json!({"window_id": k})),
+        json!(v2)
+    );
+    // Symbols of the open files.
+    let locs = f.ok(
+        "window.lookup_symbol_in_open_files",
+        json!({"window_id": k, "symbol": "helper"}),
+    );
+    let arr = locs.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["row"], json!(4));
+    assert_eq!(arr[0]["col"], json!(3));
+    assert_eq!(arr[0]["syntax"], json!("Rust"));
+    assert!(arr[0]["path"].as_str().unwrap().ends_with("main.rs"));
+    assert_eq!(arr[0]["display_name"], json!("main.rs")); // relative to the folder
+    // The project index is not built: the same answer for now.
+    assert_eq!(
+        f.ok(
+            "window.lookup_symbol_in_index",
+            json!({"window_id": k, "symbol": "helper"})
+        ),
+        locs
+    );
+    assert_eq!(
+        f.ok(
+            "window.lookup_symbol_in_open_files",
+            json!({"window_id": k, "symbol": "no_such_symbol"})
+        ),
+        json!([])
+    );
+}
+
+#[test]
+fn view_name_scratch_read_only_retarget_close_and_format() {
+    let mut f = fx("hello\n");
+    let (k, v) = (f.key(), f.view());
+    // name / set_name
+    assert_eq!(f.ok("view.name", json!({"view_id": v})), json!(""));
+    f.ok("view.set_name", json!({"view_id": v, "name": "My Tab"}));
+    assert_eq!(f.ok("view.name", json!({"view_id": v})), json!("My Tab"));
+    assert_eq!(f.ws.shells[0].session.doc.name(), "My Tab");
+    // read_only
+    assert_eq!(
+        f.ok("view.is_read_only", json!({"view_id": v})),
+        json!(false)
+    );
+    f.ok("view.set_read_only", json!({"view_id": v, "flag": true}));
+    assert_eq!(
+        f.ok("view.is_read_only", json!({"view_id": v})),
+        json!(true)
+    );
+    // scratch
+    assert_eq!(f.ok("view.is_scratch", json!({"view_id": v})), json!(false));
+    f.ok("view.set_scratch", json!({"view_id": v, "flag": true}));
+    assert_eq!(f.ok("view.is_scratch", json!({"view_id": v})), json!(true));
+    f.ok("view.set_scratch", json!({"view_id": v, "flag": false}));
+    assert_eq!(f.ok("view.is_scratch", json!({"view_id": v})), json!(false));
+    // retarget changes the save path
+    let new_path = f.root.join("renamed.txt");
+    f.ok(
+        "view.retarget",
+        json!({"view_id": v, "new_fname": new_path}),
+    );
+    assert!(
+        f.ok("view.file_name", json!({"view_id": v}))
+            .as_str()
+            .unwrap()
+            .ends_with("renamed.txt")
+    );
+    assert_eq!(
+        f.ok(
+            "window.find_open_file",
+            json!({"window_id": k, "path": new_path})
+        ),
+        json!(v)
+    );
+    // encoding / line endings
+    assert_eq!(f.ok("view.encoding", json!({"view_id": v})), json!("UTF-8"));
+    f.ok(
+        "view.set_encoding",
+        json!({"view_id": v, "encoding": "UTF-16LE"}),
+    );
+    assert_eq!(
+        f.ok("view.encoding", json!({"view_id": v})),
+        json!("UTF-16LE")
+    );
+    f.ok(
+        "view.set_line_endings",
+        json!({"view_id": v, "line_endings": "Windows"}),
+    );
+    assert_eq!(
+        f.ok("view.line_endings", json!({"view_id": v})),
+        json!("Windows")
+    );
+    assert!(
+        f.call(
+            "view.set_line_endings",
+            json!({"view_id": v, "line_endings": "Nope"})
+        )
+        .is_err()
+    );
+    // close: the view handle dies and is in no sheet.
+    assert_eq!(f.ok("view.sheet", json!({"view_id": v})), json!(v));
+    assert_eq!(f.ok("view.close", json!({"view_id": v})), json!(true));
+    assert_eq!(f.ok("view.is_valid", json!({"view_id": v})), json!(false));
+    assert_eq!(f.ok("view.sheet", json!({"view_id": v})), json!(0));
+    // Closing the last tab leaves a fresh untitled one.
+    let views = f.ok("window.views", json!({"window_id": k}));
+    assert_eq!(views.as_array().unwrap().len(), 1);
+    assert_ne!(views[0], json!(v));
+}
+
+/// The real Python host: the F3 API gaps through `sublime.py` — find flags,
+/// find_by_selector, syntax objects, layout/sheets, view flags, symbols.
+#[test]
+fn real_host_api_gaps_f3() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping");
+        return;
+    }
+    let mut f = fx_pkg(
+        "def foo():\n    pass\n",
+        "Gaps",
+        &[(
+            "gaps.py",
+            r#"
+import sublime, sublime_plugin
+
+class ProbeCommand(sublime_plugin.TextCommand):
+    def run(self, edit):
+        v = self.view
+        w = v.window()
+        out = []
+        # find flags
+        r = v.find("pass", 0, sublime.WHOLEWORD | sublime.LITERAL)
+        out.append(("ww", (r.begin(), r.end())))
+        r = v.find("pass", v.size(), sublime.REVERSE)
+        out.append(("rev", (r.begin(), r.end())))
+        r = v.find("def", v.size(), sublime.WRAP)
+        out.append(("wrap", (r.begin(), r.end())))
+        out.append(("all", [(r.begin(), r.end()) for r in
+                            v.find_all("pass|def", 0, sublime.WHOLEWORD)]))
+        # find_by_selector
+        out.append(("sel", [(r.begin(), r.end()) for r in
+                            v.find_by_selector("keyword")]))
+        out.append(("selall", [(r.begin(), r.end()) for r in
+                               v.find_by_selector("source.python")]))
+        # syntax objects
+        syn = v.syntax()
+        out.append(("syntax", (syn.name, syn.scope, syn.path)))
+        out.append(("by_name", [s.name for s in sublime.find_syntax_by_name("Rust")]))
+        out.append(("list", len(sublime.list_syntaxes()) > 50))
+        out.append(("for_file", sublime.find_syntax_for_file("/x/main.rs").name))
+        # window layout / sheets
+        out.append(("layout", w.get_layout()["cells"]))
+        w.set_layout({"cols": [0.0, 0.5, 1.0], "rows": [0.0, 1.0],
+                      "cells": [[0, 0, 1, 1], [1, 0, 2, 1]]})
+        out.append(("groups", w.num_groups()))
+        out.append(("layout2", w.layout()["cols"]))
+        out.append(("sheets", [s.id() for s in w.sheets()]))
+        out.append(("mysheet", v.sheet().id() == v.id()))
+        w.select_sheets([w.sheets()[0]])
+        # view flags
+        v.set_name("Probe Tab")
+        out.append(("name", v.name()))
+        v.set_read_only(True)
+        out.append(("ro", v.is_read_only()))
+        v.set_read_only(False)
+        v.set_scratch(True)
+        out.append(("scratch", v.is_scratch()))
+        v.set_scratch(False)
+        # symbols
+        locs = w.lookup_symbol_in_open_files("foo")
+        out.append(("sym", [(l.row, l.col, l.syntax) for l in locs]))
+        # settings edge cases
+        s = sublime.load_settings("dir/Preferences.sublime-settings")
+        s.set("k", 1)
+        out.append(("settings", sublime.load_settings("Preferences.sublime-settings").get("k")))
+        out.append(("expand", sublime.expand_variables("${a}!", {"a": "x"})))
+        out.append(("platform", (sublime.platform(), sublime.arch(), sublime.version(),
+                                 sublime.channel())))
+        out.append(("exe", bool(sublime.executable_path())))
+        sublime.set_clipboard(repr(out))
+"#,
+        )],
+    );
+    // The probe file must be Python-highlighted for find_by_selector.
+    let probe = f.root.join("probe.py");
+    std::fs::write(&probe, "def foo():\n    pass\n").unwrap();
+    f.ws.shells[0].session.open_path(&probe);
+    let dirs = f.ws.shells[0].session.dirs().clone();
+    let mut host = PluginHost::new(dirs, "python3".into(), std::sync::Arc::new(|| {}));
+    host.start(&mut f.ws);
+    assert!(host.is_running(), "host failed to start");
+    assert_eq!(host.commands().kind_of("probe"), Some("text"));
+
+    let key = f.key();
+    let doc = f.ws.shells[0].session.active_id();
+    assert!(host.run_command(&mut f.ws, key, Some(doc), "probe", &Value::Null));
+    // The command's repr(out) went to the clipboard through the real host.
+    let mut got = String::new();
+    for _ in 0..200 {
+        host.poll(&mut f.ws);
+        host.after_input(&mut f.ws);
+        got = f.ws.shells[0].session.clipboard_get();
+        if got.starts_with("[('ww'") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(got.starts_with("[('ww'"), "{got}");
+    let has = |needle: &str| assert!(got.contains(needle), "{needle} not in {got}");
+    has("('ww', (15, 19))"); // WHOLEWORD finds "pass"
+    has("('rev', (15, 19))"); // REVERSE from the end finds "pass"
+    has("('wrap', (0, 3))"); // WRAP finds "def" again
+    has("('all', [(0, 3), (15, 19)])");
+    has("('sel', [(15, 20)])"); // "pass" + newline
+    has("('selall', [(0, 20)])"); // the whole buffer merged
+    has("('syntax', ('Python', 'source.python', 'Packages/Python/Python.sublime-syntax'))");
+    has("('by_name', ['Rust'])");
+    has("('list', True)");
+    has("('for_file', 'Rust')");
+    has("('layout', [[0, 0, 1, 1]])");
+    has("('groups', 2)");
+    has("('layout2', [0.0, 0.5, 1.0])");
+    has("('mysheet', True)");
+    has("('name', 'Probe Tab')");
+    has("('ro', True)");
+    has("('scratch', True)");
+    has("('sym', [(0, 4, 'Python')])");
+    has("('settings', 1)");
+    has("('expand', 'x!')");
+    has("('platform', ('");
+    has("'4200', 'stable')");
+    has("('exe', True)");
+    // The flags really reached the window model and the document.
+    assert_eq!(
+        api::serve(
+            &mut f.ws,
+            &mut host.api,
+            "window.num_groups",
+            json!({"window_id": key})
+        ),
+        Ok(json!(2))
+    );
+    let pv = view_id(key, doc);
+    assert_eq!(
+        api::serve(
+            &mut f.ws,
+            &mut host.api,
+            "view.name",
+            json!({"view_id": pv})
+        ),
+        Ok(json!("Probe Tab"))
+    );
+    host.shutdown();
+    assert!(!host.is_running());
+}
+
+#[test]
+fn input_handler_info_parses_query_answer() {
+    let v = json!({
+        "id": 7, "name": "stage_list", "type": "list", "placeholder": "Stage",
+        "initial_text": "hi", "initial_selection": [[0, 2]], "want_event": false,
+        "command_description": "Pick a stage",
+    });
+    let info = InputHandlerInfo::from_value(&v).unwrap();
+    assert_eq!(info.id, 7);
+    assert_eq!(info.name, "stage_list");
+    assert_eq!(info.kind, InputHandlerKind::List);
+    assert_eq!(info.placeholder, "Stage");
+    assert_eq!(info.initial_text, "hi");
+    assert_eq!(info.initial_selection, vec![(0, 2)]);
+    assert_eq!(info.description, "Pick a stage");
+    assert_eq!(
+        InputHandlerInfo::from_value(&json!({"id": 1, "name": "n", "type": "text"}))
+            .unwrap()
+            .kind,
+        InputHandlerKind::Text
+    );
+    assert_eq!(
+        InputHandlerInfo::from_value(&json!({"id": 1, "name": "n", "type": "back"}))
+            .unwrap()
+            .kind,
+        InputHandlerKind::Back
+    );
+    assert!(InputHandlerInfo::from_value(&Value::Null).is_none());
+    assert!(InputHandlerInfo::from_value(&json!({"name": "n"})).is_none());
+}
+
+/// The real Python host, driven through the `input.call` protocol the way
+/// the palette drives it: `command.query` `what: "input"` opens a
+/// ListInputHandler, then a chained TextInputHandler, and the command runs
+/// with both collected arguments.
+#[test]
+fn real_host_input_handler_protocol() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping");
+        return;
+    }
+    let mut f = fx_pkg(
+        "abc",
+        "Chain",
+        &[(
+            "chain.py",
+            r#"
+import sublime, sublime_plugin
+
+class PickCommand(sublime_plugin.WindowCommand):
+    def input(self, args):
+        return StageListInputHandler()
+    def input_description(self):
+        return "Pick a stage"
+    def run(self, stage=None, note_text=None):
+        sublime.set_clipboard("ran:%s:%s" % (stage, note_text))
+
+class NoInputCommand(sublime_plugin.WindowCommand):
+    def run(self):
+        pass
+
+class StageListInputHandler(sublime_plugin.ListInputHandler):
+    def placeholder(self):
+        return "Stage"
+    def list_items(self):
+        return [("One", 1), ("Two", 2), "plain"]
+    def preview(self, item):
+        return "chose %r" % (item,)
+    def validate(self, item):
+        return item != 2
+    def next_input(self, args):
+        return NoteTextInputHandler()
+
+class NoteTextInputHandler(sublime_plugin.TextInputHandler):
+    def placeholder(self):
+        return "Note"
+    def description(self, text):
+        return "Note: %s" % (text,)
+    def preview(self, text):
+        return sublime.Html("<b>%d</b> chars &amp; more" % len(text))
+    def validate(self, text):
+        return len(text) > 0
+    def next_input(self, args):
+        if args.get("note_text") == "back":
+            return sublime_plugin.BackInputHandler()
+        return None
+"#,
+        )],
+    );
+    let dirs = f.ws.shells[0].session.dirs().clone();
+    let mut host = PluginHost::new(dirs, "python3".into(), std::sync::Arc::new(|| {}));
+    host.start(&mut f.ws);
+    assert!(host.is_running(), "host failed to start");
+    let key = f.key();
+    let view = f.view();
+    fn chain_doc(f: &Fx) -> &crate::document::Document {
+        &f.ws.shells[0].session.doc
+    }
+    let call = |host: &mut PluginHost, f: &Fx, id: u64, method: &str, arg: &Value, fast: bool| {
+        host.input_call_doc(chain_doc(f), view, id, method, arg, fast)
+    };
+    let query = |host: &mut PluginHost, f: &Fx, name: &str, args: &Value| {
+        host.query_input_doc(chain_doc(f), view, "window", key, name, args)
+    };
+
+    // No handler for a command without input().
+    assert!(query(&mut host, &f, "no_input", &Value::Null).is_none());
+    // The handler descriptor comes back through command.query what: "input".
+    let info = query(&mut host, &f, "pick", &json!({})).expect("pick has an input handler");
+    assert_eq!(info.kind, InputHandlerKind::List);
+    assert_eq!(info.name, "stage_list");
+    assert_eq!(info.placeholder, "Stage");
+    assert_eq!(info.description, "Pick a stage");
+
+    // list_items: rows with their values.
+    let items = call(&mut host, &f, info.id, "list_items", &Value::Null, false).unwrap();
+    assert_eq!(items["selected_index"], json!(-1));
+    let rows = items["items"].as_array().unwrap();
+    assert_eq!(rows[0]["trigger"], json!("One"));
+    assert_eq!(rows[0]["value"], json!(1));
+    assert_eq!(rows[2]["value"], json!("plain"));
+    // preview / validate use the fast timeout.
+    assert_eq!(
+        call(&mut host, &f, info.id, "preview", &json!(1), true),
+        Some(json!("chose 1"))
+    );
+    assert_eq!(
+        call(&mut host, &f, info.id, "validate", &json!(2), true),
+        Some(json!(false))
+    );
+    // confirm + next advance the chain to the text handler.
+    assert_eq!(
+        call(&mut host, &f, info.id, "confirm", &json!(1), false),
+        Some(Value::Null)
+    );
+    let next = call(&mut host, &f, info.id, "next", &json!(1), false).unwrap();
+    let note = InputHandlerInfo::from_value(&next).unwrap();
+    assert_eq!(note.kind, InputHandlerKind::Text);
+    assert_eq!(note.name, "note_text");
+    assert_eq!(note.placeholder, "Note");
+    // The Html preview is stripped to plain text host-side.
+    assert_eq!(
+        call(&mut host, &f, note.id, "preview", &json!("ab"), true),
+        Some(json!("2 chars & more"))
+    );
+    assert_eq!(
+        call(&mut host, &f, note.id, "description", &json!(1), false),
+        Some(json!("Note: 1"))
+    );
+    // next_input may return a BackInputHandler.
+    call(&mut host, &f, note.id, "confirm", &json!("back"), false);
+    let back = call(&mut host, &f, note.id, "next", &json!("back"), false).unwrap();
+    assert_eq!(
+        InputHandlerInfo::from_value(&back).unwrap().kind,
+        InputHandlerKind::Back
+    );
+    // A finished chain: next is null, then the command runs with both args.
+    let info2 = query(&mut host, &f, "pick", &json!({})).unwrap();
+    call(&mut host, &f, info2.id, "confirm", &json!(1), false);
+    let note2 = InputHandlerInfo::from_value(
+        &call(&mut host, &f, info2.id, "next", &json!(1), false).unwrap(),
+    )
+    .unwrap();
+    call(&mut host, &f, note2.id, "confirm", &json!("yo"), false);
+    assert_eq!(
+        call(&mut host, &f, note2.id, "next", &json!("yo"), false),
+        Some(Value::Null)
+    );
+    assert!(host.run_command(
+        &mut f.ws,
+        key,
+        None,
+        "pick",
+        &json!({"stage": 1, "note_text": "yo"})
+    ));
+    assert_eq!(f.ws.shells[0].session.clipboard_get(), "ran:1:yo");
+    // cancel forgets a handler; a forgotten id errors (logged, None here).
+    assert_eq!(
+        call(&mut host, &f, info.id, "cancel", &Value::Null, false),
+        Some(Value::Null)
+    );
+    assert_eq!(
+        call(&mut host, &f, info.id, "preview", &json!(1), true),
+        None
+    );
+    host.shutdown();
+}
+
+/// Plugin popups through the API: show / update / hide / is_popup_visible,
+/// rendering into the window's paint, link clicks firing `on_navigate`,
+/// and the hide rules (Escape, typing, caret move, mouse flags).
+#[test]
+fn popups_via_api() {
+    let mut f = fx("hello\n");
+    gfx(&mut f);
+    let v = f.view();
+    let vp = json!({"view_id": v});
+    let show = |f: &mut Fx, content: &str, flags: u64, nav: u64, hide: u64| {
+        f.ok(
+            "view.show_popup",
+            json!({
+                "view_id": v,
+                "content": content,
+                "flags": flags,
+                "location": -1,
+                "max_width": 320,
+                "max_height": 240,
+                "navigate_token": nav,
+                "hide_token": hide,
+            }),
+        );
+        f.ws.shells[0].paint(); // sync the popup node into the window
+    };
+    let texts = |f: &mut Fx| -> Vec<String> {
+        f.ws.shells[0]
+            .paint()
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                hl_ui::paint::DrawCmd::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    assert_eq!(f.ok("view.is_popup_visible", vp.clone()), json!(false));
+
+    // Show a popup with a link.
+    show(&mut f, "<b>Hi</b> <a href=\"subl:go\">go</a>", 0, 5, 6);
+    assert_eq!(f.ok("view.is_popup_visible", vp.clone()), json!(true));
+    let t = texts(&mut f);
+    assert!(
+        t.iter().any(|s| s == "Hi") && t.iter().any(|s| s == "go"),
+        "{t:?}"
+    );
+    assert!(f.ws.shells[0].html_popup_visible());
+    let rect = f.ws.shells[0].html_popup_rect().expect("popup rect");
+    assert!(rect.w > 0.0 && rect.h > 0.0 && rect.w <= 320.0 && rect.h <= 240.0);
+    assert!(rect.right() <= 1000.0 && rect.bottom() <= 700.0, "{rect:?}");
+
+    // Click the link: on_navigate fires with the href, and does not hide.
+    let link = {
+        let sh = &f.ws.shells[0];
+        let l = sh.html_popup_layout().expect("layout");
+        l.links
+            .iter()
+            .find(|(_, href)| href == "subl:go")
+            .map(|(r, _)| *r)
+            .expect("link rect")
+    };
+    let (cx, cy) = (
+        rect.x + crate::html_popup::POPUP_PAD + link.x + 1.0,
+        rect.y + crate::html_popup::POPUP_PAD + link.y + 1.0,
+    );
+    f.ws.shells[0].pointer_down(cx, cy, hl_ui::MouseButton::Left, hl_keymap::Modifiers::NONE);
+    f.ws.shells[0].pointer_up(cx, cy, hl_ui::MouseButton::Left, hl_keymap::Modifiers::NONE);
+    assert_eq!(
+        f.ws.shells[0].take_plugin_callbacks(),
+        vec![(5, json!(["subl:go"]))]
+    );
+    assert!(
+        f.ws.shells[0].html_popup_visible(),
+        "a link click must not hide"
+    );
+
+    // A new popup hides the old one: its on_hide fires.
+    show(
+        &mut f,
+        "<i>Keep</i>",
+        u64::from(POPUP_KEEP_ON_SELECTION_MODIFIED),
+        7,
+        8,
+    );
+    assert_eq!(f.ws.shells[0].take_plugin_callbacks(), vec![(6, json!([]))]);
+    assert_eq!(f.ok("view.is_popup_visible", vp.clone()), json!(true));
+    assert!(texts(&mut f).iter().any(|s| s == "Keep"));
+
+    // update_popup re-renders the content.
+    f.ok(
+        "view.update_popup",
+        json!({"view_id": v, "content": "<i>Newer</i>"}),
+    );
+    let t = texts(&mut f);
+    assert!(
+        t.iter().any(|s| s == "Newer") && !t.iter().any(|s| s == "Keep"),
+        "{t:?}"
+    );
+
+    // Typing moves the caret: kept because of KEEP_ON_SELECTION_MODIFIED.
+    press(&mut f, "x");
+    assert_eq!(f.text(), "xhello\n");
+    assert!(
+        f.ws.shells[0].html_popup_visible(),
+        "KEEP_ON_SELECTION_MODIFIED must keep the popup"
+    );
+    assert_eq!(f.ws.shells[0].take_plugin_callbacks(), vec![]);
+
+    // HIDE_ON_CHARACTER_EVENT hides on a typed character even when kept.
+    show(
+        &mut f,
+        "<i>Char</i>",
+        u64::from(POPUP_KEEP_ON_SELECTION_MODIFIED | POPUP_HIDE_ON_CHARACTER_EVENT),
+        9,
+        10,
+    );
+    assert_eq!(f.ws.shells[0].take_plugin_callbacks(), vec![(8, json!([]))]);
+    press(&mut f, "y");
+    assert!(!f.ws.shells[0].html_popup_visible());
+    assert_eq!(f.ok("view.is_popup_visible", vp.clone()), json!(false));
+    assert_eq!(
+        f.ws.shells[0].take_plugin_callbacks(),
+        vec![(10, json!([]))]
+    );
+
+    // Without KEEP_ON_SELECTION_MODIFIED, a caret move hides the popup.
+    show(&mut f, "<i>Move</i>", 0, 11, 12);
+    press(&mut f, "z");
+    assert!(!f.ws.shells[0].html_popup_visible());
+    assert_eq!(
+        f.ws.shells[0].take_plugin_callbacks(),
+        vec![(12, json!([]))]
+    );
+
+    // Escape hides (and is consumed by the popup).
+    show(&mut f, "<i>Esc</i>", 0, 13, 14);
+    assert!(f.ws.shells[0].html_popup_visible());
+    press(&mut f, "escape");
+    assert!(!f.ws.shells[0].html_popup_visible());
+    assert_eq!(
+        f.ws.shells[0].take_plugin_callbacks(),
+        vec![(14, json!([]))]
+    );
+    assert_eq!(f.text(), "xyzhello\n", "escape must not edit");
+
+    // HIDE_ON_MOUSE_MOVE hides on any pointer move.
+    show(
+        &mut f,
+        "<i>Move1</i>",
+        u64::from(POPUP_HIDE_ON_MOUSE_MOVE),
+        15,
+        16,
+    );
+    f.ws.shells[0].pointer_moved(300.0, 100.0);
+    assert!(!f.ws.shells[0].html_popup_visible());
+    assert_eq!(
+        f.ws.shells[0].take_plugin_callbacks(),
+        vec![(16, json!([]))]
+    );
+
+    // HIDE_ON_MOUSE_MOVE_AWAY hides only when moving away from the popup.
+    show(
+        &mut f,
+        "<i>Move2</i>",
+        u64::from(POPUP_HIDE_ON_MOUSE_MOVE_AWAY),
+        17,
+        18,
+    );
+    let r = f.ws.shells[0].html_popup_rect().unwrap();
+    let near = (r.right() + 20.0, r.y + 2.0); // outside, but approaching
+    let far = (r.right() + 400.0, r.bottom() + 300.0);
+    f.ws.shells[0].pointer_moved(near.0, near.1);
+    assert!(
+        f.ws.shells[0].html_popup_visible(),
+        "approaching must not hide"
+    );
+    f.ws.shells[0].pointer_moved(far.0, far.1);
+    assert!(!f.ws.shells[0].html_popup_visible());
+    assert_eq!(
+        f.ws.shells[0].take_plugin_callbacks(),
+        vec![(18, json!([]))]
+    );
+
+    // view.hide_popup hides and fires on_hide.
+    show(&mut f, "<i>Bye</i>", 0, 19, 20);
+    f.ok("view.hide_popup", vp.clone());
+    assert_eq!(f.ok("view.is_popup_visible", vp.clone()), json!(false));
+    assert_eq!(
+        f.ws.shells[0].take_plugin_callbacks(),
+        vec![(20, json!([]))]
+    );
+}
+
+/// The real Python host: a plugin shows a popup (`view.show_popup` with
+/// `on_navigate` / `on_hide`), a link click delivers the href, Escape
+/// delivers `on_hide`, and the mouse resting over the text delivers
+/// `on_hover(view, point, hover_zone)`.
+#[test]
+fn real_host_popups_and_hover() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping");
+        return;
+    }
+    let mut f = fx_pkg(
+        "abc",
+        "Pops",
+        &[(
+            "pops.py",
+            r#"
+import sublime, sublime_plugin
+
+class ShowPopCommand(sublime_plugin.TextCommand):
+    def run(self, edit):
+        self.view.show_popup(
+            "<b>hi</b> <a href=\"subl:thing\">thing</a>",
+            flags=sublime.HIDE_ON_CHARACTER_EVENT | sublime.KEEP_ON_SELECTION_MODIFIED,
+            on_navigate=lambda href: sublime.set_clipboard("nav:" + href),
+            on_hide=lambda: sublime.set_clipboard("hidden"))
+        sublime.set_clipboard("shown:" + str(self.view.is_popup_visible()))
+
+class HoverListener(sublime_plugin.EventListener):
+    def on_hover(self, view, point, hover_zone):
+        view.set_status("hover", "%d:%d" % (point, hover_zone))
+"#,
+        )],
+    );
+    gfx(&mut f);
+    let dirs = f.ws.shells[0].session.dirs().clone();
+    let host = std::rc::Rc::new(std::cell::RefCell::new(PluginHost::new(
+        dirs,
+        "python3".into(),
+        std::sync::Arc::new(|| {}),
+    )));
+    host.borrow_mut().start(&mut f.ws);
+    assert!(host.borrow_mut().is_running(), "host failed to start");
+    assert!(host.borrow().has_hook("on_hover"));
+    f.ws.shells[0].session.set_plugin_host(host.clone());
+    let key = f.key();
+    let doc = f.ws.shells[0].session.active_id();
+    let v = f.view();
+
+    // The plugin shows the popup; the API reports it visible and the
+    // window paints its content.
+    assert!(
+        host.borrow_mut()
+            .run_command(&mut f.ws, key, Some(doc), "show_pop", &Value::Null)
+    );
+    wait_clipboard(&mut host.borrow_mut(), &mut f, "shown:True");
+    assert_eq!(
+        api::serve(
+            &mut f.ws,
+            &mut host.borrow_mut().api,
+            "view.is_popup_visible",
+            json!({"view_id": v})
+        ),
+        Ok(json!(true))
+    );
+    assert!(
+        f.ws.shells[0]
+            .paint()
+            .cmds
+            .iter()
+            .any(|c| matches!(c, hl_ui::paint::DrawCmd::Text { text, .. } if text == "thing"))
+    );
+    assert!(f.ws.shells[0].html_popup_visible());
+
+    // Click the link -> on_navigate(href).
+    let rect = f.ws.shells[0].html_popup_rect().unwrap();
+    let link = {
+        let sh = &f.ws.shells[0];
+        let l = sh.html_popup_layout().unwrap();
+        l.links
+            .iter()
+            .find(|(_, h)| h == "subl:thing")
+            .map(|(r, _)| *r)
+            .unwrap()
+    };
+    let (cx, cy) = (
+        rect.x + crate::html_popup::POPUP_PAD + link.x + 1.0,
+        rect.y + crate::html_popup::POPUP_PAD + link.y + 1.0,
+    );
+    f.ws.shells[0].pointer_down(cx, cy, hl_ui::MouseButton::Left, hl_keymap::Modifiers::NONE);
+    f.ws.shells[0].pointer_up(cx, cy, hl_ui::MouseButton::Left, hl_keymap::Modifiers::NONE);
+    wait_clipboard(&mut host.borrow_mut(), &mut f, "nav:subl:thing");
+
+    // Escape hides the popup -> on_hide.
+    press(&mut f, "escape");
+    wait_clipboard(&mut host.borrow_mut(), &mut f, "hidden");
+    assert_eq!(
+        api::serve(
+            &mut f.ws,
+            &mut host.borrow_mut().api,
+            "view.is_popup_visible",
+            json!({"view_id": v})
+        ),
+        Ok(json!(false))
+    );
+
+    // The mouse resting over the text fires on_hover(view, point, zone):
+    // hover just right of text point 0, so the zone is HOVER_TEXT.
+    let w0 = f.ok("view.text_to_window", json!({"view_id": v, "point": 0}));
+    let (ax, ay) = (
+        w0[0].as_f64().unwrap() as f32,
+        w0[1].as_f64().unwrap() as f32,
+    );
+    f.ws.shells[0].pointer_moved(ax + 5.0, ay + 5.0);
+    f.ws.shells[0].tick(std::time::Instant::now() + std::time::Duration::from_millis(400));
+    let mut hover = Value::Null;
+    for _ in 0..200 {
+        host.borrow_mut().poll(&mut f.ws);
+        host.borrow_mut().after_input(&mut f.ws);
+        hover = api::serve(
+            &mut f.ws,
+            &mut host.borrow_mut().api,
+            "view.get_status",
+            json!({"view_id": v, "key": "hover"}),
+        )
+        .unwrap();
+        if hover != json!("") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let hs = hover.as_str().unwrap_or("");
+    let (pt, zone) = hs.split_once(':').expect("point:zone status");
+    assert!(pt.parse::<u64>().is_ok(), "point must be a number: {hs:?}");
+    assert_eq!(zone, "1", "hover zone must be HOVER_TEXT, got {hs:?}");
+
+    host.borrow_mut().shutdown();
+    assert!(!host.borrow_mut().is_running());
+}
+
+/// Phantoms through the API: add/query/erase, mapping through edits, the
+/// extra height reserved in the frame (and in `view.text_to_layout`), the
+/// boxes the window draws, link clicks firing `on_navigate`, and region
+/// annotations with `on_navigate` / `on_close`.
+#[test]
+fn phantoms_and_annotations_via_api() {
+    let mut f = fx("hello world\nsecond line\n");
+    gfx(&mut f);
+    let v = f.view();
+
+    // A BELOW phantom at point 12 (line 1) with a link; a BLOCK phantom on
+    // line 0.
+    let pid = f
+        .ok(
+            "view.add_phantom",
+            json!({
+                "view_id": v, "key": "err", "region": [12, 12],
+                "content": "<b>oops</b> <a href=\"subl:fix\">fix</a>",
+                "layout": 1, "navigate_token": 42,
+            }),
+        )
+        .as_u64()
+        .unwrap();
+    assert!(pid > 0);
+    let pid2 = f
+        .ok(
+            "view.add_phantom",
+            json!({
+                "view_id": v, "key": "err", "region": [0, 5],
+                "content": "<i>block</i>", "layout": 2,
+            }),
+        )
+        .as_u64()
+        .unwrap();
+    assert_eq!(
+        f.ok("view.query_phantom", json!({"view_id": v, "id": pid})),
+        json!([12, 12])
+    );
+    assert_eq!(
+        f.ok(
+            "view.query_phantoms",
+            json!({"view_id": v, "ids": [pid, pid2, 999]})
+        ),
+        json!([[12, 12], [0, 5], [-1, -1]])
+    );
+
+    // The frame reserves extra height below both lines, and the geometry
+    // API accounts for it.
+    f.ws.shells[0].invalidate();
+    f.ws.shells[0].paint();
+    let (lh, tops, extras) = {
+        let (_, frame) = f.ws.shells[0].editor_frame().unwrap();
+        let lh = crate::frame::line_height(&frame.font, frame.scale_factor);
+        assert!(
+            frame.lines[0].extra_height_px > 0.0,
+            "BLOCK phantom reserves space"
+        );
+        assert!(
+            frame.lines[1].extra_height_px > 0.0,
+            "BELOW phantom reserves space"
+        );
+        let tops = frame.row_tops();
+        assert!(tops[1] > lh, "line 1 is pushed down by line 0's phantom");
+        assert!(tops[2] > 2.0 * lh);
+        (lh, tops, frame.scale_factor)
+    };
+    let _ = tops;
+    let t1 = f.ok("view.text_to_layout", json!({"view_id": v, "point": 12}));
+    assert!(t1[1].as_f64().unwrap() > lh as f64 / extras as f64);
+    let lay = f.ok("view.layout_extent", json!({"view_id": v}));
+    assert!(lay[1].as_f64().unwrap() > 2.0 * (lh / extras) as f64);
+
+    // The window draws both boxes.
+    let shown = f.ws.shells[0].phantom_shown();
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    let rect_of = |id: u64| {
+        shown
+            .iter()
+            .find(|(a, _)| *a == crate::phantoms::BoxAnchor::Phantom(id))
+            .map(|(_, r)| *r)
+            .unwrap()
+    };
+    let r0 = rect_of(pid2);
+    let r1 = rect_of(pid);
+    assert!(r0.w > 0.0 && r0.h > 0.0 && r1.w > 0.0 && r1.h > 0.0);
+    assert!(
+        r1.y > r0.y,
+        "the line-1 phantom is below the line-0 one: {r0:?} {r1:?}"
+    );
+    // The content is painted.
+    let texts: Vec<String> = f.ws.shells[0]
+        .paint()
+        .cmds
+        .iter()
+        .filter_map(|c| match c {
+            hl_ui::paint::DrawCmd::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.iter().any(|s| s == "oops") && texts.iter().any(|s| s == "block"),
+        "{texts:?}"
+    );
+
+    // A link click fires on_navigate(href) on the phantom's token.
+    let (cx, cy) = f.ws.shells[0]
+        .box_link_point(&crate::phantoms::BoxAnchor::Phantom(pid), "subl:fix")
+        .expect("link point");
+    f.ws.shells[0].pointer_down(cx, cy, hl_ui::MouseButton::Left, hl_keymap::Modifiers::NONE);
+    f.ws.shells[0].pointer_up(cx, cy, hl_ui::MouseButton::Left, hl_keymap::Modifiers::NONE);
+    assert_eq!(
+        f.ws.shells[0].take_plugin_callbacks(),
+        vec![(42, json!(["subl:fix"]))]
+    );
+
+    // An edit maps the phantom's region.
+    f.ws.shells[0].run_command("insert", &json!({"characters": "xx"}));
+    assert_eq!(f.text(), "xxhello world\nsecond line\n");
+    assert_eq!(
+        f.ok("view.query_phantom", json!({"view_id": v, "id": pid})),
+        json!([14, 14])
+    );
+    assert_eq!(
+        f.ok("view.query_phantom", json!({"view_id": v, "id": pid2})),
+        json!([2, 7])
+    );
+
+    // Erase by id, then the whole key.
+    assert_eq!(
+        f.ok("view.erase_phantom_by_id", json!({"view_id": v, "id": pid})),
+        json!(true)
+    );
+    assert_eq!(
+        f.ok("view.query_phantom", json!({"view_id": v, "id": pid})),
+        json!([-1, -1])
+    );
+    f.ok("view.erase_phantoms", json!({"view_id": v, "key": "err"}));
+    assert_eq!(
+        f.ok("view.query_phantom", json!({"view_id": v, "id": pid2})),
+        json!([-1, -1])
+    );
+    f.ws.shells[0].invalidate();
+    f.ws.shells[0].paint();
+    assert!(f.ws.shells[0].phantom_shown().is_empty());
+    let all_zero = f.ws.shells[0]
+        .editor_frame()
+        .unwrap()
+        .1
+        .lines
+        .iter()
+        .all(|l| l.extra_height_px == 0.0);
+    assert!(all_zero);
+
+    // Region annotations: drawn right-aligned at the region's last line,
+    // with on_navigate on link clicks and on_close on erase.
+    f.ok(
+        "view.add_regions",
+        json!({
+            "view_id": v, "key": "ann", "regions": [[6, 11]], "scope": "region.redish",
+            "annotations": ["<a href=\"subl:note\">note</a>"],
+            "annotation_color": "#FF0000", "navigate_token": 77, "close_token": 78,
+        }),
+    );
+    assert_eq!(
+        f.ok("view.get_regions", json!({"view_id": v, "key": "ann"})),
+        json!([[6, 11]])
+    );
+    f.ws.shells[0].invalidate();
+    f.ws.shells[0].paint();
+    let shown = f.ws.shells[0].phantom_shown();
+    let ann = shown
+        .iter()
+        .find(|(a, _)| *a == crate::phantoms::BoxAnchor::Annotation("ann".into(), 0))
+        .map(|(_, r)| *r)
+        .expect("annotation box shown");
+    assert!(ann.w > 0.0 && ann.h > 0.0);
+    // Right-aligned: near the right edge of the 1000px window.
+    assert!(ann.right() > 900.0, "{ann:?}");
+    let (cx, cy) = f.ws.shells[0]
+        .box_link_point(
+            &crate::phantoms::BoxAnchor::Annotation("ann".into(), 0),
+            "subl:note",
+        )
+        .expect("annotation link point");
+    f.ws.shells[0].pointer_down(cx, cy, hl_ui::MouseButton::Left, hl_keymap::Modifiers::NONE);
+    f.ws.shells[0].pointer_up(cx, cy, hl_ui::MouseButton::Left, hl_keymap::Modifiers::NONE);
+    assert_eq!(
+        f.ws.shells[0].take_plugin_callbacks(),
+        vec![(77, json!(["subl:note"]))]
+    );
+    // Replacing the set fires the old on_close; erasing fires it too.
+    f.ok(
+        "view.add_regions",
+        json!({
+            "view_id": v, "key": "ann", "regions": [[6, 11]],
+            "annotations": ["plain"], "close_token": 79,
+        }),
+    );
+    assert_eq!(
+        f.ws.shells[0].take_plugin_callbacks(),
+        vec![(78, json!([]))]
+    );
+    f.ok("view.erase_regions", json!({"view_id": v, "key": "ann"}));
+    assert_eq!(
+        f.ws.shells[0].take_plugin_callbacks(),
+        vec![(79, json!([]))]
+    );
+}
+
+/// The real Python host: a `PhantomSet` update cycle (add, keep by
+/// region+content+layout, change, clear), `query_phantom` mapped through an
+/// edit, and a phantom link click delivering `on_navigate(href)`.
+#[test]
+fn real_host_phantom_set_cycle() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping");
+        return;
+    }
+    let mut f = fx_pkg(
+        "abc\ndef\n",
+        "Phant",
+        &[(
+            "phant.py",
+            r#"
+import sublime, sublime_plugin
+
+STATE = {}
+
+class PhantCommand(sublime_plugin.TextCommand):
+    def run(self, edit):
+        v = self.view
+        ps = sublime.PhantomSet(v, "diag")
+        p = sublime.Phantom(sublime.Region(0, 3),
+                            "<b>err</b> <a href=\"subl:fix\">fix</a>",
+                            sublime.LAYOUT_BELOW,
+                            on_navigate=lambda href: sublime.set_clipboard("nav:" + href))
+        ps.update([p])
+        STATE["ps"] = ps
+        STATE["p"] = p
+        sublime.set_clipboard("first:%s:%s" % (p.id, v.query_phantom(p.id)))
+
+class PhantSameCommand(sublime_plugin.TextCommand):
+    def run(self, edit):
+        v = self.view
+        ps, p = STATE["ps"], STATE["p"]
+        ps.update([sublime.Phantom(sublime.Region(0, 3),
+                                  "<b>err</b> <a href=\"subl:fix\">fix</a>",
+                                  sublime.LAYOUT_BELOW)])
+        sublime.set_clipboard("same:%s" % (ps.phantoms[0].id == p.id))
+
+class PhantQueryCommand(sublime_plugin.TextCommand):
+    def run(self, edit):
+        v = self.view
+        p = STATE["p"]
+        rs = v.query_phantoms([p.id, 999])
+        sublime.set_clipboard("q:%s:%s" % (v.query_phantom(p.id), rs[1]))
+
+class PhantChangeCommand(sublime_plugin.TextCommand):
+    def run(self, edit):
+        v = self.view
+        ps, p = STATE["ps"], STATE["p"]
+        p2 = sublime.Phantom(sublime.Region(0, 3), "<i>warn</i>", sublime.LAYOUT_BELOW)
+        ps.update([p2])
+        STATE["p"] = p2
+        sublime.set_clipboard("changed:%s:%s" % (v.query_phantom(p.id), p2.id))
+
+class PhantClearCommand(sublime_plugin.TextCommand):
+    def run(self, edit):
+        v = self.view
+        ps, p = STATE["ps"], STATE["p"]
+        ps.update([])
+        sublime.set_clipboard("cleared:%s" % v.query_phantom(p.id))
+"#,
+        )],
+    );
+    gfx(&mut f);
+    let dirs = f.ws.shells[0].session.dirs().clone();
+    let host = std::rc::Rc::new(std::cell::RefCell::new(PluginHost::new(
+        dirs,
+        "python3".into(),
+        std::sync::Arc::new(|| {}),
+    )));
+    host.borrow_mut().start(&mut f.ws);
+    assert!(host.borrow_mut().is_running(), "host failed to start");
+    f.ws.shells[0].session.set_plugin_host(host.clone());
+    let key = f.key();
+    let doc = f.ws.shells[0].session.active_id();
+    let v = f.view();
+
+    // update() adds the phantom; query_phantom reports its region.
+    assert!(
+        host.borrow_mut()
+            .run_command(&mut f.ws, key, Some(doc), "phant", &Value::Null)
+    );
+    wait_clipboard(&mut host.borrow_mut(), &mut f, "first:1:(0, 3)");
+
+    // The same phantom again keeps its id (no erase/add).
+    assert!(
+        host.borrow_mut()
+            .run_command(&mut f.ws, key, Some(doc), "phant_same", &Value::Null)
+    );
+    wait_clipboard(&mut host.borrow_mut(), &mut f, "same:True");
+
+    // An edit maps the phantom's region; a missing id queries (-1, -1).
+    f.ws.shells[0].run_command("insert", &json!({"characters": "x"}));
+    assert!(
+        host.borrow_mut()
+            .run_command(&mut f.ws, key, Some(doc), "phant_query", &Value::Null)
+    );
+    wait_clipboard(&mut host.borrow_mut(), &mut f, "q:(1, 4):(-1, -1)");
+
+    // The window draws the phantom below line 0; clicking its link fires
+    // on_navigate.
+    f.ws.shells[0].invalidate();
+    f.ws.shells[0].paint();
+    let shown = f.ws.shells[0].phantom_shown();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    let (cx, cy) = f.ws.shells[0]
+        .box_link_point(&crate::phantoms::BoxAnchor::Phantom(1), "subl:fix")
+        .expect("phantom link point");
+    f.ws.shells[0].pointer_down(cx, cy, hl_ui::MouseButton::Left, hl_keymap::Modifiers::NONE);
+    f.ws.shells[0].pointer_up(cx, cy, hl_ui::MouseButton::Left, hl_keymap::Modifiers::NONE);
+    wait_clipboard(&mut host.borrow_mut(), &mut f, "nav:subl:fix");
+
+    // A changed phantom gets a new id; the old one is gone.
+    assert!(
+        host.borrow_mut()
+            .run_command(&mut f.ws, key, Some(doc), "phant_change", &Value::Null)
+    );
+    wait_clipboard(&mut host.borrow_mut(), &mut f, "changed:(-1, -1):2");
+
+    // Clearing the set erases everything.
+    assert!(
+        host.borrow_mut()
+            .run_command(&mut f.ws, key, Some(doc), "phant_clear", &Value::Null)
+    );
+    wait_clipboard(&mut host.borrow_mut(), &mut f, "cleared:(-1, -1)");
+    let _ = v;
 
     host.borrow_mut().shutdown();
     assert!(!host.borrow_mut().is_running());

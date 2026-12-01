@@ -410,8 +410,24 @@ impl Highlighter {
         buf: &dyn LineSource,
         line: usize,
     ) -> Vec<(Range<usize>, String)> {
-        let mut out: Vec<(Range<usize>, String)> = Vec::new();
-        self.scan(buf, line..line + 1, |_, text, bytes, path| {
+        self.scope_ranges(buf, line..line + 1)
+            .into_iter()
+            .map(|(_, range, scope)| (range, scope))
+            .collect()
+    }
+
+    /// The scopes of `lines` (clamped to the buffer) in one pass, as
+    /// `(line, char range relative to the line start, scope string)`; each
+    /// line's text (without its newline) is tiled and adjacent segments with
+    /// equal scopes are merged per line. An empty line yields nothing.
+    /// Meant for `find_by_selector`-style whole-buffer scans.
+    pub fn scope_ranges(
+        &self,
+        buf: &dyn LineSource,
+        lines: Range<usize>,
+    ) -> Vec<(usize, Range<usize>, String)> {
+        let mut out: Vec<(usize, Range<usize>, String)> = Vec::new();
+        self.scan(buf, lines, |line, text, bytes, path| {
             let content = text.strip_suffix('\n').unwrap_or(text);
             if bytes.start >= content.len() {
                 return;
@@ -421,8 +437,8 @@ impl Highlighter {
             let b = a + content[bytes.start..b_end].chars().count();
             let sc = scope_string(path);
             match out.last_mut() {
-                Some(last) if last.1 == sc && last.0.end == a => last.0.end = b,
-                _ => out.push((a..b, sc)),
+                Some(last) if last.0 == line && last.2 == sc && last.1.end == a => last.1.end = b,
+                _ => out.push((line, a..b, sc)),
             }
         });
         out
