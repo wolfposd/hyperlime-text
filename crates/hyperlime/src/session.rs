@@ -698,7 +698,9 @@ impl Session {
             }
             Request::NewFile => {
                 let doc = Document::untitled(self.syntaxes.clone(), self.doc.scheme().clone());
-                self.install(doc, false);
+                // Always a new tab: replacing a pristine untitled tab with
+                // another one would look like nothing happened.
+                self.install_with(doc, false, false);
             }
             Request::PromptOpen => {
                 if self.interactive
@@ -923,7 +925,18 @@ impl Session {
 
     /// Adds `doc` as a new tab and activates it. A pristine untitled tab is
     /// replaced; a transient document replaces the current preview tab.
-    fn install(&mut self, mut doc: Document, transient: bool) -> DocId {
+    fn install(&mut self, doc: Document, transient: bool) -> DocId {
+        self.install_with(doc, transient, true)
+    }
+
+    /// [`install`](Self::install), choosing whether a pristine untitled tab
+    /// may be replaced (opening a file: yes; `new_file`: no).
+    fn install_with(
+        &mut self,
+        mut doc: Document,
+        transient: bool,
+        replace_pristine: bool,
+    ) -> DocId {
         let id = self.window.alloc_id();
         let vs = self.store.view_settings(Some(doc.syntax_name()));
         doc.attach_settings(vs);
@@ -938,7 +951,8 @@ impl Session {
                 scroll: (0.0, 0.0),
             },
         );
-        let pristine = self.window.sheets().len() == 1
+        let pristine = replace_pristine
+            && self.window.sheets().len() == 1
             && self.window.active() == Some(self.active_id)
             && self.doc.is_pristine();
         let old_transient = self
@@ -1898,6 +1912,21 @@ mod tests {
         let saved = f.s.dirs().user().join("mine.sublime-macro");
         let m = Macro::parse(&std::fs::read_to_string(saved).unwrap()).unwrap();
         assert_eq!(m.steps[0].command, "insert");
+    }
+
+    #[test]
+    fn new_file_on_a_fresh_window_adds_a_tab() {
+        // Regression: at startup the only tab is a pristine untitled one;
+        // new_file must still add a second tab instead of replacing it.
+        let mut f = fx();
+        assert_eq!(f.s.window().sheets().len(), 1);
+        assert!(f.s.doc.is_pristine());
+        let first = f.s.active_id();
+        f.s.run_command("new_file", &Value::Null);
+        assert_eq!(f.s.window().sheets().len(), 2);
+        assert_ne!(f.s.active_id(), first);
+        f.s.run_command("new_file", &Value::Null);
+        assert_eq!(f.s.window().sheets().len(), 3);
     }
 
     #[test]
