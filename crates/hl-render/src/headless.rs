@@ -259,14 +259,27 @@ impl HeadlessUi {
         clear: Rgba,
         editor: Option<(NodeId, &TextViewFrame)>,
     ) -> RgbaImage {
+        let editors: Vec<_> = editor.into_iter().collect();
+        self.render_embeddings(list, size_px, clear, &editors)
+    }
+
+    /// Like [`render_embedding`](Self::render_embedding) for several embeds
+    /// (editor groups): each `(node, frame)` is drawn into its node's region.
+    pub fn render_embeddings(
+        &mut self,
+        list: &DisplayList,
+        size_px: (u32, u32),
+        clear: Rgba,
+        editors: &[(NodeId, &TextViewFrame)],
+    ) -> RgbaImage {
         let size = (size_px.0.max(1), size_px.1.max(1));
         self.renderer
             .borrow_mut()
             .prepare(&self.device, &self.queue, list, size);
-        if let Some((_, frame)) = editor {
+        for (slot, (_, frame)) in editors.iter().enumerate() {
             self.editor
                 .borrow_mut()
-                .prepare(&self.device, &self.queue, frame);
+                .prepare_slot(slot, &self.device, &self.queue, frame);
         }
         let (ui, ed) = (self.renderer.borrow(), self.editor.borrow());
         offscreen(
@@ -276,10 +289,10 @@ impl HeadlessUi {
             Self::clear_color(clear),
             |pass| {
                 ui.render_with(pass, |pass, node, rect| {
-                    if editor.is_some_and(|(n, _)| n == node)
+                    if let Some(slot) = editors.iter().position(|(n, _)| *n == node)
                         && set_embed_viewport(pass, rect, size)
                     {
-                        ed.render(pass);
+                        ed.render_slot(slot, pass);
                     }
                 });
             },

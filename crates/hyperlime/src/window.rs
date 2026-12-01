@@ -4,11 +4,14 @@
 //! The model is pure: it knows documents only by [`DocId`]. The
 //! [`Session`](crate::session::Session) owns the documents themselves.
 //!
-//! Layouts with several groups arrive in a later wave; the struct is already
-//! shaped for them (`groups: Vec<Group>`), but every operation here acts on
-//! the *active* group, and there is exactly one for now.
+//! The window has one or more editor groups arranged by a [`Layout`]
+//! (Sublime's `set_layout`). Operations that name no group act on the
+//! *active* group. A document is open in at most one group at a time
+//! (views are not cloned yet).
 
 use std::path::PathBuf;
+
+use serde_json::Value;
 
 /// Identity of an open document (also its view id in the command registry).
 pub type DocId = u64;
@@ -22,11 +25,170 @@ pub struct Group {
     pub active: Option<DocId>,
 }
 
+/// A grid layout of editor groups, in Sublime's `set_layout` shape: `cols`
+/// and `rows` are ascending fractions of the editor area (first 0, last 1)
+/// and each cell `[x1, y1, x2, y2]` is one group spanning the grid lines
+/// `cols[x1]..cols[x2]` by `rows[y1]..rows[y2]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layout {
+    /// Column boundaries.
+    pub cols: Vec<f32>,
+    /// Row boundaries.
+    pub rows: Vec<f32>,
+    /// One `[x1, y1, x2, y2]` (indices into `cols` / `rows`) per group.
+    pub cells: Vec<[usize; 4]>,
+}
+
+/// Smallest a column or row may get when a splitter is dragged (fraction).
+pub const MIN_CELL: f32 = 0.05;
+
+impl Layout {
+    /// One group filling the area.
+    pub fn single() -> Layout {
+        Layout {
+            cols: vec![0.0, 1.0],
+            rows: vec![0.0, 1.0],
+            cells: vec![[0, 0, 1, 1]],
+        }
+    }
+
+    /// Parses the `set_layout` arguments and checks them: at least two
+    /// ascending lines each in `0..=1` (rescaled so they start at 0 and end
+    /// at 1), at least one cell, every cell inside the grid and non-empty,
+    /// and no two cells overlapping.
+    pub fn from_json(args: &Value) -> Result<Layout, String> {
+        fn floats(v: Option<&Value>, what: &str) -> Result<Vec<f32>, String> {
+            let a = v
+                .and_then(Value::as_array)
+                .ok_or_else(|| format!("set_layout needs \"{what}\""))?;
+            let f: Option<Vec<f32>> = a.iter().map(|x| x.as_f64().map(|x| x as f32)).collect();
+            let mut f = f.ok_or_else(|| format!("\"{what}\" must be numbers"))?;
+            if f.len() < 2 {
+                return Err(format!("\"{what}\" needs at least two values"));
+            }
+            if f.windows(2).any(|w| w[1] <= w[0]) {
+                return Err(format!("\"{what}\" must be strictly ascending"));
+            }
+            let (lo, hi) = (f[0], f[f.len() - 1]);
+            if lo < 0.0 || hi > 1.0 + 1e-4 {
+                return Err(format!("\"{what}\" must lie in 0..1"));
+            }
+            for v in &mut f {
+                *v = (*v - lo) / (hi - lo);
+            }
+            Ok(f)
+        }
+        let cols = floats(args.get("cols"), "cols")?;
+        let rows = floats(args.get("rows"), "rows")?;
+        let cells_v = args
+            .get("cells")
+            .and_then(Value::as_array)
+            .ok_or("set_layout needs \"cells\"")?;
+        let mut cells = Vec::new();
+        for c in cells_v {
+            let n: Option<Vec<usize>> = c
+                .as_array()
+                .filter(|a| a.len() == 4)
+                .and_then(|a| a.iter().map(|x| x.as_u64().map(|x| x as usize)).collect());
+            let n = n.ok_or("each cell is [x1, y1, x2, y2]")?;
+            let cell = [n[0], n[1], n[2], n[3]];
+            if cell[0] >= cell[2]
+                || cell[1] >= cell[3]
+                || cell[2] >= cols.len()
+                || cell[3] >= rows.len()
+            {
+                return Err(format!("cell {c} does not fit the grid"));
+            }
+            cells.push(cell);
+        }
+        if cells.is_empty() {
+            return Err("set_layout needs at least one cell".into());
+        }
+        for (i, a) in cells.iter().enumerate() {
+            for b in &cells[i + 1..] {
+                if a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3] {
+                    return Err("cells overlap".into());
+                }
+            }
+        }
+        Ok(Layout { cols, rows, cells })
+    }
+
+    /// Number of groups.
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    /// Always false: a layout has at least one group.
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    /// Group `i` as fractions `(x0, y0, x1, y1)` of the editor area.
+    pub fn rect(&self, i: usize) -> Option<(f32, f32, f32, f32)> {
+        let [x1, y1, x2, y2] = *self.cells.get(i)?;
+        Some((self.cols[x1], self.rows[y1], self.cols[x2], self.rows[y2]))
+    }
+
+    /// The splitter near the fractional point `(u, v)` (`tol_u`, `tol_v`
+    /// are the pick distance in fractions): `(vertical, line index)`. A
+    /// vertical splitter is a column boundary; it is only offered where a
+    /// cell ends or starts at it.
+    pub fn splitter_at(&self, u: f32, v: f32, tol_u: f32, tol_v: f32) -> Option<(bool, usize)> {
+        for j in 1..self.cols.len() - 1 {
+            if (u - self.cols[j]).abs() <= tol_u
+                && self.cells.iter().any(|c| {
+                    (c[2] == j || c[0] == j) && v >= self.rows[c[1]] && v <= self.rows[c[3]]
+                })
+            {
+                return Some((true, j));
+            }
+        }
+        for j in 1..self.rows.len() - 1 {
+            if (v - self.rows[j]).abs() <= tol_v
+                && self.cells.iter().any(|c| {
+                    (c[3] == j || c[1] == j) && u >= self.cols[c[0]] && u <= self.cols[c[2]]
+                })
+            {
+                return Some((false, j));
+            }
+        }
+        None
+    }
+
+    /// Moves boundary `index` of the columns (`vertical`) or rows to the
+    /// fraction `to`, keeping [`MIN_CELL`] to its neighbours.
+    pub fn drag_splitter(&mut self, vertical: bool, index: usize, to: f32) {
+        let lines = if vertical {
+            &mut self.cols
+        } else {
+            &mut self.rows
+        };
+        if index == 0 || index + 1 >= lines.len() {
+            return;
+        }
+        let lo = lines[index - 1] + MIN_CELL;
+        let hi = lines[index + 1] - MIN_CELL;
+        if lo <= hi {
+            lines[index] = to.clamp(lo, hi);
+        }
+    }
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Layout::single()
+    }
+}
+
 /// The window model. See the [module docs](self).
 #[derive(Clone, Debug)]
 pub struct Window {
-    /// The editor groups (one for now).
+    /// The editor groups, one per cell of [`layout`](Self::layout).
     pub groups: Vec<Group>,
+    /// How the groups are arranged.
+    pub layout: Layout,
     /// Index of the group with keyboard focus.
     pub active_group: usize,
     /// Open folders shown in the sidebar.
@@ -53,6 +215,7 @@ impl Window {
     pub fn new() -> Self {
         Self {
             groups: vec![Group::default()],
+            layout: Layout::single(),
             active_group: 0,
             folders: Vec::new(),
             sidebar_visible: false,
@@ -210,6 +373,78 @@ impl Window {
         self.sheets().get(index).copied()
     }
 
+    /// Arranges the groups as `layout`. Groups that no longer exist give
+    /// their tabs to the last remaining group (appended in group order);
+    /// new groups start empty. The active group stays if it still exists,
+    /// else it becomes the last one.
+    pub fn set_layout(&mut self, layout: Layout) {
+        let n = layout.len().max(1);
+        if self.groups.len() > n {
+            let removed: Vec<Group> = self.groups.drain(n..).collect();
+            let last = &mut self.groups[n - 1];
+            for g in removed {
+                for id in g.sheets {
+                    last.sheets.push(id);
+                }
+                if last.active.is_none() {
+                    last.active = g.active;
+                }
+            }
+        }
+        while self.groups.len() < n {
+            self.groups.push(Group::default());
+        }
+        self.active_group = self.active_group.min(n - 1);
+        self.layout = layout;
+    }
+
+    /// Gives keyboard focus to group `index` (no-op if it does not exist).
+    /// Returns its selected tab.
+    pub fn focus_group(&mut self, index: usize) -> Option<Option<DocId>> {
+        let g = self.groups.get(index)?;
+        let active = g.active;
+        self.active_group = index;
+        Some(active)
+    }
+
+    /// The group that holds `id`.
+    pub fn group_of(&self, id: DocId) -> Option<usize> {
+        self.groups.iter().position(|g| g.sheets.contains(&id))
+    }
+
+    /// Moves tab `id` to group `index` (right of its selected tab), selects
+    /// it there and focuses that group. The group it leaves selects a
+    /// neighbour. False if `id` is not open or `index` does not exist.
+    pub fn move_to_group(&mut self, id: DocId, index: usize) -> bool {
+        let Some(from) = self.group_of(id) else {
+            return false;
+        };
+        if index >= self.groups.len() {
+            return false;
+        }
+        if from != index {
+            let g = &mut self.groups[from];
+            let i = g.sheets.iter().position(|&s| s == id).unwrap_or(0);
+            g.sheets.remove(i);
+            if g.active == Some(id) {
+                g.active = g
+                    .sheets
+                    .get(i)
+                    .or_else(|| i.checked_sub(1).and_then(|j| g.sheets.get(j)))
+                    .copied();
+            }
+            let to = &mut self.groups[index];
+            let at = to
+                .active
+                .and_then(|a| to.sheets.iter().position(|&s| s == a))
+                .map_or(to.sheets.len(), |i| i + 1);
+            to.sheets.insert(at, id);
+        }
+        self.groups[index].active = Some(id);
+        self.active_group = index;
+        true
+    }
+
     /// Add an open folder (ignored if already open).
     pub fn add_folder(&mut self, path: PathBuf) {
         if !self.folders.contains(&path) {
@@ -296,5 +531,127 @@ mod tests {
         w.add_folder("/x".into());
         w.add_folder("/x".into());
         assert_eq!(w.folders.len(), 1);
+    }
+
+    fn two_cols() -> Layout {
+        Layout::from_json(&serde_json::json!({
+            "cols": [0.0, 0.5, 1.0], "rows": [0.0, 1.0],
+            "cells": [[0, 0, 1, 1], [1, 0, 2, 1]]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn layout_parsing_and_geometry() {
+        let l = two_cols();
+        assert_eq!(l.len(), 2);
+        assert_eq!(l.rect(0), Some((0.0, 0.0, 0.5, 1.0)));
+        assert_eq!(l.rect(1), Some((0.5, 0.0, 1.0, 1.0)));
+        assert_eq!(l.rect(2), None);
+        let grid = Layout::from_json(&serde_json::json!({
+            "cols": [0.0, 0.5, 1.0], "rows": [0.0, 0.5, 1.0],
+            "cells": [[0,0,1,1],[1,0,2,1],[0,1,1,2],[1,1,2,2]]
+        }))
+        .unwrap();
+        assert_eq!(grid.rect(3), Some((0.5, 0.5, 1.0, 1.0)));
+        // A cell may span several grid cells.
+        let span = Layout::from_json(&serde_json::json!({
+            "cols": [0.0, 0.5, 1.0], "rows": [0.0, 0.5, 1.0],
+            "cells": [[0,0,2,1],[0,1,1,2],[1,1,2,2]]
+        }))
+        .unwrap();
+        assert_eq!(span.rect(0), Some((0.0, 0.0, 1.0, 0.5)));
+        // Fractions are rescaled to 0..1.
+        let odd = Layout::from_json(&serde_json::json!({
+            "cols": [0.0, 0.33, 0.66], "rows": [0.0, 1.0], "cells": [[0,0,1,1],[1,0,2,1]]
+        }))
+        .unwrap();
+        assert!((odd.cols[2] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn layout_rejects_bad_input() {
+        let bad = |v: Value| Layout::from_json(&v).is_err();
+        assert!(bad(serde_json::json!({})));
+        assert!(bad(
+            serde_json::json!({"cols": [0.0], "rows": [0.0, 1.0], "cells": [[0,0,1,1]]})
+        ));
+        assert!(bad(
+            serde_json::json!({"cols": [0.0, 0.0, 1.0], "rows": [0.0, 1.0], "cells": [[0,0,1,1]]})
+        ));
+        assert!(bad(
+            serde_json::json!({"cols": [0.0, 1.0], "rows": [0.0, 1.0], "cells": [[0,0,2,1]]})
+        ));
+        assert!(bad(
+            serde_json::json!({"cols": [0.0, 1.0], "rows": [0.0, 1.0], "cells": [[0,0,0,1]]})
+        ));
+        assert!(bad(
+            serde_json::json!({"cols": [0.0, 1.0], "rows": [0.0, 1.0], "cells": []})
+        ));
+        assert!(bad(
+            serde_json::json!({"cols": [0.0, 0.5, 1.0], "rows": [0.0, 1.0], "cells": [[0,0,2,1],[1,0,2,1]]})
+        ));
+    }
+
+    #[test]
+    fn splitters_pick_and_drag() {
+        let mut l = two_cols();
+        assert_eq!(l.splitter_at(0.505, 0.5, 0.01, 0.01), Some((true, 1)));
+        assert_eq!(l.splitter_at(0.3, 0.5, 0.01, 0.01), None);
+        l.drag_splitter(true, 1, 0.7);
+        assert_eq!(l.rect(0), Some((0.0, 0.0, 0.7, 1.0)));
+        l.drag_splitter(true, 1, 5.0);
+        assert!((l.cols[1] - (1.0 - MIN_CELL)).abs() < 1e-6);
+        l.drag_splitter(true, 0, 0.5); // the outer edge stays
+        assert_eq!(l.cols[0], 0.0);
+    }
+
+    #[test]
+    fn set_layout_merges_tabs_into_the_last_group() {
+        let mut w = Window::new();
+        let ids: Vec<_> = (0..4).map(|_| w.alloc_id()).collect();
+        w.add_sheet(ids[0], false);
+        w.add_sheet(ids[1], false);
+        w.set_layout(two_cols());
+        assert_eq!(w.groups.len(), 2);
+        assert!(w.groups[1].sheets.is_empty());
+        // Move ids[1] to group 1, then add a tab there.
+        assert!(w.move_to_group(ids[1], 1));
+        w.add_sheet(ids[2], false);
+        assert_eq!(w.active_group, 1);
+        assert_eq!(w.groups[0].sheets, [ids[0]]);
+        assert_eq!(w.groups[1].sheets, [ids[1], ids[2]]);
+        // Back to one group: the tabs of group 1 follow group 0's.
+        w.set_layout(Layout::single());
+        assert_eq!(w.groups.len(), 1);
+        assert_eq!(w.groups[0].sheets, [ids[0], ids[1], ids[2]]);
+        assert_eq!(w.active_group, 0);
+        assert_eq!(w.groups[0].active, Some(ids[0]));
+    }
+
+    #[test]
+    fn focus_and_move_between_groups() {
+        let mut w = Window::new();
+        let (a, b) = (w.alloc_id(), w.alloc_id());
+        w.add_sheet(a, false);
+        w.add_sheet(b, false);
+        w.set_layout(two_cols());
+        assert_eq!(w.focus_group(1), Some(None));
+        assert_eq!(w.active_group, 1);
+        assert_eq!(w.focus_group(5), None);
+        assert!(w.move_to_group(b, 1));
+        assert_eq!((w.group_of(a), w.group_of(b)), (Some(0), Some(1)));
+        assert_eq!(
+            w.groups[0].active,
+            Some(a),
+            "the source selects a neighbour"
+        );
+        assert!(!w.move_to_group(b, 9));
+        assert!(!w.move_to_group(99, 0));
+        assert!(w.move_to_group(b, 1));
+        assert_eq!(w.groups[1].sheets, [b]);
+        // focus() on a tab of another group moves the focus there.
+        assert!(w.focus(a));
+        assert_eq!(w.active_group, 0);
     }
 }

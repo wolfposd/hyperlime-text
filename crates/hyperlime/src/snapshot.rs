@@ -111,8 +111,8 @@ pub fn render(session: Session, args: &SnapshotArgs) -> Result<Option<RgbaImage>
     );
     let list = shell.paint_blocking();
     let clear = shell.clear_color();
-    let editor = shell.editor_frame();
-    Ok(Some(hu.render_embedding(&list, size, clear, editor)))
+    let editors = shell.editor_frames();
+    Ok(Some(hu.render_embeddings(&list, size, clear, &editors)))
 }
 
 /// Entry point of the snapshot mode. Uses a throwaway data directory

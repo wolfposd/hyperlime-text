@@ -28,10 +28,20 @@ pub enum Request {
     SaveAs,
     /// Close the active tab (the window if it is the last, empty one).
     Close,
-    /// Close the window (single window: quits).
+    /// Close this window (the app quits with its last window).
     CloseWindow,
-    /// Quit.
+    /// Quit: close every window.
     Exit,
+    /// Open another window.
+    NewWindow,
+    /// Arrange the editor groups (`cols`, `rows`, `cells`).
+    SetLayout(Value),
+    /// Focus an editor group.
+    FocusGroup(usize),
+    /// Focus the next (`true`) or previous group.
+    FocusNeighbouringGroup(bool),
+    /// Move the active tab to a group.
+    MoveToGroup(usize),
     /// Open a new untitled tab.
     NewFile,
     /// Show the open dialog.
@@ -199,6 +209,13 @@ fn str_arg(args: &Value, key: &str) -> Option<String> {
     args.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
+fn group_arg(args: &Value) -> Result<usize, String> {
+    args.get("group")
+        .and_then(Value::as_u64)
+        .map(|g| g as usize)
+        .ok_or_else(|| "missing \"group\"".to_string())
+}
+
 fn id_arg(args: &Value) -> Result<DocId, String> {
     args.get("id")
         .and_then(Value::as_u64)
@@ -262,6 +279,25 @@ pub fn build_registry() -> Reg {
     request(&mut reg, "close", |_| Ok(Request::Close));
     request(&mut reg, "close_window", |_| Ok(Request::CloseWindow));
     request(&mut reg, "exit", |_| Ok(Request::Exit));
+    request(&mut reg, "new_window", |_| Ok(Request::NewWindow));
+    request(&mut reg, "set_layout", |a| {
+        Ok(Request::SetLayout(a.clone()))
+    });
+    request(&mut reg, "focus_group", |a| {
+        group_arg(a).map(Request::FocusGroup)
+    });
+    request(&mut reg, "move_to_group", |a| {
+        group_arg(a).map(Request::MoveToGroup)
+    });
+    request(&mut reg, "focus_neighboring_group", |_| {
+        Ok(Request::FocusNeighbouringGroup(true))
+    });
+    request(&mut reg, "focus_neighbouring_group", |_| {
+        Ok(Request::FocusNeighbouringGroup(true))
+    });
+    request(&mut reg, "focus_previous_group", |_| {
+        Ok(Request::FocusNeighbouringGroup(false))
+    });
     request(&mut reg, "new_file", |_| Ok(Request::NewFile));
     request(&mut reg, "prompt_open_file", |_| Ok(Request::PromptOpen));
     request(&mut reg, "prompt_open", |_| Ok(Request::PromptOpen));

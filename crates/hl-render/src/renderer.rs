@@ -83,18 +83,50 @@ struct Geometry {
 pub struct TextViewRenderer {
     font_system: FontSystem,
     swash: SwashCache,
-    viewport: Viewport,
+    cache: Cache,
+    format: wgpu::TextureFormat,
     atlas: TextAtlas,
-    text_renderer: TextRenderer,
-    rects: RectPipeline,
+    /// One prepared draw per embedded view (slot 0 is the default one).
+    slots: Vec<Slot>,
     srgb: bool,
     default_family: Option<String>,
     lines: HashMap<u64, ShapedLine>,
     wraps: HashMap<u64, Rc<WrapRows>>,
     generation: u64,
     stats: CacheStats,
+}
+
+/// The GPU state of one prepared view: several views can be prepared and
+/// then drawn in one pass (split layouts), sharing fonts, the shaped-line
+/// cache and the glyph atlas.
+struct Slot {
+    viewport: Viewport,
+    text_renderer: TextRenderer,
+    rects: RectPipeline,
     n_under: u32,
     n_over: u32,
+}
+
+impl Slot {
+    fn new(
+        device: &wgpu::Device,
+        cache: &Cache,
+        atlas: &mut TextAtlas,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        Slot {
+            viewport: Viewport::new(device, cache),
+            text_renderer: TextRenderer::new(
+                atlas,
+                device,
+                wgpu::MultisampleState::default(),
+                None,
+            ),
+            rects: RectPipeline::new(device, format),
+            n_under: 0,
+            n_over: 0,
+        }
+    }
 }
 
 impl std::fmt::Debug for TextViewRenderer {
@@ -119,15 +151,13 @@ impl TextViewRenderer {
         });
         let srgb = format.is_srgb();
         let cache = Cache::new(device);
-        let viewport = Viewport::new(device, &cache);
         let mode = if srgb {
             ColorMode::Accurate
         } else {
             ColorMode::Web
         };
         let mut atlas = TextAtlas::with_color_mode(device, queue, &cache, format, mode);
-        let text_renderer =
-            TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
+        let slot0 = Slot::new(device, &cache, &mut atlas, format);
         // Keep the font system's generic monospace alias in step with ours.
         if let Some(name) = &default_family {
             font_system.db_mut().set_monospace_family(name.clone());
@@ -135,18 +165,16 @@ impl TextViewRenderer {
         Self {
             font_system,
             swash: SwashCache::new(),
-            viewport,
+            cache,
+            format,
             atlas,
-            text_renderer,
-            rects: RectPipeline::new(device, format),
+            slots: vec![slot0],
             srgb,
             default_family,
             lines: HashMap::new(),
             wraps: HashMap::new(),
             generation: 0,
             stats: CacheStats::default(),
-            n_under: 0,
-            n_over: 0,
         }
     }
 
@@ -305,10 +333,30 @@ impl TextViewRenderer {
     /// Upload everything needed to draw `frame`. Call once per frame before
     /// [`render`](Self::render).
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &TextViewFrame) {
-        self.generation += 1;
-        self.atlas.trim();
+        self.prepare_slot(0, device, queue, frame);
+    }
+
+    /// Like [`prepare`](Self::prepare) for view `slot` (0, 1, 2, …): several
+    /// views (editor groups) are prepared per frame, one slot each, then
+    /// drawn with [`render_slot`](Self::render_slot). Prepare slot 0 first
+    /// every frame; it starts the frame's cache bookkeeping.
+    pub fn prepare_slot(
+        &mut self,
+        slot: usize,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &TextViewFrame,
+    ) {
+        while self.slots.len() <= slot {
+            let s = Slot::new(device, &self.cache, &mut self.atlas, self.format);
+            self.slots.push(s);
+        }
+        if slot == 0 {
+            self.generation += 1;
+            self.atlas.trim();
+        }
         let (w, h) = frame.size_px;
-        self.viewport.update(
+        self.slots[slot].viewport.update(
             queue,
             Resolution {
                 width: w,
@@ -529,10 +577,10 @@ impl TextViewRenderer {
             raw(&mut over, x1 - t, y0, x1, y1, c);
         }
         over.extend(arrows);
-        self.n_under = under.len() as u32;
-        self.n_over = over.len() as u32;
+        self.slots[slot].n_under = under.len() as u32;
+        self.slots[slot].n_over = over.len() as u32;
         under.extend(over);
-        self.rects.upload(device, queue, (w, h), &under);
+        self.slots[slot].rects.upload(device, queue, (w, h), &under);
 
         // ---- text ----
         let pad = (GUTTER_PAD * scale).round();
@@ -569,12 +617,13 @@ impl TextViewRenderer {
                 });
             }
         }
-        if let Err(e) = self.text_renderer.prepare(
+        let sl = &mut self.slots[slot];
+        if let Err(e) = sl.text_renderer.prepare(
             device,
             queue,
             &mut self.font_system,
             &mut self.atlas,
-            &self.viewport,
+            &sl.viewport,
             areas,
             &mut self.swash,
         ) {
@@ -593,12 +642,21 @@ impl TextViewRenderer {
     /// format passed to [`new`](Self::new). Draw order: backgrounds and
     /// selections, text, then underlines and carets.
     pub fn render(&self, pass: &mut wgpu::RenderPass<'_>) {
-        self.rects.draw(pass, 0..self.n_under);
-        if let Err(e) = self.text_renderer.render(&self.atlas, &self.viewport, pass) {
+        self.render_slot(0, pass);
+    }
+
+    /// Draw the view prepared in `slot` (see
+    /// [`prepare_slot`](Self::prepare_slot)); nothing if it was never
+    /// prepared.
+    pub fn render_slot(&self, slot: usize, pass: &mut wgpu::RenderPass<'_>) {
+        let Some(s) = self.slots.get(slot) else {
+            return;
+        };
+        s.rects.draw(pass, 0..s.n_under);
+        if let Err(e) = s.text_renderer.render(&self.atlas, &s.viewport, pass) {
             eprintln!("hl-render: text render failed: {e}");
         }
-        self.rects
-            .draw(pass, self.n_under..self.n_under + self.n_over);
+        s.rects.draw(pass, s.n_under..s.n_under + s.n_over);
     }
 
     // ---- internals ----

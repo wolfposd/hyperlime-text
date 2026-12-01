@@ -6,8 +6,8 @@
 //! ├─ main row (horizontal)
 //! │  ├─ sidebar_container ── sidebar_tree (TreeView; hidden without folders)
 //! │  └─ editor column (vertical)
-//! │     ├─ tabset_control (TabBar)
-//! │     ├─ embed (the editor text view)
+//! │     ├─ editor_area (one absolutely placed `editor_group` per group)
+//! │     │  └─ editor_group (vertical): tabset_control (TabBar) + embed
 //! │     ├─ find_panel (FindPanel; hidden until shown)
 //! │     └─ output_panel (build output; replaces the find panel while shown)
 //! ├─ status_bar
@@ -23,13 +23,23 @@
 //! commands, selection by mouse) when the editor has focus or the pointer is
 //! over it. [`Shell::paint`] returns the UI display list; the editor's
 //! [`TextViewFrame`] (built at the size of the embed rectangle) comes from
-//! [`Shell::editor_frame`] and is drawn into the embed by the renderer.
+//! [`Shell::editor_frames`] and is drawn into the embed by the renderer.
 //!
 //! # Coordinates
 //!
 //! The editor frame lives in local coordinates `(0, 0)..embed size`. Mouse
 //! positions are window coordinates in physical pixels and are translated by
 //! the embed rectangle's (rounded) origin before they reach the frame logic.
+//!
+//! # Editor groups
+//!
+//! The window model ([`crate::window::Layout`]) arranges one or more groups
+//! in the editor area. Each group has its own tab bar and its own embed; the
+//! *focused* group's embed is `n.embed` (its document is `session.doc`, its
+//! frame is `frame`), the others get side frames built from their parked
+//! documents. A click, a tab click or `focus_group` moves the focus; keys go
+//! to the focused group. The boundaries between groups are splitters that
+//! the shell hit-tests and drags itself.
 //!
 //! The shell is independent of winit and the GPU: text measurement comes from
 //! two shared handles ([`Shell::set_gfx`]), so tests drive it with fakes.
@@ -68,9 +78,9 @@ use crate::frame::{self, Metrics};
 use crate::mouse::{
     AUTOSCROLL_TICK, ClickTracker, Drag, Granularity, autoscroll_delta, overshoot, unit_at,
 };
-use crate::session::{RunResult, Session};
+use crate::session::{AppRequest, RunResult, Session};
 use crate::theme::{self, UiTheme};
-use crate::window::DocId;
+use crate::window::{DocId, Layout};
 
 /// Logical width of the sidebar.
 pub const SIDEBAR_WIDTH: f32 = 240.0;
@@ -81,13 +91,34 @@ pub const GOTO_FILE_CAP: usize = 50_000;
 /// How long a status message stays.
 const MESSAGE_TIME: Duration = Duration::from_secs(4);
 
+/// The nodes of one editor group.
+#[derive(Clone, Copy, Debug)]
+struct GroupNodes {
+    container: NodeId,
+    tabs: NodeId,
+    embed: NodeId,
+}
+
+/// What the side frames were built from: each group's document and embed
+/// size, the focused group and the scale factor (as bits).
+type SideSig = (Vec<(Option<DocId>, (u32, u32))>, usize, u32);
+
+/// Logical pixels of background left visible between two groups.
+const GROUP_GAP: f32 = 1.0;
+/// How near (logical px) the pointer must be to a splitter to grab it.
+const SPLITTER_GRAB: f32 = 3.0;
+
 /// The node ids of the permanent parts of the window.
 #[derive(Clone, Copy, Debug)]
 struct Nodes {
     root: NodeId,
     sidebar: NodeId,
     tree: NodeId,
+    /// The editor area holding the groups.
+    area: NodeId,
+    /// The focused group's tab bar.
     tabs: NodeId,
+    /// The focused group's embed.
     embed: NodeId,
     find: NodeId,
     output: NodeId,
@@ -266,6 +297,26 @@ pub struct Shell {
     ed: EditorInput,
     frame: Option<TextViewFrame>,
     follow: bool,
+    /// The nodes of every group, in group order.
+    groups: Vec<GroupNodes>,
+    /// The rectangle (logical px, relative to the area) last given to each
+    /// group container.
+    group_rects: Vec<Option<hl_ui::Rect>>,
+    /// The layout the group containers were last fitted to.
+    applied_layout: Option<Layout>,
+    /// Frames of the groups that are not focused (`None` for the focused
+    /// one and for empty groups). Valid while `frame` is.
+    side_frames: Vec<Option<TextViewFrame>>,
+    /// What `side_frames` were built from.
+    side_sig: Option<SideSig>,
+    /// The side frames must be rebuilt (scroll, highlights, settings).
+    side_dirty: bool,
+    /// The group that had focus at the last sync.
+    seen_group: usize,
+    /// A splitter drag: (vertical?, grid line index).
+    splitter: Option<(bool, usize)>,
+    /// Requests for the application, taken by [`Shell::take_app_requests`].
+    app_requests: Vec<AppRequest>,
     message_deadline: Option<Instant>,
     goto_cache: Option<(Vec<PathBuf>, Vec<PathBuf>)>,
     /// The pattern currently outlined in the editor (find panel open).
@@ -317,6 +368,49 @@ pub fn ui_key(press: &KeyPress) -> KeyInput {
     KeyInput {
         code,
         mods: mods_from(press.mods),
+    }
+}
+
+/// Adds the container, tab bar and embed of one group to `area`.
+fn add_group_nodes(ui: &mut Ui, area: NodeId) -> GroupNodes {
+    let container = ui
+        .add(
+            area,
+            "editor_group",
+            LayoutStyle {
+                axis: Axis::Vertical,
+                position: hl_ui::Position::Absolute(hl_ui::Rect::new(0.0, 0.0, 0.0, 0.0)),
+                clip: true,
+                ..LayoutStyle::default()
+            },
+            Container,
+        )
+        .expect("area");
+    let tabs = ui
+        .add(
+            container,
+            "tabset_control",
+            LayoutStyle {
+                width: Length::Fill(1.0),
+                height: Length::Fit,
+                clip: true,
+                ..LayoutStyle::default()
+            },
+            TabBar::new(),
+        )
+        .expect("group");
+    let embed = ui
+        .add(
+            container,
+            "editor_view",
+            LayoutStyle::fill(Axis::Vertical),
+            Embed::default(),
+        )
+        .expect("group");
+    GroupNodes {
+        container,
+        tabs,
+        embed,
     }
 }
 
@@ -372,27 +466,19 @@ impl Shell {
                 Container,
             )
             .expect("row");
-        let tabs = ui
+        let area = ui
             .add(
                 column,
-                "tabset_control",
+                "editor_area",
                 LayoutStyle {
-                    width: Length::Fill(1.0),
-                    height: Length::Fit,
                     clip: true,
-                    ..LayoutStyle::default()
+                    ..LayoutStyle::fill(Axis::Vertical)
                 },
-                TabBar::new(),
+                Container,
             )
             .expect("column");
-        let embed = ui
-            .add(
-                column,
-                "editor_view",
-                LayoutStyle::fill(Axis::Vertical),
-                Embed::default(),
-            )
-            .expect("column");
+        let first = add_group_nodes(&mut ui, area);
+        let (tabs, embed) = (first.tabs, first.embed);
         let find = FindPanel::build(&mut ui, column, FindMode::Find);
         ui.set_hidden(find, true);
         let output = ui
@@ -415,6 +501,7 @@ impl Shell {
             root,
             sidebar,
             tree,
+            area,
             tabs,
             embed,
             find,
@@ -450,6 +537,15 @@ impl Shell {
             },
             frame: None,
             follow: true,
+            groups: vec![first],
+            group_rects: vec![None],
+            applied_layout: None,
+            side_frames: vec![None],
+            side_sig: None,
+            side_dirty: true,
+            seen_group: 0,
+            splitter: None,
+            app_requests: Vec::new(),
             message_deadline: None,
             goto_cache: None,
             outline: None,
@@ -473,6 +569,7 @@ impl Shell {
         self.text = Some(text);
         self.metrics = Some(metrics);
         self.frame = None;
+        self.side_dirty = true;
     }
 
     /// The window size in physical pixels and the scale factor.
@@ -501,6 +598,12 @@ impl Shell {
     /// Forget the built editor frame (the document or scroll changed).
     pub fn invalidate(&mut self) {
         self.frame = None;
+        self.side_dirty = true;
+    }
+
+    /// Requests for the application (open a new window), queued by commands.
+    pub fn take_app_requests(&mut self) -> Vec<AppRequest> {
+        std::mem::take(&mut self.app_requests)
     }
 
     // ---- layout and paint ---------------------------------------------------
@@ -513,11 +616,65 @@ impl Shell {
         let Some(text) = self.text.clone() else {
             return;
         };
-        let mut t = text.borrow_mut();
-        self.ui.layout(&mut LayoutEnv {
-            styles: &self.style,
-            text: &mut *t,
-        });
+        // The groups are placed from the area's size, which is only known
+        // after a layout: lay out again until they stop moving.
+        for _ in 0..3 {
+            {
+                let mut t = text.borrow_mut();
+                self.ui.layout(&mut LayoutEnv {
+                    styles: &self.style,
+                    text: &mut *t,
+                });
+            }
+            if !self.fit_groups() {
+                break;
+            }
+        }
+    }
+
+    /// Gives every group container its cell of the editor area (leaving a
+    /// gap on interior right / bottom edges for the splitter). True if a
+    /// rectangle changed, so the tree needs another layout.
+    fn fit_groups(&mut self) -> bool {
+        let Some(area) = self.ui.rect(self.n.area) else {
+            return false;
+        };
+        let s = self.scale;
+        let (aw, ah) = ((area.w / s).round(), (area.h / s).round());
+        if aw < 1.0 || ah < 1.0 {
+            return false;
+        }
+        let mut changed = false;
+        for i in 0..self.groups.len() {
+            let Some((x0, y0, x1, y1)) = self.session.window().layout.rect(i) else {
+                continue;
+            };
+            let left = (x0 * aw).round();
+            let top = (y0 * ah).round();
+            let mut right = (x1 * aw).round();
+            let mut bottom = (y1 * ah).round();
+            if x1 < 1.0 - 1e-4 {
+                right -= GROUP_GAP;
+            }
+            if y1 < 1.0 - 1e-4 {
+                bottom -= GROUP_GAP;
+            }
+            let rect =
+                hl_ui::Rect::new(left, top, (right - left).max(1.0), (bottom - top).max(1.0));
+            if self.group_rects.get(i).copied().flatten() == Some(rect) {
+                continue;
+            }
+            if let Some(l) = self.ui.layout_mut(self.groups[i].container) {
+                l.position = hl_ui::Position::Absolute(rect);
+            }
+            self.group_rects[i] = Some(rect);
+            changed = true;
+        }
+        if changed {
+            self.frame = None;
+            self.side_dirty = true;
+        }
+        changed
     }
 
     /// The editor's rectangle in window pixels (the embed node).
@@ -603,6 +760,7 @@ impl Shell {
         let want = self.session.window().minimap;
         self.session.doc.set_minimap_override(want);
         if self.frame.is_some() {
+            self.ensure_side_frames();
             return;
         }
         let Some(metrics) = self.metrics.clone() else {
@@ -626,6 +784,48 @@ impl Shell {
             follow,
             &mut *m,
         ));
+        drop(m);
+        self.ensure_side_frames();
+    }
+
+    /// The physical size of group `g`'s embed.
+    fn group_embed_size(&self, g: usize) -> (u32, u32) {
+        self.groups
+            .get(g)
+            .and_then(|gn| self.ui.rect(gn.embed))
+            .filter(|r| r.w >= 1.0 && r.h >= 1.0)
+            .map_or((0, 0), |r| (r.w.round() as u32, r.h.round() as u32))
+    }
+
+    /// Builds the frames of the groups that are not focused, if what they
+    /// show changed.
+    fn ensure_side_frames(&mut self) {
+        let ag = self.session.window().active_group;
+        let sig: Vec<(Option<DocId>, (u32, u32))> = (0..self.groups.len())
+            .map(|g| (self.session.group_active(g), self.group_embed_size(g)))
+            .collect();
+        let key = (sig, ag, self.scale.to_bits());
+        if !self.side_dirty
+            && self.side_sig.as_ref() == Some(&key)
+            && self.side_frames.len() == self.groups.len()
+        {
+            return;
+        }
+        let Some(metrics) = self.metrics.clone() else {
+            return;
+        };
+        let mut frames: Vec<Option<TextViewFrame>> = Vec::with_capacity(self.groups.len());
+        for (g, &(_, size)) in key.0.iter().enumerate() {
+            frames.push(if g == ag || size.0 == 0 || size.1 == 0 {
+                None
+            } else {
+                let mut m = metrics.borrow_mut();
+                self.session.layout_group(g, size, self.scale, &mut *m)
+            });
+        }
+        self.side_frames = frames;
+        self.side_sig = Some(key);
+        self.side_dirty = false;
     }
 
     /// Lays everything out and returns the display list of the whole window
@@ -725,8 +925,30 @@ impl Shell {
     }
 
     /// The editor's embed node and its frame, valid after [`paint`](Self::paint).
+    #[cfg(test)]
     pub fn editor_frame(&self) -> Option<(NodeId, &TextViewFrame)> {
         self.frame.as_ref().map(|f| (self.n.embed, f))
+    }
+
+    /// The embed node and frame of every non-empty group, in group order,
+    /// valid after [`paint`](Self::paint). The renderer draws the `i`-th
+    /// entry with its slot `i`.
+    pub fn editor_frames(&self) -> Vec<(NodeId, &TextViewFrame)> {
+        let Some(focused) = self.frame.as_ref() else {
+            return Vec::new();
+        };
+        let ag = self.session.window().active_group;
+        self.groups
+            .iter()
+            .enumerate()
+            .filter_map(|(g, gn)| {
+                if g == ag {
+                    Some((gn.embed, focused))
+                } else {
+                    self.side_frames.get(g)?.as_ref().map(|f| (gn.embed, f))
+                }
+            })
+            .collect()
     }
 
     /// What to clear the window to.
@@ -738,8 +960,15 @@ impl Shell {
     /// to deliver the visible lines first.
     pub fn paint_blocking(&mut self) -> DisplayList {
         self.ensure_frame();
-        if self.session.doc.wait_highlighted() {
+        let mut waited = self.session.doc.wait_highlighted();
+        for g in 0..self.groups.len() {
+            if g != self.session.window().active_group {
+                waited |= self.session.wait_group_highlighted(g);
+            }
+        }
+        if waited {
             self.frame = None;
+            self.side_dirty = true;
             self.ensure_frame();
         }
         self.sync_popup();
@@ -765,34 +994,9 @@ impl Shell {
             // Re-resolve every element's style at the next layout.
             let _ = self.ui.layout_mut(self.n.root);
             self.frame = None;
-            if let Some(e) = self.ui.widget_mut::<Embed>(self.n.embed) {
-                e.bg = Some(colors.background);
-            }
+            self.side_dirty = true;
         }
-        // Tabs.
-        let tabs: Vec<Tab> = self
-            .session
-            .sheet_infos()
-            .into_iter()
-            .map(|i| {
-                let t = Tab::new(i.id, i.title)
-                    .with_dirty(i.dirty)
-                    .with_transient(i.transient)
-                    .with_selected(i.selected);
-                match i.path {
-                    Some(p) => t.with_tooltip(p.display().to_string()),
-                    None => t,
-                }
-            })
-            .collect();
-        if self
-            .ui
-            .widget::<TabBar>(self.n.tabs)
-            .is_some_and(|b| b.tabs() != tabs)
-            && let Some(b) = self.ui.widget_mut::<TabBar>(self.n.tabs)
-        {
-            b.set_tabs(tabs);
-        }
+        self.sync_groups();
         // Status bar.
         let info = self.session.status_info();
         let stale = self.ui.widget::<StatusBar>(self.n.status).is_some_and(|s| {
@@ -818,6 +1022,90 @@ impl Shell {
         }
         self.sync_open_files();
         self.reveal_active_file();
+    }
+
+    /// Makes the group nodes match the window model: one per group, the
+    /// focused group's nodes in `n`, tabs and embed backgrounds up to date.
+    fn sync_groups(&mut self) {
+        let n = self.session.window().groups.len();
+        let mut structure_changed = false;
+        while self.groups.len() < n {
+            let g = add_group_nodes(&mut self.ui, self.n.area);
+            self.groups.push(g);
+            self.group_rects.push(None);
+            structure_changed = true;
+        }
+        while self.groups.len() > n {
+            if let Some(g) = self.groups.pop() {
+                self.ui.remove(g.container);
+            }
+            self.group_rects.pop();
+            structure_changed = true;
+        }
+        self.side_frames.resize_with(n, || None);
+        let layout = self.session.window().layout.clone();
+        if self.applied_layout.as_ref() != Some(&layout) {
+            self.applied_layout = Some(layout);
+            // New cells: the containers are fitted again after this layout.
+            self.group_rects.iter_mut().for_each(|r| *r = None);
+            let _ = self.ui.layout_mut(self.n.area);
+            structure_changed = true;
+        }
+        let ag = self.session.window().active_group.min(n - 1);
+        if ag != self.seen_group || structure_changed {
+            self.seen_group = ag;
+            self.frame = None;
+            self.side_dirty = true;
+            self.follow = true;
+        }
+        self.n.tabs = self.groups[ag].tabs;
+        self.n.embed = self.groups[ag].embed;
+        // Keyboard focus follows the focused group (unless it sits in a panel).
+        if self
+            .ui
+            .focused()
+            .is_some_and(|f| f != self.n.embed && self.groups.iter().any(|g| g.embed == f))
+        {
+            self.ui.set_focus(Some(self.n.embed));
+        }
+        for g in 0..n {
+            let nodes = self.groups[g];
+            let tabs: Vec<Tab> = self
+                .session
+                .group_sheet_infos(g)
+                .into_iter()
+                .map(|i| {
+                    let t = Tab::new(i.id, i.title)
+                        .with_dirty(i.dirty)
+                        .with_transient(i.transient)
+                        .with_selected(i.selected);
+                    match i.path {
+                        Some(p) => t.with_tooltip(p.display().to_string()),
+                        None => t,
+                    }
+                })
+                .collect();
+            if self
+                .ui
+                .widget::<TabBar>(nodes.tabs)
+                .is_some_and(|b| b.tabs() != tabs)
+                && let Some(b) = self.ui.widget_mut::<TabBar>(nodes.tabs)
+            {
+                b.set_tabs(tabs);
+            }
+            let bg = self
+                .session
+                .group_doc(g)
+                .map_or(self.colors.background, |d| d.colors().background);
+            if self
+                .ui
+                .widget::<Embed>(nodes.embed)
+                .is_some_and(|e| e.bg != Some(bg))
+                && let Some(e) = self.ui.widget_mut::<Embed>(nodes.embed)
+            {
+                e.bg = Some(bg);
+            }
+        }
     }
 
     /// Selects the active tab's file in the tree when it lies inside an
@@ -1035,7 +1323,7 @@ impl Shell {
     fn sync_open_files(&mut self) {
         let now: Vec<(DocId, String, bool)> = self
             .session
-            .sheet_infos()
+            .all_sheet_infos()
             .into_iter()
             .map(|i| (i.id, i.title, i.dirty))
             .collect();
@@ -1081,6 +1369,8 @@ impl Shell {
         for m in self.session.take_messages() {
             self.set_message(m);
         }
+        let reqs = self.session.take_app_requests();
+        self.app_requests.extend(reqs);
         self.follow = true;
         self.frame = None;
     }
@@ -1851,13 +2141,82 @@ impl Shell {
     // ---- input: pointer ---------------------------------------------------------------
 
     fn editor_focused(&self) -> bool {
-        self.ui.focused().is_none_or(|f| f == self.n.embed)
+        self.ui
+            .focused()
+            .is_none_or(|f| self.groups.iter().any(|g| g.embed == f))
+    }
+
+    /// The group whose area (tab bar or text) contains the window point.
+    fn group_at_point(&self, pos: Point) -> Option<usize> {
+        let mut cur = self.ui.hit_test(pos);
+        while let Some(n) = cur {
+            if let Some(g) = self.groups.iter().position(|g| g.container == n) {
+                return Some(g);
+            }
+            cur = self.ui.parent(n);
+        }
+        None
+    }
+
+    /// The splitter under the window point: `(vertical, grid line)`.
+    fn splitter_at(&self, x: f32, y: f32) -> Option<(bool, usize)> {
+        let area = self.ui.rect(self.n.area)?;
+        if area.w < 1.0 || area.h < 1.0 || self.groups.len() < 2 {
+            return None;
+        }
+        if x < area.x || y < area.y || x > area.right() || y > area.bottom() {
+            return None;
+        }
+        // Only the gap and the groups' edges count; widgets above (an
+        // overlay) keep their clicks.
+        let tol = SPLITTER_GRAB * self.scale;
+        self.session.window().layout.splitter_at(
+            (x - area.x) / area.w,
+            (y - area.y) / area.h,
+            tol / area.w,
+            tol / area.h,
+        )
+    }
+
+    /// The mouse cursor the splitter under `(x, y)` wants: `Some(true)` for
+    /// a column splitter (resize left / right).
+    pub fn splitter_cursor(&self, x: f32, y: f32) -> Option<bool> {
+        let hit = self.splitter.or_else(|| self.splitter_at(x, y));
+        hit.map(|(vertical, _)| vertical)
+    }
+
+    /// Moves the dragged splitter to the window point.
+    fn drag_splitter(&mut self, x: f32, y: f32) {
+        let Some((vertical, idx)) = self.splitter else {
+            return;
+        };
+        let Some(area) = self.ui.rect(self.n.area) else {
+            return;
+        };
+        let to = if vertical {
+            (x - area.x) / area.w
+        } else {
+            (y - area.y) / area.h
+        };
+        let before = self.session.window().layout.clone();
+        self.session
+            .window_mut()
+            .layout
+            .drag_splitter(vertical, idx, to);
+        if self.session.window().layout != before {
+            self.frame = None;
+            self.side_dirty = true;
+        }
     }
 
     /// The pointer moved to `(x, y)` (physical px).
     pub fn pointer_moved(&mut self, x: f32, y: f32) {
         self.ensure_layout();
         self.ed.mouse_pos = (x, y);
+        if self.splitter.is_some() {
+            self.drag_splitter(x, y);
+            return;
+        }
         self.ui.dispatch(&Event::PointerMove(Point::new(x, y)));
         self.process_actions();
         self.update_hover();
@@ -1880,7 +2239,8 @@ impl Shell {
 
     /// True if the pointer at `(x, y)` is over the editor (text cursor).
     pub fn over_editor(&self, x: f32, y: f32) -> bool {
-        self.ui.hit_test(Point::new(x, y)) == Some(self.n.embed)
+        let hit = self.ui.hit_test(Point::new(x, y));
+        hit.is_some() && self.groups.iter().any(|g| Some(g.embed) == hit)
     }
 
     fn in_overlay(&self, pos: Point) -> bool {
@@ -1906,7 +2266,23 @@ impl Shell {
             self.hide_overlay();
             return;
         }
+        if button == MouseButton::Left
+            && let Some(sp) = self.splitter_at(x, y)
+        {
+            self.splitter = Some(sp);
+            return;
+        }
         self.session.hide_popup();
+        // A click in another group focuses it first (the click then lands
+        // in the newly focused group).
+        if let Some(g) = self.group_at_point(pos)
+            && g != self.session.window().active_group
+        {
+            self.session.focus_group(g);
+            self.drain_session();
+            self.side_dirty = true;
+            self.ensure_layout();
+        }
         let over_editor = self.over_editor(x, y);
         self.ui.dispatch(&Event::PointerDown {
             pos,
@@ -1936,6 +2312,7 @@ impl Shell {
         });
         self.process_actions();
         if button == MouseButton::Left {
+            self.splitter = None;
             self.end_drag();
         }
     }
@@ -1958,9 +2335,13 @@ impl Shell {
         });
         self.process_actions();
         if !handled && self.over_editor(x, y) {
-            self.session.scroll.0 -= dx;
-            self.session.scroll.1 -= dy;
+            // The group under the pointer scrolls, focused or not.
+            let g = self
+                .group_at_point(pos)
+                .unwrap_or(self.session.window().active_group);
+            self.session.scroll_group(g, dx, dy);
             self.frame = None;
+            self.side_dirty = true;
         }
     }
 
@@ -3095,5 +3476,277 @@ mod tests {
         f.run("toggle_minimap", Value::Null);
         f.s.paint();
         assert!(f.s.editor_frame().unwrap().1.minimap.is_some());
+    }
+
+    // ---- editor groups -------------------------------------------------------
+
+    const TWO_COLS: &str =
+        r#"{"cols": [0.0, 0.5, 1.0], "rows": [0.0, 1.0], "cells": [[0,0,1,1],[1,0,2,1]]}"#;
+    const GRID: &str = r#"{"cols": [0.0, 0.5, 1.0], "rows": [0.0, 0.5, 1.0], "cells": [[0,0,1,1],[1,0,2,1],[0,1,1,2],[1,1,2,2]]}"#;
+
+    fn layout(f: &mut Fx, json: &str) {
+        f.run("set_layout", serde_json::from_str(json).unwrap());
+        f.s.paint();
+    }
+
+    fn group_rect(f: &Fx, g: usize) -> hl_ui::Rect {
+        f.s.ui.rect(f.s.groups[g].embed).unwrap()
+    }
+
+    fn group_tabs(f: &Fx, g: usize) -> Vec<String> {
+        f.s.ui
+            .widget::<TabBar>(f.s.groups[g].tabs)
+            .unwrap()
+            .tabs()
+            .iter()
+            .map(|t| t.title.clone())
+            .collect()
+    }
+
+    fn click(f: &mut Fx, x: f32, y: f32) {
+        f.s.pointer_down(x, y, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_up(x, y, MouseButton::Left, Modifiers::NONE);
+    }
+
+    #[test]
+    fn two_columns_split_the_area_with_their_own_tabs_and_frames() {
+        let mut f = fx(FILES, false);
+        layout(&mut f, TWO_COLS);
+        assert_eq!(f.s.groups.len(), 2);
+        assert_eq!(group_tabs(&f, 0), ["a.txt", "b.txt"]);
+        assert!(group_tabs(&f, 1).is_empty());
+        // The active tab (a.txt) moves to the right group and takes the focus.
+        f.run("move_to_group", json!({"group": 1}));
+        f.s.paint();
+        assert_eq!(group_tabs(&f, 0), ["b.txt"]);
+        assert_eq!(group_tabs(&f, 1), ["a.txt"]);
+        assert_eq!(f.s.session.window().active_group, 1);
+        let (r0, r1) = (group_rect(&f, 0), group_rect(&f, 1));
+        assert!(
+            r0.right() <= r1.x && (r0.w - r1.w).abs() <= 2.0,
+            "{r0:?} {r1:?}"
+        );
+        assert!((r0.y - r1.y).abs() < 0.5 && r0.h > 100.0);
+        assert!(r0.w + r1.w > 990.0 && r1.right() <= 1000.0);
+        // One frame per group, each showing its own document; the focused
+        // group's embed is `n.embed`, and the status bar follows it.
+        let frames = f.s.editor_frames();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].0, f.s.groups[0].embed);
+        assert_eq!(frames[1].0, f.s.groups[1].embed);
+        assert_eq!(f.s.n.embed, f.s.groups[1].embed);
+        let line_text = |fr: &TextViewFrame| fr.lines[0].text.clone();
+        assert_eq!(line_text(frames[0].1), "one two one");
+        assert_eq!(line_text(frames[1].1), "alpha");
+        let sb = f.s.ui.widget::<StatusBar>(f.s.n.status).unwrap();
+        assert_eq!(sb.position(), "Line 1, Column 1");
+        assert!(f.s.title().contains("a.txt"));
+        // The sidebar's open files still list every tab.
+        assert_eq!(f.s.tree.open_files.len(), 2);
+    }
+
+    #[test]
+    fn grid_layout_places_four_groups() {
+        let mut f = fx(FILES, false);
+        layout(&mut f, GRID);
+        assert_eq!(f.s.groups.len(), 4);
+        let r: Vec<_> = (0..4).map(|g| group_rect(&f, g)).collect();
+        assert!(r[0].right() <= r[1].x && r[2].right() <= r[3].x);
+        assert!(r[0].bottom() <= r[2].y && r[1].bottom() <= r[3].y);
+        assert!((r[0].x - r[2].x).abs() < 0.5 && (r[1].x - r[3].x).abs() < 0.5);
+        // Focusing an empty group gives it an untitled tab.
+        f.run("focus_group", json!({"group": 3}));
+        f.s.paint();
+        assert_eq!(group_tabs(&f, 3), ["untitled"]);
+        assert_eq!(f.s.session.window().active_group, 3);
+        assert_eq!(f.s.editor_frames().len(), 2, "groups 1 and 2 are empty");
+    }
+
+    #[test]
+    fn clicking_a_group_focuses_it_and_places_the_caret() {
+        let mut f = fx(FILES, false);
+        layout(&mut f, TWO_COLS);
+        f.run("move_to_group", json!({"group": 1}));
+        f.s.paint();
+        // Group 1 holds a.txt (focused); click in group 0 (b.txt) at line 0, col 3.
+        let r0 = group_rect(&f, 0);
+        click(&mut f, r0.x + 64.0, r0.y + 5.0);
+        assert_eq!(f.s.session.window().active_group, 0);
+        assert!(f.s.title().contains("b.txt"));
+        assert_eq!(f.s.session.doc.caret(), (0, 3));
+        // A click in group 1 sets its own caret and leaves b.txt alone.
+        let r1 = group_rect(&f, 1);
+        click(&mut f, r1.x + 64.0, r1.y + 25.0);
+        assert_eq!(f.s.session.window().active_group, 1);
+        assert_eq!(f.s.session.doc.caret(), (1, 3));
+        let b = f.s.session.window().groups[0].active.unwrap();
+        assert_eq!(f.s.session.document(b).unwrap().caret(), (0, 3));
+        // Keys go to the focused group's document only.
+        f.typ("Z");
+        assert!(f.text().starts_with("alpha\nbetZa"));
+        assert_eq!(
+            f.s.session.document(b).unwrap().view().buffer().text(),
+            "one two one\n"
+        );
+    }
+
+    #[test]
+    fn clicking_a_tab_in_another_group_selects_it_and_focuses_that_group() {
+        let mut f = fx(FILES, false);
+        layout(&mut f, TWO_COLS);
+        f.run("move_to_group", json!({"group": 1}));
+        f.s.paint();
+        let rect = f.s.ui.rect(f.s.groups[0].tabs).unwrap();
+        click(&mut f, rect.x + 30.0, rect.y + rect.h / 2.0);
+        f.s.paint();
+        assert_eq!(f.s.session.window().active_group, 0);
+        assert!(f.s.title().contains("b.txt"));
+    }
+
+    #[test]
+    fn scrolling_a_group_leaves_the_others_alone() {
+        let long: String = (0..300).map(|i| format!("line {i}\n")).collect();
+        let long2: String = (0..300).map(|i| format!("other {i}\n")).collect();
+        let mut f = fx(&[("a.txt", &long), ("b.txt", &long2)], false);
+        layout(&mut f, TWO_COLS);
+        f.run("move_to_group", json!({"group": 1}));
+        f.s.paint();
+        let focused_scroll = f.s.session.scroll;
+        // Scroll the (unfocused) left group down by 400 px.
+        let r0 = group_rect(&f, 0);
+        f.s.scroll(r0.x + 50.0, r0.y + 50.0, 0.0, -400.0);
+        f.s.paint();
+        let frames = f.s.editor_frames();
+        let top0 = frames[0].1.lines[0].number;
+        assert!(top0 >= 10, "{top0}");
+        assert_eq!(frames[1].1.lines[0].number, 0);
+        assert_eq!(f.s.session.scroll, focused_scroll);
+        assert_eq!(
+            f.s.session.window().active_group,
+            1,
+            "scrolling does not focus"
+        );
+        // And the focused group scrolls on its own.
+        let r1 = group_rect(&f, 1);
+        f.s.scroll(r1.x + 50.0, r1.y + 50.0, 0.0, -200.0);
+        f.s.paint();
+        let frames = f.s.editor_frames();
+        assert!(frames[1].1.lines[0].number >= 5);
+        assert_eq!(frames[0].1.lines[0].number, top0);
+    }
+
+    #[test]
+    fn closing_groups_moves_their_tabs_into_the_remaining_one() {
+        let mut f = fx(FILES, false);
+        layout(&mut f, TWO_COLS);
+        f.run("move_to_group", json!({"group": 1}));
+        f.s.paint();
+        assert_eq!(group_tabs(&f, 1), ["a.txt"]);
+        layout(
+            &mut f,
+            r#"{"cols": [0.0, 1.0], "rows": [0.0, 1.0], "cells": [[0,0,1,1]]}"#,
+        );
+        assert_eq!(f.s.groups.len(), 1);
+        assert_eq!(group_tabs(&f, 0), ["b.txt", "a.txt"]);
+        assert!(
+            f.s.title().contains("a.txt"),
+            "the focused document stays focused"
+        );
+        assert_eq!(f.s.editor_frames().len(), 1);
+    }
+
+    #[test]
+    fn splitter_drag_resizes_the_columns() {
+        let mut f = fx(FILES, false);
+        layout(&mut f, TWO_COLS);
+        f.run("move_to_group", json!({"group": 1}));
+        f.s.paint();
+        let area = f.s.ui.rect(f.s.n.area).unwrap();
+        let y = area.y + area.h / 2.0;
+        let x = area.x + area.w * 0.5;
+        assert_eq!(f.s.splitter_cursor(x, y), Some(true));
+        assert_eq!(f.s.splitter_cursor(x - 100.0, y), None);
+        f.s.pointer_down(x, y, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_moved(area.x + area.w * 0.7, y);
+        f.s.pointer_up(area.x + area.w * 0.7, y, MouseButton::Left, Modifiers::NONE);
+        f.s.paint();
+        let l = &f.s.session.window().layout;
+        assert!((l.cols[1] - 0.7).abs() < 0.01, "{:?}", l.cols);
+        let (r0, r1) = (group_rect(&f, 0), group_rect(&f, 1));
+        assert!(r0.w > r1.w * 2.0, "{r0:?} {r1:?}");
+        assert_eq!(
+            f.s.session.window().active_group,
+            1,
+            "a splitter drag does not click"
+        );
+        // Frames follow the new sizes.
+        let frames = f.s.editor_frames();
+        assert_eq!(frames[0].1.size_px.0, r0.w.round() as u32);
+        assert_eq!(frames[1].1.size_px.0, r1.w.round() as u32);
+    }
+
+    #[test]
+    fn closing_the_last_tab_of_a_group_focuses_a_neighbour() {
+        let mut f = fx(FILES, false);
+        layout(&mut f, TWO_COLS);
+        f.run("move_to_group", json!({"group": 1}));
+        f.run("close", Value::Null);
+        f.s.paint();
+        assert!(group_tabs(&f, 1).is_empty());
+        assert_eq!(f.s.session.window().active_group, 0);
+        assert!(f.s.title().contains("b.txt"));
+        assert!(!f.s.exit_requested());
+    }
+
+    #[test]
+    fn layout_commands_are_bound_and_in_the_palette() {
+        let mut f = fx(FILES, false);
+        let want = if cfg!(target_os = "macos") {
+            "super+alt+2"
+        } else {
+            "alt+shift+2"
+        };
+        f.key(want);
+        f.s.paint();
+        assert_eq!(f.s.groups.len(), 2);
+        f.key("ctrl+1");
+        assert_eq!(f.s.session.window().active_group, 0);
+        f.key("ctrl+2");
+        assert_eq!(f.s.session.window().active_group, 1);
+        f.key("ctrl+shift+1");
+        assert_eq!(f.s.session.window().active_group, 0);
+        // Group 1 got an untitled tab when it was focused; it moved along.
+        assert_eq!(f.s.session.window().groups[0].sheets.len(), 3);
+        let caps: Vec<_> =
+            f.s.session
+                .palette_entries()
+                .into_iter()
+                .map(|e| e.caption)
+                .collect();
+        for c in [
+            "View: Layout: Columns: 2",
+            "View: Layout: Grid: 4",
+            "View: Layout: Single",
+        ] {
+            assert!(caps.iter().any(|x| x == c), "{c}");
+        }
+        // An invalid layout is reported, not applied.
+        f.run(
+            "set_layout",
+            json!({"cols": [0.0], "rows": [0.0, 1.0], "cells": []}),
+        );
+        assert_eq!(f.s.session.window().groups.len(), 2);
+    }
+
+    #[test]
+    fn new_window_request_reaches_the_app_and_close_window_exits() {
+        let mut f = fx(FILES, false);
+        f.run("new_window", Value::Null);
+        assert_eq!(f.s.take_app_requests(), [AppRequest::NewWindow]);
+        assert!(f.s.take_app_requests().is_empty());
+        assert!(!f.s.exit_requested());
+        f.run("close_window", Value::Null);
+        assert!(f.s.exit_requested());
+        assert!(!f.s.session.quit_requested());
     }
 }

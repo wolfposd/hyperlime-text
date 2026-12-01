@@ -1,6 +1,18 @@
-//! The winit application: window, wgpu surface, and the translation of
+//! The winit application: windows, wgpu surfaces, and the translation of
 //! window-system events into [`Shell`](crate::shell::Shell) input. All layout,
 //! routing between the UI tree and the editor, and commands live in the shell.
+//!
+//! # Windows
+//!
+//! Each window is a [`WindowState`]: its own winit window, wgpu surface and
+//! renderers, and its own [`Shell`] (so its own groups, tabs, folders and
+//! panels). The [`App`] holds them in a `Vec` and routes every window event
+//! by its `WindowId`. A new window's session shares the settings store,
+//! keymap, syntaxes, snippets and clipboard with the one that opened it
+//! ([`Session::new_window_session`]). `new_window` / `close_window` come
+//! back from the shell as [`AppRequest`]s / an exit request. The app quits
+//! when the last window closes (macOS apps usually keep running without
+//! windows; that is not implemented).
 //!
 //! IME: `set_ime_allowed(true)`; `Ime::Commit` inserts text and the IME
 //! candidate window follows the caret. The pre-edit (marked) text is drawn
@@ -20,8 +32,9 @@ use std::time::{Duration, Instant};
 
 use hl_render::{TextViewRenderer, UiRenderer, set_embed_viewport};
 use hl_ui::MouseButton as UiButton;
+use hl_ui::NodeId;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
@@ -31,7 +44,7 @@ use crate::app_event::{self, AppEvent};
 use crate::frame::Preedit;
 use crate::highlight_worker::HighlightsReady;
 use crate::keymap::{self, press_from_event};
-use crate::session::Session;
+use crate::session::{AppRequest, Session};
 use crate::shell::Shell;
 
 static ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/hyperlime-256.png");
@@ -59,13 +72,25 @@ struct Gfx {
     window: Arc<Window>,
 }
 
-struct App {
+/// One open window: its shell, its GPU state and its input state.
+struct WindowState {
     shell: Shell,
+    gfx: Gfx,
     modifiers: ModifiersState,
     mouse_pos: (f32, f32),
     last_title: String,
-    text_cursor: bool,
-    gfx: Option<Gfx>,
+    cursor: CursorIcon,
+}
+
+struct App {
+    /// The open windows, in creation order (the first is the "first
+    /// window" CLI arguments opened in).
+    windows: Vec<WindowState>,
+    /// The session of the first window, until the event loop is ready.
+    initial: Option<Session>,
+    /// The most recently focused window (Finder opens go there).
+    last_focused: Option<WindowId>,
+    proxy: EventLoopProxy<AppEvent>,
 }
 
 /// Run the editor on `session`.
@@ -75,9 +100,7 @@ pub fn run(session: Session) {
         .expect("event loop");
     el.set_control_flow(ControlFlow::Wait);
     let proxy = el.create_proxy();
-    let mut shell = Shell::new(session);
-    wake_on_highlights(&mut shell.session, &proxy);
-    watch_settings(&shell.session, &proxy);
+    watch_settings(&session, &proxy);
     // Must be registered before the loop starts: the launch-time open event
     // arrives early.
     let open_proxy = el.create_proxy();
@@ -85,12 +108,10 @@ pub fn run(session: Session) {
         let _ = open_proxy.send_event(AppEvent::OpenFiles(paths));
     });
     let mut app = App {
-        shell,
-        modifiers: ModifiersState::empty(),
-        mouse_pos: (0.0, 0.0),
-        last_title: String::new(),
-        text_cursor: false,
-        gfx: None,
+        windows: Vec::new(),
+        initial: Some(session),
+        last_focused: None,
+        proxy,
     };
     el.run_app(&mut app).expect("run");
 }
@@ -138,32 +159,26 @@ fn ui_button(b: MouseButton) -> Option<UiButton> {
     }
 }
 
-impl App {
+impl WindowState {
+    fn id(&self) -> WindowId {
+        self.gfx.window.id()
+    }
+
     fn request_redraw(&self) {
-        if let Some(g) = &self.gfx {
-            g.window.request_redraw();
-        }
+        self.gfx.window.request_redraw();
     }
 
-    fn after_input(&mut self, el: &ActiveEventLoop) {
-        if self.shell.exit_requested() {
-            el.exit();
-        }
-        self.request_redraw();
-    }
-
-    fn handle_key(&mut self, el: &ActiveEventLoop, ev: &KeyEvent) {
+    fn handle_key(&mut self, ev: &KeyEvent) {
         let Some(press) = press_from_event(ev, self.modifiers) else {
             return;
         };
         self.shell.key(press, ev.text.as_deref());
-        self.after_input(el);
     }
 
     fn redraw(&mut self) {
         let title = self.shell.title();
         let colors = self.shell.session.doc.colors();
-        let Some(g) = self.gfx.as_mut() else { return };
+        let g = &mut self.gfx;
         if title != self.last_title {
             g.window.set_title(&title);
             self.last_title = title;
@@ -171,11 +186,14 @@ impl App {
         let list = self.shell.paint();
         let size = (g.config.width, g.config.height);
         g.ui.borrow_mut().prepare(&g.device, &g.queue, &list, size);
-        let editor = self.shell.editor_frame();
-        if let Some((_, frame)) = editor {
-            g.editor.borrow_mut().prepare(&g.device, &g.queue, frame);
+        // One renderer slot per visible group, in group order.
+        let frames = self.shell.editor_frames();
+        for (slot, (_, frame)) in frames.iter().enumerate() {
+            g.editor
+                .borrow_mut()
+                .prepare_slot(slot, &g.device, &g.queue, frame);
         }
-        let embed = editor.map(|(n, _)| n);
+        let embeds: Vec<NodeId> = frames.iter().map(|(n, _)| *n).collect();
         let clear = g.editor.borrow().clear_color(&colors);
         let tex = match g.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t)
@@ -208,8 +226,10 @@ impl App {
             let ui = g.ui.borrow();
             let ed = g.editor.borrow();
             ui.render_with(&mut pass, |pass, node, rect| {
-                if Some(node) == embed && set_embed_viewport(pass, rect, size) {
-                    ed.render(pass);
+                if let Some(slot) = embeds.iter().position(|n| *n == node)
+                    && set_embed_viewport(pass, rect, size)
+                {
+                    ed.render_slot(slot, pass);
                 }
             });
         }
@@ -224,65 +244,69 @@ impl App {
     }
 
     fn update_cursor(&mut self) {
-        let want_text = self.shell.over_editor(self.mouse_pos.0, self.mouse_pos.1);
-        if want_text != self.text_cursor {
-            self.text_cursor = want_text;
-            if let Some(g) = &self.gfx {
-                g.window.set_cursor(if want_text {
-                    CursorIcon::Text
-                } else {
-                    CursorIcon::Default
-                });
-            }
+        let (x, y) = self.mouse_pos;
+        let want = match self.shell.splitter_cursor(x, y) {
+            Some(true) => CursorIcon::ColResize,
+            Some(false) => CursorIcon::RowResize,
+            None if self.shell.over_editor(x, y) => CursorIcon::Text,
+            None => CursorIcon::Default,
+        };
+        if want != self.cursor {
+            self.cursor = want;
+            self.gfx.window.set_cursor(want);
         }
+    }
+
+    fn resize(&mut self, size: PhysicalSize<u32>) {
+        let g = &mut self.gfx;
+        g.config.width = size.width.max(1);
+        g.config.height = size.height.max(1);
+        g.surface.configure(&g.device, &g.config);
+        let scale = g.window.scale_factor() as f32;
+        self.shell.resize((g.config.width, g.config.height), scale);
+        self.request_redraw();
     }
 }
 
-impl ApplicationHandler<AppEvent> for App {
-    fn user_event(&mut self, el: &ActiveEventLoop, ev: AppEvent) {
-        match ev {
-            AppEvent::HighlightsReady => {
-                if self.shell.session.doc.poll_highlights() {
-                    self.shell.invalidate();
-                }
-                self.shell.poll_background();
-                self.after_input(el);
-            }
-            AppEvent::OpenFiles(paths) => {
-                self.shell.open_files(&paths);
-                self.after_input(el);
-            }
-            AppEvent::SettingsChanged => {
-                if self.shell.reload_settings() {
-                    self.shell.invalidate();
-                    self.request_redraw();
-                }
-            }
-        }
+impl App {
+    fn index_of(&self, id: WindowId) -> Option<usize> {
+        self.windows.iter().position(|w| w.id() == id)
     }
 
-    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        if self.gfx.is_none() {
-            return;
-        }
-        let t = self.shell.tick(Instant::now());
-        if t.redraw {
-            self.request_redraw();
-        }
-        el.set_control_flow(match t.next {
-            Some(at) => ControlFlow::WaitUntil(at),
-            None => ControlFlow::Wait,
-        });
+    /// The window Finder-opened files go to: the most recently focused one.
+    fn target_window(&self) -> Option<usize> {
+        self.last_focused
+            .and_then(|id| self.index_of(id))
+            .or(if self.windows.is_empty() {
+                None
+            } else {
+                Some(0)
+            })
     }
 
-    fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.gfx.is_some() {
-            return;
-        }
-        let attrs = Window::default_attributes()
-            .with_title(self.shell.title())
+    /// Creates a window (surface, renderers, shell) around `session`.
+    fn create_window(
+        &mut self,
+        el: &ActiveEventLoop,
+        mut session: Session,
+        near: Option<WindowId>,
+    ) -> WindowId {
+        wake_on_highlights(&mut session, &self.proxy);
+        let mut shell = Shell::new(session);
+        let mut attrs = Window::default_attributes()
+            .with_title(shell.title())
             .with_window_icon(window_icon())
             .with_inner_size(LogicalSize::new(1000.0, 700.0));
+        // A new window opens a little down and to the right of the one it
+        // was opened from.
+        if let Some(w) = near
+            .and_then(|id| self.index_of(id))
+            .map(|i| &self.windows[i].gfx.window)
+            && let Ok(pos) = w.outer_position()
+        {
+            let l: LogicalPosition<f64> = pos.to_logical(w.scale_factor());
+            attrs = attrs.with_position(LogicalPosition::new(l.x + 28.0, l.y + 28.0));
+        }
         let window = Arc::new(el.create_window(attrs).expect("window"));
         window.set_ime_allowed(true);
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
@@ -312,87 +336,218 @@ impl ApplicationHandler<AppEvent> for App {
             &queue,
             config.format,
         )));
-        self.shell.set_gfx(ui.clone(), editor.clone());
-        self.shell
-            .resize((config.width, config.height), window.scale_factor() as f32);
-        self.gfx = Some(Gfx {
-            surface,
-            config,
-            device,
-            queue,
-            ui,
-            editor,
-            window,
-        });
-        self.request_redraw();
+        shell.set_gfx(ui.clone(), editor.clone());
+        shell.resize((config.width, config.height), window.scale_factor() as f32);
+        let id = window.id();
+        let ws = WindowState {
+            shell,
+            gfx: Gfx {
+                surface,
+                config,
+                device,
+                queue,
+                ui,
+                editor,
+                window,
+            },
+            modifiers: ModifiersState::empty(),
+            mouse_pos: (0.0, 0.0),
+            last_title: String::new(),
+            cursor: CursorIcon::Default,
+        };
+        ws.request_redraw();
+        self.windows.push(ws);
+        self.last_focused = Some(id);
+        id
     }
 
-    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let Some(g) = self.gfx.as_mut() else { return };
-        match event {
-            WindowEvent::CloseRequested => {
-                if self.shell.session.confirm_close() {
-                    el.exit();
+    /// Carries out what the window at `idx` asked for after its input:
+    /// new windows, closing itself, quitting.
+    fn after_input(&mut self, el: &ActiveEventLoop, idx: usize) {
+        let id = self.windows[idx].id();
+        let reqs = self.windows[idx].shell.take_app_requests();
+        for r in reqs {
+            match r {
+                AppRequest::NewWindow => {
+                    match self.windows[idx].shell.session.new_window_session() {
+                        Ok(s) => {
+                            self.create_window(el, s, Some(id));
+                        }
+                        Err(e) => app_event::log(&format!("new window: {e}")),
+                    }
                 }
             }
-            WindowEvent::Resized(size) => {
-                g.config.width = size.width.max(1);
-                g.config.height = size.height.max(1);
-                g.surface.configure(&g.device, &g.config);
-                let scale = g.window.scale_factor() as f32;
-                self.shell.resize((g.config.width, g.config.height), scale);
-                self.request_redraw();
+        }
+        let Some(idx) = self.index_of(id) else { return };
+        let w = &self.windows[idx];
+        if w.shell.exit_requested() {
+            if w.shell.session.quit_requested() {
+                // The quitting window was already confirmed; ask the others.
+                let mut others_ok = true;
+                for (i, o) in self.windows.iter_mut().enumerate() {
+                    if i != idx && !o.shell.session.confirm_close() {
+                        others_ok = false;
+                        break;
+                    }
+                }
+                if others_ok {
+                    self.windows.clear();
+                    el.exit();
+                } else {
+                    // Cancelled: the window stays open.
+                    self.windows[idx].shell.session.cancel_exit();
+                }
+            } else {
+                self.close_window(el, id);
             }
+            return;
+        }
+        w.request_redraw();
+    }
+
+    /// Closes the window `id`; the app exits with its last window.
+    fn close_window(&mut self, el: &ActiveEventLoop, id: WindowId) {
+        if let Some(i) = self.index_of(id) {
+            self.windows.remove(i);
+        }
+        if self.last_focused == Some(id) {
+            self.last_focused = self.windows.first().map(WindowState::id);
+        }
+        if self.windows.is_empty() {
+            el.exit();
+        }
+    }
+}
+
+impl ApplicationHandler<AppEvent> for App {
+    fn user_event(&mut self, el: &ActiveEventLoop, ev: AppEvent) {
+        match ev {
+            AppEvent::HighlightsReady => {
+                for i in 0..self.windows.len() {
+                    let w = &mut self.windows[i];
+                    if w.shell.session.poll_all_highlights() {
+                        w.shell.invalidate();
+                    }
+                    w.shell.poll_background();
+                    self.after_input(el, i);
+                }
+            }
+            AppEvent::OpenFiles(paths) => {
+                if let Some(i) = self.target_window() {
+                    self.windows[i].shell.open_files(&paths);
+                    self.after_input(el, i);
+                }
+            }
+            AppEvent::SettingsChanged => {
+                for w in &mut self.windows {
+                    if w.shell.reload_settings() {
+                        w.shell.invalidate();
+                        w.request_redraw();
+                    }
+                }
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.windows.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut next: Option<Instant> = None;
+        for w in &mut self.windows {
+            let t = w.shell.tick(now);
+            if t.redraw {
+                w.request_redraw();
+            }
+            next = match (next, t.next) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        el.set_control_flow(match next {
+            Some(at) => ControlFlow::WaitUntil(at),
+            None => ControlFlow::Wait,
+        });
+    }
+
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if let Some(session) = self.initial.take() {
+            self.create_window(el, session, None);
+        }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(idx) = self.index_of(id) else { return };
+        match event {
+            WindowEvent::CloseRequested => {
+                if self.windows[idx].shell.session.confirm_close() {
+                    self.close_window(el, id);
+                }
+                return;
+            }
+            WindowEvent::Focused(true) => {
+                self.last_focused = Some(id);
+                return;
+            }
+            WindowEvent::RedrawRequested => {
+                self.windows[idx].redraw();
+                return;
+            }
+            _ => {}
+        }
+        let w = &mut self.windows[idx];
+        match event {
+            WindowEvent::Resized(size) => w.resize(size),
             WindowEvent::ScaleFactorChanged { .. } => {
-                let scale = g.window.scale_factor() as f32;
-                self.shell.resize((g.config.width, g.config.height), scale);
-                self.request_redraw();
+                let size = w.gfx.window.inner_size();
+                w.resize(size);
             }
-            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::ModifiersChanged(m) => w.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                self.handle_key(el, &event);
+                w.handle_key(&event);
+                self.after_input(el, idx);
             }
             WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
-                self.shell.set_ime_preedit(Preedit::from_ime(&text, cursor));
-                self.request_redraw();
+                w.shell.set_ime_preedit(Preedit::from_ime(&text, cursor));
+                w.request_redraw();
             }
             WindowEvent::Ime(Ime::Commit(s)) => {
-                self.shell.commit_text(&s);
-                self.after_input(el);
+                w.shell.commit_text(&s);
+                self.after_input(el, idx);
             }
-            WindowEvent::Ime(Ime::Disabled) => self.shell.set_ime_preedit(None),
-            WindowEvent::Focused(false) => self.shell.focus_lost(),
+            WindowEvent::Ime(Ime::Disabled) => w.shell.set_ime_preedit(None),
+            WindowEvent::Focused(false) => w.shell.focus_lost(),
             WindowEvent::CursorMoved { position, .. } => {
-                self.mouse_pos = (position.x as f32, position.y as f32);
-                self.shell.pointer_moved(self.mouse_pos.0, self.mouse_pos.1);
-                self.update_cursor();
-                self.after_input(el);
+                w.mouse_pos = (position.x as f32, position.y as f32);
+                w.shell.pointer_moved(w.mouse_pos.0, w.mouse_pos.1);
+                w.update_cursor();
+                self.after_input(el, idx);
             }
             WindowEvent::CursorLeft { .. } => {
-                self.shell.pointer_left();
-                self.request_redraw();
+                w.shell.pointer_left();
+                w.request_redraw();
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let Some(b) = ui_button(button) else { return };
-                let mods = keymap::modifiers(self.modifiers);
-                let (x, y) = self.mouse_pos;
+                let mods = keymap::modifiers(w.modifiers);
+                let (x, y) = w.mouse_pos;
                 match state {
-                    ElementState::Pressed => self.shell.pointer_down(x, y, b, mods),
-                    ElementState::Released => self.shell.pointer_up(x, y, b, mods),
+                    ElementState::Pressed => w.shell.pointer_down(x, y, b, mods),
+                    ElementState::Released => w.shell.pointer_up(x, y, b, mods),
                 }
-                self.after_input(el);
+                w.update_cursor();
+                self.after_input(el, idx);
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let lh = self.shell.line_height_px();
+                let lh = w.shell.line_height_px();
                 let (dx, dy) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (x * lh * 3.0, y * lh * 3.0),
                     MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),
                 };
-                self.shell
-                    .scroll(self.mouse_pos.0, self.mouse_pos.1, dx, dy);
-                self.request_redraw();
+                w.shell.scroll(w.mouse_pos.0, w.mouse_pos.1, dx, dy);
+                w.request_redraw();
             }
-            WindowEvent::RedrawRequested => self.redraw(),
             _ => {}
         }
     }

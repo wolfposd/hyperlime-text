@@ -12,8 +12,10 @@
 //! [`activate`](Session::activate). A document's [`DocId`] is also its view id
 //! in the command registry (macros, `last_command`).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc;
 
@@ -37,14 +39,15 @@ use crate::find_ops::{self, FindState};
 use crate::keymap::current_platform;
 use crate::language::{LibraryHandle, Popup};
 use crate::paths::DataDirs;
-use crate::window::{DocId, Window};
+use crate::window::{DocId, Layout, Window};
 
 mod build;
 
 /// Clipboard: the system one, or an in-memory stand-in for tests.
 enum Clip {
     System(Option<arboard::Clipboard>),
-    Memory(String),
+    /// Shared by all windows of the process, like the system clipboard.
+    Memory(Rc<RefCell<String>>),
 }
 
 impl Clip {
@@ -54,7 +57,7 @@ impl Clip {
                 .as_mut()
                 .and_then(|c| c.get_text().ok())
                 .unwrap_or_default(),
-            Clip::Memory(s) => s.clone(),
+            Clip::Memory(s) => s.borrow().clone(),
         }
     }
     fn set(&mut self, t: String) {
@@ -64,7 +67,7 @@ impl Clip {
                     let _ = c.set_text(t);
                 }
             }
-            Clip::Memory(s) => *s = t,
+            Clip::Memory(s) => *s.borrow_mut() = t,
         }
     }
 }
@@ -91,6 +94,14 @@ pub enum RunResult {
     Unimplemented,
     /// The command reported an error.
     Failed(String),
+}
+
+/// What a window asks the application (the process around all windows) to
+/// do. Taken by the shell ([`Session::take_app_requests`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppRequest {
+    /// Open another window.
+    NewWindow,
 }
 
 /// A document that is open but not the active one.
@@ -131,6 +142,15 @@ pub struct StatusInfo {
     pub syntax: String,
 }
 
+/// What a new window takes over from the window that opened it.
+struct Shared {
+    store: SettingsStore,
+    keymap: Keymap,
+    syntaxes: Arc<Syntaxes>,
+    library: LibraryHandle,
+    clip: Option<Rc<RefCell<String>>>,
+}
+
 /// A find-in-files search running on a background thread.
 struct FindJob {
     rx: mpsc::Receiver<Result<String, String>>,
@@ -158,6 +178,8 @@ pub struct Session {
     interactive: bool,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     exit: bool,
+    quit_all: bool,
+    app_requests: Vec<AppRequest>,
     font: FontConfig,
     scheme_name: String,
     theme_name: String,
@@ -197,6 +219,35 @@ impl Session {
         folders: &[PathBuf],
         interactive: bool,
     ) -> Result<Session, String> {
+        Self::build(dirs, files, folders, interactive, None)
+    }
+
+    /// A new window for the same app: its own documents, groups, folders
+    /// and find / build state, sharing this window's settings store,
+    /// keymap, syntaxes, snippet library and clipboard (the packages are
+    /// scanned again; they are plain files). It starts with one untitled
+    /// tab.
+    pub fn new_window_session(&self) -> Result<Session, String> {
+        let shared = Shared {
+            store: self.store.clone(),
+            keymap: self.keymap.clone(),
+            syntaxes: self.syntaxes.clone(),
+            library: self.library.clone(),
+            clip: match &self.clip {
+                Clip::Memory(m) => Some(m.clone()),
+                Clip::System(_) => None,
+            },
+        };
+        Self::build(self.dirs.clone(), &[], &[], self.interactive, Some(shared))
+    }
+
+    fn build(
+        dirs: DataDirs,
+        files: &[PathBuf],
+        folders: &[PathBuf],
+        interactive: bool,
+        shared: Option<Shared>,
+    ) -> Result<Session, String> {
         if let Err(e) = dirs.ensure() {
             app_event::log(&format!("cannot create {}: {e}", dirs.root.display()));
         }
@@ -209,13 +260,22 @@ impl Session {
             app_event::log(&format!("package problem: {e}"));
         }
         let platform = current_platform();
-        let store = SettingsStore::new(&packages, platform, None);
-        for e in store.errors() {
-            app_event::log(&format!("settings problem: {e}"));
-        }
-        let keymap = load_keymap(&packages, platform);
-        let library = load_library(&packages);
-        let syntaxes = Arc::new(Syntaxes::with_defaults());
+        let (store, keymap, library, syntaxes, shared_clip) = match shared {
+            Some(sh) => (sh.store, sh.keymap, sh.library, sh.syntaxes, sh.clip),
+            None => {
+                let store = SettingsStore::new(&packages, platform, None);
+                for e in store.errors() {
+                    app_event::log(&format!("settings problem: {e}"));
+                }
+                (
+                    store,
+                    load_keymap(&packages, platform),
+                    load_library(&packages),
+                    Arc::new(Syntaxes::with_defaults()),
+                    None,
+                )
+            }
+        };
         let mut doc = Document::untitled(syntaxes.clone(), ColorScheme::default_dark());
         doc.attach_library(library.clone());
         let mut window = Window::new();
@@ -239,11 +299,13 @@ impl Session {
             clip: if interactive {
                 Clip::System(arboard::Clipboard::new().ok())
             } else {
-                Clip::Memory(String::new())
+                Clip::Memory(shared_clip.unwrap_or_default())
             },
             interactive,
             wake: None,
             exit: false,
+            quit_all: false,
+            app_requests: Vec::new(),
             font: FontConfig::default(),
             scheme_name: String::new(),
             theme_name: String::new(),
@@ -363,9 +425,27 @@ impl Session {
         &self.font
     }
 
-    /// True once a command asked to quit.
+    /// True once a command asked to close this window (or quit).
     pub fn exit_requested(&self) -> bool {
         self.exit
+    }
+
+    /// True when the request was `exit`: every window should close, not
+    /// just this one.
+    pub fn quit_requested(&self) -> bool {
+        self.quit_all
+    }
+
+    /// Forgets a pending exit (a quit another window's unsaved changes
+    /// cancelled).
+    pub fn cancel_exit(&mut self) {
+        self.exit = false;
+        self.quit_all = false;
+    }
+
+    /// Requests for the application (new window), queued by commands.
+    pub fn take_app_requests(&mut self) -> Vec<AppRequest> {
+        std::mem::take(&mut self.app_requests)
     }
 
     /// Reads the clipboard.
@@ -691,10 +771,31 @@ impl Session {
                 self.save_as_prompt();
             }
             Request::Close => self.close_active(),
-            Request::CloseWindow | Request::Exit => {
+            Request::CloseWindow => {
                 if self.confirm_close() {
                     self.exit = true;
                 }
+            }
+            Request::Exit => {
+                if self.confirm_close() {
+                    self.exit = true;
+                    self.quit_all = true;
+                }
+            }
+            Request::NewWindow => self.app_requests.push(AppRequest::NewWindow),
+            Request::SetLayout(args) => match Layout::from_json(&args) {
+                Ok(l) => self.set_layout(l),
+                Err(e) => {
+                    eprintln!("hyperlime: set_layout: {e}");
+                    self.messages.push(format!("set_layout: {e}"));
+                }
+            },
+            Request::FocusGroup(n) => {
+                self.focus_group(n);
+            }
+            Request::FocusNeighbouringGroup(forward) => self.focus_neighbouring_group(forward),
+            Request::MoveToGroup(n) => {
+                self.move_to_group(n);
             }
             Request::NewFile => {
                 let doc = Document::untitled(self.syntaxes.clone(), self.doc.scheme().clone());
@@ -886,9 +987,18 @@ impl Session {
     }
 
     /// The tabs of the active group, for the tab bar.
+    #[cfg(test)]
     pub fn sheet_infos(&self) -> Vec<SheetInfo> {
-        self.window
-            .sheets()
+        self.group_sheet_infos(self.window.active_group)
+    }
+
+    /// The tabs of group `g`, for its tab bar.
+    pub fn group_sheet_infos(&self, g: usize) -> Vec<SheetInfo> {
+        let Some(group) = self.window.groups.get(g) else {
+            return Vec::new();
+        };
+        group
+            .sheets
             .iter()
             .filter_map(|&id| {
                 let d = self.doc_ref(id)?;
@@ -898,10 +1008,164 @@ impl Session {
                     path: d.path().map(Path::to_path_buf),
                     dirty: d.view().is_dirty(),
                     transient: self.window.transient == Some(id),
-                    selected: self.window.active() == Some(id),
+                    selected: group.active == Some(id),
                 })
             })
             .collect()
+    }
+
+    /// Every tab of every group (the sidebar's OPEN FILES).
+    pub fn all_sheet_infos(&self) -> Vec<SheetInfo> {
+        (0..self.window.groups.len())
+            .flat_map(|g| self.group_sheet_infos(g))
+            .collect()
+    }
+
+    // ---- editor groups ------------------------------------------------------
+
+    /// Arranges the editor groups as `layout`. Tabs of groups that go away
+    /// move to the last remaining group; the focused document stays focused.
+    pub fn set_layout(&mut self, layout: Layout) {
+        let prev = self.active_id;
+        self.window.set_layout(layout);
+        if self.window.contains(prev) {
+            self.window.focus(prev);
+        }
+        self.popup = None;
+    }
+
+    /// Gives keyboard focus to group `n`. An empty group gets a fresh
+    /// untitled tab (the focused group always shows a document). False if
+    /// there is no such group.
+    pub fn focus_group(&mut self, n: usize) -> bool {
+        let Some(active) = self.window.groups.get(n).map(|g| g.active) else {
+            return false;
+        };
+        match active {
+            Some(id) => {
+                self.activate(id);
+            }
+            None => {
+                self.window.focus_group(n);
+                let doc = Document::untitled(self.syntaxes.clone(), self.doc.scheme().clone());
+                self.install(doc, false);
+            }
+        }
+        true
+    }
+
+    fn focus_neighbouring_group(&mut self, forward: bool) {
+        let n = self.window.groups.len();
+        let cur = self.window.active_group;
+        let next = if forward {
+            (cur + 1) % n
+        } else {
+            (cur + n - 1) % n
+        };
+        self.focus_group(next);
+    }
+
+    /// Moves the active tab to group `n` and focuses it there.
+    pub fn move_to_group(&mut self, n: usize) -> bool {
+        let moved = self.window.move_to_group(self.active_id, n);
+        if moved {
+            self.popup = None;
+        }
+        moved
+    }
+
+    /// The selected document of group `g`.
+    pub fn group_active(&self, g: usize) -> Option<DocId> {
+        self.window.groups.get(g)?.active
+    }
+
+    /// The selected document of group `g`, as a reference.
+    pub fn group_doc(&self, g: usize) -> Option<&Document> {
+        self.doc_ref(self.group_active(g)?)
+    }
+
+    /// Builds the frame of the (not focused) group `g`'s selected document
+    /// at `size_px`, with its own scroll position. `None` if the group is
+    /// empty or is the focused one (the shell lays that out itself).
+    pub fn layout_group(
+        &mut self,
+        g: usize,
+        size_px: (u32, u32),
+        scale: f32,
+        metrics: &mut dyn crate::frame::Metrics,
+    ) -> Option<hl_render::TextViewFrame> {
+        let id = self.group_active(g)?;
+        if id == self.active_id {
+            return None;
+        }
+        let font = self.font.clone();
+        let minimap = self.window.minimap;
+        let p = self.parked.get_mut(&id)?;
+        p.doc.set_minimap_override(minimap);
+        let colors = p.doc.colors();
+        Some(p.doc.layout(
+            size_px,
+            scale,
+            &font,
+            &colors,
+            &mut p.scroll,
+            false,
+            metrics,
+        ))
+    }
+
+    /// Scrolls the selected document of group `g` by `(dx, dy)` pixels.
+    pub fn scroll_group(&mut self, g: usize, dx: f32, dy: f32) {
+        let Some(id) = self.group_active(g) else {
+            return;
+        };
+        if id == self.active_id {
+            self.scroll.0 -= dx;
+            self.scroll.1 -= dy;
+        } else if let Some(p) = self.parked.get_mut(&id) {
+            p.scroll.0 -= dx;
+            p.scroll.1 -= dy;
+        }
+    }
+
+    /// Picks up new highlight spans of every open document. True if any
+    /// arrived.
+    pub fn poll_all_highlights(&mut self) -> bool {
+        let mut any = self.doc.poll_highlights();
+        for p in self.parked.values_mut() {
+            any |= p.doc.poll_highlights();
+        }
+        any
+    }
+
+    /// Waits until the highlighter delivered the visible lines of group
+    /// `g`'s selected document (snapshots). True if new spans arrived.
+    pub fn wait_group_highlighted(&mut self, g: usize) -> bool {
+        match self.group_active(g) {
+            Some(id) if id == self.active_id => self.doc.wait_highlighted(),
+            Some(id) => self
+                .parked
+                .get_mut(&id)
+                .is_some_and(|p| p.doc.wait_highlighted()),
+            None => false,
+        }
+    }
+
+    /// Moves tab `id` into another window's session (no save prompt: the
+    /// document keeps its unsaved state). False if it is not open here.
+    /// (No UI for it yet: tabs cannot be dragged between windows.)
+    #[allow(dead_code)]
+    pub fn move_doc_to(&mut self, id: DocId, dest: &mut Session) -> bool {
+        if !self.window.contains(id) {
+            return false;
+        }
+        match self.remove_tab(id) {
+            Some(doc) => {
+                dest.install(doc, false);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Paths of every open file.
@@ -1141,7 +1405,7 @@ impl Session {
     /// Closes the active tab. Closing the last tab leaves a fresh untitled
     /// one; closing that (empty) one closes the window.
     fn close_active(&mut self) {
-        if self.window.sheets().len() <= 1 && self.doc.is_pristine() {
+        if self.window.all_docs().len() <= 1 && self.doc.is_pristine() {
             self.exit = true;
             return;
         }
@@ -1154,6 +1418,15 @@ impl Session {
         if !self.window.contains(id) || !self.confirm_close_doc(id) {
             return false;
         }
+        self.remove_tab(id);
+        true
+    }
+
+    /// Takes tab `id` out of the window and returns its document. If it was
+    /// the focused one the focus goes to the group's next tab, else to a
+    /// neighbouring group that has tabs, else to a fresh untitled tab.
+    fn remove_tab(&mut self, id: DocId) -> Option<Document> {
+        let gi = self.window.group_of(id)?;
         let was_active = id == self.active_id;
         let next = self.window.close(id);
         if was_active {
@@ -1162,28 +1435,43 @@ impl Session {
                     self.activate(n);
                 }
                 None => {
-                    let mut doc =
-                        Document::untitled(self.syntaxes.clone(), self.doc.scheme().clone());
-                    let vs = self.store.view_settings(Some(doc.syntax_name()));
-                    doc.attach_settings(vs);
-                    if let Some(w) = self.wake.clone() {
-                        doc.set_highlight_wake(move || w());
+                    let groups = &self.window.groups;
+                    let other = (0..gi)
+                        .rev()
+                        .find(|&g| groups[g].active.is_some())
+                        .or_else(|| (gi + 1..groups.len()).find(|&g| groups[g].active.is_some()));
+                    match other.and_then(|g| groups[g].active) {
+                        Some(a) => {
+                            self.activate(a);
+                        }
+                        None => {
+                            let mut doc = Document::untitled(
+                                self.syntaxes.clone(),
+                                self.doc.scheme().clone(),
+                            );
+                            let vs = self.store.view_settings(Some(doc.syntax_name()));
+                            doc.attach_settings(vs);
+                            doc.attach_library(self.library.clone());
+                            if let Some(w) = self.wake.clone() {
+                                doc.set_highlight_wake(move || w());
+                            }
+                            let nid = self.window.alloc_id();
+                            self.parked.insert(
+                                nid,
+                                Parked {
+                                    doc,
+                                    scroll: (0.0, 0.0),
+                                },
+                            );
+                            self.window.add_sheet(nid, false);
+                            self.activate(nid);
+                        }
                     }
-                    let nid = self.window.alloc_id();
-                    self.parked.insert(
-                        nid,
-                        Parked {
-                            doc,
-                            scroll: (0.0, 0.0),
-                        },
-                    );
-                    self.window.add_sheet(nid, false);
-                    self.activate(nid);
                 }
             }
         }
-        self.drop_doc(id);
-        true
+        self.reg.forget_view(id);
+        self.parked.remove(&id).map(|p| p.doc)
     }
 
     /// True when it is fine to close document `id` (clean, saved, or
@@ -2209,5 +2497,167 @@ mod tests {
             f.s.status_info().position,
             "2 lines, 10 characters selected"
         );
+    }
+
+    // ---- groups and windows ---------------------------------------------------
+
+    fn two_files() -> Fx {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a.txt"), t.path().join("b.txt"));
+        std::fs::write(&a, "alpha\n").unwrap();
+        std::fs::write(&b, "beta\n").unwrap();
+        let s =
+            Session::with_args(DataDirs::at(t.path().join("data")), &[a, b], &[], false).unwrap();
+        Fx { t, s }
+    }
+
+    const COLS2: &str =
+        r#"{"cols": [0.0, 0.5, 1.0], "rows": [0.0, 1.0], "cells": [[0,0,1,1],[1,0,2,1]]}"#;
+
+    #[test]
+    fn groups_keep_independent_selection_and_scroll() {
+        let mut f = two_files();
+        let ids = f.s.doc_ids();
+        let (a, b) = (ids[0], ids[1]);
+        f.s.run_command("set_layout", &serde_json::from_str(COLS2).unwrap());
+        assert_eq!(f.s.window().groups.len(), 2);
+        // b is focused in group 0; send it to group 1.
+        f.s.run_command("move_to_group", &json!({"group": 1}));
+        assert_eq!(f.s.active_id(), b);
+        assert_eq!(f.s.group_active(0), Some(a));
+        assert_eq!(f.s.group_active(1), Some(b));
+        // Select in b, scroll b, then focus a: a is untouched and b's state stays.
+        f.s.run_command("select_all", &Value::Null);
+        f.s.scroll = (0.0, 40.0);
+        f.s.run_command("focus_group", &json!({"group": 0}));
+        assert_eq!(f.s.active_id(), a);
+        assert_eq!(f.s.scroll, (0.0, 0.0));
+        assert!(f.s.doc.view().selection().iter().all(|r| r.is_empty()));
+        f.s.run_command("focus_group", &json!({"group": 1}));
+        assert_eq!(f.s.scroll, (0.0, 40.0));
+        assert_eq!(f.s.doc.view().selection().iter().next().unwrap().size(), 5);
+        // Scrolling a group addresses its own offset.
+        f.s.scroll_group(0, 0.0, -25.0);
+        f.s.run_command("focus_group", &json!({"group": 0}));
+        assert_eq!(f.s.scroll, (0.0, 25.0));
+    }
+
+    #[test]
+    fn closing_groups_merges_tabs_and_empty_groups_fill_on_focus() {
+        let mut f = two_files();
+        f.s.run_command("set_layout", &serde_json::from_str(COLS2).unwrap());
+        f.s.run_command("move_to_group", &json!({"group": 1}));
+        let infos = |s: &Session, g| -> Vec<String> {
+            s.group_sheet_infos(g)
+                .into_iter()
+                .map(|i| i.title)
+                .collect()
+        };
+        assert_eq!(infos(&f.s, 0), ["a.txt"]);
+        assert_eq!(infos(&f.s, 1), ["b.txt"]);
+        // Closing the group's only tab leaves it empty and focuses group 0.
+        f.s.run_command("close", &Value::Null);
+        assert!(infos(&f.s, 1).is_empty());
+        assert_eq!(f.s.window().active_group, 0);
+        // Focusing the empty group opens an untitled tab there.
+        f.s.run_command("focus_group", &json!({"group": 1}));
+        assert_eq!(infos(&f.s, 1), ["untitled"]);
+        // Going back to one group merges both into it.
+        f.s.run_command(
+            "set_layout",
+            &json!({"cols": [0.0, 1.0], "rows": [0.0, 1.0], "cells": [[0,0,1,1]]}),
+        );
+        assert_eq!(f.s.window().groups.len(), 1);
+        assert_eq!(infos(&f.s, 0), ["a.txt", "untitled"]);
+        assert_eq!(f.s.doc.name(), "untitled", "the focused tab stays focused");
+        // A group that does not exist is ignored.
+        assert!(!f.s.focus_group(3));
+        assert!(!f.s.move_to_group(3));
+    }
+
+    #[test]
+    fn opening_a_file_that_is_open_in_another_group_focuses_it_there() {
+        let mut f = two_files();
+        f.s.run_command("set_layout", &serde_json::from_str(COLS2).unwrap());
+        f.s.run_command("move_to_group", &json!({"group": 1}));
+        let a = f.t.path().join("a.txt");
+        assert_eq!(f.s.window().active_group, 1);
+        f.s.open_path(&a);
+        assert_eq!(f.s.window().active_group, 0);
+        assert_eq!(f.s.doc.name(), "a.txt");
+        assert_eq!(f.s.doc_ids().len(), 2, "a document lives in one group only");
+    }
+
+    #[test]
+    fn windows_have_their_own_state_and_share_settings_and_clipboard() {
+        let mut one = two_files();
+        let mut two = one.s.new_window_session().unwrap();
+        // Own documents, groups, folders.
+        assert_eq!(one.s.doc_ids().len(), 2);
+        assert_eq!(two.doc_ids().len(), 1);
+        assert_eq!(two.doc.name(), "untitled");
+        one.s
+            .run_command("set_layout", &serde_json::from_str(COLS2).unwrap());
+        assert_eq!(one.s.window().groups.len(), 2);
+        assert_eq!(two.window().groups.len(), 1);
+        one.s.add_folder(one.t.path());
+        assert!(two.window().folders.is_empty());
+        // Edits in one window do not touch the other.
+        two.run_command("insert", &json!({"characters": "only here"}));
+        assert_eq!(one.s.doc.view().buffer().text(), "beta\n");
+        // The clipboard is shared.
+        two.run_command("select_all", &Value::Null);
+        two.run_command("copy", &Value::Null);
+        assert_eq!(one.s.clipboard_get(), "only here");
+        // So is the settings store: a user preference saved in one window is
+        // seen by the other after the usual reload.
+        one.s.save_preference("tab_size", &json!(7)).unwrap();
+        two.reload_settings();
+        assert_eq!(two.doc.settings().unwrap().get_f64("tab_size", 0.0), 7.0);
+        // `exit` and `close_window` are per window: only exit quits all.
+        one.s.run_command("close_window", &Value::Null);
+        assert!(one.s.exit_requested() && !one.s.quit_requested());
+        assert!(!two.exit_requested());
+        two.run_command("exit", &Value::Null);
+        assert!(two.exit_requested() && two.quit_requested());
+        two.cancel_exit();
+        assert!(!two.exit_requested());
+    }
+
+    #[test]
+    fn new_window_and_close_window_lifecycle() {
+        let mut f = two_files();
+        f.s.run_command("new_window", &Value::Null);
+        assert_eq!(f.s.take_app_requests(), [AppRequest::NewWindow]);
+        // The app builds the window from the request; it is independent.
+        let mut w2 = f.s.new_window_session().unwrap();
+        w2.run_command("new_file", &Value::Null);
+        w2.run_command("insert", &json!({"characters": "x"}));
+        // new_file always adds a tab (commit 7), next to the starting untitled one.
+        assert_eq!(w2.doc_ids().len(), 2, "new_file adds a tab");
+        // Closing it asks nothing without dialogs and requests the close.
+        w2.run_command("close_window", &Value::Null);
+        assert!(w2.exit_requested());
+        // The first window is unaffected and keeps working.
+        assert!(!f.s.exit_requested());
+        f.s.run_command("select_all", &Value::Null);
+        assert_eq!(f.s.doc.view().selection().iter().next().unwrap().size(), 5);
+    }
+
+    #[test]
+    fn a_document_can_move_to_another_window() {
+        let mut one = two_files();
+        let mut two = one.s.new_window_session().unwrap();
+        let ids = one.s.doc_ids();
+        one.s.activate(ids[0]);
+        one.s.run_command("insert", &json!({"characters": "X"}));
+        assert!(one.s.move_doc_to(ids[0], &mut two));
+        assert_eq!(one.s.doc_ids().len(), 1);
+        assert_eq!(one.s.doc.name(), "b.txt");
+        assert_eq!(two.doc_ids().len(), 1, "it replaced the pristine untitled");
+        assert_eq!(two.doc.name(), "a.txt");
+        assert!(two.doc.view().is_dirty(), "unsaved changes travel along");
+        assert!(two.doc.view().buffer().text().starts_with("Xalpha"));
+        assert!(!one.s.move_doc_to(ids[0], &mut two), "no longer open here");
     }
 }
