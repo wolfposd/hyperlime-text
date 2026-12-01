@@ -403,15 +403,15 @@ impl Metadata {
                 SymbolList::Local => (r.show, r.transform.as_ref()),
                 SymbolList::Indexed => (r.show_indexed, r.transform_indexed.as_ref()),
             };
-            if let Some(s) = s {
-                if show.is_none_or(|(sc, o, _)| key > (sc, o)) {
-                    show = Some((score, r.order, s));
-                }
+            if let Some(s) = s
+                && show.is_none_or(|(sc, o, _)| key > (sc, o))
+            {
+                show = Some((score, r.order, s));
             }
-            if let Some(t) = t {
-                if tr.is_none_or(|(sc, o, _)| key > (sc, o)) {
-                    tr = Some((score, r.order, t));
-                }
+            if let Some(t) = t
+                && tr.is_none_or(|(sc, o, _)| key > (sc, o))
+            {
+                tr = Some((score, r.order, t));
             }
         }
         (show.is_some_and(|s| s.2), tr.map(|t| t.2))

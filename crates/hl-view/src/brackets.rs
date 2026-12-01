@@ -135,12 +135,12 @@ impl BracketMap {
     fn enclosing(&self, p: Point) -> Option<(Point, Point)> {
         let mut best: Option<(Point, Point)> = None;
         for (i, &(_, c)) in self.pts.iter().enumerate() {
-            if open_close(c).is_some() {
-                if let Some(j) = self.mate[i] {
-                    let (o, c) = (self.pts[i].0, self.pts[j].0);
-                    if o < p && p < c && best.is_none_or(|(bo, _)| o > bo) {
-                        best = Some((o, c));
-                    }
+            if open_close(c).is_some()
+                && let Some(j) = self.mate[i]
+            {
+                let (o, c) = (self.pts[i].0, self.pts[j].0);
+                if o < p && p < c && best.is_none_or(|(bo, _)| o > bo) {
+                    best = Some((o, c));
                 }
             }
         }
@@ -228,13 +228,13 @@ fn expand_bracket_region(map: &BracketMap, r: Region) -> Option<(Point, Point)> 
     // Pairs containing r, innermost (largest open) first.
     let mut containing: Vec<(Point, Point)> = Vec::new();
     for (i, &(_, c)) in map.pts.iter().enumerate() {
-        if open_close(c).is_some() {
-            if let Some(j) = map.mate[i] {
-                let (o, c) = (map.pts[i].0, map.pts[j].0);
-                // The pair's full span including both bracket chars is o..=c.
-                if o <= r.begin() && r.end() <= c + 1 {
-                    containing.push((o, c));
-                }
+        if open_close(c).is_some()
+            && let Some(j) = map.mate[i]
+        {
+            let (o, c) = (map.pts[i].0, map.pts[j].0);
+            // The pair's full span including both bracket chars is o..=c.
+            if o <= r.begin() && r.end() <= c + 1 {
+                containing.push((o, c));
             }
         }
     }

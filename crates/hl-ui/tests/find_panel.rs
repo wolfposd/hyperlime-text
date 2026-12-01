@@ -80,10 +80,10 @@ fn click(ui: &mut Ui, id: NodeId) {
 fn find_button(ui: &Ui, panel: NodeId, label: &str, nth: usize) -> NodeId {
     let mut all = Vec::new();
     fn walk(ui: &Ui, id: NodeId, label: &str, out: &mut Vec<NodeId>) {
-        if let Some(b) = ui.widget::<hl_ui::widgets::Button>(id) {
-            if b.label == label {
-                out.push(id);
-            }
+        if let Some(b) = ui.widget::<hl_ui::widgets::Button>(id)
+            && b.label == label
+        {
+            out.push(id);
         }
         for &c in ui.children(id) {
             walk(ui, c, label, out);

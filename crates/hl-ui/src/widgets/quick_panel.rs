@@ -418,10 +418,10 @@ impl QuickPanel {
             _ => 0.0,
         };
         let h = content_h + chrome;
-        if let Some(l) = ui.layout_mut(panel) {
-            if let Position::Absolute(r) = &mut l.position {
-                r.h = h;
-            }
+        if let Some(l) = ui.layout_mut(panel)
+            && let Position::Absolute(r) = &mut l.position
+        {
+            r.h = h;
         }
         hl.map(|index| Action {
             source: panel,

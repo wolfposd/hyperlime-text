@@ -94,10 +94,10 @@ fn zips_in(dir: &Option<PathBuf>) -> Result<BTreeMap<String, PathBuf>> {
             let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if let Some(name) = fname.strip_suffix(EXT).filter(|n| !n.is_empty()) {
-                if p.is_file() {
-                    m.insert(name.to_owned(), p);
-                }
+            if let Some(name) = fname.strip_suffix(EXT).filter(|n| !n.is_empty())
+                && p.is_file()
+            {
+                m.insert(name.to_owned(), p);
             }
         }
     }

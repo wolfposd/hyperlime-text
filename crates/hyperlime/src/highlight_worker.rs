@@ -240,10 +240,10 @@ impl Worker {
                 if self.tx.send(reply).is_err() {
                     return;
                 }
-                if let Ok(g) = self.wake.lock() {
-                    if let Some(f) = g.as_ref() {
-                        f();
-                    }
+                if let Ok(g) = self.wake.lock()
+                    && let Some(f) = g.as_ref()
+                {
+                    f();
                 }
             } else if self.fill && !self.fill_done {
                 let n = self.snap.line_count();
@@ -567,10 +567,10 @@ impl Highlights {
     /// because the metadata derives from the syntax.
     pub fn symbols(&self, metadata: &Metadata, timeout: Duration) -> Option<Vec<Symbol>> {
         let key = (self.epoch, self.version);
-        if let Some((k, v)) = &*self.symbol_cache.borrow() {
-            if *k == key {
-                return Some(v.clone());
-            }
+        if let Some((k, v)) = &*self.symbol_cache.borrow()
+            && *k == key
+        {
+            return Some(v.clone());
         }
         let (reply, rx) = mpsc::channel();
         self.tx

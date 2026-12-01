@@ -250,10 +250,10 @@ impl UndoHistory {
     /// ignored. Ignored too (debug-asserts) if no transaction is open.
     pub fn record(&mut self, edit: Edit) {
         debug_assert!(self.pending.is_some(), "record() without begin()");
-        if let Some(p) = &mut self.pending {
-            if !edit.is_noop() {
-                p.tx.edits.push(edit);
-            }
+        if let Some(p) = &mut self.pending
+            && !edit.is_noop()
+        {
+            p.tx.edits.push(edit);
         }
     }
 
@@ -292,15 +292,15 @@ impl UndoHistory {
         }
         self.truncate_redo();
         let has_newline = tx.edits.iter().any(|e| e.inserted.contains('\n'));
-        if !self.broken && self.cursor == self.entries.len() {
-            if let Some(Entry::Edit { tx: last, time }) = self.entries.last_mut() {
-                if can_merge(&self.config, last, *time, &tx, now) {
-                    merge(last, tx);
-                    *time = now;
-                    self.broken = has_newline;
-                    return;
-                }
-            }
+        if !self.broken
+            && self.cursor == self.entries.len()
+            && let Some(Entry::Edit { tx: last, time }) = self.entries.last_mut()
+            && can_merge(&self.config, last, *time, &tx, now)
+        {
+            merge(last, tx);
+            *time = now;
+            self.broken = has_newline;
+            return;
         }
         self.entries.push(Entry::Edit { tx, time: now });
         self.cursor += 1;

@@ -194,27 +194,27 @@ fn place(
             None => break,
         }
     }
-    if total(&left, &w) > left_avail {
-        if let Some(&mi) = left.iter().find(|&&i| items[i].kind == Kind::Message) {
-            let msg_avail = left_avail - (total(&left, &w) - w[mi]);
-            let chars: Vec<char> = items[mi].text.chars().collect();
-            let mut truncated = None;
-            for k in (0..chars.len()).rev() {
-                let mut cand: String = chars[..k].iter().collect();
-                cand.push('…');
-                if width_of(&cand) <= msg_avail {
-                    truncated = Some(cand);
-                    break;
-                }
+    if total(&left, &w) > left_avail
+        && let Some(&mi) = left.iter().find(|&&i| items[i].kind == Kind::Message)
+    {
+        let msg_avail = left_avail - (total(&left, &w) - w[mi]);
+        let chars: Vec<char> = items[mi].text.chars().collect();
+        let mut truncated = None;
+        for k in (0..chars.len()).rev() {
+            let mut cand: String = chars[..k].iter().collect();
+            cand.push('…');
+            if width_of(&cand) <= msg_avail {
+                truncated = Some(cand);
+                break;
             }
-            match truncated {
-                Some(cand) => {
-                    w[mi] = width_of(&cand);
-                    items[mi].text = cand;
-                }
-                None => {
-                    left.retain(|&i| i != mi);
-                }
+        }
+        match truncated {
+            Some(cand) => {
+                w[mi] = width_of(&cand);
+                items[mi].text = cand;
+            }
+            None => {
+                left.retain(|&i| i != mi);
             }
         }
     }

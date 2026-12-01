@@ -90,21 +90,20 @@ fn matches_file_patterns(patterns: &[String], file: &Path) -> bool {
         let Some(m) = matcher(p) else {
             return false;
         };
-        if let Some(n) = &name {
-            if m.is_match(n.as_str()) {
-                return true;
-            }
+        if let Some(n) = &name
+            && m.is_match(n.as_str())
+        {
+            return true;
         }
         if p.contains('/') {
             if m.is_match(&full) {
                 return true;
             }
-            if !p.starts_with('/') {
-                if let Some(deep) = matcher(&format!("**/{p}")) {
-                    if deep.is_match(&full) {
-                        return true;
-                    }
-                }
+            if !p.starts_with('/')
+                && let Some(deep) = matcher(&format!("**/{p}"))
+                && deep.is_match(&full)
+            {
+                return true;
             }
         }
         false

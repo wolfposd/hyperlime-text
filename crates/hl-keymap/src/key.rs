@@ -180,15 +180,16 @@ impl Key {
         if let Some(&(_, k)) = NAMED.iter().find(|(n, _)| *n == lower) {
             return Ok(k);
         }
-        if let Some(n) = lower.strip_prefix('f').and_then(|d| d.parse::<u8>().ok()) {
-            if (1..=20).contains(&n) && lower[1..].bytes().all(|b| b.is_ascii_digit()) {
-                return Ok(Key::F(n));
-            }
+        if let Some(n) = lower.strip_prefix('f').and_then(|d| d.parse::<u8>().ok())
+            && (1..=20).contains(&n)
+            && lower[1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            return Ok(Key::F(n));
         }
-        if let Some(d) = lower.strip_prefix("keypad") {
-            if let [b @ b'0'..=b'9'] = d.as_bytes() {
-                return Ok(Key::KeypadDigit(b - b'0'));
-            }
+        if let Some(d) = lower.strip_prefix("keypad")
+            && let [b @ b'0'..=b'9'] = d.as_bytes()
+        {
+            return Ok(Key::KeypadDigit(b - b'0'));
         }
         Err(format!("unknown key name `{token}`"))
     }

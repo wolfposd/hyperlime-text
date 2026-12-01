@@ -63,11 +63,10 @@ declare_class!(
             if paths.is_empty() {
                 return;
             }
-            if let Ok(guard) = CALLBACK.lock() {
-                if let Some(cb) = guard.as_ref() {
+            if let Ok(guard) = CALLBACK.lock()
+                && let Some(cb) = guard.as_ref() {
                     cb(paths);
                 }
-            }
         }
     }
 );

@@ -606,10 +606,10 @@ impl FindPanel {
         };
         p.mode = mode;
         Self::apply_mode(ui, panel);
-        if let Some(f) = ui.focused() {
-            if !ui.focus_order().contains(&f) {
-                Self::focus_find(ui, panel);
-            }
+        if let Some(f) = ui.focused()
+            && !ui.focus_order().contains(&f)
+        {
+            Self::focus_find(ui, panel);
         }
     }
 
@@ -690,10 +690,10 @@ impl FindPanel {
 
     /// Set the replacement text.
     pub fn set_replacement(ui: &mut Ui, panel: NodeId, text: &str) {
-        if let Some(id) = Self::state(ui, panel).map(|p| p.ids.replace) {
-            if let Some(t) = ui.widget_mut::<TextLine>(id) {
-                t.set_text(text);
-            }
+        if let Some(id) = Self::state(ui, panel).map(|p| p.ids.replace)
+            && let Some(t) = ui.widget_mut::<TextLine>(id)
+        {
+            t.set_text(text);
         }
         Self::refresh(ui, panel);
     }
@@ -705,10 +705,10 @@ impl FindPanel {
 
     /// Set the "Where" text.
     pub fn set_where(ui: &mut Ui, panel: NodeId, text: &str) {
-        if let Some(id) = Self::state(ui, panel).map(|p| p.ids.where_) {
-            if let Some(t) = ui.widget_mut::<TextLine>(id) {
-                t.set_text(text);
-            }
+        if let Some(id) = Self::state(ui, panel).map(|p| p.ids.where_)
+            && let Some(t) = ui.widget_mut::<TextLine>(id)
+        {
+            t.set_text(text);
         }
         Self::refresh(ui, panel);
     }

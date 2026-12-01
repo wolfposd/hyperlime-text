@@ -183,21 +183,21 @@ impl BuildContext {
                 _ => default.to_owned(),
             };
         }
-        if let Some(body) = rest.strip_prefix('/') {
-            if let Some((regex_src, replace_src, flags)) = parse_substitution(body) {
-                return match RegexBuilder::new(&regex_src)
-                    .case_insensitive(flags.contains('i'))
-                    .build()
-                {
-                    Ok(re) => {
-                        let replacement = expand_backrefs(&replace_src);
-                        re.replace_all(&value.unwrap_or_default(), replacement.as_str())
-                            .into_owned()
-                    }
-                    // Invalid regex: keep the whole ${...} literal.
-                    Err(_) => format!("${{{content}}}"),
-                };
-            }
+        if let Some(body) = rest.strip_prefix('/')
+            && let Some((regex_src, replace_src, flags)) = parse_substitution(body)
+        {
+            return match RegexBuilder::new(&regex_src)
+                .case_insensitive(flags.contains('i'))
+                .build()
+            {
+                Ok(re) => {
+                    let replacement = expand_backrefs(&replace_src);
+                    re.replace_all(&value.unwrap_or_default(), replacement.as_str())
+                        .into_owned()
+                }
+                // Invalid regex: keep the whole ${...} literal.
+                Err(_) => format!("${{{content}}}"),
+            };
         }
         format!("${{{content}}}")
     }

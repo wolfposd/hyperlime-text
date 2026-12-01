@@ -73,43 +73,42 @@ pub fn parse_errors_with_lines(
     let mut pending: Option<(usize, BuildError)> = None;
     for (index, raw) in output_lines.iter().enumerate() {
         let line = raw.as_str();
-        if let Some(caps) = file_re.captures(line) {
-            if let Some(file) = group(&caps, &["file"], 1) {
-                if let Some(p) = pending.take() {
-                    errors.push(p);
-                }
-                let err = BuildError {
-                    file: resolve_path(file, working_dir),
-                    line: group(&caps, &["line"], 2).and_then(parse_num),
-                    column: group(&caps, &["column", "col"], 3).and_then(parse_num),
-                    message: group(&caps, &["message"], 4)
-                        .map(str::to_owned)
-                        .or_else(|| remainder(line, &caps))
-                        .unwrap_or_else(|| line.trim().to_owned()),
-                };
-                if err.line.is_some() {
-                    errors.push((index, err));
-                } else {
-                    pending = Some((index, err));
-                }
-                continue;
+        if let Some(caps) = file_re.captures(line)
+            && let Some(file) = group(&caps, &["file"], 1)
+        {
+            if let Some(p) = pending.take() {
+                errors.push(p);
             }
+            let err = BuildError {
+                file: resolve_path(file, working_dir),
+                line: group(&caps, &["line"], 2).and_then(parse_num),
+                column: group(&caps, &["column", "col"], 3).and_then(parse_num),
+                message: group(&caps, &["message"], 4)
+                    .map(str::to_owned)
+                    .or_else(|| remainder(line, &caps))
+                    .unwrap_or_else(|| line.trim().to_owned()),
+            };
+            if err.line.is_some() {
+                errors.push((index, err));
+            } else {
+                pending = Some((index, err));
+            }
+            continue;
         }
-        if let Some((_, p)) = pending.as_mut() {
-            if let Some(line_re) = &line_re {
-                if let Some(caps) = line_re.captures(line) {
-                    p.line = group(&caps, &["line"], 1).and_then(parse_num).or(p.line);
-                    p.column = group(&caps, &["column", "col"], 2)
-                        .and_then(parse_num)
-                        .or(p.column);
-                    if let Some(m) = group(&caps, &["message"], 3) {
-                        p.message = m.to_owned();
-                    } else if let Some(r) = remainder(line, &caps) {
-                        p.message = r;
-                    }
-                    errors.push(pending.take().expect("pending was just borrowed"));
-                }
+        if let Some((_, p)) = pending.as_mut()
+            && let Some(line_re) = &line_re
+            && let Some(caps) = line_re.captures(line)
+        {
+            p.line = group(&caps, &["line"], 1).and_then(parse_num).or(p.line);
+            p.column = group(&caps, &["column", "col"], 2)
+                .and_then(parse_num)
+                .or(p.column);
+            if let Some(m) = group(&caps, &["message"], 3) {
+                p.message = m.to_owned();
+            } else if let Some(r) = remainder(line, &caps) {
+                p.message = r;
             }
+            errors.push(pending.take().expect("pending was just borrowed"));
         }
     }
     if let Some(p) = pending.take() {

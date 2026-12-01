@@ -282,11 +282,11 @@ fn kill_tree_best_effort(pid: u32) {
     while let Some(p) = stack.pop() {
         if let Ok(out) = Command::new("pgrep").arg("-P").arg(p.to_string()).output() {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Ok(child) = line.trim().parse::<u32>() {
-                    if !descendants.contains(&child) {
-                        descendants.push(child);
-                        stack.push(child);
-                    }
+                if let Ok(child) = line.trim().parse::<u32>()
+                    && !descendants.contains(&child)
+                {
+                    descendants.push(child);
+                    stack.push(child);
                 }
             }
         }

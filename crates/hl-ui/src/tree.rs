@@ -431,10 +431,10 @@ impl Ui {
         if id == self.root || self.node(id).is_none() {
             return;
         }
-        if let Some(parent) = self.node(id).and_then(|n| n.parent) {
-            if let Some(p) = self.node_mut(parent) {
-                p.children.retain(|&c| c != id);
-            }
+        if let Some(parent) = self.node(id).and_then(|n| n.parent)
+            && let Some(p) = self.node_mut(parent)
+        {
+            p.children.retain(|&c| c != id);
         }
         let mut stack = vec![id];
         while let Some(n) = stack.pop() {
@@ -474,21 +474,21 @@ impl Ui {
 
     /// Set or clear attribute `name` on `id`.
     pub fn set_attr(&mut self, id: NodeId, name: &str, on: bool) {
-        if let Some(n) = self.node_mut(id) {
-            if n.attrs.set(name, on) {
-                // Attributes can change theme margins and sizes.
-                self.needs_layout = true;
-            }
+        if let Some(n) = self.node_mut(id)
+            && n.attrs.set(name, on)
+        {
+            // Attributes can change theme margins and sizes.
+            self.needs_layout = true;
         }
     }
 
     /// Show or hide `id` (hidden nodes take no space and get no events).
     pub fn set_hidden(&mut self, id: NodeId, hidden: bool) {
-        if let Some(n) = self.node_mut(id) {
-            if n.layout.hidden != hidden {
-                n.layout.hidden = hidden;
-                self.needs_layout = true;
-            }
+        if let Some(n) = self.node_mut(id)
+            && n.layout.hidden != hidden
+        {
+            n.layout.hidden = hidden;
+            self.needs_layout = true;
         }
     }
 
