@@ -157,8 +157,42 @@ pub fn runs_of(
     out
 }
 
+/// The minimap column range `(start, end)` of the char range `[a, b)` of
+/// `text`, with tabs advancing to `tab` stops and both ends capped at
+/// `max_cols`. An empty range takes one column at `a`. `None` when the
+/// range starts past the shown columns.
+fn cols_of_range(
+    text: &str,
+    a: usize,
+    b: usize,
+    tab: usize,
+    max_cols: usize,
+) -> Option<(u32, u32)> {
+    let tab = tab.max(1);
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let (a, b) = (a.min(n), b.min(n));
+    if a > b {
+        return None;
+    }
+    // Column of every char boundary; a tab advances to the next tab stop.
+    let mut cols = Vec::with_capacity(n + 1);
+    let mut col = 0usize;
+    cols.push(col);
+    for c in &chars {
+        col += if *c == '\t' { tab - col % tab } else { 1 };
+        cols.push(col);
+    }
+    let end = if b == a { a + 1 } else { b };
+    let start_col = cols[a].min(max_cols);
+    let end_col = cols.get(end).copied().unwrap_or(col).min(max_cols);
+    (end_col > start_col).then_some((start_col as u32, end_col as u32))
+}
+
 /// Build the minimap frame for `layout`. `spans(line)` returns the cached
-/// styled spans of a buffer line (empty if not highlighted yet).
+/// styled spans of a buffer line (empty if not highlighted yet);
+/// `decos` are plugin regions (`view.add_regions`, already filtered of
+/// `HIDE_ON_MINIMAP`) drawn as coloured blocks over the text runs.
 pub fn build<'a>(
     buf: &Buffer,
     idx: &FoldIndex,
@@ -166,6 +200,7 @@ pub fn build<'a>(
     colors: &ViewColors,
     tab: usize,
     spans: impl Fn(usize) -> &'a [StyledSpan],
+    decos: &[(hl_text::Region, Rgba)],
 ) -> MinimapFrame {
     let geom = layout.geom;
     let range = layout.visible_range();
@@ -173,9 +208,24 @@ pub fn build<'a>(
     let rows = range
         .map(|v| {
             let l = idx.line_at_visible(v);
-            let text = buf.substr(buf.line_region(l));
+            let lr = buf.line_region(l);
+            let text = buf.substr(lr);
+            let mut row_decos = Vec::new();
+            for (r, c) in decos {
+                if r.end() < lr.a || r.begin() > lr.b {
+                    continue;
+                }
+                let a = r.begin().saturating_sub(lr.a);
+                let b = r.end().saturating_sub(lr.a);
+                if let Some((c0, c1)) = cols_of_range(&text, a, b, tab, geom.columns())
+                    && c1 > c0
+                {
+                    row_decos.push((c0, c1, *c));
+                }
+            }
             MinimapRow {
                 runs: runs_of(&text, spans(l), colors.foreground, tab, geom.columns()),
+                decos: row_decos,
             }
         })
         .collect();
@@ -271,12 +321,69 @@ mod tests {
         let idx = FoldIndex::new(&buf, &folds);
         let layout = Layout::new(g(), idx.visible_count(5), 0.0, 3.0, 100.0);
         let colors = ViewColors::default();
-        let f = build(&buf, &idx, &layout, &colors, 4, |_| &[]);
+        let f = build(&buf, &idx, &layout, &colors, 4, |_| &[], &[]);
         // Displayed lines: "a", "d", "" (the empty last line).
         assert_eq!(f.rows.len(), 3);
         assert_eq!(f.rows[0].runs.len(), 1);
         assert_eq!(f.rows[1].runs.len(), 1);
         assert!(f.rows[2].runs.is_empty());
         assert_eq!(f.top_px, 0.0);
+    }
+
+    #[test]
+    fn plugin_regions_become_minimap_blocks() {
+        let buf = Buffer::from_str("ab\tcd\nef\n");
+        let idx = FoldIndex::new(&buf, &hl_view::Folds::new());
+        let layout = Layout::new(g(), 3, 0.0, 3.0, 100.0);
+        let colors = ViewColors::default();
+        let red = Rgba::rgb(200, 0, 0);
+        // "ab\t" is columns 0..4 (the tab at column 2 advances to 4).
+        let f = build(
+            &buf,
+            &idx,
+            &layout,
+            &colors,
+            4,
+            |_| &[],
+            &[(hl_text::Region::new(0, 3), red)],
+        );
+        assert_eq!(f.rows[0].decos, vec![(0, 4, red)]);
+        assert!(f.rows[1].decos.is_empty() && f.rows[2].decos.is_empty());
+        // An empty region takes one column (char 3 is "c", at column 4);
+        // one past the end takes none.
+        let f = build(
+            &buf,
+            &idx,
+            &layout,
+            &colors,
+            4,
+            |_| &[],
+            &[(hl_text::Region::new(3, 3), red)],
+        );
+        assert_eq!(f.rows[0].decos, vec![(4, 5, red)]);
+        let f = build(
+            &buf,
+            &idx,
+            &layout,
+            &colors,
+            4,
+            |_| &[],
+            &[(hl_text::Region::new(9, 9), red)],
+        );
+        assert!(f.rows.iter().all(|r| r.decos.is_empty()));
+        // A region past the shown width is clipped to the minimap columns.
+        let long = Buffer::from_str(&"x".repeat(100));
+        let idx = FoldIndex::new(&long, &hl_view::Folds::new());
+        let layout = Layout::new(g(), 1, 0.0, 1.0, 100.0);
+        let f = build(
+            &long,
+            &idx,
+            &layout,
+            &colors,
+            4,
+            |_| &[],
+            &[(hl_text::Region::new(0, 100), red)],
+        );
+        assert_eq!(f.rows[0].decos, vec![(0, 90, red)]);
     }
 }

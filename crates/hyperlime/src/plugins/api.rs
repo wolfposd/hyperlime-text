@@ -9,11 +9,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use hl_text::Region;
+use hl_ui::widgets::quick_panel::QuickPanelItem;
 use serde_json::{Map, Value, json};
 
 use super::{ApiState, Workspace, split_view_id, view_id, view_ids};
 use crate::document::Document;
-use crate::shell::Shell;
+use crate::session::Session;
 
 type R = Result<Value, String>;
 
@@ -68,11 +69,63 @@ fn reg(r: Region) -> Value {
     json!([r.a, r.b])
 }
 
+/// An integer point param (`point`, `start_point`, ...).
+pub(crate) fn point_param(p: &Value, k: &str) -> Result<usize, String> {
+    Ok(u(p, k)? as usize)
+}
+
+/// An `(x, y)` param of two numbers.
+pub(crate) fn xy_param(p: &Value, k: &str) -> Result<(f32, f32), String> {
+    let a = p
+        .get(k)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("missing xy param {k}"))?;
+    let f = |i: usize| {
+        a.get(i)
+            .and_then(Value::as_f64)
+            .map(|v| v as f32)
+            .ok_or_else(|| format!("bad xy param {k}"))
+    };
+    Ok((f(0)?, f(1)?))
+}
+
+fn bool_param(p: &Value, k: &str, default: bool) -> bool {
+    p.get(k).and_then(Value::as_bool).unwrap_or(default)
+}
+
+fn regions_param(p: &Value, k: &str) -> Vec<Region> {
+    p.get(k)
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(region_of).collect())
+        .unwrap_or_default()
+}
+
+// `sublime.LITERAL` / `sublime.IGNORECASE` (values from `sublime.py`).
+const LITERAL: u64 = 1;
+const IGNORECASE: u64 = 2;
+
+// `sublime.CLASS_*` bits (values from `sublime.py`).
+const CLASS_WORD_START: u64 = 1;
+const CLASS_WORD_END: u64 = 2;
+const CLASS_PUNCTUATION_START: u64 = 4;
+const CLASS_PUNCTUATION_END: u64 = 8;
+const CLASS_SUB_WORD_START: u64 = 16;
+const CLASS_SUB_WORD_END: u64 = 32;
+const CLASS_LINE_START: u64 = 64;
+const CLASS_LINE_END: u64 = 128;
+const CLASS_EMPTY_LINE: u64 = 256;
+
 // ---- app --------------------------------------------------------------------------
 
-fn any_shell(ws: &mut dyn Workspace) -> Result<&mut Shell, String> {
-    let k = *ws.window_keys().first().ok_or("no window")?;
-    ws.shell(k).ok_or_else(|| "no window".into())
+/// The first window's key (the focused one).
+fn any_key(ws: &dyn Workspace) -> Result<u64, String> {
+    ws.window_keys().first().copied().ok_or("no window".into())
+}
+
+/// The first window's session (the focused one).
+fn any_session(ws: &mut dyn Workspace) -> Result<&mut Session, String> {
+    let k = any_key(ws)?;
+    ws.session(k).ok_or_else(|| "no window".into())
 }
 
 fn app(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
@@ -82,21 +135,22 @@ fn app(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
         "app.run_command" => {
             let name = s(p, "name")?.to_owned();
             let args = p.get("args").cloned().unwrap_or(Value::Null);
-            let sh = any_shell(ws)?;
-            sh.run_command(&name, &args);
-            st.touched.insert(sh.session.key());
+            let k = any_key(ws)?;
+            ws.run_command(k, &name, &args);
+            st.touched.insert(k);
             Ok(Value::Null)
         }
         "app.status_message" | "app.error_message" | "app.message_dialog" => {
             let msg = s(p, "message")?.to_owned();
             crate::app_event::log(&format!("plugin message: {msg}"));
-            any_shell(ws)?.session.push_message(msg);
+            let k = any_key(ws)?;
+            ws.session(k).ok_or("no window")?.push_message(msg);
             Ok(Value::Null)
         }
-        "app.get_clipboard" => Ok(json!(any_shell(ws)?.session.clipboard_get())),
+        "app.get_clipboard" => Ok(json!(any_session(ws)?.clipboard_get())),
         "app.set_clipboard" => {
             let t = s(p, "text")?.to_owned();
-            any_shell(ws)?.session.clipboard_set(t);
+            any_session(ws)?.clipboard_set(t);
             Ok(Value::Null)
         }
         "app.score_selector" => Ok(json!(hl_syntax::score_selector(
@@ -105,12 +159,11 @@ fn app(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
         ))),
         "app.find_resources" => {
             let pat = s(p, "pattern")?;
-            Ok(json!(any_shell(ws)?.session.packages().find_resources(pat)))
+            Ok(json!(any_session(ws)?.packages().find_resources(pat)))
         }
         "app.load_resource" => {
             let name = s(p, "name")?;
-            any_shell(ws)?
-                .session
+            any_session(ws)?
                 .packages()
                 .load_resource(name)
                 .map(Value::String)
@@ -196,7 +249,7 @@ fn target(ws: &mut dyn Workspace, st: &mut ApiState, p: &Value) -> Result<Target
         if let Some(n) = st.named.get(&base) {
             return Ok(Target::Named(n.clone()));
         }
-        let n = any_shell(ws)?.session.settings_store().load_settings(&base);
+        let n = any_session(ws)?.settings_store().load_settings(&base);
         st.named.insert(base, n.clone());
         return Ok(Target::Named(n));
     }
@@ -210,12 +263,12 @@ fn settings(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R 
             .strip_suffix(".sublime-settings")
             .unwrap_or(base)
             .to_owned();
-        let sh = any_shell(ws)?;
-        let user = sh.session.dirs().user();
+        let ses = any_session(ws)?;
+        let user = ses.dirs().user();
         let n = st
             .named
             .entry(base.clone())
-            .or_insert_with(|| sh.session.settings_store().load_settings(&base))
+            .or_insert_with(|| ses.settings_store().load_settings(&base))
             .clone();
         n.save(&user).map_err(|e| e.to_string())?;
         return Ok(Value::Null);
@@ -242,11 +295,24 @@ fn settings(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R 
 
 // ---- window -----------------------------------------------------------------------------
 
-fn shell_for<'a>(ws: &'a mut dyn Workspace, p: &Value) -> Result<(u64, &'a mut Shell), String> {
+fn window_key(ws: &dyn Workspace, p: &Value) -> Result<u64, String> {
     let k = u(p, "window_id")?;
-    ws.shell(k)
-        .map(|s| (k, s))
-        .ok_or_else(|| format!("no window {k}"))
+    if ws.session_ref(k).is_some() {
+        Ok(k)
+    } else {
+        Err(format!("no window {k}"))
+    }
+}
+
+fn ses_of(ws: &mut dyn Workspace, key: u64) -> Result<&mut Session, String> {
+    ws.session(key).ok_or_else(|| format!("no window {key}"))
+}
+
+/// The window UI of `key`, for panel and overlay calls.
+fn sh(ws: &mut dyn Workspace, key: u64) -> Result<&mut crate::shell::Shell, String> {
+    ws.shell(key).ok_or_else(|| {
+        format!("window {key} has no UI here (panels are unavailable during command hooks)")
+    })
 }
 
 fn or_zero(v: Option<u64>) -> Value {
@@ -254,21 +320,20 @@ fn or_zero(v: Option<u64>) -> Value {
 }
 
 fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
-    let (key, sh) = shell_for(ws, p)?;
-    let ses = &mut sh.session;
+    let key = window_key(ws, p)?;
     let vid = |d| view_id(key, d);
     match m {
-        "window.active_view" => Ok(json!(vid(ses.active_id()))),
-        "window.views" => Ok(json!(view_ids(ses))),
-        "window.num_groups" => Ok(json!(ses.window().groups.len())),
-        "window.active_group" => Ok(json!(ses.window().active_group)),
+        "window.active_view" => Ok(json!(vid(ses_of(ws, key)?.active_id()))),
+        "window.views" => Ok(json!(view_ids(ses_of(ws, key)?))),
+        "window.num_groups" => Ok(json!(ses_of(ws, key)?.window().groups.len())),
+        "window.active_group" => Ok(json!(ses_of(ws, key)?.window().active_group)),
         "window.active_view_in_group" => {
             let g = u(p, "group")? as usize;
-            Ok(or_zero(ses.group_active(g).map(vid)))
+            Ok(or_zero(ses_of(ws, key)?.group_active(g).map(vid)))
         }
         "window.views_in_group" => {
             let g = u(p, "group")? as usize;
-            let ids: Vec<u64> = ses
+            let ids: Vec<u64> = ses_of(ws, key)?
                 .window()
                 .groups
                 .get(g)
@@ -278,7 +343,7 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
         }
         "window.get_view_index" => {
             let (_, d) = split_view_id(u(p, "view_id")?);
-            let pos = ses
+            let pos = ses_of(ws, key)?
                 .window()
                 .groups
                 .iter()
@@ -291,19 +356,19 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
         }
         "window.focus_view" => {
             let (_, d) = split_view_id(u(p, "view_id")?);
-            ses.activate(d);
+            ses_of(ws, key)?.activate(d);
             st.touched.insert(key);
             Ok(Value::Null)
         }
         "window.focus_group" => {
-            ses.focus_group(u(p, "group")? as usize);
+            ses_of(ws, key)?.focus_group(u(p, "group")? as usize);
             st.touched.insert(key);
             Ok(Value::Null)
         }
         "window.new_file" => {
-            sh.run_command("new_file", &Value::Null);
+            ws.run_command(key, "new_file", &Value::Null);
             st.touched.insert(key);
-            Ok(json!(vid(sh.session.active_id())))
+            Ok(json!(vid(ses_of(ws, key)?.active_id())))
         }
         "window.open_file" => {
             let raw = s(p, "path")?;
@@ -313,14 +378,17 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             } else {
                 (PathBuf::from(raw), None)
             };
-            if flags & TRANSIENT != 0 {
-                ses.open_transient(&path);
-            } else {
-                ses.open_path(&path);
-            }
-            let d = ses.doc_for_path(&path).unwrap_or(ses.active_id());
+            let d = {
+                let ses = ses_of(ws, key)?;
+                if flags & TRANSIENT != 0 {
+                    ses.open_transient(&path);
+                } else {
+                    ses.open_path(&path);
+                }
+                ses.doc_for_path(&path).unwrap_or_else(|| ses.active_id())
+            };
             if let Some((row, col)) = pos
-                && let Some(doc) = ses.document_mut(d)
+                && let Some(doc) = ses_of(ws, key)?.document_mut(d)
             {
                 let b = doc.view().buffer();
                 let pt = b.text_point(row.saturating_sub(1), col.saturating_sub(1));
@@ -332,26 +400,146 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
         }
         "window.find_open_file" => {
             let path = PathBuf::from(s(p, "path")?);
-            Ok(or_zero(ses.doc_for_path(&path).map(vid)))
+            Ok(or_zero(ses_of(ws, key)?.doc_for_path(&path).map(vid)))
         }
         "window.run_command" => {
             let name = s(p, "name")?.to_owned();
             let args = p.get("args").cloned().unwrap_or(Value::Null);
-            sh.run_command(&name, &args);
+            ws.run_command(key, &name, &args);
             st.touched.insert(key);
             Ok(Value::Null)
         }
-        "window.folders" => Ok(json!(ses.window().folders)),
-        "window.project_file_name" => Ok(ses.project().map_or(Value::Null, |pr| json!(pr.file))),
-        "window.project_data" => Ok(ses
+        "window.folders" => Ok(json!(ses_of(ws, key)?.window().folders)),
+        "window.project_file_name" => Ok(ses_of(ws, key)?
+            .project()
+            .map_or(Value::Null, |pr| json!(pr.file))),
+        "window.project_data" => Ok(ses_of(ws, key)?
             .project()
             .map_or(Value::Null, |pr| Value::Object(pr.raw.clone()))),
-        "window.extract_variables" => Ok(extract_variables(key, ses)),
+        "window.extract_variables" => Ok(extract_variables(key, ses_of(ws, key)?)),
         "window.status_message" => {
-            ses.push_message(s(p, "message")?.to_owned());
+            ses_of(ws, key)?.push_message(s(p, "message")?.to_owned());
             Ok(Value::Null)
         }
+        "window.show_quick_panel" => {
+            let items = quick_items(p.get("items").ok_or("missing items param")?)?;
+            let selected_index = p
+                .get("selected_index")
+                .and_then(Value::as_i64)
+                .unwrap_or(-1);
+            let placeholder = p.get("placeholder").and_then(Value::as_str).unwrap_or("");
+            let token = u(p, "token")?;
+            let highlight = p.get("highlight_token").and_then(Value::as_u64);
+            // MONOSPACE_FONT and KEEP_OPEN_ON_FOCUS_LOST are accepted but
+            // not rendered / needed yet.
+            sh(ws, key)?.open_plugin_quick_panel(
+                items,
+                selected_index,
+                placeholder,
+                token,
+                highlight,
+            );
+            st.touched.insert(key);
+            Ok(Value::Null)
+        }
+        "window.show_input_panel" => {
+            let caption = s(p, "caption")?.to_owned();
+            let initial = s(p, "initial_text")?.to_owned();
+            let done = u(p, "done_token")?;
+            let change = p.get("change_token").and_then(Value::as_u64);
+            let cancel = u(p, "cancel_token")?;
+            sh(ws, key)?.open_plugin_input(&caption, &initial, done, change, cancel);
+            st.touched.insert(key);
+            // No input view this wave: the panel is a widget, not a
+            // Document, so there is no view id to return.
+            Ok(json!(0))
+        }
+        "window.create_output_panel" => {
+            let name = s(p, "name")?.to_owned();
+            let unlisted = p.get("unlisted").and_then(Value::as_bool).unwrap_or(false);
+            let d = sh(ws, key)?.create_output_panel(&name, unlisted);
+            st.touched.insert(key);
+            Ok(json!(vid(d)))
+        }
+        "window.find_output_panel" => {
+            let name = s(p, "name")?;
+            Ok(or_zero(sh(ws, key)?.panel_doc(name).map(vid)))
+        }
+        "window.destroy_output_panel" => {
+            sh(ws, key)?.destroy_output_panel(s(p, "name")?);
+            st.touched.insert(key);
+            Ok(Value::Null)
+        }
+        "window.panels" => Ok(json!(sh(ws, key)?.panel_names())),
+        "window.active_panel" => Ok(sh(ws, key)?
+            .active_panel()
+            .map_or(Value::Null, Value::String)),
         _ => Err(format!("not implemented: {m}")),
+    }
+}
+
+/// Parses `window.show_quick_panel` items: strings, `[trigger, details..]`
+/// rows and `{trigger, details, annotation, kind}` objects (as `sublime.py`
+/// sends them).
+pub(super) fn quick_items(v: &Value) -> Result<Vec<QuickPanelItem>, String> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| "items must be an array".to_string())?;
+    arr.iter().map(quick_item).collect()
+}
+
+fn quick_item(v: &Value) -> Result<QuickPanelItem, String> {
+    match v {
+        Value::String(t) => Ok(QuickPanelItem::new(t.clone())),
+        Value::Array(a) => {
+            let mut it = a.iter();
+            let trigger = it
+                .next()
+                .and_then(Value::as_str)
+                .ok_or_else(|| "bad quick panel row".to_string())?;
+            let details: Vec<String> = it.filter_map(Value::as_str).map(str::to_owned).collect();
+            let item = QuickPanelItem::new(trigger);
+            Ok(if details.is_empty() {
+                item
+            } else {
+                item.with_details(details)
+            })
+        }
+        Value::Object(m) => {
+            let trigger = m
+                .get("trigger")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "quick panel item without trigger".to_string())?;
+            let mut item = QuickPanelItem::new(trigger);
+            match m.get("details") {
+                Some(Value::String(d)) => item = item.with_details([d.clone()]),
+                Some(Value::Array(a)) => {
+                    let details: Vec<String> = a
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                    if !details.is_empty() {
+                        item = item.with_details(details);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(a) = m.get("annotation").and_then(Value::as_str) {
+                item = item.with_annotation(a);
+            }
+            // kind: [id, letter, name]
+            if let Some(k) = m.get("kind").and_then(Value::as_array)
+                && let (Some(letter), Some(name)) = (
+                    k.get(1).and_then(Value::as_str),
+                    k.get(2).and_then(Value::as_str),
+                )
+            {
+                item = item.with_kind(letter, name);
+            }
+            Ok(item)
+        }
+        _ => Err("bad quick panel item".into()),
     }
 }
 
@@ -429,11 +617,129 @@ fn platform_title() -> &'static str {
 
 // ---- view ---------------------------------------------------------------------------------
 
+/// The view's `word_separators` setting (the view settings layer's default
+/// when the setting is not overridden).
+fn word_separators(doc: &Document) -> String {
+    doc.settings()
+        .map(|s| s.get_str("word_separators", &doc.view().settings().word_separators))
+        .unwrap_or_else(|| doc.view().settings().word_separators.clone())
+}
+
+/// `sublime.View.classify` bits of `pt` under the separator set `seps`.
+fn classify_pt(buf: &hl_buffer::Buffer, seps: &str, pt: usize) -> u64 {
+    use hl_view::{Class, class_of};
+    let pt = pt.min(buf.len());
+    let cur = buf.char_at(pt);
+    let prev = pt.checked_sub(1).and_then(|p| buf.char_at(p));
+    let is_word = |c: Option<char>| c.is_some_and(|c| class_of(c, seps) == Class::Word);
+    let is_punct = |c: Option<char>| c.is_some_and(|c| class_of(c, seps) == Class::Sep);
+    let mut bits = 0u64;
+    if is_word(cur) && !is_word(prev) {
+        bits |= CLASS_WORD_START;
+    }
+    if is_word(prev) && !is_word(cur) {
+        bits |= CLASS_WORD_END;
+    }
+    if is_punct(cur) && !is_punct(prev) {
+        bits |= CLASS_PUNCTUATION_START;
+    }
+    if is_punct(prev) && !is_punct(cur) {
+        bits |= CLASS_PUNCTUATION_END;
+    }
+    if let (Some(p), Some(c)) = (prev, cur)
+        && is_word(Some(p))
+        && is_word(Some(c))
+        && sub_word_boundary(p, c)
+    {
+        bits |= CLASS_SUB_WORD_START | CLASS_SUB_WORD_END;
+    }
+    let lr = buf.line_region(buf.line_of(pt));
+    if pt == lr.a {
+        bits |= CLASS_LINE_START;
+    }
+    if pt == lr.b {
+        bits |= CLASS_LINE_END;
+    }
+    if lr.is_empty() {
+        bits |= CLASS_EMPTY_LINE;
+    }
+    bits
+}
+
+/// A sub-word (camelCase / letter-digit) boundary between `prev` and `cur`.
+fn sub_word_boundary(prev: char, cur: char) -> bool {
+    (prev.is_lowercase() && cur.is_uppercase()) || (prev.is_alphabetic() != cur.is_alphabetic())
+}
+
+/// `view.find_by_class` / `view.expand_by_class`: the class mask, with
+/// sub-word boundaries counting as word boundaries when asked for.
+fn class_mask(p: &Value) -> Result<u64, String> {
+    let mut classes = u(p, "classes")?;
+    if bool_param(p, "sub_word_boundaries", false)
+        && classes & (CLASS_WORD_START | CLASS_WORD_END) != 0
+    {
+        classes |= CLASS_SUB_WORD_START | CLASS_SUB_WORD_END;
+    }
+    Ok(classes)
+}
+
+/// `hl_search` options for `view.find` / `view.find_all` flags.
+fn find_options(doc: &Document, flags: u64) -> hl_search::FindOptions {
+    hl_search::FindOptions {
+        regex: flags & LITERAL == 0,
+        case_sensitive: flags & IGNORECASE == 0,
+        wrap: false,
+        word_separators: word_separators(doc),
+        ..hl_search::FindOptions::default()
+    }
+}
+
 fn doc_ref(ws: &mut dyn Workspace, id: u64) -> Result<&mut Document, String> {
     let (k, d) = split_view_id(id);
-    ws.shell(k)
-        .and_then(|s| s.session.document_mut(d))
+    ws.session(k)
+        .and_then(|s| s.document_mut(d))
         .ok_or_else(|| format!("no view {id}"))
+}
+
+/// Serves a viewport/geometry method with the window's real frame state.
+fn shell_geom(
+    sh: &mut crate::shell::Shell,
+    key: u64,
+    d: crate::window::DocId,
+    m: &str,
+    p: &Value,
+    st: &mut ApiState,
+) -> R {
+    let g = sh.view_geom(d).ok_or("no view")?;
+    match m {
+        "view.set_viewport_position" => {
+            let xy = xy_param(p, "xy")?;
+            let _animate = bool_param(p, "animate", true);
+            sh.plugin_set_viewport_position(d, xy);
+            st.touched.insert(key);
+            Ok(Value::Null)
+        }
+        "view.show" => {
+            let r = region(p, "region")?;
+            let surrounds = bool_param(p, "show_surrounds", true);
+            let keep_to_left = bool_param(p, "keep_to_left", true);
+            let _animate = bool_param(p, "animate", true);
+            sh.plugin_show(d, r, surrounds, keep_to_left);
+            st.touched.insert(key);
+            Ok(Value::Null)
+        }
+        "view.show_at_center" => {
+            let r = region(p, "region")?;
+            let _animate = bool_param(p, "animate", true);
+            sh.plugin_show_at_center(d, r);
+            st.touched.insert(key);
+            Ok(Value::Null)
+        }
+        _ => {
+            let doc = sh.session.document(d).ok_or("no view")?;
+            super::geom::serve_read(doc, &g, m, p)
+        }
+    }
 }
 
 fn check_edit(st: &ApiState, p: &Value, id: u64) -> Result<(), String> {
@@ -451,41 +757,44 @@ fn view(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
     match m {
         "view.is_valid" => {
             return Ok(json!(
-                ws.shell_ref(key)
-                    .is_some_and(|s| s.session.document(d).is_some())
+                ws.session_ref(key).is_some_and(|s| s.document(d).is_some())
             ));
         }
         "view.window" => {
-            let ok = ws
-                .shell_ref(key)
-                .is_some_and(|s| s.session.document(d).is_some());
+            let ok = ws.session_ref(key).is_some_and(|s| s.document(d).is_some());
             return Ok(json!(if ok { key } else { 0 }));
+        }
+        "view.element" => {
+            // An output panel view's element is "output.NAME"; other views
+            // have none this wave.
+            let name = ws.shell_ref(key).and_then(|s| s.panel_name_of(d));
+            return Ok(name.map_or(Value::Null, |n| json!(format!("output.{n}"))));
         }
         "view.run_command" => {
             let name = s(p, "name")?.to_owned();
             let args = p.get("args").cloned().unwrap_or(Value::Null);
-            let sh = ws.shell(key).ok_or_else(|| format!("no view {id}"))?;
-            if sh.session.active_id() == d {
-                sh.run_command(&name, &args);
-            } else if let Some(doc) = sh.session.document_mut(d) {
+            let active = ws.session_ref(key).is_some_and(|s| s.active_id() == d);
+            if active {
+                ws.run_command(key, &name, &args);
+            } else if let Ok(doc) = doc_ref(ws, id) {
                 doc.run_command(&name, &args);
             }
             st.touched.insert(key);
             return Ok(Value::Null);
         }
-        "view.set_status" | "view.erase_status" | "view.get_status" => {
+        "view.set_status" | "view.erase_status" => {
             let k = s(p, "key")?.to_owned();
-            let map = st.statuses.entry(id).or_default();
+            let doc = doc_ref(ws, id)?;
+            st.touched.insert(key);
             return Ok(match m {
                 "view.set_status" => {
-                    map.insert(k, s(p, "value")?.to_owned());
+                    doc.set_plugin_status(k, s(p, "value")?.to_owned());
                     Value::Null
                 }
-                "view.erase_status" => {
-                    map.remove(&k);
+                _ => {
+                    doc.erase_plugin_status(&k);
                     Value::Null
                 }
-                _ => json!(map.get(&k).cloned().unwrap_or_default()),
             });
         }
         "view.add_regions" => {
@@ -494,32 +803,90 @@ fn view(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(region_of).collect())
                 .unwrap_or_default();
-            let cc = doc_ref(ws, id)?.view().buffer().change_count();
-            st.regions
-                .entry(id)
-                .or_default()
-                .insert(s(p, "key")?.to_owned(), (rs, cc));
+            let scope = p.get("scope").and_then(Value::as_str).unwrap_or("");
+            let icon = p.get("icon").and_then(Value::as_str).unwrap_or("");
+            let flags = p.get("flags").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let doc = doc_ref(ws, id)?;
+            doc.add_plugin_regions(
+                s(p, "key")?.to_owned(),
+                rs,
+                scope.to_owned(),
+                icon.to_owned(),
+                flags,
+            );
+            st.touched.insert(key);
             return Ok(Value::Null);
         }
         "view.get_regions" => {
-            let k = s(p, "key")?;
             let doc = doc_ref(ws, id)?;
-            let buf = doc.view().buffer();
-            let now = buf.change_count();
-            let Some((rs, cc)) = st.regions.get_mut(&id).and_then(|m| m.get_mut(k)) else {
-                return Ok(json!([]));
-            };
-            if *cc != now {
-                *rs = rs.iter().map(|r| buf.transform_region(*r, *cc)).collect();
-                *cc = now;
-            }
+            let rs = doc.plugin_regions_mapped(s(p, "key")?);
             return Ok(json!(rs.iter().map(|r| reg(*r)).collect::<Vec<_>>()));
         }
         "view.erase_regions" => {
-            if let Some(m) = st.regions.get_mut(&id) {
-                m.remove(s(p, "key")?);
-            }
+            let doc = doc_ref(ws, id)?;
+            doc.erase_plugin_regions(s(p, "key")?);
+            st.touched.insert(key);
             return Ok(Value::Null);
+        }
+        // Viewport / layout geometry: needs the window's frame state.
+        "view.show"
+        | "view.show_at_center"
+        | "view.visible_region"
+        | "view.viewport_position"
+        | "view.set_viewport_position"
+        | "view.viewport_extent"
+        | "view.layout_extent"
+        | "view.text_to_layout"
+        | "view.layout_to_text"
+        | "view.text_to_window"
+        | "view.window_to_text"
+        | "view.line_height"
+        | "view.em_width" => {
+            if let Some(sh) = ws.shell(key) {
+                return shell_geom(sh, key, d, m, p, st);
+            }
+            // No window UI (inside a command hook): the headless geometry
+            // the read-only path uses.
+            let doc = ws
+                .session(key)
+                .and_then(|s| s.document(d))
+                .ok_or_else(|| format!("no view {id}"))?;
+            if matches!(
+                m,
+                "view.show" | "view.show_at_center" | "view.set_viewport_position"
+            ) {
+                return Ok(Value::Null);
+            }
+            let g = super::geom::headless_geom(doc);
+            return super::geom::serve_read(doc, &g, m, p);
+        }
+        // Folding: mutates the view (reads sync the folds through edits).
+        "view.fold" | "view.unfold" | "view.folded_regions" | "view.is_folded" => {
+            let sh = ws.shell(key).ok_or_else(|| format!("no view {id}"))?;
+            let doc = sh
+                .session
+                .document_mut(d)
+                .ok_or_else(|| format!("no view {id}"))?;
+            st.touched.insert(key);
+            return Ok(match m {
+                "view.fold" => {
+                    let before = doc.view().folds().folded_regions().len();
+                    doc.view_mut().fold_regions(regions_param(p, "regions"));
+                    json!(doc.view().folds().folded_regions().len() > before)
+                }
+                "view.unfold" => {
+                    let out = doc.view_mut().unfold_regions(&regions_param(p, "regions"));
+                    json!(out.iter().map(|r| reg(*r)).collect::<Vec<_>>())
+                }
+                "view.folded_regions" => json!(
+                    doc.view_mut()
+                        .folded_regions()
+                        .iter()
+                        .map(|r| reg(*r))
+                        .collect::<Vec<_>>()
+                ),
+                _ => json!(doc.view_mut().is_folded_region(region(p, "region")?)),
+            });
         }
         _ => {}
     }
@@ -563,11 +930,69 @@ fn view(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
                 .edit_replace(region(p, "region")?, s(p, "text")?);
             Ok(Value::Null)
         }
-        "view.scope_name" | "view.match_selector" | "view.score_selector" => {
+        "view.scope_name"
+        | "view.match_selector"
+        | "view.score_selector"
+        | "view.extract_scope"
+        | "view.context_backtrace" => {
             doc.sync_highlighter();
             view_read(doc, id, m, p).unwrap_or_else(|| Err(format!("not implemented: {m}")))
         }
         _ => view_read(doc, id, m, p).unwrap_or_else(|| Err(format!("not implemented: {m}"))),
+    }
+}
+
+/// Answers API calls made while the editor waits inside `on_pre_save`:
+/// everything read-only that [`serve_doc`] allows, plus edits of the view
+/// with the running token (format on save) and native text commands run
+/// through `view.run_command`. Anything else is an error.
+pub fn serve_doc_mut(doc: &mut Document, id: u64, st: &mut ApiState, m: &str, p: Value) -> R {
+    let same_view = |p: &Value| p.get("view_id").and_then(Value::as_u64) == Some(id);
+    match m {
+        "view.insert" | "view.erase" | "view.replace" if same_view(&p) => {
+            check_edit(st, &p, id)?;
+            st.touched.insert(split_view_id(id).0);
+            match m {
+                "view.insert" => {
+                    let pt = u(&p, "point")? as usize;
+                    Ok(json!(
+                        doc.view_mut()
+                            .edit_replace(Region::point(pt), s(&p, "text")?)
+                    ))
+                }
+                "view.erase" => {
+                    doc.view_mut().edit_replace(region(&p, "region")?, "");
+                    Ok(Value::Null)
+                }
+                _ => {
+                    doc.view_mut()
+                        .edit_replace(region(&p, "region")?, s(&p, "text")?);
+                    Ok(Value::Null)
+                }
+            }
+        }
+        "view.sel_set" if same_view(&p) => {
+            st.touched.insert(split_view_id(id).0);
+            let len = doc.view().buffer().len();
+            let rs: Vec<Region> = p
+                .get("regions")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(region_of).collect())
+                .unwrap_or_default();
+            let rs = rs
+                .into_iter()
+                .map(|r| Region::new(r.a.min(len), r.b.min(len)));
+            doc.view_mut()
+                .set_selection(hl_selection::Selection::from_regions(rs));
+            Ok(Value::Null)
+        }
+        "view.run_command" if same_view(&p) => {
+            let name = s(&p, "name")?.to_owned();
+            let args = p.get("args").cloned().unwrap_or(Value::Null);
+            doc.run_command(&name, &args);
+            Ok(Value::Null)
+        }
+        _ => serve_doc(doc, id, m, p),
     }
 }
 
@@ -722,6 +1147,209 @@ fn view_read_inner(doc: &Document, id: u64, m: &str, p: &Value) -> R {
             hl_buffer::io::LineEnding::Windows => "Windows",
             hl_buffer::io::LineEnding::Mac => "CR",
         })),
+        "view.get_status" => Ok(json!(doc.plugin_status(s(p, "key")?))),
+        "view.get_regions" => Ok(json!(
+            doc.plugin_regions_mapped_ref(s(p, "key")?)
+                .iter()
+                .map(|r| reg(*r))
+                .collect::<Vec<_>>()
+        )),
+        "view.word" => {
+            let r = region(p, "region")?;
+            let buf = doc.view().buffer();
+            let seps = word_separators(doc);
+            let len = buf.len();
+            let a = r.begin().min(len);
+            let b = r.end().min(len);
+            let s = hl_view::word_at(buf, &seps, a).map_or(a, |w| w.begin());
+            let e = hl_view::word_at(buf, &seps, b).map_or(b, |w| w.end());
+            Ok(reg(Region::new(s, e)))
+        }
+        "view.classify" => {
+            let buf = doc.view().buffer();
+            let seps = word_separators(doc);
+            Ok(json!(classify_pt(buf, &seps, point_param(p, "point")?)))
+        }
+        "view.find_by_class" => {
+            let buf = doc.view().buffer();
+            let seps = word_separators(doc);
+            let sep_str = p.get("separators").and_then(Value::as_str).unwrap_or("");
+            let classes = class_mask(p)?;
+            let forward = bool_param(p, "forward", true);
+            let size = buf.len();
+            let step: isize = if forward { 1 } else { -1 };
+            let mut q = point_param(p, "point")?.min(size) as isize;
+            loop {
+                q += step;
+                if q <= 0 {
+                    return Ok(json!(0));
+                }
+                if q >= size as isize {
+                    return Ok(json!(size));
+                }
+                if classify_pt(buf, &seps, q as usize) & classes != 0 {
+                    if !sep_str.is_empty() {
+                        let ch = if forward {
+                            buf.char_at(q as usize)
+                        } else {
+                            buf.char_at(q as usize - 1)
+                        };
+                        if ch.is_some_and(|c| sep_str.contains(c)) {
+                            continue;
+                        }
+                    }
+                    return Ok(json!(q));
+                }
+            }
+        }
+        "view.expand_by_class" => {
+            let r = region(p, "region")?;
+            let buf = doc.view().buffer();
+            let seps = word_separators(doc);
+            let sep_str = p.get("separators").and_then(Value::as_str).unwrap_or("");
+            let classes = class_mask(p)?;
+            let size = buf.len();
+            let mut begin = r.begin().min(size);
+            let mut end = r.end().min(size);
+            let stop = |pt: usize, forward: bool| {
+                if classify_pt(buf, &seps, pt) & classes == 0 {
+                    return false;
+                }
+                if !sep_str.is_empty() {
+                    let ch = if forward {
+                        buf.char_at(pt)
+                    } else {
+                        buf.char_at(pt - 1)
+                    };
+                    if ch.is_some_and(|c| sep_str.contains(c)) {
+                        return false;
+                    }
+                }
+                true
+            };
+            while begin > 0 && !stop(begin, false) {
+                begin -= 1;
+            }
+            while end < size && !stop(end, true) {
+                end += 1;
+            }
+            Ok(reg(Region::new(begin, end)))
+        }
+        "view.find" => {
+            let pattern = s(p, "pattern")?;
+            let start = point_param(p, "start_point")?;
+            let flags = p.get("flags").and_then(Value::as_u64).unwrap_or(0);
+            let buf = doc.view().buffer();
+            let opts = find_options(doc, flags);
+            Ok(
+                match hl_search::find::find_next(buf, pattern, start.min(buf.len()), &opts, false) {
+                    Some(r) => reg(r),
+                    None => json!([-1, -1]),
+                },
+            )
+        }
+        "view.find_all" => {
+            let pattern = s(p, "pattern")?;
+            let flags = p.get("flags").and_then(Value::as_u64).unwrap_or(0);
+            let buf = doc.view().buffer();
+            let rs = hl_search::find::find_all(buf, pattern, &find_options(doc, flags), None);
+            Ok(json!(rs.iter().map(|r| reg(*r)).collect::<Vec<_>>()))
+        }
+        "view.extract_scope" => {
+            // The extent of the scope at `point`, searched within the line
+            // only (as the Python side did before this was served here).
+            let buf = doc.view().buffer();
+            let pt = point_param(p, "point")?.min(buf.len());
+            let scope = doc.scope_or_base(pt);
+            let fl = buf.full_line_region(buf.line_of(pt));
+            let mut begin = pt;
+            while begin > fl.a && doc.scope_or_base(begin - 1) == scope {
+                begin -= 1;
+            }
+            let mut end = pt;
+            while end < fl.b && doc.scope_or_base(end) == scope {
+                end += 1;
+            }
+            Ok(reg(Region::new(begin, end)))
+        }
+        "view.context_backtrace" => {
+            // The highlighter's scope stack, outermost first, as the parts of
+            // the scope name.
+            let buf = doc.view().buffer();
+            let pt = point_param(p, "point")?.min(buf.len());
+            let scope = doc.scope_or_base(pt);
+            Ok(json!(scope.split_whitespace().collect::<Vec<_>>()))
+        }
+        "view.style_for_scope" => {
+            let style = doc.scheme().style_for_scope(s(p, "scope")?);
+            let hex = |c: hl_style::Rgba| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
+            let mut m = Map::new();
+            m.insert("foreground".into(), json!(hex(style.foreground)));
+            if let Some(bg) = style.background {
+                m.insert("background".into(), json!(hex(bg)));
+            }
+            if style.font_style.bold {
+                m.insert("bold".into(), json!(true));
+            }
+            if style.font_style.italic {
+                m.insert("italic".into(), json!(true));
+            }
+            Ok(Value::Object(m))
+        }
+        "view.indentation_level" => {
+            let buf = doc.view().buffer();
+            let pt = point_param(p, "point")?.min(buf.len());
+            let tab = doc.view().settings().tab_size.max(1);
+            let cols = hl_view::folds::indent_of(buf, tab, buf.line_of(pt)).unwrap_or(0);
+            Ok(json!(cols / tab))
+        }
+        "view.indented_region" => {
+            // The run of lines around `point` indented at least as deep as
+            // its line (blank lines do not break the run), as full lines.
+            let buf = doc.view().buffer();
+            let pt = point_param(p, "point")?.min(buf.len());
+            let tab = doc.view().settings().tab_size.max(1);
+            let line = buf.line_of(pt);
+            let ind = hl_view::folds::indent_of(buf, tab, line)
+                .or_else(|| {
+                    (0..line)
+                        .rev()
+                        .find_map(|l| hl_view::folds::indent_of(buf, tab, l))
+                })
+                .or_else(|| {
+                    (line + 1..buf.line_count())
+                        .find_map(|l| hl_view::folds::indent_of(buf, tab, l))
+                })
+                .unwrap_or(0);
+            let deep = |l: usize| hl_view::folds::indent_of(buf, tab, l).is_none_or(|i| i >= ind);
+            let mut first = line;
+            while first > 0 && deep(first - 1) {
+                first -= 1;
+            }
+            let mut last = line;
+            while last + 1 < buf.line_count() && deep(last + 1) {
+                last += 1;
+            }
+            Ok(reg(Region::new(
+                buf.full_line_region(first).a,
+                buf.full_line_region(last).b,
+            )))
+        }
+        // Geometry without the window at hand (on_query_context): computed
+        // from line height x row with a zero scroll; see plugins/geom.rs.
+        "view.line_height"
+        | "view.em_width"
+        | "view.viewport_position"
+        | "view.visible_region"
+        | "view.viewport_extent"
+        | "view.layout_extent"
+        | "view.text_to_layout"
+        | "view.layout_to_text"
+        | "view.text_to_window"
+        | "view.window_to_text" => {
+            let g = super::geom::headless_geom(doc);
+            super::geom::serve_read(doc, &g, m, p)
+        }
         _ => Err(NOT_READ.into()),
     }
 }

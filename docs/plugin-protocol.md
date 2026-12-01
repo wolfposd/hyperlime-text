@@ -32,7 +32,8 @@ plugins of every package. This document is the contract between the editor
   answers while it waits for `command.run`). Responses may therefore arrive
   out of order relative to the requests they nest in.
 - The editor never blocks longer than a timeout on the host: `200 ms` for
-  `event.query_context` and `event.on_text_command`, `5 s` for `command.run`.
+  `event.query_context`, `event.on_text_command`, `event.on_window_command`
+  and `command.query`, `5 s` for `command.run` and `event.on_pre_save`.
   On timeout the editor carries on as if the answer were "no / not handled"
   and logs it; the late response is dropped.
 
@@ -55,14 +56,24 @@ plugins of every package. This document is the contract between the editor
 | Method | Params | Result |
 |---|---|---|
 | `host.init` | `packages_path`, `installed_packages_path`, `cache_path`, `user_dir`, `platform` (`osx`/`linux`/`windows`), `arch`, `version` (int), `channel` | `{}` |
-| `plugins.load_all` | — | `{"loaded": [module names], "errors": [str]}` |
-| `plugins.reload` | `path` (a `.py` under the packages path) | `{"loaded": [...], "errors": [...]}` |
+| `plugins.load_all` | — | `{"loaded": [module names], "errors": [str], "hooks": [str]}` |
+| `plugins.reload` | `path` (a `.py` under the packages path) | `{"loaded": [...], "errors": [...], "hooks": [...]}` |
 | `command.run` | `kind` (`text`/`window`/`application`), `name`, `args` (object or null), `window_id`, `view_id`, `edit_token` (text commands only) | `{"ran": bool}` |
-| `command.query` | `kind`, `name`, `args`, `window_id`, `view_id`, `what` (`is_enabled`/`is_visible`/`is_checked`/`description`) | bool / str / null |
+| `command.query` | `kind`, `name`, `args`, `window_id`, `view_id`, `what` (`is_enabled`/`is_visible`/`is_checked`/`description`, or a list of them, answered as an object) | bool / str / null, or an object |
 | `event.query_context` | `view_id`, `key`, `operator` (int, `sublime.OP_*`), `operand`, `match_all` | `true`/`false`/`null` (null: no listener knows the key) |
-| `event.on_text_command` | `view_id`, `name`, `args` | `null` or `[name, args]` (rewrite) |
-| `event.on_window_command` | `window_id`, `name`, `args` | `null` or `[name, args]` |
+| `event.on_text_command` | `view_id`, `window_id`, `name`, `args` | `null` or `[name, args]` (rewrite; an empty `name` cancels the command) |
+| `event.on_window_command` | `view_id`, `window_id`, `name`, `args` | `null` or `[name, args]` (same) |
+| `event.on_pre_save` | `view_id`, `window_id`, `edit_token` | `{}`; the host runs `on_pre_save` and waits for `on_pre_save_async` before answering, so the buffer it edits (with `edit_token`) is what gets saved |
 | `host.shutdown` | — | `{}`; the host calls `plugin_unloaded()` everywhere and exits |
+
+`hooks` in the `plugins.load_all` / `plugins.reload` results and in
+`commands.changed` lists the base names of the `on_*` handlers any event
+listener implements (`on_pre_save_async` counts as `on_pre_save`). The
+editor reads it to skip asking the host entirely when nobody listens (the
+cheap guard for the per-keystroke hooks): `event.on_text_command` /
+`event.on_window_command` are only sent when `on_text_command` /
+`on_window_command` is in the list, and `event.on_pre_save` only when
+`on_pre_save` is.
 
 ### Notifications
 
@@ -86,8 +97,9 @@ plugins of every package. This document is the contract between the editor
 
 ### Notifications
 
-- `commands.changed` `{"text": [names], "window": [names], "application": [names]}`:
-  the full set of plugin commands, sent after every (re)load. The editor routes
+- `commands.changed` `{"text": [names], "window": [names], "application": [names], "hooks": [str]}`:
+  the full set of plugin commands and of implemented event hooks, sent after
+  every (re)load. The editor routes
   a command it doesn't implement natively to the host if its name is here.
 - `log` `{"message": str}`: same as a stderr line (structured).
 
@@ -147,12 +159,20 @@ Every method answers a JSON value. `view.*` take `view_id`, `window.*` take
 | `window.project_file_name` | — | str or `null` |
 | `window.project_data` / `window.set_project_data` | — / `data` | object or `null` / `null` |
 | `window.extract_variables` | — | object (`file`, `file_path`, `file_name`, `file_base_name`, `file_extension`, `folder`, `packages`, `platform`, `project*`) |
-| `window.show_quick_panel` | `items` (str, `[str,..]` rows or `{trigger, details, annotation, kind}`), `flags`, `selected_index`, `placeholder`, `token` | `null`; later `callback` notifications with `[index]` (`-1` = cancelled) on the select token and, if `highlight_token` is set, `[index]` per highlight |
-| `window.show_input_panel` | `caption`, `initial_text`, `done_token`, `change_token`?, `cancel_token`? | `view_id` of the input view or 0 |
-| `window.create_output_panel` | `name`, `unlisted` | `view_id` |
+| `window.show_quick_panel` | `items` (str, `[str,..]` rows or `{trigger, details, annotation, kind}`), `flags` (`MONOSPACE_FONT`/`KEEP_OPEN_ON_FOCUS_LOST` accepted, not rendered yet), `selected_index`, `placeholder`, `token` | `null`; later `callback` notifications with `[index]` (`-1` = cancelled) on the select token and, if `highlight_token` is set, `[index]` per highlight. Opening a new panel cancels the open one (its token fires `-1`) |
+| `window.show_input_panel` | `caption`, `initial_text`, `done_token`, `change_token`?, `cancel_token`? | `0` this wave (the input panel is a widget without a Document behind it, so there is no input view id); later `callback`s with `[text]` on done/change and `[]` on cancel |
+| `window.create_output_panel` | `name`, `unlisted` | `view_id` of a hidden scratch document (no tab, not in `window.views()`); an existing panel of that name is returned as is |
 | `window.find_output_panel` | `name` | `view_id` or 0 |
-| `window.destroy_output_panel` | `name` | `null` |
+| `window.destroy_output_panel` | `name` | `null` (hides the panel if shown) |
+| `window.panels` | — | `["output.NAME", ..]` (listed panels only) |
+| `window.active_panel` | — | `"output.NAME"` / `"find"` / … of the shown panel, or `null` |
 | `window.status_message` | `message` | `null` |
+
+Panels are displayed with `show_panel {"panel": "output.NAME", "toggle"?}` /
+`hide_panel`: the panel's document text is shown read-only in the output
+panel widget at the bottom of the window and refreshed when the document
+changes (`output.exec` without a plugin panel of that name still shows the
+build output).
 
 **View**
 
@@ -176,13 +196,18 @@ Every method answers a JSON value. `view.*` take `view_id`, `window.*` take
 | `view.run_command` | `name`, `args` | `null` |
 | `view.line` / `view.full_line` | `region` (or a point as `[p,p]`) | region |
 | `view.lines` / `view.split_by_newlines` | `region` | `[region]` |
-| `view.word` | `region` | region |
-| `view.classify` | `point` | int (`CLASS_*` bits) |
-| `view.find` | `pattern`, `start_point`, `flags` | region (`[-1,-1]` when not found) |
+| `view.word` | `region` (or a point as `[p,p]`) | region (expanded to word boundaries at both ends, per the view's `word_separators`) |
+| `view.classify` | `point` | int (`CLASS_*` bits: word/punctuation/sub-word start/end, line start/end, empty line) |
+| `view.find_by_class` | `point`, `forward`, `classes`, `separators`?, `sub_word_boundaries`? | int point (`0` / `size` at the edges) |
+| `view.expand_by_class` | `region`, `classes`, `separators`?, `sub_word_boundaries`? | region |
+| `view.find` | `pattern`, `start_point`, `flags` | region (`[-1,-1]` when not found; no wrap) |
 | `view.find_all` | `pattern`, `flags` | `[region]` (the Python side handles `fmt`/`extractions` itself) |
 | `view.rowcol` | `point` | `[row, col]` |
 | `view.text_point` | `row`, `col` | int |
 | `view.scope_name` | `point` | str |
+| `view.extract_scope` | `point` | region (same scope, searched within the line) |
+| `view.context_backtrace` | `point` | `[str]` (the scope stack, outermost first) |
+| `view.style_for_scope` | `scope` | `{"foreground": "#rrggbb", "background"?, "bold"?, "italic"?}` from the active color scheme |
 | `view.match_selector` | `point`, `selector` | bool |
 | `view.score_selector` | `point`, `selector` | int |
 | `view.syntax` | — | `{"path", "name", "scope", "hidden"}` or `null` |
@@ -193,15 +218,64 @@ Every method answers a JSON value. `view.*` take `view_id`, `window.*` take
 | `view.add_regions` | `key`, `regions`, `scope`, `icon`, `flags` | `null` |
 | `view.get_regions` | `key` | `[region]` (kept up to date across edits) |
 | `view.erase_regions` | `key` | `null` |
-| `view.show` | `region`, `show_surrounds` | `null` |
-| `view.show_at_center` | `region` | `null` |
-| `view.visible_region` | — | region |
-| `view.viewport_position` / `view.set_viewport_position` | — / `xy`, `animate` | `[x,y]` / `null` |
-| `view.viewport_extent` / `view.line_height` / `view.em_width` | — | `[w,h]` / float / float |
+| `view.show` | `region`, `show_surrounds`?, `keep_to_left`?, `animate`? | `null` |
+| `view.show_at_center` | `region`, `animate`? | `null` |
+| `view.visible_region` | — | region (full lines, newline included) |
+| `view.viewport_position` / `view.set_viewport_position` | — / `xy`, `animate`? | `[x,y]` / `null` |
+| `view.viewport_extent` / `view.layout_extent` | — | `[w,h]` |
+| `view.line_height` / `view.em_width` | — | float / float (DIPs) |
 | `view.text_to_layout` / `view.layout_to_text` | `point` / `xy` | `[x,y]` / int |
-| `view.fold` / `view.unfold` | `regions` | bool / `[region]` |
+| `view.text_to_window` / `view.window_to_text` | `point` / `xy` | `[x,y]` / int |
+| `view.fold` / `view.unfold` | `regions` | bool (any fold added) / `[region]` (removed) |
+| `view.folded_regions` / `view.is_folded` | — / `region` | `[region]` / bool (a fold covers the region) |
+| `view.indentation_level` / `view.indented_region` | `point` | int (indent columns / `tab_size`) / region (the indented run, full lines) |
 | `view.close` | — | bool |
-| `view.element` | — | str or `null` (e.g. `"output:exec"`, `"input:input"`) |
+| `view.element` | — | str or `null` (`"output.NAME"` for an output panel view; other views have none yet) |
+
+### Display of statuses and regions
+
+The editor stores both per document (they move with the view between
+windows and are dropped when it closes):
+
+- `view.set_status` entries of the **active view** are shown in the window's
+  status bar, sorted by `key`, after the transient message and before the
+  caret position. An empty `value` erases the entry.
+- `view.add_regions` regions are drawn in the text view and on the minimap,
+  coloured with the foreground of `scope` in the active colour scheme
+  (`region.redish` etc. are just scopes). `flags` are the `sublime.DRAW_*`
+  bits:
+
+  | Flag | Value | Meaning |
+  |---|---|---|
+  | `DRAW_EMPTY` | 1 | draw empty regions as a small box |
+  | `HIDE_ON_MINIMAP` | 2 | not on the minimap |
+  | `DRAW_EMPTY_AS_OVERWRITE` | 4 | empty regions as a filled block (with `DRAW_EMPTY`) |
+  | `PERSISTENT` | 8 | accepted; regions persist with the document anyway |
+  | `DRAW_NO_FILL` | 16 | no fill |
+  | `DRAW_NO_OUTLINE` | 32 | no outline |
+  | `DRAW_SOLID_UNDERLINE` | 64 | solid underline instead of fill/outline |
+  | `DRAW_STIPPLED_UNDERLINE` | 128 | dashed underline |
+  | `DRAW_SQUIGGLY_UNDERLINE` | 256 | squiggly underline |
+  | `HIDDEN` | 512 | not drawn (still in `get_regions`) |
+  | `NO_UNDO` | 1024 | accepted; regions are not part of undo |
+
+  Default (`flags` 0) is fill plus outline. `icon` is one of `"dot"`,
+  `"circle"`, `"bookmark"`, `"cross"` (drawn as a simple shape in the
+  gutter); any other icon path is ignored.
+
+**`view.find` flags**: `LITERAL = 1` (no regex), `IGNORECASE = 2`; matching uses
+`hl-search` with the view's `word_separators`, `^`/`$` per line, no wrap. An
+empty or invalid pattern finds nothing.
+
+**Geometry units** are DIPs (device-independent pixels), as in Sublime. Layout
+coordinates cover the whole document with `(0,0)` at the gutter's top-left;
+`viewport_position` is the scroll offset in layout DIPs; window coordinates
+are layout − viewport + the view's origin in the window. Without a text
+measurer (headless windows, or a view with no frame yet — e.g. reads made
+inside `on_query_context`) the monospace cell is `0.6 * em_width` and a
+viewport of unknown height reports `viewport_lines * line_height` rows
+(`viewport_extent` width `0.0`). `animate` is accepted but scrolling is not
+animated yet.
 
 ## Edit tokens
 
@@ -210,6 +284,41 @@ issued with `command.run` (`edit_token`). The editor opens one undo group for
 the command and accepts `view.insert/erase/replace` only with the token of a
 command that is still running (anything else answers
 `{"error": "invalid edit"}`, raised as `ValueError`).
+
+## Command hooks
+
+Before the editor runs a text or window command (native or plugin, from a
+key binding, menu, palette or `run_command`), it sends `event.on_text_command`
+(view commands) / `event.on_window_command` (window commands) with the
+`200 ms` timeout — but only when the host's `hooks` list contains the event,
+so with no listener there is no IPC at all. A listener's `[name, args]`
+answer rewrites the command (run in the same scope, without re-asking the
+listeners); an empty name cancels it; `null` leaves it unchanged. After a
+command ran, `on_post_text_command` / `on_post_window_command` is sent as an
+`event` notification (fire-and-forget). While the editor waits for a hook
+answer it serves the host's API calls normally (through the window the
+command runs in); commands a plugin itself triggers through
+`view.run_command` / `window.run_command` are not hooked again (the host is
+busy), like `on_query_context` answers. Application commands have no hooks.
+
+Palette (`.sublime-commands`) and menu (`.sublime-menu`) entries naming
+plugin commands get their `is_enabled` / `is_visible` / `is_checked` /
+`description` from `command.query` (one call per entry with a list `what`,
+cached while the palette is open / the menus are resolved); while it waits
+the host may only read the queried view (`on_query_context`-style access).
+Entries of commands with an `input()` handler are not supported yet.
+
+## Packages
+
+`plugins.load_all` imports the top-level `*.py` of every package of
+`packages_path` (loose `Packages/NAME/` dirs) **and** of every
+`NAME.sublime-package` zip in `installed_packages_path` (via `zipimport`:
+the package's `__path__` points at the zip). A loose `Packages/NAME/` dir
+overrides the files of `Installed Packages/NAME.sublime-package` (its dir
+comes first in `__path__`, the zip supplies the rest). A package's
+`.python-version` file (loose or in the zip) is only logged — the host runs
+a single interpreter. Saving a loose `.py` under the packages path sends
+`plugins.reload` (zips are not reloaded).
 
 ## Lifecycle
 

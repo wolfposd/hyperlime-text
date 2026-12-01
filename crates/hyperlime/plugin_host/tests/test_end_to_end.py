@@ -95,10 +95,10 @@ class EndToEndTest(unittest.TestCase):
             "cache_path": os.path.join(self.tmp, "Cache"), "user_dir": self.tmp,
             "platform": "linux", "arch": "x64", "version": 4200, "channel": "stable"}), {})
         res = self.request("plugins.load_all", {}, generic)
-        self.assertEqual(res, {"loaded": ["Greeter.greet"], "errors": []})
+        self.assertEqual(res, {"loaded": ["Greeter.greet"], "errors": [], "hooks": []})
         pushed = [m for m in self.seen if m.get("method") == "commands.changed"]
         self.assertEqual(pushed[-1]["params"], {"text": ["greet"], "window": [],
-                                                "application": []})
+                                                "application": [], "hooks": []})
 
         inserted = []
         statuses = []

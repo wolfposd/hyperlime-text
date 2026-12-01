@@ -153,6 +153,7 @@ fn minimap_is_drawn_at_the_right_edge_and_text_is_clipped() {
         top_px: 0.0,
         rows: vec![hl_render::MinimapRow {
             runs: vec![(0, 10, red)],
+            decos: vec![],
         }],
         viewport: (0.0, 40.0),
         background: Some(Rgba::rgb(0, 0, 0)),
@@ -168,6 +169,58 @@ fn minimap_is_drawn_at_the_right_edge_and_text_is_clipped() {
     assert_eq!(img.pixel(300, 20), [0, 255, 0, 255]);
     let bg = f.colors.background;
     assert_eq!(img.pixel(200, 100), [bg.r, bg.g, bg.b, 255]);
+}
+
+#[test]
+fn plugin_region_decorations_and_gutter_icon_are_drawn() {
+    use hl_render::{Decoration, GutterIcon, RegionDraw};
+    let Some(mut g) = gpu() else { return };
+    let red = Rgba::rgb(255, 0, 0);
+    let mut line = FrameLine::plain(0, "abcdefghij");
+    // Fill + outline over columns 2..6, a solid underline over 7..9.
+    line.decorations.push(Decoration {
+        range: (2, 6),
+        draw: RegionDraw::FillOutline,
+        color: red,
+    });
+    line.decorations.push(Decoration {
+        range: (7, 9),
+        draw: RegionDraw::SolidUnderline,
+        color: red,
+    });
+    line.gutter_icon = Some((GutterIcon::Dot, red));
+    let mut f = frame(vec![line]);
+    f.gutter = true;
+    let img = g.render(&f);
+    let bg = f.colors.background;
+    let lh = hl_render::TextViewRenderer::line_height_px(&f.font, 1.0);
+    let y = (lh / 2.0) as u32;
+    let mut x = |col: usize| g.renderer().x_for_col(&f, &f.lines[0], col);
+    // Inside the fill (drawn at 0x50 alpha over the background).
+    let mid = ((x(2) + x(6)) / 2.0) as u32;
+    let px = img.pixel(mid, y);
+    assert!(
+        px[0] > bg.r && px[1] < bg.g && px[2] < bg.b,
+        "fill tinted red: {px:?}"
+    );
+    // Just outside the fill: background again.
+    let before = (x(2) - 3.0).max(0.0) as u32;
+    assert_eq!(img.pixel(before, y), [bg.r, bg.g, bg.b, 255]);
+    // The underline sits below the baseline, inside columns 7..9.
+    let ux = ((x(7) + x(9)) / 2.0) as u32;
+    assert!(
+        (0..lh as u32).any(|yy| img.pixel(ux, yy) == [255, 0, 0, 255]),
+        "underline drawn under columns 7..9"
+    );
+    let past = (x(9) + 2.0) as u32;
+    assert!(
+        (0..lh as u32).all(|yy| img.pixel(past, yy) != [255, 0, 0, 255]),
+        "no underline past column 9"
+    );
+    // The gutter dot sits at the left of the gutter (cx = pad + 3*scale).
+    let gw = g.renderer().gutter_width_px(&f);
+    assert_eq!(img.pixel(11, y), [255, 0, 0, 255], "dot icon in the gutter");
+    assert!(gw > 12.0);
 }
 
 #[test]

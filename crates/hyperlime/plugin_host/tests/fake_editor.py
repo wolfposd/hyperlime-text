@@ -36,7 +36,8 @@ class FakeEditor(object):
         wid = window or sorted(self.windows)[0]
         vid = next(self._ids)
         self.views[vid] = {"text": text, "sel": [[0, 0]], "settings": {}, "window": wid,
-                           "regions": {}, "status": {}, "name": None}
+                           "regions": {}, "status": {}, "name": None,
+                           "scroll": [0.0, 0.0], "folds": []}
         self.windows[wid]["views"].append(vid)
         self.windows[wid]["active"] = vid
         return vid
@@ -132,6 +133,12 @@ class FakeEditor(object):
         self.input_panels.append(params)
         return 0
 
+    def api_window_panels(self, window_id):
+        return []
+
+    def api_window_active_panel(self, window_id):
+        return None
+
     def api_window_status_message(self, window_id, message):
         self.status.append(message)
 
@@ -206,15 +213,41 @@ class FakeEditor(object):
             b += 1
         return [a, b]
 
+    SEPS = "./\\()\"'-:,.;<>~!@#$%^&*|+=[]{}`~?"
+
     def api_view_classify(self, view_id, point):
         t = self._v(view_id)["text"]
         c = 0
         prev = t[point - 1] if point > 0 else ""
         cur = t[point] if point < len(t) else ""
-        if cur and WORD.match(cur) and not (prev and WORD.match(prev)):
+
+        def is_word(ch):
+            return bool(ch) and bool(WORD.match(ch))
+
+        def is_punct(ch):
+            return bool(ch) and ch in self.SEPS
+
+        if is_word(cur) and not is_word(prev):
             c |= 1
-        if prev and WORD.match(prev) and not (cur and WORD.match(cur)):
+        if is_word(prev) and not is_word(cur):
             c |= 2
+        if is_punct(cur) and not is_punct(prev):
+            c |= 4
+        if is_punct(prev) and not is_punct(cur):
+            c |= 8
+        if is_word(prev) and is_word(cur) and (
+                (prev.islower() and cur.isupper())
+                or (prev.isalpha() != cur.isalpha())):
+            c |= 16 | 32
+        a = t.rfind("\n", 0, point) + 1
+        b = t.find("\n", point)
+        b = len(t) if b < 0 else b
+        if point == a:
+            c |= 64
+        if point == b:
+            c |= 128
+        if a == b:
+            c |= 256
         return c
 
     def _flags(self, pattern, flags):
@@ -229,6 +262,198 @@ class FakeEditor(object):
     def api_view_find_all(self, view_id, pattern, flags):
         rx = self._flags(pattern, flags)
         return [[m.start(), m.end()] for m in rx.finditer(self._v(view_id)["text"])]
+
+    def api_view_find_by_class(self, view_id, point, forward, classes, separators="",
+                               sub_word_boundaries=None):
+        t = self._v(view_id)["text"]
+        size = len(t)
+        pt = point
+        step = 1 if forward else -1
+        while True:
+            pt += step
+            if pt <= 0:
+                return 0
+            if pt >= size:
+                return size
+            if self.api_view_classify(view_id, pt) & classes:
+                if separators:
+                    ch = t[pt:pt + 1] if forward else t[pt - 1:pt]
+                    if ch and ch in separators:
+                        continue
+                return pt
+
+    def api_view_expand_by_class(self, view_id, region, classes, separators="",
+                                 sub_word_boundaries=None):
+        t = self._v(view_id)["text"]
+        size = len(t)
+        begin, end = region
+
+        def stop(pt, forward):
+            if not self.api_view_classify(view_id, pt) & classes:
+                return False
+            if separators:
+                ch = t[pt:pt + 1] if forward else t[pt - 1:pt]
+                if ch and ch in separators:
+                    return False
+            return True
+
+        while begin > 0 and not stop(begin, False):
+            begin -= 1
+        while end < size and not stop(end, True):
+            end += 1
+        return [begin, end]
+
+    # -- fake viewport / folding geometry (fixed metrics: 20px lines, 6px
+    #    cells, 40px gutter + 4px pad, 1000x700 viewport) -----------------------
+
+    LH = 20.0
+    CELL = 6.0
+    GUTTER = 44.0
+    SIZE = (1000.0, 700.0)
+
+    def _lines(self, view_id):
+        t = self._v(view_id)["text"]
+        out = []
+        start = 0
+        for i, ch in enumerate(t):
+            if ch == "\n":
+                out.append((start, i))
+                start = i + 1
+        out.append((start, len(t)))
+        return out
+
+    def api_view_line_height(self, view_id):
+        return self.LH
+
+    def api_view_em_width(self, view_id):
+        return 10.0
+
+    def api_view_viewport_position(self, view_id):
+        return list(self._v(view_id)["scroll"])
+
+    def api_view_set_viewport_position(self, view_id, xy, animate=True):
+        self._v(view_id)["scroll"] = [max(0.0, xy[0]), max(0.0, xy[1])]
+
+    def api_view_viewport_extent(self, view_id):
+        return list(self.SIZE)
+
+    def api_view_layout_extent(self, view_id):
+        w = self.GUTTER + max((b - a for a, b in self._lines(view_id)), default=0) * self.CELL
+        return [w, len(self._lines(view_id)) * self.LH]
+
+    def _point_geom(self, view_id, pt):
+        lines = self._lines(view_id)
+        row = next(i for i, (a, b) in enumerate(lines) if a <= pt <= b)
+        return lines[row][0], row
+
+    def api_view_text_to_layout(self, view_id, point):
+        a, row = self._point_geom(view_id, point)
+        return [self.GUTTER + (point - a) * self.CELL, row * self.LH]
+
+    def api_view_layout_to_text(self, view_id, xy):
+        lines = self._lines(view_id)
+        row = min(max(int(xy[1] / self.LH), 0), len(lines) - 1)
+        col = max(int(round((xy[0] - self.GUTTER) / self.CELL)), 0)
+        a, b = lines[row]
+        return min(a + col, b)
+
+    def api_view_text_to_window(self, view_id, point):
+        x, y = self.api_view_text_to_layout(view_id, point)
+        sx, sy = self._v(view_id)["scroll"]
+        return [x - sx, y - sy]
+
+    def api_view_window_to_text(self, view_id, xy):
+        sx, sy = self._v(view_id)["scroll"]
+        return self.api_view_layout_to_text(view_id, [xy[0] + sx, xy[1] + sy])
+
+    def api_view_visible_region(self, view_id):
+        lines = self._lines(view_id)
+        sy = self._v(view_id)["scroll"][1]
+        first = min(int(sy / self.LH), len(lines) - 1)
+        rows = int(self.SIZE[1] / self.LH) + 1
+        last = min(first + rows, len(lines)) - 1
+        return [lines[first][0], lines[last][1]]
+
+    def api_view_show(self, view_id, region, show_surrounds=True, keep_to_left=True,
+                      animate=True):
+        a, _ = self._point_geom(view_id, region[0])
+        sy = max(0.0, a * self.LH - (2 * self.LH if show_surrounds else 0.0))
+        sy = min(sy, max(0.0, len(self._lines(view_id)) * self.LH - self.SIZE[1]))
+        self._v(view_id)["scroll"][1] = sy
+
+    def api_view_show_at_center(self, view_id, region, animate=True):
+        a, row = self._point_geom(view_id, region[0])
+        self._v(view_id)["scroll"][1] = max(
+            0.0, (row + 0.5) * self.LH - self.SIZE[1] / 2.0)
+
+    # -- scopes (fake: one scope per line) ---------------------------------------
+
+    def api_view_extract_scope(self, view_id, point):
+        t = self._v(view_id)["text"]
+        a = t.rfind("\n", 0, point) + 1
+        b = t.find("\n", point)
+        return [a, len(t) if b < 0 else b]
+
+    def api_view_context_backtrace(self, view_id, point):
+        return ["text.plain"]
+
+    def api_view_style_for_scope(self, view_id, scope):
+        return {"foreground": "#ffffff"}
+
+    # -- folds / indentation -------------------------------------------------------
+
+    def api_view_fold(self, view_id, regions):
+        v = self._v(view_id)
+        before = len(v["folds"])
+        for a, b in regions:
+            if a < b and [a, b] not in v["folds"]:
+                v["folds"].append([a, b])
+        return len(v["folds"]) > before
+
+    def api_view_unfold(self, view_id, regions):
+        v = self._v(view_id)
+        gone = [f for f in v["folds"]
+                if any(r[0] <= f[1] and r[1] >= f[0] for r in regions)]
+        v["folds"] = [f for f in v["folds"] if f not in gone]
+        return gone
+
+    def api_view_folded_regions(self, view_id):
+        return [list(f) for f in self._v(view_id)["folds"]]
+
+    def api_view_is_folded(self, view_id, region):
+        return any(f[0] <= region[0] and region[1] <= f[1]
+                   for f in self._v(view_id)["folds"])
+
+    def _indent(self, line):
+        n = 0
+        for ch in line:
+            if ch == " ":
+                n += 1
+            elif ch == "\t":
+                n += 4 - n % 4
+            else:
+                break
+        return n
+
+    def api_view_indentation_level(self, view_id, point):
+        t = self._v(view_id)["text"]
+        a = t.rfind("\n", 0, point) + 1
+        b = t.find("\n", a)
+        return self._indent(t[a:len(t) if b < 0 else b]) // 4
+
+    def api_view_indented_region(self, view_id, point):
+        t = self._v(view_id)["text"]
+        lines = self._lines(view_id)
+        row = next(i for i, (a, b) in enumerate(lines) if a <= point <= b)
+        ind = self._indent(t[lines[row][0]:lines[row][1]])
+        first = row
+        while first > 0 and self._indent(t[lines[first - 1][0]:lines[first - 1][1]]) >= ind:
+            first -= 1
+        last = row
+        while last + 1 < len(lines) and self._indent(
+                t[lines[last + 1][0]:lines[last + 1][1]]) >= ind:
+            last += 1
+        return [lines[first][0], lines[last][1]]
 
     def api_view_rowcol(self, view_id, point):
         t = self._v(view_id)["text"][:point]

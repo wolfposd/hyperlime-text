@@ -86,6 +86,13 @@ impl InputPanel {
         let input = *ui.children(panel).get(1)?;
         Some(ui.widget::<TextLine>(input)?.text().to_string())
     }
+
+    /// The input's generation counter (bumps on every text change), so a
+    /// poller can tell whether the text changed.
+    pub fn generation(ui: &Ui, panel: NodeId) -> Option<u64> {
+        let input = *ui.children(panel).get(1)?;
+        Some(ui.widget::<TextLine>(input)?.generation())
+    }
 }
 
 impl Widget for InputPanel {

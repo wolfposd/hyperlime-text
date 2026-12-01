@@ -88,6 +88,12 @@ impl OutputView {
         self.lines.len()
     }
 
+    /// The lines shown (tests).
+    #[cfg(test)]
+    pub fn lines(&self) -> &[String] {
+        &self.lines
+    }
+
     /// Marks the output lines that hold a clickable error.
     pub fn set_error_lines(&mut self, lines: impl IntoIterator<Item = usize>) {
         self.errors = lines.into_iter().collect();

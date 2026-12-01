@@ -303,6 +303,16 @@ impl QuickPanel {
         self.scroll
     }
 
+    /// Highlights the row of the original item `index` (when it matches the
+    /// current query): a panel's initial `selected_index`. The next
+    /// [`sync`](Self::sync) emits the `quick_panel_highlight` for it.
+    pub fn select_original(&mut self, index: usize) {
+        if let Some(pos) = self.filtered.iter().position(|r| r.index == index) {
+            self.selected = pos;
+            self.ensure_visible();
+        }
+    }
+
     fn row_h(&self) -> f32 {
         self.row_height + self.max_details as f32 * self.detail_height
     }

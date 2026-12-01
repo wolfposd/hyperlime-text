@@ -164,23 +164,54 @@ impl<'a> AppWorkspace<'a> {
 }
 
 impl crate::plugins::Workspace for AppWorkspace<'_> {
+    fn shell(&mut self, key: u64) -> Option<&mut crate::shell::Shell> {
+        self.windows
+            .iter_mut()
+            .find(|w| w.shell.session.key() == key)
+            .map(|w| &mut w.shell)
+    }
+    fn shell_ref(&self, key: u64) -> Option<&crate::shell::Shell> {
+        self.windows
+            .iter()
+            .find(|w| w.shell.session.key() == key)
+            .map(|w| &w.shell)
+    }
     fn window_keys(&self) -> Vec<u64> {
         self.order
             .iter()
             .map(|&i| self.windows[i].shell.session.key())
             .collect()
     }
-    fn shell(&mut self, key: u64) -> Option<&mut Shell> {
+    fn session(&mut self, key: u64) -> Option<&mut crate::session::Session> {
         self.windows
             .iter_mut()
             .find(|w| w.shell.session.key() == key)
-            .map(|w| &mut w.shell)
+            .map(|w| &mut w.shell.session)
     }
-    fn shell_ref(&self, key: u64) -> Option<&Shell> {
+    fn session_ref(&self, key: u64) -> Option<&crate::session::Session> {
         self.windows
             .iter()
             .find(|w| w.shell.session.key() == key)
-            .map(|w| &w.shell)
+            .map(|w| &w.shell.session)
+    }
+    fn run_command(&mut self, key: u64, name: &str, args: &serde_json::Value) {
+        if let Some(w) = self
+            .windows
+            .iter_mut()
+            .find(|w| w.shell.session.key() == key)
+        {
+            w.shell.run_command(name, args);
+        }
+    }
+    fn touched(&mut self, key: u64) {
+        if let Some(w) = self
+            .windows
+            .iter_mut()
+            .find(|w| w.shell.session.key() == key)
+        {
+            w.shell.session.after_external_edits();
+            w.shell.plugin_changed();
+        }
     }
 }
 
@@ -655,7 +686,7 @@ impl App {
     ) -> WindowId {
         wake_on_highlights(&mut session, &self.proxy);
         if let Some(h) = &self.plugins {
-            session.set_context_hook(Some(crate::plugins::context_hook(h)));
+            session.set_plugin_host(h.clone());
         }
         let mut shell = Shell::new(session);
         let mut attrs = Window::default_attributes()
@@ -846,11 +877,9 @@ impl App {
         );
         let mut ws = AppWorkspace::new(&mut self.windows, &self.focus_order);
         host.start(&mut ws);
-        let host = std::rc::Rc::new(std::cell::RefCell::new(host));
+        let host: crate::plugins::HostRef = std::rc::Rc::new(std::cell::RefCell::new(host));
         for w in &mut self.windows {
-            w.shell
-                .session
-                .set_context_hook(Some(crate::plugins::context_hook(&host)));
+            w.shell.session.set_plugin_host(host.clone());
         }
         self.plugins = Some(host);
     }

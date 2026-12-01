@@ -60,16 +60,16 @@ fn look(ws: &dyn Workspace) -> (Vec<u64>, Views, Option<u64>) {
     let keys = ws.window_keys();
     let mut views = BTreeMap::new();
     for &k in &keys {
-        if let Some(s) = ws.shell_ref(k) {
-            for (id, snap) in snap_session(&s.session) {
+        if let Some(s) = ws.session_ref(k) {
+            for (id, snap) in snap_session(s) {
                 views.insert(id, (k, snap));
             }
         }
     }
     let active = keys
         .first()
-        .and_then(|&k| ws.shell_ref(k))
-        .map(|s| view_id(s.session.key(), s.session.active_id()));
+        .and_then(|&k| ws.session_ref(k))
+        .map(|s| view_id(s.key(), s.active_id()));
     (keys, views, active)
 }
 
@@ -117,7 +117,10 @@ impl Watcher {
                     if old.sel != snap.sel {
                         out.push(ev("on_selection_modified", Some(id), *k));
                     }
-                    let saved = (old.dirty && !snap.dirty && old.change_count == snap.change_count)
+                    // dirty -> clean means saved (the only mark_saved caller
+                    // is Document::save_as); on_pre_save may have edited the
+                    // buffer on the way, hence the change_count change.
+                    let saved = (old.dirty && !snap.dirty)
                         || (old.path != snap.path && snap.path.is_some() && !snap.dirty);
                     if saved {
                         out.push(ev("on_post_save", Some(id), *k));

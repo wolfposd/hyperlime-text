@@ -35,9 +35,10 @@ class HostTestCase(unittest.TestCase):
         self.host = host.Host()
         self.editor.host = self.host
         self.packages = os.path.realpath(tempfile.mkdtemp(prefix="hl-packages-"))
-        sublime._init(packages_path=self.packages, installed_packages_path="", cache_path="",
-                      user_dir=os.path.join(self.packages, "User"), platform="linux",
-                      arch="x64", version=4200, channel="stable")
+        self.installed = os.path.realpath(tempfile.mkdtemp(prefix="hl-installed-"))
+        sublime._init(packages_path=self.packages, installed_packages_path=self.installed,
+                      cache_path="", user_dir=os.path.join(self.packages, "User"),
+                      platform="linux", arch="x64", version=4200, channel="stable")
         self._modules_before = set(sys.modules)
         self._path_before = list(sys.path)
 
@@ -49,6 +50,7 @@ class HostTestCase(unittest.TestCase):
         for name in set(sys.modules) - self._modules_before:
             sys.modules.pop(name, None)
         shutil.rmtree(self.packages, ignore_errors=True)
+        shutil.rmtree(self.installed, ignore_errors=True)
 
     # -- helpers -----------------------------------------------------------
 

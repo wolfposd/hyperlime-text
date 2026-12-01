@@ -13,7 +13,7 @@
 //! in the command registry (macros, `last_command`).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -160,6 +160,9 @@ pub struct StatusInfo {
     pub encoding: String,
     /// The syntax name.
     pub syntax: String,
+    /// The active view's `view.set_status` entries, sorted by key (shown in
+    /// the status bar after the transient message).
+    pub statuses: BTreeMap<String, String>,
 }
 
 /// What a new window takes over from the window that opened it.
@@ -220,9 +223,12 @@ pub struct Session {
     unknown: Vec<(String, Value, DocId)>,
     /// Answers keymap context keys nothing built in knows (plugins).
     context_hook: Option<ContextHook>,
+    /// The running plugin host (command hooks, `on_pre_save`, palette/menu
+    /// queries), installed by the app.
+    plugins: Option<crate::plugins::HostRef>,
 }
 
-/// See [`Session::set_context_hook`]: `(view id, document, key, operator,
+/// See [`Session::set_plugin_host`]: `(view id, document, key, operator,
 /// operand, match_all)`.
 pub type ContextHook =
     Rc<dyn Fn(u64, &Document, &str, hl_keymap::Operator, &Value, bool) -> Option<bool>>;
@@ -327,6 +333,7 @@ impl Session {
             key: NEXT_WINDOW_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             unknown: Vec::new(),
             context_hook: None,
+            plugins: None,
             doc,
             scroll: (0.0, 0.0),
             active_id,
@@ -430,14 +437,34 @@ impl Session {
     }
 
     /// The command palette entries from all packages that can run now, with
-    /// the caption of commands that describe themselves.
+    /// the caption of commands that describe themselves. Plugin commands
+    /// are queried in the host (`command.query`), cached for this call (one
+    /// palette open).
     pub fn palette_entries(&self) -> Vec<hl_commands::PaletteEntry> {
         let env = hl_commands::Env {
             app: &(),
             window: &self.win,
             view: Some(&self.doc),
         };
-        Palette::from_packages(&self.packages, self.platform).visible(&self.reg, &env)
+        let pal = Palette::from_packages(&self.packages, self.platform);
+        let mut cache = HashMap::new();
+        pal.entries
+            .iter()
+            .filter_map(|e| {
+                let st = match self.reg.query(&env, &e.command, &e.args) {
+                    Some(st) => Some(st),
+                    None => self.plugin_command_state(&mut cache, &e.command, &e.args),
+                }?;
+                if !st.visible || !st.enabled {
+                    return None;
+                }
+                let mut out = e.clone();
+                if let Some(d) = st.description.filter(|d| !d.is_empty()) {
+                    out.caption = d;
+                }
+                Some(out)
+            })
+            .collect()
     }
 
     /// The command palette from all packages.
@@ -643,6 +670,12 @@ impl Session {
     /// Runs a command through the registry, then carries out queued window
     /// requests and re-syncs settings. Unknown commands are consumed and
     /// logged (`HL_LOG`).
+    ///
+    /// Before a text/window command runs, the plugins' `on_text_command` /
+    /// `on_window_command` listeners may rewrite or cancel it; after it ran,
+    /// `on_post_text_command` / `on_post_window_command` is told. Plugin
+    /// commands (unknown here) are hooked where they run, in
+    /// [`PluginHost::run_command`](crate::plugins::PluginHost::run_command).
     pub fn run_command(&mut self, name: &str, args: &Value) -> RunResult {
         if name == "commit_completion"
             && self.popup.is_some()
@@ -652,9 +685,21 @@ impl Session {
             self.commit_popup();
             return RunResult::Ran;
         }
+        let mut name = name.to_owned();
         let mut args = args.clone();
         if name == "paste" && args.get("text").is_none() {
             args = json!({ "text": self.clip.get() });
+        }
+        let hooked = self.hook_kind(&name).map(str::to_owned);
+        if let Some(kind) = &hooked {
+            match self.before_command_hook(kind, &name, &args) {
+                crate::plugins::CommandRewrite::Unchanged => {}
+                crate::plugins::CommandRewrite::Replace(n, a) => {
+                    name = n;
+                    args = a;
+                }
+                crate::plugins::CommandRewrite::Cancel => return RunResult::Ran,
+            }
         }
         let d = {
             let mut ctx = Ctx {
@@ -664,7 +709,7 @@ impl Session {
                 window_id: 1,
                 view_id: Some(self.active_id),
             };
-            self.reg.run(&mut ctx, name, &args)
+            self.reg.run(&mut ctx, &name, &args)
         };
         let result = match d {
             Dispatch::Unknown => {
@@ -673,24 +718,40 @@ impl Session {
                 RunResult::Unimplemented
             }
             Dispatch::Cancelled => RunResult::Ran,
-            Dispatch::Ran { outcome, .. } => match outcome {
-                CommandOutcome::Handled => RunResult::Ran,
-                CommandOutcome::Clipboard(t) => {
-                    self.clip.set(t);
-                    RunResult::Ran
+            Dispatch::Ran {
+                scope,
+                name: ran,
+                outcome,
+            } => {
+                let kind = match scope {
+                    hl_commands::Scope::Text => Some("text"),
+                    hl_commands::Scope::Window => Some("window"),
+                    hl_commands::Scope::Application => None,
+                };
+                if !matches!(outcome, CommandOutcome::Error(_))
+                    && let Some(kind) = kind
+                {
+                    self.post_command_hook(kind, &ran, &args);
                 }
-                CommandOutcome::Error(e) => {
-                    eprintln!("hyperlime: {name}: {e}");
-                    RunResult::Failed(e)
+                match outcome {
+                    CommandOutcome::Handled => RunResult::Ran,
+                    CommandOutcome::Clipboard(t) => {
+                        self.clip.set(t);
+                        RunResult::Ran
+                    }
+                    CommandOutcome::Error(e) => {
+                        eprintln!("hyperlime: {name}: {e}");
+                        RunResult::Failed(e)
+                    }
                 }
-            },
+            }
         };
         let reqs = std::mem::take(&mut self.win.requests);
         for r in reqs {
             self.handle_request(r);
         }
-        if !crate::commands::LANGUAGE_COMMANDS.contains(&name) {
-            self.update_popup(name, &args);
+        if !crate::commands::LANGUAGE_COMMANDS.contains(&name.as_str()) {
+            self.update_popup(&name, &args);
         }
         self.refresh_transient();
         self.sync_settings();
@@ -1055,9 +1116,111 @@ impl Session {
         self.sync_settings();
     }
 
-    /// Installs the plugins' answer to unknown keymap context keys.
-    pub fn set_context_hook(&mut self, hook: Option<ContextHook>) {
-        self.context_hook = hook;
+    /// Installs the running plugin host: keymap context answers plus the
+    /// command hooks (`on_text_command` / `on_window_command` /
+    /// `on_post_*_command`), `on_pre_save` and palette/menu queries.
+    pub fn set_plugin_host(&mut self, host: crate::plugins::HostRef) {
+        self.context_hook = Some(crate::plugins::context_hook(&host));
+        self.plugins = Some(host);
+    }
+
+    /// The scope a command resolves to, as the hook kind (`"text"` /
+    /// `"window"`); `None` for application commands and unknown (plugin)
+    /// commands, which are hooked where they run.
+    fn hook_kind(&self, name: &str) -> Option<&'static str> {
+        match self.reg.scope_of(name, true) {
+            Some(hl_commands::Scope::Text) => Some("text"),
+            Some(hl_commands::Scope::Window) => Some("window"),
+            _ => None,
+        }
+    }
+
+    /// Asks the plugins' `on_text_command` / `on_window_command` listeners
+    /// about a command about to run natively.
+    fn before_command_hook(
+        &mut self,
+        kind: &str,
+        name: &str,
+        args: &Value,
+    ) -> crate::plugins::CommandRewrite {
+        use crate::plugins::{CommandRewrite, SessionWs};
+        let Some(host) = self.plugins.clone() else {
+            return CommandRewrite::Unchanged;
+        };
+        let Ok(mut h) = host.try_borrow_mut() else {
+            // The host is busy (a plugin call is running this command).
+            return CommandRewrite::Unchanged;
+        };
+        let key = self.key;
+        let doc = self.active_id;
+        let mut ws = SessionWs(self);
+        h.before_command(&mut ws, kind, key, Some(doc), name, args)
+    }
+
+    /// Tells the plugins a command ran (`on_post_text_command` /
+    /// `on_post_window_command`).
+    fn post_command_hook(&mut self, kind: &str, name: &str, args: &Value) {
+        let Some(host) = self.plugins.clone() else {
+            return;
+        };
+        let Ok(mut h) = host.try_borrow_mut() else {
+            return;
+        };
+        h.post_command(kind, self.key, Some(self.active_id), name, args);
+    }
+
+    /// `on_pre_save` for document `id` before it is written: plugins may
+    /// edit the buffer (format on save) and the edit is saved.
+    fn pre_save_hook(&mut self, id: DocId) {
+        let Some(host) = self.plugins.clone() else {
+            return;
+        };
+        let Ok(mut h) = host.try_borrow_mut() else {
+            return;
+        };
+        let key = self.key;
+        if let Some(doc) = self.document_mut(id) {
+            h.pre_save_doc(key, id, doc);
+        }
+    }
+
+    /// State of a command the registry doesn't know (a plugin command), as
+    /// the host answers `command.query`; `cache` is per palette open / menu
+    /// resolve. `None` when the host can't answer (down, slow, not a
+    /// plugin command).
+    fn plugin_command_state(
+        &self,
+        cache: &mut HashMap<(String, Value), Option<hl_commands::CommandState>>,
+        name: &str,
+        args: &Value,
+    ) -> Option<hl_commands::CommandState> {
+        use hl_commands::{CommandState, Scope};
+        let key = (name.to_owned(), args.clone());
+        if let Some(v) = cache.get(&key) {
+            return v.clone();
+        }
+        let st = (|| {
+            let host = self.plugins.as_ref()?;
+            let mut h = host.try_borrow_mut().ok()?;
+            let kind = h.commands().kind_of(name)?.to_owned();
+            let view = crate::plugins::view_id(self.key, self.active_id);
+            let what = json!(["is_enabled", "is_visible", "is_checked", "description"]);
+            let r = h.query_command_doc(&self.doc, view, &kind, self.key, name, args, &what)?;
+            let get = |w: &str| r.get(w).cloned();
+            Some(CommandState {
+                scope: match kind.as_str() {
+                    "text" => Scope::Text,
+                    "window" => Scope::Window,
+                    _ => Scope::Application,
+                },
+                enabled: get("is_enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+                visible: get("is_visible").and_then(|v| v.as_bool()).unwrap_or(true),
+                checked: get("is_checked").and_then(|v| v.as_bool()).unwrap_or(false),
+                description: get("description").and_then(|v| v.as_str().map(str::to_owned)),
+            })
+        })();
+        cache.insert(key, st.clone());
+        st
     }
 
     /// The settings store (plugins' `load_settings`).
@@ -1421,6 +1584,46 @@ impl Session {
         self.reg.forget_view(id);
     }
 
+    /// A fresh scratch document named `name` with the session's syntaxes
+    /// and colour scheme (plugins' output panels).
+    pub fn new_scratch_doc(&self, name: &str, text: &str) -> Document {
+        Document::scratch(self.syntaxes.clone(), self.doc.scheme().clone(), name, text)
+    }
+
+    /// Adds `doc` as a *hidden* document: reachable by view id (plugins' output
+    /// panels) but with no tab, so it never shows in `window.views()` or the
+    /// tab bar. Returns its id.
+    pub fn add_hidden_doc(&mut self, mut doc: Document) -> DocId {
+        let id = self.window.alloc_id();
+        let vs = self.store.view_settings(Some(doc.syntax_name()));
+        doc.attach_settings(vs);
+        doc.attach_library(self.library.clone());
+        if let Some(w) = self.wake.clone() {
+            doc.set_highlight_wake(move || w());
+        }
+        self.parked.insert(
+            id,
+            Parked {
+                doc,
+                scroll: (0.0, 0.0),
+            },
+        );
+        id
+    }
+
+    /// Removes the hidden document `id` (see [`add_hidden_doc`](Self::add_hidden_doc)).
+    /// False if `id` is a tab or unknown.
+    pub fn remove_hidden_doc(&mut self, id: DocId) -> bool {
+        if self.window.contains(id) || id == self.active_id {
+            return false;
+        }
+        let removed = self.parked.remove(&id).is_some();
+        if removed {
+            self.reg.forget_view(id);
+        }
+        removed
+    }
+
     /// Makes `id` the active document. False if it is not open.
     pub fn activate(&mut self, id: DocId) -> bool {
         if !self.window.contains(id) {
@@ -1527,6 +1730,7 @@ impl Session {
     /// Saves to the document's path, asking for one if it has none.
     pub fn save(&mut self) -> bool {
         if self.doc.path().is_some() {
+            self.pre_save_hook(self.active_id);
             return self.finish_save(|d| d.save());
         }
         self.save_as_prompt()
@@ -1534,14 +1738,19 @@ impl Session {
 
     fn save_all(&mut self) {
         for id in self.window.all_docs() {
+            let dirty = self
+                .doc_mut(id)
+                .is_some_and(|d| d.view().is_dirty() && d.path().is_some());
+            if !dirty {
+                continue;
+            }
+            self.pre_save_hook(id);
             let Some(d) = self.doc_mut(id) else { continue };
-            if d.view().is_dirty() && d.path().is_some() {
-                let r = d.save();
-                let name = d.name();
-                match r {
-                    Ok(()) => self.messages.push(format!("Saved {name}")),
-                    Err(e) => self.report_error("Save failed", &e.to_string()),
-                }
+            let r = d.save();
+            let name = d.name();
+            match r {
+                Ok(()) => self.messages.push(format!("Saved {name}")),
+                Err(e) => self.report_error("Save failed", &e.to_string()),
             }
         }
     }
@@ -1556,6 +1765,7 @@ impl Session {
         else {
             return false;
         };
+        self.pre_save_hook(self.active_id);
         self.finish_save(|d| d.save_as(&p))
     }
 
@@ -1937,6 +2147,7 @@ impl Session {
             line_endings: line_endings.to_string(),
             encoding,
             syntax: d.syntax_name().to_string(),
+            statuses: d.plugin_statuses().clone(),
         }
     }
 }

@@ -35,6 +35,7 @@ class Host(object):
             "event.query_context": self._query_context,
             "event.on_text_command": self._on_text_command,
             "event.on_window_command": self._on_window_command,
+            "event.on_pre_save": self._on_pre_save,
             "host.shutdown": self._shutdown,
         }
 
@@ -99,6 +100,10 @@ class Host(object):
     def _on_window_command(self, p):
         import sublime_plugin
         return sublime_plugin.on_window_command(p.get("window_id"), p.get("name"), p.get("args"))
+
+    def _on_pre_save(self, p):
+        import sublime_plugin
+        return sublime_plugin.pre_save(p.get("view_id"), p.get("edit_token"))
 
     def _shutdown(self, p):
         import sublime_plugin

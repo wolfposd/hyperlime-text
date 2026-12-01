@@ -158,6 +158,12 @@ def _init(packages_path="", installed_packages_path="", cache_path="", user_dir=
         version=version, channel=channel)
 
 
+# (view_id, edit_token) while the host serves an ``event.on_pre_save``
+# request: plugin text commands run through ``View.run_command`` then use
+# that token, so a formatter on save edits the buffer that gets written.
+_pre_save_edit = None
+
+
 def packages_path():
     """Path of the ``Packages`` directory."""
     return _env["packages_path"]
@@ -1071,6 +1077,14 @@ class View(object):
                 region=[region.begin(), region.end()], text=text)
 
     def run_command(self, cmd, args=None):
+        ps = _pre_save_edit
+        if ps is not None and ps[0] == self.view_id and ps[1] is not None:
+            import sublime_plugin
+            if cmd in sublime_plugin._commands["text"]:
+                # A plugin text command while on_pre_save runs: run it here
+                # with the pre-save edit token (synchronously, like Sublime).
+                sublime_plugin.run_pre_save_text_command(self.view_id, cmd, args, ps[1])
+                return
         self._c("view.run_command", name=cmd, args=args)
 
     def sel(self):
@@ -1101,43 +1115,16 @@ class View(object):
 
     def find_by_class(self, point, forward, classes, separators="", sub_word_boundaries=None):
         """Next point (in the given direction) whose class matches ``classes``."""
-        size = self.size()
-        pt = point
-        step = 1 if forward else -1
-        while True:
-            pt += step
-            if pt <= 0:
-                return 0
-            if pt >= size:
-                return size
-            if self.classify(pt) & classes:
-                if separators:
-                    ch = self.substr(Region(pt, pt + 1)) if forward else self.substr(Region(pt - 1, pt))
-                    if ch and ch in separators:
-                        continue
-                return pt
+        return self._c("view.find_by_class", point=point, forward=bool(forward),
+                       classes=classes, separators=separators,
+                       sub_word_boundaries=sub_word_boundaries)
 
-    def expand_by_class(self, x, classes, separators=""):
+    def expand_by_class(self, x, classes, separators="", sub_word_boundaries=None):
         """Grow a point/region outward until both ends land on a point whose
         class matches ``classes`` (characters in ``separators`` are skipped)."""
-        region = x if isinstance(x, Region) else Region(x)
-        begin, end = region.begin(), region.end()
-        size = self.size()
-
-        def stop(pt, forward):
-            if not self.classify(pt) & classes:
-                return False
-            if separators:
-                ch = self.substr(Region(pt, pt + 1)) if forward else self.substr(Region(pt - 1, pt))
-                if ch and ch in separators:
-                    return False
-            return True
-
-        while begin > 0 and not stop(begin, False):
-            begin -= 1
-        while end < size and not stop(end, True):
-            end += 1
-        return Region(begin, end)
+        return _region_of(self._c("view.expand_by_class", region=_rg(x), classes=classes,
+                                  separators=separators,
+                                  sub_word_boundaries=sub_word_boundaries))
 
     def find(self, pattern, start_pt, flags=0):
         """First match at or after ``start_pt``; ``Region(-1, -1)`` if none."""
@@ -1190,14 +1177,11 @@ class View(object):
     def extract_scope(self, point):
         """Region around ``point`` with the same scope (searched within the
         line only)."""
-        scope = self.scope_name(point)
-        line = self.full_line(point)
-        begin = end = point
-        while begin > line.begin() and self.scope_name(begin - 1) == scope:
-            begin -= 1
-        while end < line.end() and self.scope_name(end) == scope:
-            end += 1
-        return Region(begin, end)
+        return _region_of(self._c("view.extract_scope", point=point))
+
+    def context_backtrace(self, point):
+        """The scope stack at ``point``, outermost scope first."""
+        return list(self._c("view.context_backtrace", point=point) or [])
 
     def find_by_selector(self, selector):
         """STUB: returns no regions."""
@@ -1239,11 +1223,12 @@ class View(object):
 
     # -- viewport -------------------------------------------------------------
 
-    def show(self, location, show_surrounds=True):
-        self._c("view.show", region=_rg(location), show_surrounds=bool(show_surrounds))
+    def show(self, location, show_surrounds=True, keep_to_left=True, animate=True):
+        self._c("view.show", region=_rg(location), show_surrounds=bool(show_surrounds),
+                keep_to_left=bool(keep_to_left), animate=bool(animate))
 
-    def show_at_center(self, location):
-        self._c("view.show_at_center", region=_rg(location))
+    def show_at_center(self, location, animate=True):
+        self._c("view.show_at_center", region=_rg(location), animate=bool(animate))
 
     def visible_region(self):
         return _region_of(self._c("view.visible_region"))
@@ -1259,6 +1244,10 @@ class View(object):
         w, h = self._c("view.viewport_extent")
         return (w, h)
 
+    def layout_extent(self):
+        w, h = self._c("view.layout_extent")
+        return (w, h)
+
     def line_height(self):
         return self._c("view.line_height")
 
@@ -1272,6 +1261,15 @@ class View(object):
     def layout_to_text(self, xy):
         return self._c("view.layout_to_text", xy=list(xy))
 
+    def text_to_window(self, point):
+        x, y = self._c("view.text_to_window", point=point)
+        return (x, y)
+
+    def window_to_text(self, xy):
+        return self._c("view.window_to_text", xy=list(xy))
+
+    # -- folding / indentation --------------------------------------------------
+
     def fold(self, x):
         regions = list(x) if isinstance(x, (list, tuple)) and x and isinstance(x[0], Region) \
             else [x]
@@ -1281,6 +1279,18 @@ class View(object):
         regions = list(x) if isinstance(x, (list, tuple)) and x and isinstance(x[0], Region) \
             else [x]
         return _regions_of(self._c("view.unfold", regions=[_rg(r) for r in regions]))
+
+    def folded_regions(self):
+        return _regions_of(self._c("view.folded_regions"))
+
+    def is_folded(self, region):
+        return bool(self._c("view.is_folded", region=_rg(region)))
+
+    def indentation_level(self, point):
+        return self._c("view.indentation_level", point=point)
+
+    def indented_region(self, point):
+        return _region_of(self._c("view.indented_region", point=point))
 
     # -- stubs ----------------------------------------------------------------
 
@@ -1317,7 +1327,9 @@ class View(object):
         return {}
 
     def style_for_scope(self, scope):
-        return {}
+        """The color scheme's style for ``scope``: ``{"foreground": "#rrggbb",
+        "background"?, "bold"?, "italic"?}``."""
+        return dict(self._c("view.style_for_scope", scope=scope) or {})
 
 
 # ---------------------------------------------------------------------------
@@ -1461,13 +1473,16 @@ class Window(object):
     def destroy_output_panel(self, name):
         self._c("window.destroy_output_panel", name=name)
 
-    # -- stubs --------------------------------------------------------------
-
     def active_panel(self):
-        return None
+        """The name of the visible panel (``"output.exec"``, ``"find"``, ...),
+        or None."""
+        return self._c("window.active_panel")
 
     def panels(self):
-        return []
+        """The names of the window's listed panels (``"output.NAME"``, ...)."""
+        return list(self._c("window.panels") or [])
+
+    # -- stubs --------------------------------------------------------------
 
     def get_layout(self):
         return {"cols": [0.0, 1.0], "rows": [0.0, 1.0], "cells": [[0, 0, 1, 1]]}

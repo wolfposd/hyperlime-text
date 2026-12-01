@@ -14,10 +14,13 @@ found in a module's namespace are registered, including imported ones.
 import importlib
 import inspect
 import os
+import platform
 import re
 import sys
+import threading
 import traceback
 import types
+import zipfile
 
 import _hl_ipc
 import sublime
@@ -240,9 +243,24 @@ def command_names():
     return dict((k, sorted(_commands[k])) for k in _KINDS)
 
 
+def listener_hooks():
+    """Base names of the ``on_*`` handlers any event listener implements
+    (``on_pre_save_async`` counts as ``on_pre_save``), sorted.
+
+    The editor reads this to decide cheaply whether it has to ask us at
+    all (command hooks, ``on_pre_save``).
+    """
+    out = set()
+    for _, _, inst in _event_listeners:
+        for attr in dir(inst):
+            if attr.startswith("on_") and callable(getattr(inst, attr, None)):
+                out.add(attr[:-6] if attr.endswith("_async") else attr)
+    return sorted(out)
+
+
 def _push_commands():
     try:
-        _hl_ipc.notify("commands.changed", **command_names())
+        _hl_ipc.notify("commands.changed", hooks=listener_hooks(), **command_names())
     except Exception:
         _hl_ipc.log_exception("Could not push commands.changed:")
 
@@ -261,27 +279,102 @@ def _ordered_packages(packages_dir):
     return names
 
 
-def _plugin_files(pkg_dir):
+def _zipped_packages(installed_dir):
+    """``[(name, zip path)]`` for every ``*.sublime-package`` in
+    ``installed_dir``, sorted by name."""
     try:
-        files = sorted(os.listdir(pkg_dir))
+        names = sorted(n for n in os.listdir(installed_dir)
+                       if n.endswith(".sublime-package")
+                       and os.path.isfile(os.path.join(installed_dir, n)))
     except OSError:
         return []
-    return [f for f in files
-            if f.endswith(".py") and not f.startswith((".", "__"))
-            and os.path.isfile(os.path.join(pkg_dir, f))]
+    return [(n[:-len(".sublime-package")], os.path.join(installed_dir, n)) for n in names]
 
 
-def _ensure_package(pkg, pkg_dir, errors):
-    """Make ``pkg`` importable as a package rooted at ``pkg_dir``."""
+def _package_roots(pkg, packages_dir, zips):
+    """Import roots of package ``pkg``: the loose ``Packages/pkg`` dir first
+    (its files override the zip's), then the ``pkg.sublime-package`` zip."""
+    roots = []
+    pkg_dir = os.path.join(packages_dir, pkg)
+    if os.path.isdir(pkg_dir):
+        roots.append(pkg_dir)
+    for name, zpath in zips:
+        if name == pkg:
+            roots.append(zpath)
+    return roots
+
+
+def _root_files(root):
+    """Top-level plugin file names of one root (a dir or a zip)."""
+    if os.path.isdir(root):
+        try:
+            files = sorted(os.listdir(root))
+        except OSError:
+            return []
+        return [f for f in files
+                if f.endswith(".py") and not f.startswith((".", "__"))
+                and os.path.isfile(os.path.join(root, f))]
+    try:
+        with zipfile.ZipFile(root) as z:
+            names = z.namelist()
+    except (OSError, zipfile.BadZipFile):
+        _hl_ipc.log("cannot read package archive %s" % root)
+        return []
+    return sorted(n for n in names
+                  if n.endswith(".py") and "/" not in n
+                  and not n.rsplit("/", 1)[-1].startswith((".", "__")))
+
+
+def _plugin_files(roots):
+    """Top-level plugin file names over all roots; earlier roots win."""
+    out = []
+    seen = set()
+    for root in roots:
+        for f in _root_files(root):
+            if f not in seen:
+                seen.add(f)
+                out.append(f)
+    return out
+
+
+def _log_python_version(pkg, roots):
+    """Log the package's ``.python-version`` request, if any (we run a single
+    interpreter, so the request is informational only)."""
+    for root in roots:
+        version = None
+        if os.path.isdir(root):
+            f = os.path.join(root, ".python-version")
+            if os.path.isfile(f):
+                try:
+                    with open(f, "r", encoding="utf-8") as fh:
+                        version = fh.read().strip()
+                except OSError:
+                    version = None
+        else:
+            try:
+                with zipfile.ZipFile(root) as z:
+                    if ".python-version" in z.namelist():
+                        version = z.read(".python-version").decode("utf-8", "replace").strip()
+            except (OSError, zipfile.BadZipFile, KeyError):
+                version = None
+        if version:
+            _hl_ipc.log("package %s requests Python %s; running %s"
+                        % (pkg, version, platform.python_version()))
+            return
+
+
+def _ensure_package(pkg, roots, errors):
+    """Make ``pkg`` importable as a package rooted at ``roots`` (dirs and/or
+    ``.sublime-package`` zips, in override order)."""
     mod = sys.modules.get(pkg)
     if mod is not None and getattr(mod, "_hl_package", False):
-        mod.__path__ = [pkg_dir]
+        mod.__path__ = list(roots)
         return True
     if mod is not None:
         errors.append("%s: package name clashes with an already imported module" % pkg)
         return False
     mod = types.ModuleType(pkg)
-    mod.__path__ = [pkg_dir]
+    mod.__path__ = list(roots)
     mod.__package__ = pkg
     mod._hl_package = True
     sys.modules[pkg] = mod
@@ -336,25 +429,40 @@ def _finish_load(new_modules, errors):
     _refresh_view_listeners()
     if command_names() != before:  # plugin_loaded may have registered more
         _push_commands()
-    return {"loaded": [m.__name__ for m in new_modules], "errors": errors}
+    return {"loaded": [m.__name__ for m in new_modules], "errors": errors,
+            "hooks": listener_hooks()}
 
 
 def load_all():
-    """Import every package's top-level plugin files."""
+    """Import every package's top-level plugin files.
+
+    Packages come from ``Packages/`` (loose dirs) and from
+    ``Installed Packages/*.sublime-package`` zips; a loose ``Packages/NAME``
+    dir overrides the files of ``Installed Packages/NAME.sublime-package``.
+    """
     errors = []
     unload_all()
     packages_dir = sublime.packages_path()
     if not packages_dir or not os.path.isdir(packages_dir):
-        return {"loaded": [], "errors": ["packages path not found: %r" % packages_dir]}
+        return {"loaded": [], "errors": ["packages path not found: %r" % packages_dir],
+                "hooks": listener_hooks()}
     if packages_dir not in sys.path:
         sys.path.append(packages_dir)
     importlib.invalidate_caches()
+    zips = _zipped_packages(sublime.installed_packages_path())
+    names = _ordered_packages(packages_dir)
+    for name, _ in zips:
+        if name not in names:
+            names.append(name)
     loaded = []
-    for pkg in _ordered_packages(packages_dir):
-        pkg_dir = os.path.join(packages_dir, pkg)
-        if not _ensure_package(pkg, pkg_dir, errors):
+    for pkg in names:
+        roots = _package_roots(pkg, packages_dir, zips)
+        if not roots:
             continue
-        for fname in _plugin_files(pkg_dir):
+        _log_python_version(pkg, roots)
+        if not _ensure_package(pkg, roots, errors):
+            continue
+        for fname in _plugin_files(roots):
             mod = _import_plugin("%s.%s" % (pkg, fname[:-3]), errors)
             if mod is not None:
                 loaded.append(mod)
@@ -372,7 +480,8 @@ def reload_path(path):
     rel = os.path.relpath(os.path.realpath(path), packages_dir)
     parts = rel.split(os.sep)
     if rel.startswith("..") or os.path.isabs(rel) or len(parts) < 2 or not rel.endswith(".py"):
-        return {"loaded": [], "errors": ["not a plugin file under the packages path: %s" % path]}
+        return {"loaded": [], "errors": ["not a plugin file under the packages path: %s" % path],
+                "hooks": listener_hooks()}
     pkg = parts[0]
     pkg_dir = os.path.join(sublime.packages_path(), pkg)
     importlib.invalidate_caches()
@@ -385,9 +494,9 @@ def reload_path(path):
         prefix = pkg + "."
         for name in [m for m in list(sys.modules) if m.startswith(prefix)]:
             _unload_module(name)
-        names = ["%s.%s" % (pkg, f[:-3]) for f in _plugin_files(pkg_dir)]
-    if not _ensure_package(pkg, pkg_dir, errors):
-        return {"loaded": [], "errors": errors}
+        names = ["%s.%s" % (pkg, f[:-3]) for f in _plugin_files([pkg_dir])]
+    if not _ensure_package(pkg, [pkg_dir], errors):
+        return {"loaded": [], "errors": errors, "hooks": listener_hooks()}
     loaded = []
     for name in names:
         fname = name.split(".", 1)[1] + ".py"
@@ -473,7 +582,13 @@ _QUERY_DEFAULTS = {"is_enabled": False, "is_visible": True, "is_checked": False,
 
 
 def query_command(kind, name, args, window_id, view_id, what):
-    """``command.query``: is_enabled / is_visible / is_checked / description."""
+    """``command.query``: is_enabled / is_visible / is_checked / description.
+
+    ``what`` may also be a list of those, answered as an object.
+    """
+    if isinstance(what, (list, tuple)):
+        return dict((w, query_command(kind, name, args, window_id, view_id, w))
+                    for w in what)
     entry = _commands.get(kind, {}).get(name)
     if entry is None or what not in _QUERY_DEFAULTS:
         return None
@@ -673,3 +788,50 @@ def on_window_command(window_id, name, args):
             if res is not None:
                 return res
     return None
+
+
+# While `event.on_pre_save` runs, the editor has an edit token open for the
+# view (kept in `sublime._pre_save_edit`); plugin text commands run through
+# `view.run_command` use it, so a formatter on save edits the buffer that
+# gets written.
+
+
+def pre_save(view_id, edit_token=None):
+    """``event.on_pre_save`` request: run ``on_pre_save`` (and
+    ``on_pre_save_async``, waited for) for the view before it is written."""
+    if not view_id:
+        return {}
+    view = sublime.View(view_id)
+    sync, asyn = [], []
+    for _, _, inst in _event_listeners:
+        for attr, bucket in (("on_pre_save", sync), ("on_pre_save_async", asyn)):
+            fn = getattr(inst, attr, None)
+            if callable(fn):
+                bucket.append((fn, (view,)))
+    for inst in list(_ensure_view_listeners(view).values()):
+        for attr, bucket in (("on_pre_save", sync), ("on_pre_save_async", asyn)):
+            fn = getattr(inst, attr, None)
+            if callable(fn):
+                bucket.append((fn, ()))
+    sublime._pre_save_edit = (view_id, edit_token) if edit_token else None
+    try:
+        _run_targets(sync)
+        if asyn:
+            done = threading.Event()
+
+            def run_async():
+                try:
+                    _run_targets(asyn)
+                finally:
+                    done.set()
+
+            _hl_ipc.dispatcher.post_async(run_async)
+            done.wait()
+    finally:
+        sublime._pre_save_edit = None
+    return {}
+
+
+def run_pre_save_text_command(view_id, name, args, edit_token):
+    """Run a plugin text command with the ``on_pre_save`` edit token."""
+    return run_command("text", name, args, 0, view_id, edit_token)

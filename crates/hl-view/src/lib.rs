@@ -137,6 +137,7 @@ use hl_undo::UndoHistory;
 pub use brackets::{matching_bracket, matching_bracket_bounded};
 pub use clock::{Clock, ManualClock, MonotonicClock};
 pub use folds::{DisplayLine, FoldIndex, Folds, MARKER_CHAR, Piece};
+pub use motion::{Class, class_of, is_word_at, visual_col, word_at};
 pub use wrap::{MonospaceLayout, WrapLayout};
 
 /// Per-view editing settings.
@@ -203,6 +204,7 @@ impl Default for ViewSettings {
 /// [`CommandResult::Unknown`]), for registering them in a command registry.
 pub const COMMAND_NAMES: &[&str] = &[
     "insert",
+    "append",
     "left_delete",
     "right_delete",
     "delete_word",

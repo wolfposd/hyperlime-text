@@ -75,6 +75,7 @@ use crate::document::LayoutEnv as DocLayoutEnv;
 use crate::files::{self, DirEntryInfo};
 use crate::find_ops;
 use crate::frame::{self, Metrics};
+use crate::input_panel;
 use crate::menu_model::Entry as MenuEntry;
 use crate::mouse::{
     AUTOSCROLL_TICK, ClickTracker, Drag, Granularity, autoscroll_delta, overshoot, unit_at,
@@ -186,6 +187,35 @@ enum OverlayKind {
     Picker,
     /// A popup menu (see `menus`).
     Menu,
+    /// A plugin's `window.show_quick_panel`: the rows are plain items and
+    /// the result goes to the host as `callback` notifications.
+    Plugin(PluginQuick),
+}
+
+/// The callback tokens of a plugin quick panel (`window.show_quick_panel`):
+/// `select_token` gets `[index]` on accept and `[-1]` on cancel,
+/// `highlight_token` (if the plugin gave one) `[index]` per highlight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PluginQuick {
+    select_token: u64,
+    highlight_token: Option<u64>,
+}
+
+/// One plugin output panel (`window.create_output_panel`): a hidden scratch
+/// document shown at the bottom of the window while its panel is visible.
+#[derive(Clone, Copy, Debug)]
+struct PanelEntry {
+    id: DocId,
+    unlisted: bool,
+}
+
+/// What the output panel widget (`n.output`) currently shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OutputSource {
+    /// The build output (`output.exec`).
+    Build,
+    /// A plugin output panel's document (`output.NAME`).
+    Panel(String),
 }
 
 /// State of a settings picker overlay: which setting it writes, and the
@@ -380,6 +410,18 @@ pub struct Shell {
     popup_state: Option<(crate::language::Popup, hl_ui::Rect)>,
     /// The input panel (sidebar prompts); see `menus`.
     input: Option<menus::InputState>,
+    /// `callback` notifications waiting for the plugin host:
+    /// `(token, args)` (quick panel / input panel results).
+    plugin_callbacks: Vec<(u64, Value)>,
+    /// The plugin output panels by name (`create_output_panel`).
+    panels: HashMap<String, PanelEntry>,
+    /// The panel currently shown (`show_panel`), e.g. `"find"` or
+    /// `"output.exec"`; `window.active_panel`.
+    active_panel: Option<String>,
+    /// What the output panel widget shows (see [`OutputSource`]).
+    output_source: OutputSource,
+    /// The plugin panel document version last copied into the output panel.
+    panel_version: Option<(DocId, u64)>,
     /// The last path `sidebar_reveal` was asked for (tests do not spawn the
     /// file manager).
     #[cfg(test)]
@@ -618,6 +660,11 @@ impl Shell {
             popup_node: None,
             popup_state: None,
             input: None,
+            plugin_callbacks: Vec::new(),
+            panels: HashMap::new(),
+            active_panel: None,
+            output_source: OutputSource::Build,
+            panel_version: None,
             #[cfg(test)]
             revealed_in_finder: None,
         };
@@ -1180,6 +1227,7 @@ impl Shell {
                 || s.line_endings() != info.line_endings
                 || s.encoding() != info.encoding
                 || s.syntax() != info.syntax
+                || s.status_entries() != &info.statuses
         });
         if stale && let Some(s) = self.ui.widget_mut::<StatusBar>(self.n.status) {
             s.set_position(info.position);
@@ -1187,6 +1235,7 @@ impl Shell {
             s.set_line_endings(info.line_endings);
             s.set_encoding(info.encoding);
             s.set_syntax(info.syntax);
+            s.set_status_entries(&info.statuses);
         }
         self.sync_output_panel();
         // Sidebar.
@@ -1638,6 +1687,14 @@ impl Shell {
             "quick_panel_highlight" => {
                 if let Some(i) = a.args.get("index").and_then(Value::as_u64) {
                     self.picker_preview(i as usize);
+                    // A plugin quick panel reports the highlight.
+                    let hl = match self.overlay.as_ref().map(|o| &o.kind) {
+                        Some(OverlayKind::Plugin(p)) => p.highlight_token,
+                        _ => None,
+                    };
+                    if let Some(tok) = hl {
+                        self.queue_plugin_callback(tok, json!([i]));
+                    }
                 }
                 // Goto Symbol previews the highlighted symbol.
                 let target = a
@@ -1686,6 +1743,7 @@ impl Shell {
                 actions.extend(FindPanel::sync(&mut self.ui, self.n.find));
             }
             self.sync_overlay();
+            self.sync_plugin_input();
             actions.extend(self.ui.take_actions());
             if actions.is_empty() {
                 break;
@@ -1694,6 +1752,35 @@ impl Shell {
                 self.handle_action(a);
             }
         }
+    }
+
+    /// Sends a plugin input panel's `on_change` callback when its text
+    /// changed since the last poll.
+    fn sync_plugin_input(&mut self) {
+        let Some(i) = &self.input else { return };
+        let (node, tok, sent) = match &i.kind {
+            menus::InputKind::Plugin {
+                change: Some(tok),
+                sent_generation,
+                ..
+            } => (i.node, *tok, *sent_generation),
+            _ => return,
+        };
+        let Some(g) = input_panel::InputPanel::generation(&self.ui, node) else {
+            return;
+        };
+        if g == sent {
+            return;
+        }
+        if let Some(i) = &mut self.input
+            && let menus::InputKind::Plugin {
+                sent_generation, ..
+            } = &mut i.kind
+        {
+            *sent_generation = g;
+        }
+        let text = input_panel::InputPanel::text(&self.ui, node).unwrap_or_default();
+        self.queue_plugin_callback(tok, json!([text]));
     }
 
     // ---- find panel ---------------------------------------------------------------
@@ -1706,8 +1793,14 @@ impl Shell {
     fn show_panel(&mut self, args: &Value) {
         self.hide_overlay();
         let panel = args.get("panel").and_then(Value::as_str).unwrap_or("find");
-        if panel == "output.exec" {
-            self.show_output_panel(args);
+        if let Some(name) = panel.strip_prefix("output.") {
+            if self.panels.contains_key(name) {
+                self.show_plugin_output_panel(name, args);
+            } else if name == "exec" {
+                self.show_output_panel(args);
+            } else {
+                app_event::log(&format!("panel {panel} is not implemented yet"));
+            }
             return;
         }
         let (mode, incremental) = match panel {
@@ -1744,6 +1837,7 @@ impl Shell {
         self.ui.set_hidden(self.n.output, true);
         self.ui.set_hidden(self.n.find, false);
         FindPanel::focus_find(&mut self.ui, self.n.find);
+        self.active_panel = Some(panel.to_string());
         self.frame = None;
     }
 
@@ -1751,6 +1845,7 @@ impl Shell {
         self.ui.set_hidden(self.n.find, true);
         self.ui.set_hidden(self.n.output, true);
         self.ui.set_focus(Some(self.n.embed));
+        self.active_panel = None;
         self.frame = None;
     }
 
@@ -1778,21 +1873,37 @@ impl Shell {
         }
         self.ui.set_hidden(self.n.find, true);
         self.size_output_panel();
+        self.output_source = OutputSource::Build;
+        self.output_version = None;
         self.ui.set_hidden(self.n.output, false);
         self.ui.set_focus(Some(self.n.embed));
-        self.output_version = None;
+        self.active_panel = Some("output.exec".to_string());
         self.frame = None;
+        self.sync_output_panel();
     }
 
-    /// Copies the build output into the panel when it changed.
-    fn sync_output_panel(&mut self) {
-        let b = self.session.build_state();
-        if self.output_version == Some(b.version()) {
+    /// `show_panel {"panel": "output.NAME"}` for a plugin output panel:
+    /// shows its document's text in the output panel widget.
+    fn show_plugin_output_panel(&mut self, name: &str, args: &Value) {
+        let shown = self.active_panel.as_deref() == Some(format!("output.{name}").as_str());
+        let toggle = args.get("toggle").and_then(Value::as_bool).unwrap_or(false);
+        if toggle && shown && self.output_panel_visible() {
+            self.hide_panel();
             return;
         }
-        self.output_version = Some(b.version());
-        let lines = b.lines().to_vec();
-        let errors = b.error_lines();
+        self.ui.set_hidden(self.n.find, true);
+        self.size_output_panel();
+        self.output_source = OutputSource::Panel(name.to_string());
+        self.panel_version = None;
+        self.ui.set_hidden(self.n.output, false);
+        self.ui.set_focus(Some(self.n.embed));
+        self.active_panel = Some(format!("output.{name}"));
+        self.frame = None;
+        self.sync_output_panel();
+    }
+
+    /// The colours and font of the output panel widget, from the editor's.
+    fn output_look(&self) -> (Rgba, Rgba, Option<String>, f32) {
         let colors = self.session.doc.colors();
         let font = self.session.font();
         let family = font.family.clone().unwrap_or_else(|| {
@@ -1804,15 +1915,58 @@ impl Shell {
             .to_string()
         });
         let size = (font.size_pt - 1.0).max(8.0);
+        (
+            colors.background,
+            Rgba::WHITE.with_alpha(215).over(colors.background),
+            Some(family),
+            size,
+        )
+    }
+
+    /// Copies the shown output into the panel widget when it changed: the
+    /// build output for `output.exec`, a plugin panel's document text for
+    /// `output.NAME` (read-only display; refreshed on every change count).
+    pub(crate) fn sync_output_panel(&mut self) {
+        if self.output_source == OutputSource::Build {
+            let b = self.session.build_state();
+            if self.output_version == Some(b.version()) {
+                return;
+            }
+            self.output_version = Some(b.version());
+            let lines = b.lines().to_vec();
+            let errors = b.error_lines();
+            let look = self.output_look();
+            if let Some(v) = self.ui.widget_mut::<OutputView>(self.n.output) {
+                v.set_lines(lines);
+                v.set_error_lines(errors);
+                v.set_look(look.0, look.1, look.2, look.3);
+            }
+            return;
+        }
+        let OutputSource::Panel(name) = self.output_source.clone() else {
+            return;
+        };
+        let Some(id) = self.panels.get(&name).map(|e| e.id) else {
+            return;
+        };
+        let Some(doc) = self.session.document(id) else {
+            return;
+        };
+        let cc = doc.view().buffer().change_count();
+        if self.panel_version == Some((id, cc)) {
+            return;
+        }
+        let text = doc.view().buffer().text();
+        let lines: Vec<String> = text
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+            .collect();
+        let look = self.output_look();
+        self.panel_version = Some((id, cc));
         if let Some(v) = self.ui.widget_mut::<OutputView>(self.n.output) {
             v.set_lines(lines);
-            v.set_error_lines(errors);
-            v.set_look(
-                colors.background,
-                Rgba::WHITE.with_alpha(215).over(colors.background),
-                Some(family),
-                size,
-            );
+            v.set_error_lines(std::iter::empty());
+            v.set_look(look.0, look.1, look.2, look.3);
         }
     }
 
@@ -1876,11 +2030,16 @@ impl Shell {
 
     /// Closes the overlay, undoing a symbol preview (cancel).
     fn hide_overlay(&mut self) {
-        self.close_overlay(true);
+        self.close_overlay(true, true);
     }
 
-    fn close_overlay(&mut self, restore: bool) {
+    /// `cancel`: the overlay was dismissed (a plugin panel's select token
+    /// then fires with `-1`); false when a row was accepted.
+    fn close_overlay(&mut self, restore: bool, cancel: bool) {
         if let Some(o) = self.overlay.take() {
+            if cancel && let OverlayKind::Plugin(p) = &o.kind {
+                self.queue_plugin_callback(p.select_token, json!([-1]));
+            }
             if let Some(p) = &o.picker {
                 // Dismissed without a selection: restore the view-local value
                 // the preview replaced.
@@ -1930,7 +2089,7 @@ impl Shell {
         match kind {
             OverlayKind::Palette => self.open_palette(),
             OverlayKind::Goto => self.open_goto(&initial),
-            OverlayKind::Picker | OverlayKind::Menu => {}
+            OverlayKind::Picker | OverlayKind::Menu | OverlayKind::Plugin(_) => {}
         }
     }
 
@@ -2294,16 +2453,24 @@ impl Shell {
     }
 
     fn overlay_select(&mut self, index: usize) {
-        let Some(target) = self
+        let plugin = match self.overlay.as_ref().map(|o| &o.kind) {
+            Some(OverlayKind::Plugin(p)) => Some(*p),
+            _ => None,
+        };
+        let target = self
             .overlay
             .as_ref()
             .and_then(|o| o.targets.get(index))
-            .cloned()
-        else {
+            .cloned();
+        self.close_overlay(false, false);
+        if let Some(p) = plugin {
+            // A plugin quick panel: the done token fires with the index.
+            self.queue_plugin_callback(p.select_token, json!([index]));
             return;
-        };
-        self.close_overlay(false);
-        self.run_target(&target);
+        }
+        if let Some(t) = target {
+            self.run_target(&t);
+        }
     }
 
     fn run_target(&mut self, t: &Target) {
@@ -2360,6 +2527,129 @@ impl Shell {
             .set_selection(Selection::from_regions([Region::point(pt)]));
         self.follow = true;
         self.frame = None;
+    }
+
+    // ---- plugin panels -----------------------------------------------------------
+
+    /// Queues a `callback` notification for the plugin host: `(token, args)`.
+    /// The host flushes the queue from the event loop
+    /// ([`crate::plugins::PluginHost::after_input`]).
+    pub fn queue_plugin_callback(&mut self, token: u64, args: Value) {
+        self.plugin_callbacks.push((token, args));
+    }
+
+    /// The queued `callback` notifications, taken.
+    pub fn take_plugin_callbacks(&mut self) -> Vec<(u64, Value)> {
+        std::mem::take(&mut self.plugin_callbacks)
+    }
+
+    /// Opens a plugin quick panel (`window.show_quick_panel`) over `items`.
+    /// `select_token` gets `[index]` on accept and `[-1]` when the panel is
+    /// cancelled (including by a newer overlay opening); `highlight_token`,
+    /// if any, `[index]` per highlight change. `selected_index` is the
+    /// initially highlighted original item index (`-1`: the first).
+    pub fn open_plugin_quick_panel(
+        &mut self,
+        items: Vec<QuickPanelItem>,
+        selected_index: i64,
+        placeholder: &str,
+        select_token: u64,
+        highlight_token: Option<u64>,
+    ) {
+        // Only one overlay at a time: this cancels the previous one (its
+        // select token fires with -1).
+        self.hide_overlay();
+        self.session.hide_popup();
+        self.open_overlay(
+            Overlay {
+                kind: OverlayKind::Plugin(PluginQuick {
+                    select_token,
+                    highlight_token,
+                }),
+                panel: self.n.root,
+                targets: Vec::new(),
+                query: String::new(),
+                mode: GotoQuery::Files,
+                entries: Vec::new(),
+                picker: None,
+                symbols: None,
+                saved: None,
+                previewed: false,
+            },
+            QuickPanel::new(items),
+            "",
+            placeholder,
+        );
+        if selected_index >= 0
+            && let Some(o) = &self.overlay
+            && let Some(p) = self.ui.widget_mut::<QuickPanel>(o.panel)
+        {
+            p.select_original(selected_index as usize);
+        }
+    }
+
+    /// `window.create_output_panel`: a hidden scratch document named `name`
+    /// (no tab, not in `window.views()`), shown while its panel is visible.
+    /// Returns its id; an existing panel of that name is returned as is.
+    pub fn create_output_panel(&mut self, name: &str, unlisted: bool) -> DocId {
+        if let Some(e) = self.panels.get(name) {
+            return e.id;
+        }
+        let doc = self.session.new_scratch_doc(name, "");
+        let id = self.session.add_hidden_doc(doc);
+        self.panels
+            .insert(name.to_owned(), PanelEntry { id, unlisted });
+        id
+    }
+
+    /// The document of the output panel `name`, if it exists.
+    pub fn panel_doc(&self, name: &str) -> Option<DocId> {
+        self.panels.get(name).map(|e| e.id)
+    }
+
+    /// The panel name (`"exec"`) whose document is `id`, if any.
+    pub fn panel_name_of(&self, id: DocId) -> Option<String> {
+        self.panels
+            .iter()
+            .find(|(_, e)| e.id == id)
+            .map(|(n, _)| n.clone())
+    }
+
+    /// `window.destroy_output_panel`: drops the panel and its document (and
+    /// hides the panel if it was shown).
+    pub fn destroy_output_panel(&mut self, name: &str) {
+        if let Some(e) = self.panels.remove(name) {
+            if self.output_source == OutputSource::Panel(name.to_string()) {
+                self.hide_panel();
+            }
+            self.session.remove_hidden_doc(e.id);
+        }
+    }
+
+    /// `window.panels`: the listed panels, as `"output.NAME"`.
+    pub fn panel_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .panels
+            .iter()
+            .filter(|(_, e)| !e.unlisted)
+            .map(|(n, _)| format!("output.{n}"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// `window.active_panel`: the shown panel's name, e.g. `"output.exec"`.
+    pub fn active_panel(&self) -> Option<String> {
+        self.active_panel.clone()
+    }
+
+    /// The lines the output panel widget currently shows (tests).
+    #[cfg(test)]
+    pub fn output_panel_lines(&self) -> Vec<String> {
+        self.ui
+            .widget::<OutputView>(self.n.output)
+            .map(|v| v.lines().to_vec())
+            .unwrap_or_default()
     }
 
     // ---- input: pointer ---------------------------------------------------------------
@@ -2777,6 +3067,74 @@ impl Shell {
     /// Scroll the editor by line-based wheel steps: `lines` of text lines.
     pub fn line_height_px(&self) -> f32 {
         frame::line_height(self.session.font(), self.scale)
+    }
+
+    // ---- plugin API geometry (view.* viewport methods) --------------------------------
+
+    /// The layout context of document `doc`'s view for the plugin API:
+    /// font, scale, the document's scroll, and the editor's size/origin in
+    /// the window. `None` if the document is not open. Without a window
+    /// layout the size falls back to the window's `size_px`.
+    pub fn view_geom(&self, doc: DocId) -> Option<crate::plugins::geom::ViewGeom> {
+        let ses = &self.session;
+        let d = ses.document(doc)?;
+        Some(crate::plugins::geom::ViewGeom {
+            font: ses.font().clone(),
+            scale: self.scale,
+            scroll_px: ses.scroll_of(doc),
+            size_px: self.editor_size(),
+            origin_px: self.origin(),
+            gutter: true,
+            fold_buttons: d.fold_buttons(),
+        })
+    }
+
+    /// Sets document `doc`'s scroll (physical px), stops caret following and
+    /// drops the built frame.
+    pub fn set_view_scroll(&mut self, doc: DocId, scroll: (f32, f32)) {
+        self.session.set_scroll_of(doc, scroll);
+        self.follow = false;
+        self.frame = None;
+        self.side_dirty = true;
+    }
+
+    /// `view.set_viewport_position`: scrolls `doc` to `xy` (DIPs).
+    pub fn plugin_set_viewport_position(&mut self, doc: DocId, xy: (f32, f32)) {
+        let Some(g) = self.view_geom(doc) else {
+            return;
+        };
+        let scroll = self.session.document(doc).map_or((0.0, 0.0), |d| {
+            crate::plugins::geom::clamp_viewport_scroll(d, &g, xy)
+        });
+        self.set_view_scroll(doc, scroll);
+    }
+
+    /// `view.show`: scrolls `doc` minimally to reveal `region`.
+    pub fn plugin_show(
+        &mut self,
+        doc: DocId,
+        region: Region,
+        show_surrounds: bool,
+        keep_to_left: bool,
+    ) {
+        let Some(g) = self.view_geom(doc) else {
+            return;
+        };
+        let scroll = self.session.document(doc).map_or((0.0, 0.0), |d| {
+            crate::plugins::geom::scroll_to_reveal(d, &g, region, show_surrounds, keep_to_left)
+        });
+        self.set_view_scroll(doc, scroll);
+    }
+
+    /// `view.show_at_center`: scrolls `doc` so `region` is centered.
+    pub fn plugin_show_at_center(&mut self, doc: DocId, region: Region) {
+        let Some(g) = self.view_geom(doc) else {
+            return;
+        };
+        let scroll = self.session.document(doc).map_or((0.0, 0.0), |d| {
+            crate::plugins::geom::scroll_to_center(d, &g, region)
+        });
+        self.set_view_scroll(doc, scroll);
     }
 
     // ---- input: editor mouse -----------------------------------------------------------
@@ -3351,6 +3709,110 @@ mod tests {
         assert_eq!(f.s.overlay_rows().len(), 1);
     }
 
+    fn plugin_items() -> Vec<QuickPanelItem> {
+        vec![
+            QuickPanelItem::new("alpha"),
+            QuickPanelItem::new("beta").with_details(["a detail"]),
+            QuickPanelItem::new("gamma")
+                .with_annotation("ann")
+                .with_kind("f", "function"),
+        ]
+    }
+
+    #[test]
+    fn plugin_quick_panel_highlight_select_and_cancel() {
+        let mut f = fx(FILES, true);
+        f.s.open_plugin_quick_panel(plugin_items(), 1, "pick one", 11, Some(12));
+        assert!(f.s.overlay_visible());
+        assert_eq!(f.s.overlay_rows(), ["alpha", "beta", "gamma"]);
+        // The initial highlight (selected_index = 1) is reported once the
+        // actions are processed.
+        f.s.process_actions();
+        assert_eq!(f.s.take_plugin_callbacks(), vec![(12, json!([1]))]);
+        // Moving the highlight reports it; filtering keeps the original index.
+        f.key("down");
+        assert_eq!(f.s.take_plugin_callbacks(), vec![(12, json!([2]))]);
+        f.typ("alp");
+        assert_eq!(f.s.overlay_rows(), ["alpha"]);
+        f.s.take_plugin_callbacks();
+        // Enter accepts: the select token fires with the original index.
+        f.key("enter");
+        assert!(!f.s.overlay_visible());
+        assert_eq!(f.s.take_plugin_callbacks(), vec![(11, json!([0]))]);
+        // Escape cancels: the select token fires with -1.
+        f.s.open_plugin_quick_panel(plugin_items(), -1, "pick", 21, None);
+        f.key("escape");
+        assert!(!f.s.overlay_visible());
+        assert_eq!(f.s.take_plugin_callbacks(), vec![(21, json!([-1]))]);
+        // Opening a new panel cancels the open one (its token fires -1).
+        f.s.open_plugin_quick_panel(plugin_items(), -1, "pick", 31, None);
+        f.s.open_plugin_quick_panel(plugin_items(), -1, "pick", 32, None);
+        assert_eq!(f.s.take_plugin_callbacks(), vec![(31, json!([-1]))]);
+        f.key("escape");
+        assert_eq!(f.s.take_plugin_callbacks(), vec![(32, json!([-1]))]);
+        // A native overlay cancels a plugin panel the same way.
+        f.s.open_plugin_quick_panel(plugin_items(), -1, "pick", 41, None);
+        f.run("show_overlay", json!({"overlay": "command_palette"}));
+        assert!(f.s.overlay_visible());
+        assert_eq!(f.s.take_plugin_callbacks(), vec![(41, json!([-1]))]);
+    }
+
+    #[test]
+    fn plugin_output_panel_lifecycle_and_display() {
+        let mut f = fx(FILES, true);
+        let tabs = f.s.session.doc_ids();
+        let id = f.s.create_output_panel("log", false);
+        // A hidden document: no tab, not among the window's views.
+        assert!(!f.s.session.window().contains(id));
+        assert_eq!(f.s.session.doc_ids(), tabs);
+        assert_eq!(f.s.panel_doc("log"), Some(id));
+        assert_eq!(f.s.panel_doc("nope"), None);
+        assert_eq!(f.s.panel_names(), ["output.log"]);
+        // Unlisted panels are not listed.
+        f.s.create_output_panel("secret", true);
+        assert_eq!(f.s.panel_names(), ["output.log"]);
+        // It is a writable scratch document.
+        let doc = f.s.session.document_mut(id).unwrap();
+        doc.view_mut().edit_replace(Region::point(0), "one\ntwo\n");
+        assert!(doc.is_scratch());
+        // show_panel shows it in the output widget and reports active_panel.
+        f.run("show_panel", json!({"panel": "output.log"}));
+        assert!(f.s.output_panel_visible());
+        assert_eq!(f.s.active_panel().as_deref(), Some("output.log"));
+        assert_eq!(f.s.output_panel_lines(), ["one", "two", ""]);
+        // Edits refresh the display (change count).
+        f.s.session
+            .document_mut(id)
+            .unwrap()
+            .view_mut()
+            .edit_replace(Region::point(8), "three\n");
+        f.s.sync_output_panel();
+        assert_eq!(f.s.output_panel_lines(), ["one", "two", "three", ""]);
+        // toggle hides it again.
+        f.run("show_panel", json!({"panel": "output.log", "toggle": true}));
+        assert!(!f.s.output_panel_visible());
+        assert_eq!(f.s.active_panel(), None);
+        // The build panel still works and takes over the widget.
+        f.run("show_panel", json!({"panel": "output.exec"}));
+        assert!(f.s.output_panel_visible());
+        assert_eq!(f.s.active_panel().as_deref(), Some("output.exec"));
+        // hide_panel clears the active panel.
+        f.run("hide_panel", Value::Null);
+        assert!(!f.s.output_panel_visible());
+        assert_eq!(f.s.active_panel(), None);
+        // destroy drops the document and hides a shown panel.
+        f.run("show_panel", json!({"panel": "output.log"}));
+        assert!(f.s.output_panel_visible());
+        f.s.destroy_output_panel("log");
+        assert_eq!(f.s.panel_doc("log"), None);
+        assert!(f.s.session.document(id).is_none());
+        assert!(!f.s.output_panel_visible());
+        assert_eq!(f.s.active_panel(), None);
+        // An unknown output panel is a no-op with a log line.
+        f.run("show_panel", json!({"panel": "output.unknown"}));
+        assert!(!f.s.output_panel_visible());
+    }
+
     const RS: &[(&str, &str)] = &[
         (
             "a.rs",
@@ -3626,6 +4088,93 @@ mod tests {
         for hidden in ["target", ".git", "junk.pyc"] {
             assert!(!labels.contains(&hidden.to_string()), "{hidden} shown");
         }
+    }
+
+    #[test]
+    fn plugin_statuses_show_in_the_status_bar_sorted_by_key() {
+        let mut f = fx(FILES, false);
+        {
+            let doc = &mut f.s.session.doc;
+            doc.set_plugin_status("zz".into(), "last".into());
+            doc.set_plugin_status("aa".into(), "first".into());
+            doc.set_plugin_status("mm".into(), "mid".into());
+        }
+        let list = f.s.paint();
+        let texts: Vec<&str> = list
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                hl_ui::DrawCmd::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let at = |t: &str| texts.iter().position(|x| *x == t).unwrap();
+        // Sorted by key, before the built-in position text.
+        assert!(at("first") < at("mid") && at("mid") < at("last"));
+        assert!(at("last") < at("Line 1, Column 1"));
+        // The widget holds them sorted too.
+        let sb = f.s.ui.widget::<StatusBar>(f.s.n.status).unwrap();
+        let keys: Vec<&str> = sb.statuses().map(|(k, _)| k).collect();
+        assert_eq!(keys, ["aa", "mm", "zz"]);
+        // Erasing one updates the bar on the next paint.
+        f.s.session.doc.erase_plugin_status("mm");
+        let list = f.s.paint();
+        assert!(
+            !list
+                .cmds
+                .iter()
+                .any(|c| matches!(c, hl_ui::DrawCmd::Text { text, .. } if text == "mid"))
+        );
+    }
+
+    #[test]
+    fn plugin_regions_reach_the_frame_minimap_and_follow_edits() {
+        use hl_render::{GutterIcon, RegionDraw};
+        let mut f = fx(FILES, false);
+        {
+            let doc = &mut f.s.session.doc;
+            doc.add_plugin_regions(
+                "err".into(),
+                vec![hl_text::Region::new(0, 5), hl_text::Region::new(6, 6)],
+                "region.redish".into(),
+                "bookmark".into(),
+                0,
+            );
+            doc.add_plugin_regions(
+                "ghost".into(),
+                vec![hl_text::Region::new(0, 1)],
+                "".into(),
+                "".into(),
+                512 | 2, // HIDDEN | HIDE_ON_MINIMAP
+            );
+        }
+        f.s.paint();
+        let (_, fr) = f.s.editor_frame().unwrap();
+        // a.txt is "alpha\nbeta\ngamma\n": line 0 is [0, 5).
+        let l0 = fr.lines.iter().find(|l| l.number == 0).unwrap();
+        assert!(
+            l0.decorations
+                .iter()
+                .any(|d| d.range == (0, 5) && d.draw == RegionDraw::FillOutline)
+        );
+        // The empty region (6, 6) has no DRAW_EMPTY: not drawn.
+        assert!(!l0.decorations.iter().any(|d| d.range.0 == 6));
+        assert_eq!(l0.gutter_icon.map(|(i, _)| i), Some(GutterIcon::Bookmark));
+        // HIDDEN draws nothing anywhere: exactly one decoration in the frame.
+        assert_eq!(
+            fr.lines.iter().flat_map(|l| l.decorations.iter()).count(),
+            1
+        );
+        // On the minimap too (the HIDE_ON_MINIMAP set is skipped).
+        let m = fr.minimap.as_ref().expect("minimap shown");
+        assert_eq!(m.rows[0].decos.len(), 1);
+        assert_eq!((m.rows[0].decos[0].0, m.rows[0].decos[0].1), (0, 5));
+        // An edit moves the regions in the next frame.
+        f.run("insert", json!({"characters": "xy"}));
+        f.s.paint();
+        let (_, fr) = f.s.editor_frame().unwrap();
+        let l0 = fr.lines.iter().find(|l| l.number == 0).unwrap();
+        assert!(l0.decorations.iter().any(|d| d.range == (2, 7)));
     }
 
     #[test]

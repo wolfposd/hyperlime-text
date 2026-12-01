@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 
 use hl_ui::widgets::quick_panel::{QuickPanel, QuickPanelItem};
 use hl_ui::{NodeId, Point, Rect};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{GotoQuery, OPEN_FILES, Overlay, OverlayKind, Shell, Target};
 use crate::input_panel::{self, InputPanel};
@@ -50,13 +50,23 @@ pub(super) enum InputKind {
     NewFolder(PathBuf),
     /// Rename this path.
     Rename(PathBuf),
+    /// A plugin's `window.show_input_panel`: Enter fires `done` with the
+    /// text, every change `change` with the text, Escape or a click outside
+    /// `cancel` (all as `callback` notifications to the host).
+    Plugin {
+        done: u64,
+        change: Option<u64>,
+        cancel: u64,
+        /// The input generation the change callback was last sent for.
+        sent_generation: u64,
+    },
 }
 
 /// The open input panel.
 #[derive(Debug)]
 pub(super) struct InputState {
-    node: NodeId,
-    kind: InputKind,
+    pub(super) node: NodeId,
+    pub(super) kind: InputKind,
 }
 
 /// The row text of an entry: check column, caption, submenu arrow.
@@ -290,6 +300,37 @@ impl Shell {
 
     // ---- input panel ---------------------------------------------------------
 
+    /// Opens a plugin input panel (`window.show_input_panel`) above the
+    /// status bar. There is no input view behind it this wave (the panel is
+    /// a widget), so the API returns `0`.
+    pub fn open_plugin_input(
+        &mut self,
+        caption: &str,
+        initial: &str,
+        done: u64,
+        change: Option<u64>,
+        cancel: u64,
+    ) {
+        self.open_input(
+            InputKind::Plugin {
+                done,
+                change,
+                cancel,
+                sent_generation: 0,
+            },
+            caption,
+            initial,
+        );
+        // The initial text is not a change: start from its generation.
+        if let Some(i) = &mut self.input
+            && let InputKind::Plugin {
+                sent_generation, ..
+            } = &mut i.kind
+        {
+            *sent_generation = input_panel::InputPanel::generation(&self.ui, i.node).unwrap_or(0);
+        }
+    }
+
     /// Opens the input panel above the status bar.
     fn open_input(&mut self, kind: InputKind, prompt: &str, initial: &str) {
         self.hide_overlay();
@@ -312,9 +353,13 @@ impl Shell {
         self.ensure_layout();
     }
 
-    /// Closes the input panel without doing anything.
+    /// Closes the input panel without doing anything. A plugin input panel
+    /// is cancelled: its `cancel` token fires.
     pub(super) fn close_input(&mut self) {
         if let Some(i) = self.input.take() {
+            if let InputKind::Plugin { cancel, .. } = i.kind {
+                self.queue_plugin_callback(cancel, json!([]));
+            }
             self.ui.remove(i.node);
             self.ui.set_focus(Some(self.n.embed));
             self.frame = None;
@@ -339,6 +384,20 @@ impl Shell {
         let Some(state) = self.input.as_ref() else {
             return;
         };
+        if matches!(state.kind, InputKind::Plugin { .. }) {
+            // A plugin input panel: the done token fires with the text (no
+            // cancel token, the panel is accepted).
+            let state = self.input.take().unwrap();
+            let text = InputPanel::text(&self.ui, state.node).unwrap_or_default();
+            let InputKind::Plugin { done, .. } = state.kind else {
+                return;
+            };
+            self.ui.remove(state.node);
+            self.ui.set_focus(Some(self.n.embed));
+            self.frame = None;
+            self.queue_plugin_callback(done, json!([text]));
+            return;
+        }
         let text = InputPanel::text(&self.ui, state.node).unwrap_or_default();
         let kind = state.kind.clone();
         if let Err(e) = sidebar_ops::validate_name(&text) {
@@ -370,6 +429,8 @@ impl Shell {
                 }
                 Err(e) => self.set_message(e),
             },
+            // Handled (and returned) before the name validation above.
+            InputKind::Plugin { .. } => {}
         }
     }
 
@@ -462,7 +523,7 @@ mod tests {
                 .find(|&i| p.items()[i].trigger.contains(needle))
                 .unwrap_or_else(|| panic!("no row {needle} in {:?}", self.rows()));
             let target = self.s.overlay.as_ref().unwrap().targets[i].clone();
-            self.s.close_overlay(false);
+            self.s.close_overlay(false, false);
             self.s.run_target(&target);
         }
         /// Fills the input panel and presses Enter.
@@ -760,6 +821,35 @@ mod tests {
         assert!(!root.join("fresh2").exists());
         // The new entries show in the tree.
         assert!(f.listed().contains(&root.join("fresh")));
+    }
+
+    #[test]
+    fn plugin_input_panel_done_change_and_cancel() {
+        let mut f = fx();
+        f.s.open_plugin_input("Name:", "ab", 41, Some(42), 43);
+        assert!(f.s.input_open());
+        // The initial text is not reported as a change.
+        f.s.process_actions();
+        assert_eq!(f.s.take_plugin_callbacks(), vec![]);
+        // Typing reports on_change with the current text (the initial text
+        // is selected, so typing replaces it).
+        f.typ("c");
+        assert_eq!(f.s.take_plugin_callbacks(), vec![(42, json!(["c"]))]);
+        // Enter reports on_done with the text (and no cancel).
+        f.key("enter");
+        assert!(!f.s.input_open());
+        assert_eq!(f.s.take_plugin_callbacks(), vec![(41, json!(["c"]))]);
+        // Escape reports on_cancel.
+        f.s.open_plugin_input("Name:", "", 51, None, 53);
+        f.key("escape");
+        assert!(!f.s.input_open());
+        assert_eq!(f.s.take_plugin_callbacks(), vec![(53, json!([]))]);
+        // Opening a new panel cancels the open one.
+        f.s.open_plugin_input("A:", "", 61, None, 63);
+        f.s.open_plugin_input("B:", "", 64, None, 65);
+        assert_eq!(f.s.take_plugin_callbacks(), vec![(63, json!([]))]);
+        f.key("escape");
+        assert_eq!(f.s.take_plugin_callbacks(), vec![(65, json!([]))]);
     }
 
     #[test]

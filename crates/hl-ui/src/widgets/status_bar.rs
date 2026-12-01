@@ -366,6 +366,17 @@ impl StatusBar {
         self.statuses.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 
+    /// The status entries map (sorted by key when shown).
+    pub fn status_entries(&self) -> &BTreeMap<String, String> {
+        &self.statuses
+    }
+
+    /// Replace all status entries at once (shown sorted by key), e.g. from
+    /// the active view's `view.set_status` map.
+    pub fn set_status_entries(&mut self, entries: &BTreeMap<String, String>) {
+        self.statuses = entries.clone();
+    }
+
     // ---- caret position ----
 
     /// Set the caret position text shown after the status entries, e.g.
@@ -603,4 +614,63 @@ impl Widget for StatusBar {
     }
 
     widget_any!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bar() -> StatusBar {
+        let mut b = StatusBar::new();
+        b.set_message("msg", Duration::from_secs(60));
+        b.set_position("Line 1, Column 1");
+        b.set_syntax("Rust");
+        b
+    }
+
+    #[test]
+    fn status_entries_are_shown_sorted_by_key_after_the_message() {
+        let mut b = bar();
+        let mut entries = BTreeMap::new();
+        entries.insert("zz".to_string(), "last".to_string());
+        entries.insert("aa".to_string(), "first".to_string());
+        entries.insert("mm".to_string(), "mid".to_string());
+        b.set_status_entries(&entries);
+        assert_eq!(
+            b.statuses().map(|(k, _)| k).collect::<Vec<_>>(),
+            ["aa", "mm", "zz"]
+        );
+        let items = b.raw_items();
+        let texts: Vec<&str> = items.iter().map(|r| r.text.as_str()).collect();
+        // message, statuses (sorted), position, then the right segments.
+        assert_eq!(
+            texts,
+            ["msg", "first", "mid", "last", "Line 1, Column 1", "Rust"]
+        );
+        // set_status still adds one entry (and erases on empty text).
+        b.set_status("bb", "second");
+        assert_eq!(b.status("bb"), Some("second"));
+        b.set_status("bb", "");
+        assert_eq!(b.status("bb"), None);
+        // Replacing the entries drops the old ones.
+        let mut one = BTreeMap::new();
+        one.insert("aa".to_string(), "only".to_string());
+        b.set_status_entries(&one);
+        assert_eq!(b.statuses().collect::<Vec<_>>(), [("aa", "only")]);
+    }
+
+    #[test]
+    fn narrow_bar_drops_status_entries_highest_key_first() {
+        let mut b = StatusBar::new();
+        b.set_status("a", "AAAA");
+        b.set_status("b", "BBBB");
+        b.set_position("P");
+        let items = b.raw_items();
+        // 10 px per char, 30 px available, 4 px gap: only "P" fits.
+        let placed = place(items, 30.0, 4.0, &mut |t: &str| {
+            t.chars().count() as f32 * 10.0
+        });
+        let texts: Vec<&str> = placed.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts, ["P"]);
+    }
 }

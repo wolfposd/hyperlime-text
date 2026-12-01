@@ -12,7 +12,7 @@ use glyphon::{
 };
 use hl_style::{Rgba, StyledSpan};
 
-use crate::frame::{FoldButton, FontConfig, FrameLine, TextViewFrame};
+use crate::frame::{FoldButton, FontConfig, FrameLine, GutterIcon, RegionDraw, TextViewFrame};
 use crate::rects::{RectInstance, RectPipeline};
 use crate::wrap::{self, WrapRows};
 
@@ -28,6 +28,8 @@ pub const FOLD_COLUMN: f32 = 14.0;
 const CARET_WIDTH: f32 = 2.0;
 /// Minimum number of digits reserved in the gutter.
 const MIN_GUTTER_DIGITS: usize = 3;
+/// Alpha of a plugin region's fill (the outline keeps full alpha).
+const DECO_FILL_ALPHA: u8 = 0x50;
 /// Fonts preferred (in order) when `FontConfig::family` is `None`.
 const PREFERRED_MONO: &[&str] = &[
     "SF Mono",
@@ -516,6 +518,90 @@ impl TextViewRenderer {
                 push(&mut over, x0, y0 + t, x0 + t, y1 - t, c);
                 push(&mut over, x1 - t, y0 + t, x1, y1 - t, c);
             }
+            for d in &line.decorations {
+                let (a, b) = (d.range.0.clamp(rs, re), d.range.1.clamp(rs, re));
+                let (x0, x1) = (bx(a), bx(b));
+                match d.draw {
+                    RegionDraw::FillOutline | RegionDraw::Fill => {
+                        push(
+                            &mut under,
+                            x0,
+                            top,
+                            x1,
+                            bottom,
+                            d.color.with_alpha(DECO_FILL_ALPHA),
+                        );
+                    }
+                    _ => {}
+                }
+                match d.draw {
+                    RegionDraw::Fill => {}
+                    RegionDraw::FillOutline | RegionDraw::Outline => {
+                        let (y0, y1) = (top.round(), bottom.round());
+                        let t = underline_h;
+                        let c = d.color;
+                        push(&mut over, x0, y0, x1, y0 + t, c);
+                        push(&mut over, x0, y1 - t, x1, y1, c);
+                        push(&mut over, x0, y0 + t, x0 + t, y1 - t, c);
+                        push(&mut over, x1 - t, y0 + t, x1, y1 - t, c);
+                    }
+                    RegionDraw::SolidUnderline => {
+                        let y = top + sl.baseline + (g.font_px * 0.1).round().max(1.0);
+                        push(&mut over, x0, y, x1, y + underline_h, d.color);
+                    }
+                    RegionDraw::StippledUnderline => {
+                        let y = top + sl.baseline + (g.font_px * 0.1).round().max(1.0);
+                        let seg = (2.0 * scale).round().max(1.0);
+                        let mut x = x0;
+                        while x < x1 {
+                            let e = (x + seg).min(x1);
+                            push(&mut over, x, y, e, y + underline_h, d.color);
+                            x = e + seg;
+                        }
+                    }
+                    RegionDraw::SquigglyUnderline => {
+                        // A zigzag of small rects under the baseline.
+                        let y = top + sl.baseline + (g.font_px * 0.1).round().max(1.0);
+                        let amp = scale.max(1.0);
+                        let seg = (2.0 * scale).round().max(1.0);
+                        let mut x = x0;
+                        let mut k = 0;
+                        while x < x1 {
+                            let e = (x + seg).min(x1);
+                            let (ya, yb) = if k % 2 == 0 {
+                                (y, y + amp)
+                            } else {
+                                (y + amp, y)
+                            };
+                            push(&mut over, x, ya, e, yb + underline_h, d.color);
+                            x = e;
+                            k += 1;
+                        }
+                    }
+                    RegionDraw::EmptyBox => {
+                        // A one-cell outline box, inset vertically.
+                        let (x1, y0, y1) = (
+                            x0 + cell_w,
+                            top + (g.line_height * 0.2).round(),
+                            bottom - (g.line_height * 0.2).round(),
+                        );
+                        let t = underline_h;
+                        let c = d.color;
+                        push(&mut over, x0, y0, x1, y0 + t, c);
+                        push(&mut over, x0, y1 - t, x1, y1, c);
+                        push(&mut over, x0, y0 + t, x0 + t, y1 - t, c);
+                        push(&mut over, x1 - t, y0 + t, x1, y1 - t, c);
+                    }
+                    RegionDraw::EmptyOverwrite => {
+                        push(&mut over, x0, top, x0 + cell_w, bottom, d.color);
+                    }
+                }
+            }
+            if let Some((icon, c)) = line.gutter_icon {
+                let cy = (top + bottom) / 2.0;
+                let cx = (GUTTER_PAD * scale).round() + 3.0 * scale;
+                gutter_icon(&mut over, &raw, icon, cx, cy, scale, c);
+            }
             let eol_here = line.selection_eol && line.last_row;
             let mut tail_done = !eol_here;
             for &(a, b) in &line.selections {
@@ -563,6 +649,11 @@ impl TextViewRenderer {
                     continue;
                 }
                 for &(a, b, c) in &row.runs {
+                    let x0 = left + a as f32 * m.char_px;
+                    let x1 = (left + b as f32 * m.char_px).min(w as f32);
+                    raw(&mut over, x0, y, x1, y + bh, c.with_alpha(m.run_alpha));
+                }
+                for &(a, b, c) in &row.decos {
                     let x0 = left + a as f32 * m.char_px;
                     let x1 = (left + b as f32 * m.char_px).min(w as f32);
                     raw(&mut over, x0, y, x1, y + bh, c.with_alpha(m.run_alpha));
@@ -879,6 +970,44 @@ fn marker_box(
         c,
     );
     push(out, x0, y0 + r, x1, y1 - r, c);
+}
+
+/// A plugin region's gutter icon, centred on `(cx, cy)` with half-size
+/// `half = 3 * scale`: a filled dot, a ring, a bookmark ribbon (a filled box
+/// with a notch at the bottom) or a cross (a plus sign).
+fn gutter_icon(
+    out: &mut Vec<RectInstance>,
+    raw: &Push<'_>,
+    icon: GutterIcon,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    c: Rgba,
+) {
+    let half = (3.0 * scale).round().max(2.0);
+    let t = scale.round().max(1.0);
+    let (x0, x1) = (cx - half, cx + half + 1.0);
+    let (y0, y1) = (cy - half, cy + half + 1.0);
+    match icon {
+        GutterIcon::Dot => raw(out, x0, y0, x1, y1, c),
+        GutterIcon::Circle => {
+            raw(out, x0, y0, x1, y0 + t, c);
+            raw(out, x0, y1 - t, x1, y1, c);
+            raw(out, x0, y0 + t, x0 + t, y1 - t, c);
+            raw(out, x1 - t, y0 + t, x1, y1 - t, c);
+        }
+        GutterIcon::Bookmark => {
+            // Filled box, with the bottom third split around a notch.
+            let ny = y0 + 2.0 * (y1 - y0) / 3.0;
+            raw(out, x0, y0, x1, ny, c);
+            raw(out, x0, ny, (x0 + x1) / 2.0 - t / 2.0, y1, c);
+            raw(out, (x0 + x1) / 2.0 + t / 2.0, ny, x1, y1, c);
+        }
+        GutterIcon::Cross => {
+            raw(out, cx - t / 2.0, y0, cx + t / 2.0 + 1.0, y1, c);
+            raw(out, x0, cy - t / 2.0, x1, cy + t / 2.0 + 1.0, c);
+        }
+    }
 }
 
 fn to_glyphon(c: Rgba) -> Color {

@@ -1,6 +1,8 @@
-//! A document: view, highlighter, path, file format and syntax.
+//! A document: view, highlighter, path, file format, syntax and the
+//! decorations plugins put on it (`view.set_status` / `view.add_regions`).
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,15 +12,31 @@ use std::sync::Arc;
 use hl_buffer::io::{self as bio, FileFormat};
 use hl_style::ViewColors;
 use hl_syntax::{ColorScheme, SyntaxId, Syntaxes};
-use hl_text::Change;
+use hl_text::{Change, Region};
 use hl_view::{CommandResult, View};
 use serde_json::Value;
 
-use crate::frame::{self, Metrics, Preedit, Viewport};
+use crate::frame::{self, Metrics, Preedit, Viewport, region_flags};
 use crate::highlight_worker::{Highlights, LineEdit};
 use crate::minimap;
 use crate::wrap::{self, RendererLayout};
 use hl_render::{FontConfig, TextViewFrame};
+
+/// A `view.add_regions` set stored on the document. The regions are mapped
+/// forward lazily through edits (see [`Document::plugin_decos`]).
+#[derive(Clone, Debug)]
+pub struct PluginRegions {
+    /// The regions as last mapped.
+    pub regions: Vec<Region>,
+    /// The buffer change count `regions` refer to.
+    pub change_count: u64,
+    /// The scope whose foreground colours the regions.
+    pub scope: String,
+    /// The gutter icon name (`""` for none).
+    pub icon: String,
+    /// The `sublime.DRAW_*` flags (see [`frame::region_flags`]).
+    pub flags: u32,
+}
 
 /// What a document needs to measure wrapped rows while running a command:
 /// the text metrics plus the geometry of the window showing it. Set by the
@@ -86,6 +104,10 @@ pub struct Document {
     minimap_override: Option<bool>,
     /// Layout of the minimap in the last frame (for clicks).
     minimap_layout: Option<minimap::Layout>,
+    /// `view.set_status` entries, shown in the status bar sorted by key.
+    plugin_statuses: BTreeMap<String, String>,
+    /// `view.add_regions` sets by key, mapped forward lazily.
+    plugin_regions: BTreeMap<String, PluginRegions>,
 }
 
 impl std::fmt::Debug for Document {
@@ -162,6 +184,8 @@ impl Document {
             minimap_setting: true,
             minimap_override: None,
             minimap_layout: None,
+            plugin_statuses: BTreeMap::new(),
+            plugin_regions: BTreeMap::new(),
             library: None,
             match_brackets: true,
         };
@@ -338,6 +362,11 @@ impl Document {
     /// follow wrapped rows when `word_wrap` is on.
     pub fn set_layout_env(&mut self, env: Option<LayoutEnv>) {
         self.layout_env = env;
+    }
+
+    /// How the window last measured this document's text, if it did.
+    pub fn layout_env(&self) -> Option<&LayoutEnv> {
+        self.layout_env.as_ref()
     }
 
     /// Replaces the colour scheme (and re-highlights).
@@ -644,6 +673,13 @@ impl Document {
             h / lh
         };
         let layout = minimap::Layout::new(minimap::Geometry::new(scale), total, top, view_lines, h);
+        // Plugin regions on the minimap (unless HIDE_ON_MINIMAP).
+        let decos = self.plugin_decos();
+        let mini: Vec<(Region, hl_style::Rgba)> = decos
+            .iter()
+            .filter(|d| d.flags & region_flags::HIDE_ON_MINIMAP == 0)
+            .map(|d| (d.region, d.color))
+            .collect();
         let hl = &self.highlights;
         f.minimap = Some(minimap::build(
             self.view.buffer(),
@@ -652,6 +688,7 @@ impl Document {
             colors,
             self.view.settings().tab_size,
             |l| hl.cached_line(l),
+            &mini,
         ));
         self.minimap_layout = Some(layout);
     }
@@ -757,9 +794,145 @@ impl Document {
         self.match_outline = outline;
     }
 
-    /// Drops the caret-line tint when `highlight_line` is off and draws the
-    /// match outlines.
-    fn apply_line_highlight(&self, f: &mut TextViewFrame) {
+    // ---- plugin decorations (view.set_status / view.add_regions) ----------
+
+    /// `view.set_status`: set the status entry `key` (an empty value erases
+    /// it). Shown in the status bar, sorted by key.
+    pub fn set_plugin_status(&mut self, key: String, value: String) {
+        if value.is_empty() {
+            self.plugin_statuses.remove(&key);
+        } else {
+            self.plugin_statuses.insert(key, value);
+        }
+    }
+
+    /// `view.erase_status`.
+    pub fn erase_plugin_status(&mut self, key: &str) {
+        self.plugin_statuses.remove(key);
+    }
+
+    /// The text of status entry `key` (`""` when unset).
+    pub fn plugin_status(&self, key: &str) -> &str {
+        self.plugin_statuses.get(key).map_or("", String::as_str)
+    }
+
+    /// All status entries, sorted by key.
+    pub fn plugin_statuses(&self) -> &BTreeMap<String, String> {
+        &self.plugin_statuses
+    }
+
+    /// `view.add_regions`: store the set `key`. The regions are mapped
+    /// forward through later edits (lazily, on read).
+    pub fn add_plugin_regions(
+        &mut self,
+        key: String,
+        regions: Vec<Region>,
+        scope: String,
+        icon: String,
+        flags: u32,
+    ) {
+        let change_count = self.view.buffer().change_count();
+        self.plugin_regions.insert(
+            key,
+            PluginRegions {
+                regions,
+                change_count,
+                scope,
+                icon,
+                flags,
+            },
+        );
+    }
+
+    /// `view.erase_regions`.
+    pub fn erase_plugin_regions(&mut self, key: &str) {
+        self.plugin_regions.remove(key);
+    }
+
+    /// The stored set `key`, if any.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn plugin_region(&self, key: &str) -> Option<&PluginRegions> {
+        self.plugin_regions.get(key)
+    }
+
+    /// `view.get_regions`: the regions of `key` mapped to the current text
+    /// (also updates the stored change count).
+    pub fn plugin_regions_mapped(&mut self, key: &str) -> Vec<Region> {
+        let Some(pr) = self.plugin_regions.get_mut(key) else {
+            return Vec::new();
+        };
+        let buf = self.view.buffer();
+        let now = buf.change_count();
+        if pr.change_count != now {
+            pr.regions = pr
+                .regions
+                .iter()
+                .map(|r| buf.transform_region(*r, pr.change_count))
+                .collect();
+            pr.change_count = now;
+        }
+        pr.regions.clone()
+    }
+
+    /// The regions of `key` mapped to the current text, without updating the
+    /// stored change count (for read-only contexts).
+    pub fn plugin_regions_mapped_ref(&self, key: &str) -> Vec<Region> {
+        let Some(pr) = self.plugin_regions.get(key) else {
+            return Vec::new();
+        };
+        let buf = self.view.buffer();
+        pr.regions
+            .iter()
+            .map(|r| buf.transform_region(*r, pr.change_count))
+            .collect()
+    }
+
+    /// Every plugin region of this document, mapped to the current text and
+    /// coloured by the active scheme's foreground for the region's scope.
+    pub fn plugin_decos(&mut self) -> Vec<frame::PluginDeco> {
+        let keys: Vec<String> = self.plugin_regions.keys().cloned().collect();
+        let mut out = Vec::new();
+        for k in keys {
+            let Some(pr) = self.plugin_regions.get_mut(&k) else {
+                continue;
+            };
+            let buf = self.view.buffer();
+            let now = buf.change_count();
+            if pr.change_count != now {
+                pr.regions = pr
+                    .regions
+                    .iter()
+                    .map(|r| buf.transform_region(*r, pr.change_count))
+                    .collect();
+                pr.change_count = now;
+            }
+            let color = self.scheme.style_for_scope(&pr.scope).foreground;
+            let icon = frame::gutter_icon(&pr.icon);
+            for r in &pr.regions {
+                out.push(frame::PluginDeco {
+                    region: *r,
+                    flags: pr.flags,
+                    color,
+                    icon,
+                });
+            }
+        }
+        out
+    }
+
+    /// Maps the plugin regions into `f` (text area) — called on every
+    /// layout, so the regions follow edits.
+    fn apply_plugin_decorations(&mut self, f: &mut TextViewFrame) {
+        let decos = self.plugin_decos();
+        if decos.is_empty() {
+            return;
+        }
+        frame::apply_plugin_decorations(f, &self.view, &decos);
+    }
+
+    /// Drops the caret-line tint when `highlight_line` is off, draws the
+    /// match outlines and the plugin regions.
+    fn apply_line_highlight(&mut self, f: &mut TextViewFrame) {
         if let (Some((pattern, opts)), None) = (&self.match_outline, &self.preedit) {
             let buf = self.view.buffer();
             let m = frame::visible_matches(buf, f, pattern, opts);
@@ -773,6 +946,7 @@ impl Document {
                 l.highlighted = false;
             }
         }
+        self.apply_plugin_decorations(f);
     }
 
     /// The word-wrapped variant of [`layout`](Self::layout).

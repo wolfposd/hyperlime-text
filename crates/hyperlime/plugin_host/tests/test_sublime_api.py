@@ -109,6 +109,67 @@ class ViewApiTests(HostTestCase):
         r = v.expand_by_class(6, sublime.CLASS_WORD_START | sublime.CLASS_WORD_END)
         self.assertEqual(r, Region(4, 11))
 
+    def test_find_by_class(self):
+        v = self.sub_view("foo.bar baz")
+        self.assertEqual(v.find_by_class(0, True, sublime.CLASS_PUNCTUATION_START), 3)
+        self.assertEqual(v.find_by_class(4, True, sublime.CLASS_WORD_START), 8)
+        self.assertEqual(v.find_by_class(11, True, sublime.CLASS_WORD_START), 11)
+        # backward from the end: last word start is 8
+        self.assertEqual(v.find_by_class(11, False, sublime.CLASS_WORD_START), 8)
+        self.assertEqual(v.find_by_class(0, False, sublime.CLASS_WORD_START), 0)
+        # separators are skipped
+        self.assertEqual(
+            v.find_by_class(0, True, sublime.CLASS_PUNCTUATION_START, separators="."),
+            11)
+
+    def test_classify(self):
+        v = self.sub_view("ab  cd\n\n")
+        self.assertEqual(v.classify(0), sublime.CLASS_WORD_START | sublime.CLASS_LINE_START)
+        self.assertEqual(v.classify(3), 0)  # between two spaces: no bits
+        self.assertEqual(v.classify(6), sublime.CLASS_WORD_END | sublime.CLASS_LINE_END)
+        self.assertEqual(v.classify(7), sublime.CLASS_LINE_START | sublime.CLASS_LINE_END
+                         | sublime.CLASS_EMPTY_LINE)
+
+    def test_viewport_and_layout(self):
+        v = self.sub_view("aaa\nbb\ncccc\ndd\n")
+        self.assertEqual(v.line_height(), 20.0)
+        self.assertEqual(v.em_width(), 10.0)
+        self.assertEqual(v.viewport_position(), (0.0, 0.0))
+        self.assertEqual(v.viewport_extent(), (1000.0, 700.0))
+        self.assertEqual(v.layout_extent(), (44.0 + 4 * 6.0, 5 * 20.0))  # trailing empty line
+        self.assertEqual(v.text_to_layout(9), (44.0 + 2 * 6.0, 2 * 20.0))  # "cccc" line, col 2
+        self.assertEqual(v.layout_to_text([44.0 + 2 * 6.0, 2 * 20.0]), 9)
+        self.assertEqual(v.visible_region(), Region(0, 15))  # incl. the empty last line
+        v.set_viewport_position((0.0, 40.0))
+        self.assertEqual(v.viewport_position(), (0.0, 40.0))
+        self.assertEqual(v.visible_region(), Region(7, 15))
+        x, y = v.text_to_window(9)
+        self.assertEqual((x, y), (56.0, 0.0))
+        self.assertEqual(v.window_to_text([x, y]), 9)
+
+    def test_show_scrolls(self):
+        v = self.sub_view("x\n" * 100)
+        v.show(Region(180, 181))  # line 90; clamped to the max scroll
+        self.assertEqual(v.viewport_position()[1], 1320.0)
+        v.show_at_center(Region(100, 101))  # line 50 centered
+        self.assertEqual(v.viewport_position()[1], 660.0)
+
+    def test_scopes_folds_and_indentation(self):
+        v = self.sub_view("if x:\n    a\n    b\ny\n")
+        self.assertEqual(v.extract_scope(6), Region(6, 11))
+        self.assertEqual(v.context_backtrace(0), ["text.plain"])
+        st = v.style_for_scope("text.plain")
+        self.assertEqual(st, {"foreground": "#ffffff"})
+        self.assertTrue(v.fold(Region(6, 17)))
+        self.assertEqual(v.folded_regions(), [Region(6, 17)])
+        self.assertTrue(v.is_folded(Region(7, 9)))
+        self.assertFalse(v.is_folded(Region(0, 3)))
+        self.assertEqual(v.unfold(Region(8, 9)), [Region(6, 17)])
+        self.assertEqual(v.folded_regions(), [])
+        self.assertEqual(v.indentation_level(6), 1)
+        self.assertEqual(v.indentation_level(0), 0)
+        self.assertEqual(v.indented_region(6), Region(6, 17))
+
     def test_settings(self):
         s = self.view.settings()
         self.assertEqual(s.get("tab_size", 4), 4)

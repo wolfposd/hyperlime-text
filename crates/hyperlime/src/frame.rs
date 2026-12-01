@@ -4,7 +4,10 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use hl_render::{FoldButton, FontConfig, FrameLine, TextViewFrame, TextViewRenderer, WrapRows};
+use hl_render::{
+    Decoration, FoldButton, FontConfig, FrameLine, GutterIcon, RegionDraw, TextViewFrame,
+    TextViewRenderer, WrapRows,
+};
 use hl_style::{FontStyle, Rgba, Style, StyledSpan, ViewColors};
 use hl_view::{DisplayLine, Piece, View};
 
@@ -421,6 +424,162 @@ pub fn apply_outlines(
                 if !fl.outlines.contains(&range) {
                     fl.outlines.push(range);
                 }
+            }
+        }
+    }
+}
+
+/// The `view.add_regions` flags, with the numeric values of
+/// `plugin_host/sublime.py`.
+pub mod region_flags {
+    /// Draw empty regions as a small box.
+    pub const DRAW_EMPTY: u32 = 1;
+    /// Do not draw the regions on the minimap.
+    pub const HIDE_ON_MINIMAP: u32 = 2;
+    /// Draw empty regions as a filled block (with `DRAW_EMPTY`).
+    pub const DRAW_EMPTY_AS_OVERWRITE: u32 = 4;
+    /// Keep the regions across undo (accepted; regions live on the
+    /// document, so they persist anyway).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const PERSISTENT: u32 = 8;
+    /// Do not fill the regions.
+    pub const DRAW_NO_FILL: u32 = 16;
+    /// Do not outline the regions.
+    pub const DRAW_NO_OUTLINE: u32 = 32;
+    /// Draw a solid underline instead of fill/outline.
+    pub const DRAW_SOLID_UNDERLINE: u32 = 64;
+    /// Draw a stippled underline.
+    pub const DRAW_STIPPLED_UNDERLINE: u32 = 128;
+    /// Draw a squiggly underline.
+    pub const DRAW_SQUIGGLY_UNDERLINE: u32 = 256;
+    /// Do not draw the regions at all (they stay in `get_regions`).
+    pub const HIDDEN: u32 = 512;
+    /// Do not record the regions in undo (accepted; plugin regions are not
+    /// part of the undo history).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const NO_UNDO: u32 = 1024;
+}
+
+use region_flags as rf;
+
+/// How a region set with `flags` is drawn, or `None` when nothing is drawn
+/// (`HIDDEN`, or both `DRAW_NO_FILL` and `DRAW_NO_OUTLINE`).
+pub fn region_draw(flags: u32) -> Option<RegionDraw> {
+    if flags & rf::HIDDEN != 0 {
+        return None;
+    }
+    if flags & rf::DRAW_SOLID_UNDERLINE != 0 {
+        return Some(RegionDraw::SolidUnderline);
+    }
+    if flags & rf::DRAW_STIPPLED_UNDERLINE != 0 {
+        return Some(RegionDraw::StippledUnderline);
+    }
+    if flags & rf::DRAW_SQUIGGLY_UNDERLINE != 0 {
+        return Some(RegionDraw::SquigglyUnderline);
+    }
+    match (
+        flags & rf::DRAW_NO_FILL != 0,
+        flags & rf::DRAW_NO_OUTLINE != 0,
+    ) {
+        (false, false) => Some(RegionDraw::FillOutline),
+        (false, true) => Some(RegionDraw::Fill),
+        (true, false) => Some(RegionDraw::Outline),
+        (true, true) => None,
+    }
+}
+
+/// The gutter icon named `icon` (`"dot"`, `"circle"`, `"bookmark"`,
+/// `"cross"`); unknown icon paths are ignored.
+pub fn gutter_icon(icon: &str) -> Option<GutterIcon> {
+    match icon {
+        "dot" => Some(GutterIcon::Dot),
+        "circle" => Some(GutterIcon::Circle),
+        "bookmark" => Some(GutterIcon::Bookmark),
+        "cross" => Some(GutterIcon::Cross),
+        _ => None,
+    }
+}
+
+/// One plugin region (`view.add_regions`) mapped to the current text, ready
+/// for the frame.
+#[derive(Clone, Debug)]
+pub struct PluginDeco {
+    /// The buffer region.
+    pub region: hl_text::Region,
+    /// The region's `sublime.DRAW_*` flags.
+    pub flags: u32,
+    /// The colour from the region's scope in the active colour scheme.
+    pub color: Rgba,
+    /// The gutter icon, if any.
+    pub icon: Option<GutterIcon>,
+}
+
+/// Adds plugin region decorations to the visible rows of `frame`, clipped
+/// per displayed line like the selections in [`build_frame`]. Empty regions
+/// are drawn only with `DRAW_EMPTY` (as a box, or a filled block with
+/// `DRAW_EMPTY_AS_OVERWRITE`); an underline on an empty region underlines the
+/// character at that point. Gutter icons sit on the first row of the line
+/// holding the region's start.
+pub fn apply_plugin_decorations(frame: &mut TextViewFrame, view: &View, decos: &[PluginDeco]) {
+    let buf = view.buffer();
+    let idx = view.fold_index();
+    for deco in decos {
+        let Some(mut draw) = region_draw(deco.flags) else {
+            continue;
+        };
+        let r = deco.region;
+        let empty = r.is_empty();
+        if empty {
+            if deco.flags & rf::DRAW_EMPTY != 0 {
+                draw = if deco.flags & rf::DRAW_EMPTY_AS_OVERWRITE != 0 {
+                    RegionDraw::EmptyOverwrite
+                } else {
+                    RegionDraw::EmptyBox
+                };
+            } else if !matches!(
+                draw,
+                RegionDraw::SolidUnderline
+                    | RegionDraw::StippledUnderline
+                    | RegionDraw::SquigglyUnderline
+            ) {
+                continue;
+            }
+        }
+        let underline = matches!(
+            draw,
+            RegionDraw::SolidUnderline
+                | RegionDraw::StippledUnderline
+                | RegionDraw::SquigglyUnderline
+        );
+        for fl in &mut frame.lines {
+            let dl = view.display_line(fl.number);
+            let (start, end) = (buf.line_region(dl.line).a, buf.line_region(dl.end_line).b);
+            if r.end() < start || r.begin() > end {
+                continue;
+            }
+            let overlaps = r.end() > start && r.begin() < end;
+            let s = dl.col_of(r.begin().clamp(start, end));
+            let mut e = dl.col_of(r.end().clamp(start, end));
+            if e == s && (empty || (underline && overlaps)) {
+                e = s + 1;
+            }
+            if e > s {
+                fl.decorations.push(Decoration {
+                    range: (s, e),
+                    draw,
+                    color: deco.color,
+                });
+            }
+        }
+        if let Some(icon) = deco.icon {
+            let line = buf.line_of(r.begin().min(buf.len()));
+            let dl = idx.display_start(line);
+            if let Some(fl) = frame
+                .lines
+                .iter_mut()
+                .find(|l| l.number == dl && l.first_row)
+            {
+                fl.gutter_icon = Some((icon, deco.color));
             }
         }
     }
@@ -874,6 +1033,102 @@ mod tests {
         assert_eq!(f.lines[1].number, 22);
         let f = build(&v, 200, 1e9);
         assert!(f.lines[0].number > 150);
+    }
+
+    #[test]
+    fn region_draw_from_flags_and_icon_names() {
+        use super::region_flags as rf;
+        assert_eq!(region_draw(0), Some(RegionDraw::FillOutline));
+        assert_eq!(region_draw(rf::DRAW_NO_FILL), Some(RegionDraw::Outline));
+        assert_eq!(region_draw(rf::DRAW_NO_OUTLINE), Some(RegionDraw::Fill));
+        assert_eq!(region_draw(rf::DRAW_NO_FILL | rf::DRAW_NO_OUTLINE), None);
+        assert_eq!(region_draw(rf::HIDDEN), None);
+        assert_eq!(
+            region_draw(rf::DRAW_SOLID_UNDERLINE),
+            Some(RegionDraw::SolidUnderline)
+        );
+        assert_eq!(
+            region_draw(rf::DRAW_STIPPLED_UNDERLINE),
+            Some(RegionDraw::StippledUnderline)
+        );
+        assert_eq!(
+            region_draw(rf::DRAW_SQUIGGLY_UNDERLINE),
+            Some(RegionDraw::SquigglyUnderline)
+        );
+        // An underline flag wins over the fill/outline flags.
+        assert_eq!(
+            region_draw(rf::DRAW_SOLID_UNDERLINE | rf::DRAW_NO_FILL | rf::DRAW_NO_OUTLINE),
+            Some(RegionDraw::SolidUnderline)
+        );
+        // PERSISTENT / NO_UNDO change nothing.
+        assert_eq!(
+            region_draw(rf::PERSISTENT | rf::NO_UNDO),
+            Some(RegionDraw::FillOutline)
+        );
+        assert_eq!(gutter_icon("dot"), Some(GutterIcon::Dot));
+        assert_eq!(gutter_icon("circle"), Some(GutterIcon::Circle));
+        assert_eq!(gutter_icon("bookmark"), Some(GutterIcon::Bookmark));
+        assert_eq!(gutter_icon("cross"), Some(GutterIcon::Cross));
+        assert_eq!(gutter_icon(""), None);
+        assert_eq!(gutter_icon("packages/Default/ bookmark.png"), None);
+    }
+
+    #[test]
+    fn plugin_decorations_clip_per_line_with_icons_and_empty_boxes() {
+        use super::region_flags as rf;
+        let v = view("ab\ncd\nef");
+        let (font, c) = (FontConfig::default(), colors());
+        let mut f = build_frame(&v, &vp(&font, &c, 400, 0.0), &mut |_| Vec::new());
+        let red = Rgba::rgb(255, 0, 0);
+        let deco = |a: usize, b: usize, flags: u32, icon: Option<GutterIcon>| PluginDeco {
+            region: hl_text::Region::new(a, b),
+            flags,
+            color: red,
+            icon,
+        };
+        let decos = vec![
+            deco(1, 5, 0, Some(GutterIcon::Dot)),
+            deco(2, 2, rf::DRAW_EMPTY, None),
+            deco(0, 1, rf::HIDDEN, None),
+            deco(3, 4, rf::DRAW_SOLID_UNDERLINE, None),
+            deco(9, 9, 0, None), // empty without DRAW_EMPTY: not drawn
+            deco(8, 8, rf::DRAW_EMPTY | rf::DRAW_EMPTY_AS_OVERWRITE, None),
+        ];
+        apply_plugin_decorations(&mut f, &v, &decos);
+        let draws = |l: usize| -> Vec<((usize, usize), RegionDraw)> {
+            f.lines[l]
+                .decorations
+                .iter()
+                .map(|d| (d.range, d.draw))
+                .collect()
+        };
+        // Line 0 "ab" is [0, 2): the multi-line region clips to (1, 2), the
+        // empty region at 2 becomes a one-cell box, HIDDEN draws nothing.
+        assert_eq!(
+            draws(0),
+            vec![
+                ((1, 2), RegionDraw::FillOutline),
+                ((2, 3), RegionDraw::EmptyBox),
+            ]
+        );
+        assert_eq!(f.lines[0].gutter_icon, Some((GutterIcon::Dot, red)));
+        // Line 1 "cd" is [3, 5): the region continues as (0, 2), the
+        // underline (3, 4) is (0, 1); no phantom underline at line 0's end.
+        assert_eq!(
+            draws(1),
+            vec![
+                ((0, 2), RegionDraw::FillOutline),
+                ((0, 1), RegionDraw::SolidUnderline),
+            ]
+        );
+        assert!(f.lines[1].gutter_icon.is_none());
+        // Line 2 "ef" is [6, 8): only the overwrite box of the empty region.
+        assert_eq!(draws(2), vec![((2, 3), RegionDraw::EmptyOverwrite)]);
+        assert!(
+            f.lines
+                .iter()
+                .all(|l| l.decorations.iter().all(|d| d.color == red))
+        );
     }
 
     struct Fake;

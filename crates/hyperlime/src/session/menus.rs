@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use hl_commands::Menu;
+use serde_json::Value;
 
 use super::Session;
 use crate::file_format::encoding_label;
@@ -31,8 +32,38 @@ impl Session {
             window: &self.win,
             view: Some(&self.doc),
         };
-        let items = menu.resolve(&self.reg, &env);
+        let mut items = menu.resolve(&self.reg, &env);
+        // Entries naming plugin commands: ask the host (command.query),
+        // cached for this resolve.
+        let mut cache = HashMap::new();
+        self.apply_plugin_states(&mut items, &mut cache);
         menu_model::from_resolved(&items, &self.shortcuts(), dynamic)
+    }
+
+    /// Re-resolves the items whose command the registry doesn't know
+    /// (plugin commands) against the host, then recomputes submenu
+    /// visibility.
+    fn apply_plugin_states(
+        &self,
+        items: &mut [hl_commands::menu::ResolvedItem],
+        cache: &mut HashMap<(String, Value), Option<hl_commands::CommandState>>,
+    ) {
+        for it in items.iter_mut() {
+            self.apply_plugin_states(&mut it.children, cache);
+            if let Some(cmd) = &it.command
+                && !self.reg.contains(cmd)
+                && let Some(st) = self.plugin_command_state(cache, cmd, &it.args)
+            {
+                it.enabled = st.enabled;
+                it.visible = st.visible;
+                it.checked = it.checkbox && st.checked;
+                if let Some(d) = st.description.filter(|d| !d.is_empty()) {
+                    it.caption = hl_commands::menu::parse_caption(&d).0;
+                }
+            } else if it.command.is_none() && !it.children.is_empty() {
+                it.visible = it.children.iter().any(|c| c.visible && !c.separator);
+            }
+        }
     }
 
     /// The menu bar's menus (File, Edit, …) from the `Main.sublime-menu`

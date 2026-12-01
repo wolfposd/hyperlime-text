@@ -1,6 +1,6 @@
 //! The display list the app hands to the renderer each frame.
 
-use hl_style::{StyledSpan, ViewColors};
+use hl_style::{Rgba, StyledSpan, ViewColors};
 
 /// Font selection for a text view.
 #[derive(Clone, Debug, PartialEq)]
@@ -37,6 +37,55 @@ pub enum FoldButton {
     Open,
     /// A folded block: a right arrow, always shown.
     Folded,
+}
+
+/// How a plugin region (`view.add_regions`) is drawn in the text area.
+/// The variant follows the region's `flags` (the `sublime.DRAW_*` values).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionDraw {
+    /// Fill plus outline (flags `0`).
+    FillOutline,
+    /// Fill only (`DRAW_NO_OUTLINE`).
+    Fill,
+    /// Outline only (`DRAW_NO_FILL`).
+    Outline,
+    /// A solid underline (`DRAW_SOLID_UNDERLINE`).
+    SolidUnderline,
+    /// A stippled (dashed) underline (`DRAW_STIPPLED_UNDERLINE`).
+    StippledUnderline,
+    /// A squiggly underline (`DRAW_SQUIGGLY_UNDERLINE`).
+    SquigglyUnderline,
+    /// An empty region drawn as a one-cell outline box (`DRAW_EMPTY`).
+    EmptyBox,
+    /// An empty region drawn as a one-cell filled block
+    /// (`DRAW_EMPTY | DRAW_EMPTY_AS_OVERWRITE`).
+    EmptyOverwrite,
+}
+
+/// A plugin region's gutter icon (`view.add_regions`' `icon`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GutterIcon {
+    /// A filled dot (`"dot"`).
+    Dot,
+    /// A circle outline (`"circle"`).
+    Circle,
+    /// A bookmark ribbon (`"bookmark"`).
+    Bookmark,
+    /// A cross (`"cross"`).
+    Cross,
+}
+
+/// One plugin region decoration on a row: a character range of the buffer
+/// line (clipped to the row like `spans`) plus how and in which colour it is
+/// drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Decoration {
+    /// Half-open character range in line columns.
+    pub range: (usize, usize),
+    /// How it is drawn.
+    pub draw: RegionDraw,
+    /// The region's colour (the scope's foreground).
+    pub color: Rgba,
 }
 
 /// One visible row of a buffer line and everything drawn on it.
@@ -99,6 +148,13 @@ pub struct FrameLine {
     /// The gutter fold arrow of this row (only meaningful on the first row
     /// of a buffer line and with [`TextViewFrame::fold_buttons`]).
     pub fold_button: FoldButton,
+    /// Plugin region decorations (`view.add_regions`) on this row, in line
+    /// columns; clipped to the row like `spans`. Empty regions appear as a
+    /// zero-width range with an `Empty*` draw style.
+    pub decorations: Vec<Decoration>,
+    /// The gutter icon of a plugin region starting on this buffer line
+    /// (first row only), drawn in the gutter left of the line number.
+    pub gutter_icon: Option<(GutterIcon, Rgba)>,
 }
 
 impl FrameLine {
@@ -120,6 +176,8 @@ impl FrameLine {
             selection_eol: false,
             fold_markers: Vec::new(),
             fold_button: FoldButton::None,
+            decorations: Vec::new(),
+            gutter_icon: None,
         }
     }
 
@@ -173,6 +231,10 @@ pub struct MinimapRow {
     /// `(start_col, end_col, colour)` runs (half-open, char columns of the
     /// line, sorted). Whitespace is left out by the producer.
     pub runs: Vec<(u32, u32, hl_style::Rgba)>,
+    /// Plugin region decorations (`view.add_regions` without
+    /// `HIDE_ON_MINIMAP`): `(start_col, end_col, colour)` blocks drawn over
+    /// the text runs, in char columns of the line.
+    pub decos: Vec<(u32, u32, hl_style::Rgba)>,
 }
 
 /// The minimap: tiny coloured blocks per line plus the viewport box. All

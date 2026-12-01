@@ -244,6 +244,18 @@ impl View {
                 }
                 None => CommandResult::Error("insert needs \"characters\"".into()),
             },
+            // Sublime's `append`: text at the end of the buffer as one undo
+            // step (output panels). Carets at the end move along; `force`
+            // and `scroll_to_end` are accepted (there is no read-only mode
+            // and scrolling follows the caret).
+            "append" => match arg_str(args, "characters") {
+                Some(c) => {
+                    let end = self.buffer().len();
+                    self.edit_replace(Region::point(end), c);
+                    CommandResult::Handled
+                }
+                None => CommandResult::Error("append needs \"characters\"".into()),
+            },
             "left_delete" => {
                 self.cmd_delete(false);
                 CommandResult::Handled

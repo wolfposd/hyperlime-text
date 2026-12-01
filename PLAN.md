@@ -267,21 +267,52 @@ The contract is `docs/plugin-protocol.md`. The interpreter comes from the `pytho
   - `settings.*`: view and named settings, save;
   - `window.*`: views, groups, focus, new/open/find file with `ENCODED_POSITION`, run_command, folders, project data, extract_variables;
   - `view.*`: text, selection, edits, lines, rowcol, scope / selector, syntax, encoding, line endings, status, regions (mapped through edits).
-- Known gaps:
+- Known gaps (after F1):
   - a plugin command run from inside another plugin call is queued and runs after it;
-  - view ids change when a tab moves to another window;
-  - `on_text_command`, `on_window_command` and `on_pre_save` are not sent yet.
+  - view ids change when a tab moves to another window.
 
-**Wave F2: next**
-- UI-facing API:
-  - `show_quick_panel` and `show_input_panel` (callbacks);
-  - output panels (`create_output_panel`, `exec`);
-  - `view.set_status` shown in the status bar;
-  - `add_regions` drawn (outline / fill / underline, gutter icons);
-  - `find` / `find_all`, `classify` / `word`, `show` / `show_at_center` / `visible_region`, viewport and layout calls.
-- Command hooks: `on_text_command` / `on_window_command` rewriting, `on_post_*`, `on_pre_save`, `is_enabled` / `is_visible` / `is_checked` / `description` for menus and palette entries of plugin commands.
-- Packages: `.sublime-package` zips in `Installed Packages`, `.python-version`, and a Package Control install smoke test.
-- Phantoms, popups and minihtml (`hl-minihtml`).
+**Wave F2: plugin UI, view API, command hooks (done)**
+Four Mistral Vibe agents worked in parallel worktrees; the lead reviewed the branches, merged them and resolved the conflicts.
+- Panels (F2-A):
+  - `show_quick_panel` as a plugin kind of the overlay, with fuzzy filtering, string, row and QuickPanelItem items, `selected_index` and `placeholder`; highlight, select and cancel callbacks;
+  - `show_input_panel` on the input panel widget, with done, change and cancel callbacks;
+  - output panels are hidden scratch documents (never a tab, not in `window.views()`) shown read-only in the build-panel widget through `show_panel output.NAME` / `hide_panel`;
+  - `panels`, `active_panel`, `view.element`.
+- View API (F2-B):
+  - `find` / `find_all` (LITERAL, IGNORECASE) on `hl-search`;
+  - `word`, `classify`, `find_by_class`, `expand_by_class`;
+  - viewport and layout geometry in DIPs (`plugins/geom.rs`; a headless fallback without a window);
+  - `extract_scope`, `style_for_scope`, `context_backtrace`;
+  - folding, `indentation_level`, `indented_region`.
+- Drawing (F2-C):
+  - plugin statuses and regions are stored on the `Document`;
+  - statuses are shown in the status bar, sorted by key;
+  - `add_regions` is drawn as fill, outline, underlines (solid, stippled, squiggly), empty-region marks, gutter icons (dot, circle, bookmark, cross) and minimap blocks.
+- Hooks and packages (F2-D):
+  - `on_text_command` / `on_window_command` rewrite or cancel, then `on_post_*_command`, guarded by the `hooks` list the host reports, so there is no IPC without listeners;
+  - `on_pre_save` as a request before each write, so plugin edits are saved;
+  - `command.query` gives is_enabled, is_visible, is_checked and description for palette and menu entries;
+  - plugins load from `Installed Packages/*.sublime-package` zips via zipimport (a loose `Packages/NAME` folder overrides them); `.python-version` is logged.
+- Lead:
+  - a native `append` command;
+  - `Workspace` is session-based, with optional shell access: panel calls fail and geometry falls back to the headless path while a command hook runs.
+- Known gaps:
+  - plugin output panels are read-only (no selection, no `result_regex` navigation);
+  - `show_input_panel` returns no view;
+  - no `input()` handlers (TextInputHandler / ListInputHandler) in the palette;
+  - find flags WHOLEWORD / REVERSE / WRAP are missing;
+  - the layout ignores word wrap;
+  - no smooth scrolling (`animate`);
+  - no `find_by_selector`;
+  - panel documents get no `on_modified` events;
+  - no Package Control smoke test yet.
+
+**Wave F3: next**
+- Phantoms, popups and minihtml (`hl-minihtml`): `add_phantom`, `PhantomSet`, `show_popup`, region annotations.
+- Palette `input()` handlers (TextInputHandler / ListInputHandler, `CommandInputHandler` chains).
+- Output panels as real embedded editor views (selection, `result_regex`, `exec` on plugin panels).
+- The missing find flags, `find_by_selector`, `show_input_panel` returning its view, events for panel views.
+- A Package Control install smoke test, run against a local fixture, not the network, in CI.
 
 ### Working method
 - Sonnet subagents build crates and features; Haiku does config, docs and small fixes; the lead writes interface-heavy code (`hl-ui`, shared types) and reviews every hand-back with tests, snapshots and spot reads.

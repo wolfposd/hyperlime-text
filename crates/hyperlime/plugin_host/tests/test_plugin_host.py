@@ -69,11 +69,12 @@ class CommandTests(HostTestCase):
 
     def test_load_registers_and_pushes(self):
         res = self.load()
-        self.assertEqual(res, {"loaded": ["Demo.commands"], "errors": []})
+        self.assertEqual(res, {"loaded": ["Demo.commands"], "errors": [], "hooks": []})
         self.assertEqual(self.command_names(), {
             "text": ["insert_hello", "upper_word"],
             "window": ["show_msg"],
-            "application": ["boom", "ping"]})
+            "application": ["boom", "ping"],
+            "hooks": []})
 
     def test_text_command_inserts_and_reads_back(self):
         self.load()
@@ -366,7 +367,7 @@ class LoadingTests(HostTestCase):
                 def run(self): pass
         ''')
         res = self.host.handle_request("plugins.reload", {"path": path})
-        self.assertEqual(res, {"loaded": ["Rl.p"], "errors": []})
+        self.assertEqual(res, {"loaded": ["Rl.p"], "errors": [], "hooks": []})
         self.assertEqual(self.command_names()["application"], ["keep", "other", "two"])
 
     def test_reload_with_error_unregisters(self):
@@ -401,7 +402,7 @@ class LoadingTests(HostTestCase):
         self.assertEqual(self.command_names()["application"], ["use"])
         os.remove(p)
         res = self.host.handle_request("plugins.reload", {"path": p})
-        self.assertEqual(res, {"loaded": [], "errors": []})
+        self.assertEqual(res, {"loaded": [], "errors": [], "hooks": []})
         self.assertEqual(self.command_names()["application"], [])
 
     def test_reload_outside_packages(self):
@@ -531,3 +532,207 @@ class TimerTests(HostTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+QUERY_LIST = '''
+import sublime_plugin
+
+class OnlyWhenFlag(sublime_plugin.TextCommand):
+    def run(self, edit):
+        pass
+    def is_enabled(self):
+        return self.view.settings().get("flag") is True
+    def is_visible(self):
+        return True
+    def is_checked(self):
+        return False
+    def description(self):
+        return "Only when the flag is set"
+'''
+
+
+class QueryListTests(HostTestCase):
+    def setUp(self):
+        super().setUp()
+        self.write("Q/q.py", QUERY_LIST)
+        self.vid = self.editor.add_view("x")
+        self.load()
+
+    def test_what_list_is_answered_as_an_object(self):
+        r = self.host.handle_request("command.query", {
+            "kind": "text", "name": "only_when_flag", "args": None, "window_id": 0,
+            "view_id": self.vid, "what": ["is_enabled", "is_visible", "is_checked",
+                                          "description"]})
+        self.assertEqual(r, {"is_enabled": False, "is_visible": True, "is_checked": False,
+                             "description": "Only when the flag is set"})
+        self.editor.views[self.vid]["settings"]["flag"] = True
+        r = self.host.handle_request("command.query", {
+            "kind": "text", "name": "only_when_flag", "args": None, "window_id": 0,
+            "view_id": self.vid, "what": ["is_enabled"]})
+        self.assertEqual(r, {"is_enabled": True})
+
+
+HOOKS = '''
+import sublime_plugin
+
+LOG = []
+
+class Hooks(sublime_plugin.EventListener):
+    def on_text_command(self, view, name, args):
+        return None
+    def on_window_command(self, window, name, args):
+        return None
+    def on_post_text_command(self, view, name, args):
+        LOG.append(("post", name))
+    def on_pre_save_async(self, view):
+        LOG.append(("pre_save_async", view.id()))
+'''
+
+
+class HooksReportTests(HostTestCase):
+    def setUp(self):
+        super().setUp()
+        self.write("H/hooks.py", HOOKS)
+
+    def test_load_result_and_commands_changed_report_hooks(self):
+        res = self.load()
+        self.assertEqual(res["hooks"], ["on_post_text_command", "on_pre_save",
+                                        "on_text_command", "on_window_command"])
+        notes = [p for m, p in self.editor.notifications if m == "commands.changed"]
+        self.assertEqual(notes[-1]["hooks"], res["hooks"])
+
+    def test_no_listeners_means_no_hooks(self):
+        os.remove(os.path.join(self.packages, "H", "hooks.py"))
+        self.write("H/empty.py", "X = 1\n")
+        res = self.load()
+        self.assertEqual(res["hooks"], [])
+
+
+PRE_SAVE = '''
+import sublime, sublime_plugin
+
+LOG = []
+
+class FmtCommand(sublime_plugin.TextCommand):
+    def run(self, edit):
+        LOG.append("fmt")
+        self.view.replace(edit, sublime.Region(0, self.view.size()), "formatted")
+
+class Saver(sublime_plugin.EventListener):
+    def on_pre_save(self, view):
+        LOG.append("sync")
+        view.run_command("fmt")          # plugin command: runs with the pre-save token
+        view.run_command("native_thing") # unknown: forwarded to the editor
+    def on_pre_save_async(self, view):
+        LOG.append("async")
+        view.settings().set("async_ran", True)
+'''
+
+
+class PreSaveTests(HostTestCase):
+    def setUp(self):
+        super().setUp()
+        self.write("PS/ps.py", PRE_SAVE)
+        self.vid = self.editor.add_view("raw text")
+        self.load()
+        self.mod = __import__("PS.ps", fromlist=["LOG"])
+
+    def test_pre_save_waits_for_sync_and_async_and_edits(self):
+        # the fake editor must accept the token for view.replace
+        self.editor.live_tokens.add(99)
+        try:
+            r = self.host.handle_request("event.on_pre_save", {
+                "view_id": self.vid, "edit_token": 99})
+        finally:
+            self.editor.live_tokens.discard(99)
+        self.assertEqual(r, {})
+        # both handlers ran before the answer
+        self.assertEqual(self.mod.LOG, ["sync", "fmt", "async"])
+        view = sublime.View(self.vid)
+        self.assertEqual(view.substr(sublime.Region(0, view.size())), "formatted")
+        self.assertIs(view.settings().get("async_ran"), True)
+        # view.run_command of an unknown command was forwarded to the editor
+        sent = [p for m, p in self.editor.calls if m == "view.run_command"]
+        self.assertEqual([p["name"] for p in sent], ["native_thing"])
+        # the pre-save edit state is cleared afterwards
+        self.assertIsNone(sublime._pre_save_edit)
+
+    def test_pre_save_without_token_and_no_view(self):
+        self.assertEqual(self.host.handle_request("event.on_pre_save", {"view_id": 0}), {})
+        r = self.host.handle_request("event.on_pre_save", {"view_id": self.vid})
+        self.assertEqual(r, {})
+        self.assertIn("sync", self.mod.LOG)
+
+
+import zipfile  # noqa: E402
+
+ZIPPED = '''
+import sublime, sublime_plugin
+
+class ZippedCommand(sublime_plugin.ApplicationCommand):
+    def run(self):
+        sublime.status_message("from zip")
+'''
+
+ZIPPED_LOOSE_WINS = '''
+import sublime, sublime_plugin
+
+class LooseCommand(sublime_plugin.ApplicationCommand):
+    def run(self):
+        sublime.status_message("from loose")
+'''
+
+
+class ZipPackageTests(HostTestCase):
+    def make_zip(self, name, files):
+        path = os.path.join(self.installed, name + ".sublime-package")
+        with zipfile.ZipFile(path, "w") as z:
+            for rel, src in files.items():
+                z.writestr(rel, src)
+        return path
+
+    def test_plugin_loads_from_sublime_package_zip(self):
+        self.make_zip("Zipped", {
+            "zipped.py": ZIPPED,
+            "helpers.py": "VALUE = 7\n",
+            ".python-version": "3.8\n",
+            "sub/dir.py": "X = 1\n",  # not top-level: not a plugin file
+        })
+        res = self.load()
+        self.assertEqual(res["loaded"], ["Zipped.helpers", "Zipped.zipped"])
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(self.command_names()["application"], ["zipped"])
+        self.host.handle_request("command.run", {"kind": "application", "name": "zipped",
+                                                 "args": None})
+        self.assertEqual(self.editor.status, ["from zip"])
+        # the package imported from the zip
+        import sys
+        self.assertEqual(sys.modules["Zipped.helpers"].VALUE, 7)
+        self.assertTrue(sys.modules["Zipped"].__path__[0].endswith("Zipped.sublime-package"))
+
+    def test_loose_package_overrides_zip_files(self):
+        self.make_zip("Both", {"plugin.py": ZIPPED})
+        self.write("Both/plugin.py", ZIPPED_LOOSE_WINS)
+        res = self.load()
+        self.assertEqual(res["loaded"], ["Both.plugin"])
+        # the loose file won: the zip's command is not registered
+        self.assertEqual(self.command_names()["application"], ["loose"])
+        self.host.handle_request("command.run", {"kind": "application", "name": "loose",
+                                                 "args": None})
+        self.assertEqual(self.editor.status, ["from loose"])
+
+    def test_loose_and_zip_files_merge(self):
+        self.make_zip("Mixed", {"zipped.py": ZIPPED})
+        self.write("Mixed/loose.py", ZIPPED_LOOSE_WINS.replace("Loose", "Loose"))
+        res = self.load()
+        self.assertEqual(sorted(res["loaded"]), ["Mixed.loose", "Mixed.zipped"])
+        self.assertEqual(self.command_names()["application"], ["loose", "zipped"])
+
+    def test_broken_zip_is_skipped(self):
+        path = os.path.join(self.installed, "Broken.sublime-package")
+        with open(path, "wb") as fh:
+            fh.write(b"not a zip")
+        self.write("Good/ok.py", ZIPPED_LOOSE_WINS)
+        res = self.load()
+        self.assertEqual(res["loaded"], ["Good.ok"])
+        self.assertEqual(self.command_names()["application"], ["loose"])

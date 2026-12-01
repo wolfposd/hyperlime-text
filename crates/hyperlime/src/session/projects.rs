@@ -262,7 +262,18 @@ impl Session {
         Some(doc)
     }
 
-    fn set_scroll_of(&mut self, id: DocId, scroll: (f32, f32)) {
+    /// The scroll offset `(x, y)` in physical pixels of document `id`
+    /// (`(0, 0)` for an unknown document).
+    pub fn scroll_of(&self, id: DocId) -> (f32, f32) {
+        if id == self.active_id {
+            self.scroll
+        } else {
+            self.parked.get(&id).map_or((0.0, 0.0), |p| p.scroll)
+        }
+    }
+
+    /// Sets the scroll offset of document `id` (physical pixels).
+    pub fn set_scroll_of(&mut self, id: DocId, scroll: (f32, f32)) {
         if id == self.active_id {
             self.scroll = scroll;
         } else if let Some(p) = self.parked.get_mut(&id) {

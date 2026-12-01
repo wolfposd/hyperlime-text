@@ -12,6 +12,21 @@ impl View {
         &self.folds
     }
 
+    /// The folded regions, mapped through any edits since the last sync.
+    pub fn folded_regions(&mut self) -> Vec<Region> {
+        self.sync_folds();
+        self.folds.folded_regions().to_vec()
+    }
+
+    /// True if `region` is hidden by a fold (a fold covers it entirely).
+    pub fn is_folded_region(&mut self, region: Region) -> bool {
+        self.sync_folds();
+        self.folds
+            .folded_regions()
+            .iter()
+            .any(|f| f.begin() <= region.begin() && region.end() <= f.end())
+    }
+
     /// The hidden-line index of the current folds.
     pub fn fold_index(&self) -> FoldIndex {
         FoldIndex::new(&self.buffer, &self.folds)

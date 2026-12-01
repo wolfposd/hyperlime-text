@@ -3,15 +3,23 @@
 use hl_buffer::Buffer;
 use hl_text::{Point, Region};
 
+/// The character class of a char for word motion and `classify`-style
+/// queries: word chars are neither whitespace nor in `seps`
+/// (`word_separators`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Class {
+pub enum Class {
+    /// A word character (not whitespace, not a separator).
     Word,
+    /// A separator (`word_separators`) character: punctuation.
     Sep,
+    /// Whitespace other than the newline.
     Space,
+    /// The newline.
     Newline,
 }
 
-pub(crate) fn class_of(c: char, seps: &str) -> Class {
+/// The class of `c` under the separator set `seps`.
+pub fn class_of(c: char, seps: &str) -> Class {
     if c == '\n' {
         Class::Newline
     } else if c.is_whitespace() {
@@ -27,12 +35,13 @@ fn class_at(buf: &Buffer, seps: &str, p: Point) -> Option<Class> {
     buf.char_at(p).map(|c| class_of(c, seps))
 }
 
-pub(crate) fn is_word_at(buf: &Buffer, seps: &str, p: Point) -> bool {
+/// True if the char at `p` is a word char under `seps`.
+pub fn is_word_at(buf: &Buffer, seps: &str, p: Point) -> bool {
     class_at(buf, seps, p) == Some(Class::Word)
 }
 
 /// Visual column of `pt` with tabs expanded to `tab` stops.
-pub(crate) fn visual_col(buf: &Buffer, tab: usize, pt: Point) -> usize {
+pub fn visual_col(buf: &Buffer, tab: usize, pt: Point) -> usize {
     let tab = tab.max(1);
     let (row, _) = buf.rowcol(pt);
     let start = buf.line_region(row).a;
@@ -149,8 +158,9 @@ pub(crate) fn word_end_forward(buf: &Buffer, seps: &str, mut p: Point) -> Point 
     p
 }
 
-/// The word touching `p`, if any.
-pub(crate) fn word_at(buf: &Buffer, seps: &str, p: Point) -> Option<Region> {
+/// The word (run of word chars) touching `p`, if any: the word containing
+/// `p`, or the one just before it at a boundary.
+pub fn word_at(buf: &Buffer, seps: &str, p: Point) -> Option<Region> {
     let len = buf.len();
     let right = p < len && is_word_at(buf, seps, p);
     let left = p > 0 && is_word_at(buf, seps, p - 1);

@@ -12,6 +12,7 @@
 
 pub mod api;
 mod files;
+pub mod geom;
 pub mod watch;
 
 use std::collections::BTreeSet;
@@ -26,18 +27,63 @@ use serde_json::{Value, json};
 use crate::app_event;
 use crate::paths::DataDirs;
 use crate::session::Session;
-use crate::shell::Shell;
 use crate::window::DocId;
 
 /// The open windows, as the plugin API sees them.
 pub trait Workspace {
     /// Window keys, most recently focused first.
     fn window_keys(&self) -> Vec<u64>;
-    /// The window with `key`.
-    fn shell(&mut self, key: u64) -> Option<&mut Shell>;
-    /// The window with `key`, read-only.
-    fn shell_ref(&self, key: u64) -> Option<&Shell>;
+    /// The session of window `key`.
+    fn session(&mut self, key: u64) -> Option<&mut Session>;
+    /// The session of window `key`, read-only.
+    fn session_ref(&self, key: u64) -> Option<&Session>;
+    /// Runs a command in window `key` (with shell handling where the
+    /// implementation has one).
+    fn run_command(&mut self, key: u64, name: &str, args: &Value);
+    /// Brings window `key` up to date after plugins changed it outside its
+    /// own input handling.
+    fn touched(&mut self, key: u64) {
+        if let Some(s) = self.session(key) {
+            s.after_external_edits();
+        }
+    }
+    /// The window UI of window `key` (panels, overlays). `None` where the
+    /// implementation only has sessions (see [`SessionWs`]).
+    fn shell(&mut self, _key: u64) -> Option<&mut crate::shell::Shell> {
+        None
+    }
+    /// The window UI of window `key`, read-only.
+    fn shell_ref(&self, _key: u64) -> Option<&crate::shell::Shell> {
+        None
+    }
 }
+
+/// A one-window workspace over a single session. Used while the session
+/// itself calls into the host (command hooks, `on_pre_save`): nested
+/// commands then run at session level and the host is not re-entered.
+pub struct SessionWs<'a>(pub &'a mut Session);
+
+impl Workspace for SessionWs<'_> {
+    fn window_keys(&self) -> Vec<u64> {
+        vec![self.0.key()]
+    }
+    fn session(&mut self, key: u64) -> Option<&mut Session> {
+        (key == self.0.key()).then_some(self.0)
+    }
+    fn session_ref(&self, key: u64) -> Option<&Session> {
+        if key == self.0.key() {
+            Some(&*self.0)
+        } else {
+            None
+        }
+    }
+    fn run_command(&mut self, _key: u64, name: &str, args: &Value) {
+        self.0.run_command(name, args);
+    }
+}
+
+/// The app's handle on the running host, shared with every session.
+pub type HostRef = std::rc::Rc<std::cell::RefCell<PluginHost>>;
 
 /// A view handle for document `doc` of window `key`.
 pub fn view_id(key: u64, doc: DocId) -> u64 {
@@ -114,14 +160,6 @@ pub struct ApiState {
     /// Windows whose documents plugins touched (need
     /// [`Session::after_external_edits`]).
     pub touched: BTreeSet<u64>,
-    /// `view.set_status` values by view and key (shown in the status bar).
-    pub statuses: std::collections::HashMap<u64, std::collections::BTreeMap<String, String>>,
-    /// `view.add_regions` by view and key, with the change count they refer
-    /// to (mapped forward lazily).
-    pub regions: std::collections::HashMap<
-        u64,
-        std::collections::HashMap<String, (Vec<hl_text::Region>, u64)>,
-    >,
     /// `load_settings` handles kept alive (see [`api`]).
     named: api::NamedCache,
 }
@@ -133,10 +171,25 @@ impl ApiState {
     }
 }
 
+/// What the host's `on_text_command` / `on_window_command` listeners decided
+/// for a command about to run.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommandRewrite {
+    /// No listener answered (or the host is down/slow): run as-is.
+    Unchanged,
+    /// Run this command instead (same scope as the original).
+    Replace(String, Value),
+    /// Run nothing.
+    Cancel,
+}
+
 /// The running plugin host, if any, plus what the editor knows about it.
 pub struct PluginHost {
     proc: Option<HostProcess>,
     commands: PluginCommands,
+    /// Base names of the `on_*` handlers any listener implements, as the
+    /// host last reported them (see `commands.changed` / `plugins.load_all`).
+    hooks: BTreeSet<String>,
     pub api: ApiState,
     watch: watch::Watcher,
     dirs: DataDirs,
@@ -172,6 +225,7 @@ impl PluginHost {
         PluginHost {
             proc: None,
             commands: PluginCommands::default(),
+            hooks: BTreeSet::new(),
             api: ApiState::default(),
             watch: watch::Watcher::default(),
             dirs,
@@ -220,6 +274,7 @@ impl PluginHost {
             .call(ws, "plugins.load_all", json!({}), INIT_TIMEOUT)
             .map_err(|e| format!("plugins.load_all: {e}"))?;
         log_load_result(&r);
+        self.hooks = hooks_of(&r);
         self.watch.reset(ws);
         Ok(())
     }
@@ -250,6 +305,7 @@ impl PluginHost {
         };
         let api = &mut self.api;
         let commands = &mut self.commands;
+        let hooks = &mut self.hooks;
         let r = proc.peer.call(method, params, timeout, &mut |m, p| {
             api::serve(ws, api, m, p)
         });
@@ -258,7 +314,7 @@ impl PluginHost {
         }
         // Notifications that arrived meanwhile (commands.changed, log).
         for inc in proc.peer.poll() {
-            handle_incoming(ws, api, commands, &mut proc.peer, inc);
+            handle_incoming(ws, api, commands, hooks, &mut proc.peer, inc);
         }
         r
     }
@@ -274,9 +330,17 @@ impl PluginHost {
     /// command list updates), and restarts a dead host once. Call when the
     /// reader thread woke the event loop and from time to time.
     pub fn poll(&mut self, ws: &mut dyn Workspace) {
+        self.flush_callbacks(ws);
         if let Some(proc) = self.proc.as_mut() {
             for inc in proc.peer.poll() {
-                handle_incoming(ws, &mut self.api, &mut self.commands, &mut proc.peer, inc);
+                handle_incoming(
+                    ws,
+                    &mut self.api,
+                    &mut self.commands,
+                    &mut self.hooks,
+                    &mut proc.peer,
+                    inc,
+                );
             }
             for g in proc.peer.take_garbage() {
                 app_event::log(&format!("plugin host (stdout): {g}"));
@@ -285,6 +349,7 @@ impl PluginHost {
                 app_event::log("plugin host exited");
                 self.proc = None;
                 self.commands = PluginCommands::default();
+                self.hooks.clear();
                 self.died = Some(Instant::now());
             }
         } else if let Some(t) = self.died
@@ -298,8 +363,11 @@ impl PluginHost {
     }
 
     /// Runs plugin command `name` if the host has one by that name. `key` /
-    /// `doc` say which window and view it runs in. Returns false if it isn't
-    /// a plugin command (the caller logs it as unimplemented).
+    /// `doc` say which window and view it runs in. The host's
+    /// `on_text_command` / `on_window_command` listeners may rewrite or
+    /// cancel it first, and `on_post_*_command` is told afterwards. Returns
+    /// false if it isn't a plugin command (the caller logs it as
+    /// unimplemented).
     pub fn run_command(
         &mut self,
         ws: &mut dyn Workspace,
@@ -308,9 +376,27 @@ impl PluginHost {
         name: &str,
         args: &Value,
     ) -> bool {
-        let Some(kind) = self.commands.kind_of(name) else {
+        let Some(mut kind) = self.commands.kind_of(name).map(str::to_owned) else {
             return false;
         };
+        let mut name = name.to_owned();
+        let mut args = args.clone();
+        match self.before_command(ws, &kind, key, doc, &name, &args) {
+            CommandRewrite::Unchanged => {}
+            CommandRewrite::Replace(n, a) => {
+                if self.commands.kind_of(&n).is_some() {
+                    kind = self.commands.kind_of(&n).unwrap().to_owned();
+                    name = n;
+                    args = a;
+                } else {
+                    // Rewritten to a command we don't host: run it natively.
+                    ws.run_command(key, &n, &a);
+                    self.post_command(&kind, key, doc, &n, &a);
+                    return true;
+                }
+            }
+            CommandRewrite::Cancel => return true,
+        }
         let view = doc.map(|d| view_id(key, d)).unwrap_or(0);
         let mut params = json!({
             "kind": kind,
@@ -324,16 +410,16 @@ impl PluginHost {
             params["edit_token"] = json!(t);
             self.api.edit = Some((t, view));
             if let Some(d) = doc
-                && let Some(doc) = ws.shell(key).and_then(|s| s.session.document_mut(d))
+                && let Some(doc) = ws.session(key).and_then(|s| s.document_mut(d))
             {
-                doc.view_mut().begin_edit(name);
+                doc.view_mut().begin_edit(&name);
             }
         }
         let r = self.call(ws, "command.run", params, RUN_TIMEOUT);
         if token.is_some() {
             self.api.edit = None;
             if let Some(d) = doc
-                && let Some(doc) = ws.shell(key).and_then(|s| s.session.document_mut(d))
+                && let Some(doc) = ws.session(key).and_then(|s| s.document_mut(d))
             {
                 doc.view_mut().end_edit();
             }
@@ -342,7 +428,166 @@ impl PluginHost {
         if let Err(e) = r {
             app_event::log(&format!("plugin command {name}: {e}"));
         }
+        self.post_command(&kind, key, doc, &name, &args);
         true
+    }
+
+    /// True if some listener implements the `on_*` handler `name` (as the
+    /// host reported in `plugins.load_all` / `commands.changed`).
+    pub fn has_hook(&self, name: &str) -> bool {
+        self.hooks.contains(name)
+    }
+
+    /// `event.on_text_command` / `event.on_window_command` for a command
+    /// about to run (`kind` is `"text"` or `"window"`), with the fast
+    /// timeout. The host's API calls meanwhile are served through `ws`.
+    pub fn before_command(
+        &mut self,
+        ws: &mut dyn Workspace,
+        kind: &str,
+        key: u64,
+        doc: Option<DocId>,
+        name: &str,
+        args: &Value,
+    ) -> CommandRewrite {
+        let (event, method) = match kind {
+            "text" => ("on_text_command", "event.on_text_command"),
+            "window" => ("on_window_command", "event.on_window_command"),
+            _ => return CommandRewrite::Unchanged,
+        };
+        if !self.has_hook(event) {
+            return CommandRewrite::Unchanged;
+        }
+        let Some(proc) = self.proc.as_mut() else {
+            return CommandRewrite::Unchanged;
+        };
+        let view = doc.map(|d| view_id(key, d)).unwrap_or(0);
+        let params = json!({
+            "view_id": view,
+            "window_id": key,
+            "name": name,
+            "args": args,
+        });
+        let api = &mut self.api;
+        let r = proc.peer.call(method, params, FAST_TIMEOUT, &mut |m, p| {
+            api::serve(ws, api, m, p)
+        });
+        match r {
+            Ok(Value::Null) => CommandRewrite::Unchanged,
+            Ok(Value::Array(a)) if a.len() == 2 => match a[0].as_str() {
+                Some("") => CommandRewrite::Cancel,
+                Some(n) => CommandRewrite::Replace(n.to_owned(), a[1].clone()),
+                None => CommandRewrite::Unchanged,
+            },
+            Ok(_) => CommandRewrite::Unchanged,
+            Err(e) => {
+                app_event::log(&format!("{event} {name}: {e}"));
+                CommandRewrite::Unchanged
+            }
+        }
+    }
+
+    /// Tells the host a command ran (`on_post_text_command` /
+    /// `on_post_window_command`, fire-and-forget).
+    pub fn post_command(
+        &mut self,
+        kind: &str,
+        key: u64,
+        doc: Option<DocId>,
+        name: &str,
+        args: &Value,
+    ) {
+        let event = match kind {
+            "text" => "on_post_text_command",
+            "window" => "on_post_window_command",
+            _ => return,
+        };
+        if !self.has_hook(event) {
+            return;
+        }
+        let mut p = json!({
+            "name": event,
+            "window_id": key,
+            "command": name,
+            "args": args,
+        });
+        if kind == "text" {
+            p["view_id"] = json!(doc.map(|d| view_id(key, d)).unwrap_or(0));
+        }
+        self.notify("event", p);
+    }
+
+    /// `command.query` for a plugin command, from a place that only has the
+    /// document (palette / menus): the host's API calls meanwhile get
+    /// read-only access to that view (like `on_query_context`). `what` is
+    /// one of the query names or a list of them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_command_doc(
+        &mut self,
+        doc: &crate::document::Document,
+        view: u64,
+        kind: &str,
+        key: u64,
+        name: &str,
+        args: &Value,
+        what: &Value,
+    ) -> Option<Value> {
+        let proc = self.proc.as_mut()?;
+        let params = json!({
+            "kind": kind,
+            "name": name,
+            "args": args,
+            "window_id": key,
+            "view_id": view,
+            "what": what,
+        });
+        match proc
+            .peer
+            .call("command.query", params, FAST_TIMEOUT, &mut |m, p| {
+                api::serve_doc(doc, view, m, p)
+            }) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                app_event::log(&format!("command.query {name}: {e}"));
+                None
+            }
+        }
+    }
+
+    /// `event.on_pre_save` for document `doc_id` of window `key`, as a
+    /// request with [`RUN_TIMEOUT`]: the host runs `on_pre_save` (and waits
+    /// for `on_pre_save_async`) and may edit the buffer through the
+    /// `edit_token` issued here — the edit is what gets saved. Skipped
+    /// entirely when no listener implements `on_pre_save`.
+    pub fn pre_save_doc(&mut self, key: u64, doc_id: DocId, doc: &mut crate::document::Document) {
+        if !self.has_hook("on_pre_save") {
+            return;
+        }
+        let view = view_id(key, doc_id);
+        let token = self.api.new_token();
+        let params = json!({
+            "view_id": view,
+            "window_id": key,
+            "edit_token": token,
+        });
+        self.api.edit = Some((token, view));
+        doc.view_mut().begin_edit("on_pre_save");
+        let r = match self.proc.as_mut() {
+            Some(proc) => {
+                let api = &mut self.api;
+                proc.peer
+                    .call("event.on_pre_save", params, RUN_TIMEOUT, &mut |m, p| {
+                        api::serve_doc_mut(doc, view, api, m, p)
+                    })
+            }
+            None => Err(CallError::Closed),
+        };
+        self.api.edit = None;
+        doc.view_mut().end_edit();
+        self.api.touched.insert(key);
+        if let Err(e) = r {
+            app_event::log(&format!("on_pre_save: {e}"));
+        }
     }
 
     /// `on_query_context`: asks plugins about keymap context `key` for view
@@ -389,14 +634,27 @@ impl PluginHost {
         }
     }
 
+    /// Sends the windows' queued panel callbacks (quick panel / input panel
+    /// results) to the host as `callback` notifications. Called from the
+    /// event loop, never while serving a request.
+    fn flush_callbacks(&mut self, ws: &mut dyn Workspace) {
+        if self.proc.is_none() {
+            return;
+        }
+        for key in ws.window_keys() {
+            let Some(sh) = ws.shell(key) else { continue };
+            for (token, args) in sh.take_plugin_callbacks() {
+                self.notify("callback", json!({ "token": token, "args": args }));
+            }
+        }
+    }
+
     /// After input: brings touched windows up to date and tells the host
     /// what changed since last time (see [`watch`]).
     pub fn after_input(&mut self, ws: &mut dyn Workspace) {
+        self.flush_callbacks(ws);
         for key in std::mem::take(&mut self.api.touched) {
-            if let Some(s) = ws.shell(key) {
-                s.session.after_external_edits();
-                s.plugin_changed();
-            }
+            ws.touched(key);
         }
         if self.proc.is_none() {
             return;
@@ -430,6 +688,7 @@ impl PluginHost {
     pub fn reload(&mut self, ws: &mut dyn Workspace, path: &Path) {
         if let Ok(r) = self.call(ws, "plugins.reload", json!({"path": path}), INIT_TIMEOUT) {
             log_load_result(&r);
+            self.hooks = hooks_of(&r);
         }
     }
 }
@@ -437,7 +696,7 @@ impl PluginHost {
 /// The path of view `id` if it is a plugin file (`.py` under `Packages`).
 fn saved_plugin(ws: &dyn Workspace, id: u64, dirs: &DataDirs) -> Option<PathBuf> {
     let (k, d) = split_view_id(id);
-    let path = ws.shell_ref(k)?.session.document(d)?.path()?.to_path_buf();
+    let path = ws.session_ref(k)?.document(d)?.path()?.to_path_buf();
     let pk = dirs.packages();
     let under =
         path.starts_with(&pk) || pk.canonicalize().ok().is_some_and(|c| path.starts_with(c));
@@ -462,6 +721,7 @@ fn handle_incoming(
     ws: &mut dyn Workspace,
     api: &mut ApiState,
     commands: &mut PluginCommands,
+    hooks: &mut BTreeSet<String>,
     peer: &mut hl_ipc::Peer,
     inc: Incoming,
 ) {
@@ -471,7 +731,10 @@ fn handle_incoming(
             let _ = peer.respond(id, r);
         }
         Incoming::Notification { method, params } => match method.as_str() {
-            "commands.changed" => *commands = PluginCommands::from_params(&params),
+            "commands.changed" => {
+                *commands = PluginCommands::from_params(&params);
+                *hooks = hooks_of(&params);
+            }
             "log" => {
                 let m = params.get("message").and_then(Value::as_str).unwrap_or("");
                 app_event::log(&format!("plugin: {m}"));
@@ -480,6 +743,19 @@ fn handle_incoming(
         },
         Incoming::Closed => {}
     }
+}
+
+/// The `hooks` array of a `commands.changed` / `plugins.load_all` payload.
+fn hooks_of(v: &Value) -> BTreeSet<String> {
+    v.get("hooks")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn log_load_result(r: &Value) {

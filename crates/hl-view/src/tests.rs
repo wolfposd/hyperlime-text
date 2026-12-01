@@ -1246,3 +1246,16 @@ fn apply_replacements_is_one_undo_step() {
     v.run_command("undo", &serde_json::Value::Null);
     assert_eq!(v.buffer().text(), "a b a");
 }
+
+#[test]
+fn append_adds_at_the_end_as_one_undo_step() {
+    let mut v = view("a|b\ncd|");
+    run(&mut v, "append", json!({"characters": "x\r\ny"}));
+    assert_view(&v, "a|b\ncdx\ny|");
+    run(&mut v, "undo", Value::Null);
+    assert_eq!(v.buffer().text(), "ab\ncd");
+    assert!(matches!(
+        run(&mut v, "append", Value::Null),
+        CommandResult::Error(_)
+    ));
+}
