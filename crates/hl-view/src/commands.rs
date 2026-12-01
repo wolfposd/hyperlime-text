@@ -172,6 +172,8 @@ impl View {
                 })
                 .collect()
         });
+        self.sync_folds();
+        self.unfold_selection_hits();
     }
 
     /// Map regions through forward changes. Non-empty regions keep their
@@ -233,6 +235,7 @@ impl View {
         };
         let before = self.regions();
         let count = self.buffer.change_count();
+        let mut fold_cmd = false;
         let res = match name {
             "insert" => match arg_str(args, "characters") {
                 Some(c) => {
@@ -383,8 +386,18 @@ impl View {
                 self.cmd_transpose();
                 CommandResult::Handled
             }
-            _ => return CommandResult::Unknown,
+            _ => match self.fold_command(name, args) {
+                Some(r) => {
+                    fold_cmd = true;
+                    r
+                }
+                None => return CommandResult::Unknown,
+            },
         };
+        self.sync_folds();
+        if !fold_cmd {
+            self.unfold_selection_hits();
+        }
         self.snippet_validate(name);
         let history_cmd = matches!(name, "undo" | "redo" | "soft_undo" | "soft_redo");
         if !history_cmd && self.buffer.change_count() == count {
@@ -574,6 +587,7 @@ impl View {
                             }
                             _ => motion::words_backward(&self.buffer, self.seps(), p),
                         };
+                        let np = self.out_of_fold(np, forward);
                         (
                             if extend {
                                 Region::new(r.a, np)
@@ -591,8 +605,16 @@ impl View {
                         1
                     };
                     if let Some(layout) = layout.as_deref_mut() {
-                        let (np, x, at_edge) =
-                            wrap::move_rows(&self.buffer, layout, r.b, s.xpos, forward, n);
+                        let (np, x, at_edge) = wrap::move_rows(
+                            &self.buffer,
+                            layout,
+                            &self.fold_index(),
+                            r.b,
+                            s.xpos,
+                            forward,
+                            n,
+                        );
+                        let np = self.out_of_fold(np, false);
                         let reg = if extend {
                             Region::new(r.a, np)
                         } else {
@@ -605,23 +627,20 @@ impl View {
                     let x = s
                         .xpos
                         .unwrap_or_else(|| motion::visual_col(&self.buffer, tab, r.b) as f32);
-                    let line = self.buffer.line_of(r.b);
-                    let at_edge = if forward {
-                        line + 1 >= self.buffer.line_count()
+                    let idx = self.fold_index();
+                    let vis = idx.visible_count(self.buffer.line_count());
+                    let cur = idx.visible_index(self.buffer.line_of(r.b));
+                    let at_edge = if forward { cur + 1 >= vis } else { cur == 0 };
+                    let np = if at_edge {
+                        if forward { len } else { 0 }
                     } else {
-                        line == 0
-                    };
-                    let np = if forward {
-                        if at_edge {
-                            len
+                        let v = if forward {
+                            (cur + n).min(vis - 1)
                         } else {
-                            let target = (line + n).min(self.buffer.line_count() - 1);
-                            motion::point_at_col(&self.buffer, tab, target, x)
-                        }
-                    } else if line == 0 {
-                        0
-                    } else {
-                        motion::point_at_col(&self.buffer, tab, line.saturating_sub(n), x)
+                            cur.saturating_sub(n)
+                        };
+                        let p = motion::point_at_col(&self.buffer, tab, idx.line_at_visible(v), x);
+                        self.out_of_fold(p, false)
                     };
                     let reg = if extend {
                         Region::new(r.a, np)
@@ -648,15 +667,18 @@ impl View {
         let to = arg_str(args, "to").unwrap_or("");
         let len = self.buffer.len();
         let mut out: Vec<Item> = Vec::new();
+        let idx = self.fold_index();
         for r in self.regions() {
             let p = r.b;
             let line = self.buffer.line_of(p);
             let lr = self.buffer.line_region(line);
+            let hard_start = self.buffer.line_region(idx.display_start(line)).a;
+            let hard_end = self.buffer.line_region(idx.display_end(line)).b;
             let np = match to {
                 "bof" => 0,
                 "eof" => len,
-                "hardbol" => lr.a,
-                "hardeol" => lr.b,
+                "hardbol" => hard_start,
+                "hardeol" => hard_end,
                 "brackets" => crate::brackets::jump_target(&self.buffer, p).unwrap_or(p),
                 "bol" | "eol" if layout.is_some() => {
                     let rows = LineRows::new(&self.buffer, line, layout.as_deref_mut().unwrap());
@@ -672,7 +694,7 @@ impl View {
                         if p == ie { lr.a } else { ie }
                     }
                 }
-                "eol" => lr.b,
+                "eol" => hard_end,
                 "bol" => {
                     let ie = motion::indent_end(&self.buffer, line);
                     if p == ie { lr.a } else { ie }

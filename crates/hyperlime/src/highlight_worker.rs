@@ -15,12 +15,26 @@
 //!   buffer version they were computed for, and calls the wake callback so
 //!   the event loop redraws. With nothing left to do it keeps parsing toward
 //!   the end of the file, so later jumps are cheap.
+//! * Queries ([`Highlights::scope_at`], [`Highlights::symbols`]) are extra
+//!   request types answered on the worker from the same `Highlighter` and
+//!   snapshot, over a one-shot channel, tagged with the buffer version they
+//!   were computed for. They are *blocking with a timeout* on the UI side
+//!   because their callers (the keymap's `selector` context, which the
+//!   matcher evaluates synchronously during a key press) cannot wait for an
+//!   event: [`SCOPE_TIMEOUT`] (20 ms) for scopes, [`SYMBOL_TIMEOUT`] for the
+//!   full symbol pass. A scope answer is cached per (epoch, version, point)
+//!   so a chord asking several `selector` conditions pays once, and an
+//!   unanswered query is `None` (callers treat it as "unknown"). Requests
+//!   are ordered behind the edit that precedes them, so an answer always
+//!   describes the text the UI sent last; the version tag guards against a
+//!   late answer for an older text.
 //! * Edits send a fresh snapshot plus the line invalidation. Replies for any
 //!   other epoch/version are dropped. Meanwhile the cache is *mapped*
 //!   through the edit: lines before it stay valid, an edit inside one line
 //!   adjusts that line's span offsets, later lines shift; everything from the
 //!   edit on is marked not fresh until the worker confirms it.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -30,13 +44,28 @@ use std::time::Duration;
 
 use hl_buffer::{BufferSnapshot, LineSource};
 use hl_style::StyledSpan;
-use hl_syntax::{ColorScheme, Highlighter, SyntaxId, Syntaxes};
+use hl_syntax::{ColorScheme, Highlighter, Metadata, Symbol, SyntaxId, Syntaxes};
 
 /// Lines parsed between two looks at the worker's inbox (about 30 ms of
 /// parsing with the pure-Rust regex engine).
 const CHUNK: usize = 1000;
 /// Cached lines kept at most; beyond it lines far from the viewport go.
 const CACHE_LIMIT: usize = 8000;
+
+/// How long the UI waits for a scope answer (see the module docs).
+#[cfg(not(test))]
+pub const SCOPE_TIMEOUT: Duration = Duration::from_millis(20);
+/// Under test the machine may be loaded: wait generously.
+#[cfg(test)]
+pub const SCOPE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the UI waits for the symbol list of a document.
+#[cfg(not(test))]
+pub const SYMBOL_TIMEOUT: Duration = Duration::from_secs(3);
+/// Under test: generous.
+#[cfg(test)]
+pub const SYMBOL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Scope answers remembered per document.
+const SCOPE_CACHE: usize = 16;
 
 /// Event posted to the UI loop when new spans have arrived.
 #[derive(Clone, Copy, Debug)]
@@ -60,9 +89,25 @@ enum Request {
     },
     /// Highlight this line range next.
     Want(Range<usize>),
+    /// The scope at a char offset; answered over `reply`.
+    Scope {
+        point: usize,
+        reply: Sender<Answer<Option<String>>>,
+    },
+    /// The symbols of the buffer; answered over `reply`.
+    Symbols {
+        metadata: Box<Metadata>,
+        reply: Sender<Answer<Vec<Symbol>>>,
+    },
     /// Turn background parsing past the viewport on or off.
     #[cfg_attr(not(test), allow(dead_code))] // only the benchmark turns it off
     Fill(bool),
+}
+
+/// A query answer with the buffer version it describes.
+struct Answer<T> {
+    version: u64,
+    value: T,
 }
 
 struct Reply {
@@ -115,6 +160,20 @@ impl Worker {
                 self.fill_done = false;
             }
             Request::Want(r) => self.want = Some(r),
+            Request::Scope { point, reply } => {
+                let value = self.hl.scope_at(&self.snap, point);
+                let _ = reply.send(Answer {
+                    version: self.snap.version(),
+                    value,
+                });
+            }
+            Request::Symbols { metadata, reply } => {
+                let value = self.hl.symbols(&self.snap, &metadata);
+                let _ = reply.send(Answer {
+                    version: self.snap.version(),
+                    value,
+                });
+            }
             Request::Fill(on) => {
                 self.fill = on;
                 self.fill_done = false;
@@ -247,6 +306,11 @@ fn map_spans(spans: &[StyledSpan], e: LineEdit) -> Vec<StyledSpan> {
     out
 }
 
+/// A cached scope answer: `((epoch, version, point), scope)`.
+type ScopeEntry = ((u64, u64, usize), Option<String>);
+/// Cached symbols: `((epoch, version), symbols)`.
+type SymbolEntry = ((u64, u64), Vec<Symbol>);
+
 /// UI-side handle to the highlighter worker. See the [module docs](self).
 pub struct Highlights {
     tx: Sender<Request>,
@@ -259,6 +323,10 @@ pub struct Highlights {
     requested: Option<(Range<usize>, u64, u64)>,
     /// The range of the latest [`spans`](Self::spans) call.
     visible: Range<usize>,
+    /// Recent scope answers `((epoch, version, point), scope)`, newest last.
+    scope_cache: RefCell<Vec<ScopeEntry>>,
+    /// The symbols of one `(epoch, version)`.
+    symbol_cache: RefCell<Option<SymbolEntry>>,
 }
 
 impl std::fmt::Debug for Highlights {
@@ -312,6 +380,8 @@ impl Highlights {
             version,
             requested: None,
             visible: 0..0,
+            scope_cache: RefCell::new(Vec::new()),
+            symbol_cache: RefCell::new(None),
         }
     }
 
@@ -360,6 +430,8 @@ impl Highlights {
         self.version = snapshot.version();
         self.lines.clear();
         self.requested = None;
+        self.scope_cache.borrow_mut().clear();
+        *self.symbol_cache.borrow_mut() = None;
         let _ = self.tx.send(Request::Reset {
             epoch: self.epoch,
             syntaxes: syntaxes.clone(),
@@ -430,6 +502,17 @@ impl Highlights {
     /// lines available. Records `range` as the visible range and asks the
     /// worker for it if anything in it is missing or stale. Never blocks.
     pub fn spans(&mut self, range: Range<usize>, line_count: usize) -> Vec<Vec<StyledSpan>> {
+        self.spans_filtered(range, line_count, |_| true)
+    }
+
+    /// Like [`spans`](Self::spans), but lines for which `keep` is false are
+    /// returned empty without copying their spans (hidden folded lines).
+    pub fn spans_filtered(
+        &mut self,
+        range: Range<usize>,
+        line_count: usize,
+        keep: impl Fn(usize) -> bool,
+    ) -> Vec<Vec<StyledSpan>> {
         self.poll();
         let range = range.start.min(line_count)..range.end.min(line_count);
         self.visible = range.clone();
@@ -442,12 +525,74 @@ impl Highlights {
         }
         range
             .map(|l| {
+                if !keep(l) {
+                    return Vec::new();
+                }
                 self.lines
                     .get(&l)
                     .map(|c| c.spans.clone())
                     .unwrap_or_default()
             })
             .collect()
+    }
+
+    /// The scope name at char offset `point` (see
+    /// [`Highlighter::scope_at`]), asked of the worker and waited for at most
+    /// `timeout`. `None` if the worker did not answer in time (or `point` is
+    /// past the end): callers treat that as "unknown". Cached per
+    /// (epoch, version, point).
+    pub fn scope_at(&self, point: usize, timeout: Duration) -> Option<String> {
+        let key = (self.epoch, self.version, point);
+        if let Some((_, v)) = self.scope_cache.borrow().iter().find(|(k, _)| *k == key) {
+            return v.clone();
+        }
+        let (reply, rx) = mpsc::channel();
+        self.tx.send(Request::Scope { point, reply }).ok()?;
+        let answer = rx.recv_timeout(timeout).ok()?;
+        if answer.version != self.version {
+            return None;
+        }
+        let mut cache = self.scope_cache.borrow_mut();
+        if cache.len() >= SCOPE_CACHE {
+            cache.remove(0);
+        }
+        cache.push((key, answer.value.clone()));
+        answer.value
+    }
+
+    /// The symbols of the buffer for `metadata`, computed by the worker (a
+    /// full pass: about 0.6 s for 90k lines) and waited for at most
+    /// `timeout`; cached until the text or syntax changes. `None` on
+    /// timeout. The cache assumes one `metadata` per syntax, which holds
+    /// because the metadata derives from the syntax.
+    pub fn symbols(&self, metadata: &Metadata, timeout: Duration) -> Option<Vec<Symbol>> {
+        let key = (self.epoch, self.version);
+        if let Some((k, v)) = &*self.symbol_cache.borrow() {
+            if *k == key {
+                return Some(v.clone());
+            }
+        }
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(Request::Symbols {
+                metadata: Box::new(metadata.clone()),
+                reply,
+            })
+            .ok()?;
+        let answer = rx.recv_timeout(timeout).ok()?;
+        if answer.version != self.version {
+            return None;
+        }
+        *self.symbol_cache.borrow_mut() = Some((key, answer.value.clone()));
+        Some(answer.value)
+    }
+
+    /// Spans already in the cache for `line` (empty if not
+    /// highlighted yet), without recording a visible range or asking the
+    /// worker for anything (the minimap uses this: background filling
+    /// highlights it eventually).
+    pub fn cached_line(&self, line: usize) -> &[StyledSpan] {
+        self.lines.get(&line).map_or(&[], |c| c.spans.as_slice())
     }
 
     /// True if everything in the visible range is up to date.

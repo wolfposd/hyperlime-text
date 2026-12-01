@@ -219,7 +219,10 @@ Wave B integration (done): a `Session` owns document, command registry, settings
 
 **Wave D: features (in progress)**
 - Batch 1 done (engines, not yet wired into the app): `hl-syntax` scope-at-point, selector matching, comment/indent metadata, symbols; `hl-view` toggle_comment, bracket navigation, indentation rules, transpose (Mistral); `hl-snippets` snippet engine, field navigation, completions (Sonnet); `hl-build` build systems (Mistral); review fixes (palette highlights, sidebar excludes + .gitignore, find-match outlines, sidebar follows active tab).
-- Batch 2: wire the above into the app (comment tokens/indent rules from metadata, `selector` contexts, bracket highlight, completion popup, Tab triggers, build output panel + error navigation, Goto `@symbol`, theme switching), then folding/minimap, split layouts/multiple windows, projects/hot exit, menus.
+- Folding and minimap (done): indentation-based folds in `hl-view` (`folds` module, `fold`/`unfold`/`unfold_all`/`fold_by_level`/`toggle_fold`), fold markers and gutter arrows, `show_minimap`/`fold_buttons` settings, `toggle_minimap`, minimap geometry in `hyperlime::minimap`.
+- Batch 2a done: language features wired (comment tokens and indent rules from metadata, `selector` contexts via the highlight worker, matching-bracket outlines, snippet Tab triggers and fields, completion popup, Goto Symbol ⌘R, goto_definition F12); build systems (⌘B / ⇧⌘B, output panel, F4 error navigation, cancel); folding (indentation-based, gutter arrows, fold markers, fold by level) and minimap; theme switching (Adaptive default, Select UI Theme / Color Scheme pickers).
+- Batch 2b next: split layouts and multiple windows, `.sublime-project` + hot exit, context menus and native menu bar.
+- (original batch 2 scope:) wire the above into the app (comment tokens/indent rules from metadata, `selector` contexts, bracket highlight, completion popup, Tab triggers, build output panel + error navigation, Goto `@symbol`, theme switching), then folding/minimap, split layouts/multiple windows, projects/hot exit, menus.
 
 **Wave D plan (original)**
 - Goto Anything (`file@symbol:line#term`), symbol list from `.tmPreferences`.

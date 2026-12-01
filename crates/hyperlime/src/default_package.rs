@@ -7,7 +7,9 @@
 //! * `Hyperlime`: key binding and palette entries for commands that are
 //!   Hyperlime's own (`edit_settings`).
 //!
-//! Both are registered with the lowest precedence (see
+//! * `Hyperlime Snippets`: the bundled snippets of `hl-snippets`.
+//!
+//! All are registered with the lowest precedence (see
 //! [`PackageSet::add_embedded`]): a loose or zipped file with the same path
 //! overrides them.
 
@@ -64,11 +66,24 @@ pub fn register(set: &mut PackageSet) {
                 include_bytes!("../assets/Hyperlime/Default.sublime-keymap"),
             ),
             (
+                "Rust.sublime-build",
+                include_bytes!("../../hl-build/assets/Rust.sublime-build"),
+            ),
+            (
+                "Python.sublime-build",
+                include_bytes!("../../hl-build/assets/Python.sublime-build"),
+            ),
+            (
+                "Make.sublime-build",
+                include_bytes!("../../hl-build/assets/Make.sublime-build"),
+            ),
+            (
                 "Hyperlime.sublime-commands",
                 include_bytes!("../assets/Hyperlime/Hyperlime.sublime-commands"),
             ),
         ],
     );
+    set.add_embedded("Hyperlime Snippets", hl_snippets::builtin_files());
 }
 
 #[cfg(test)]
@@ -101,7 +116,7 @@ mod tests {
         }
         assert_eq!(
             s.package_names().collect::<Vec<_>>(),
-            ["Default", "Hyperlime"]
+            ["Default", "Hyperlime", "Hyperlime Snippets"]
         );
     }
 
@@ -116,6 +131,7 @@ mod tests {
         for k in [
             "font_size",
             "color_scheme",
+            "theme",
             "highlight_line",
             "tab_size",
             "translate_tabs_to_spaces",

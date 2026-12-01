@@ -34,6 +34,8 @@ pub struct Window {
     /// Whether the sidebar is shown. Off for a window without folders,
     /// on once a folder is added; `toggle_side_bar` flips it.
     pub sidebar_visible: bool,
+    /// `toggle_minimap` state; `None` follows the `show_minimap` setting.
+    pub minimap: Option<bool>,
     /// The transient (preview) tab: replaced by the next preview, made
     /// permanent by an edit or a double click.
     pub transient: Option<DocId>,
@@ -54,6 +56,7 @@ impl Window {
             active_group: 0,
             folders: Vec::new(),
             sidebar_visible: false,
+            minimap: None,
             transient: None,
             next_id: 1,
         }

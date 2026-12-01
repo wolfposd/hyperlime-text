@@ -1,5 +1,11 @@
 // Key bindings for Hyperlime's own commands (not part of the Sublime-style
 // default set). Loaded after the Default package and before User keymaps.
 [
+	// Tab expands a snippet whose tabTrigger is the word before the caret
+	// (not while a snippet is active or the completion popup is open).
+	{ "keys": ["tab"], "command": "expand_tab_trigger", "context": [{"key": "snippet_trigger", "operand": true}, {"key": "has_next_field", "operand": false}, {"key": "auto_complete_visible", "operand": false}] },
+	// A quote typed at the end of a line inside a string closes it instead
+	// of inserting a pair.
+	{ "keys": ["\""], "command": "insert", "args": {"characters": "\""}, "context": [{"key": "setting.auto_match_enabled", "operand": true}, {"key": "selection_empty", "operand": true, "match_all": true}, {"key": "eol_selector", "operand": "string.quoted.double", "match_all": true}, {"key": "following_text", "operator": "regex_contains", "operand": "^$", "match_all": true}] },
 	{ "keys": ["primary+,"], "command": "edit_settings", "args": {"base_file": "${packages}/Default/Preferences.sublime-settings", "user_file": "${packages}/User/Preferences.sublime-settings"} }
 ]

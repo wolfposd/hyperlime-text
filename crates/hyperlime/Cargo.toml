@@ -23,8 +23,11 @@ hl-settings = { path = "../hl-settings" }
 hl-keymap = { path = "../hl-keymap" }
 hl-commands = { path = "../hl-commands" }
 hl-ui = { path = "../hl-ui" }
+hl-theme = { path = "../hl-theme" }
 hl-search = { path = "../hl-search" }
 hl-fuzzy = { path = "../hl-fuzzy" }
+hl-build = { path = "../hl-build" }
+hl-snippets = { path = "../hl-snippets" }
 ignore = "0.4"
 dirs = "6"
 serde_json = "1"

@@ -20,7 +20,7 @@ pub mod ui;
 mod ui_rects;
 pub mod wrap;
 
-pub use frame::{FontConfig, FrameLine, TextViewFrame};
-pub use renderer::{CacheStats, TextViewRenderer};
+pub use frame::{FoldButton, FontConfig, FrameLine, MinimapFrame, MinimapRow, TextViewFrame};
+pub use renderer::{CacheStats, FOLD_COLUMN, TextViewRenderer};
 pub use ui::{UiRenderer, set_embed_viewport};
 pub use wrap::WrapRows;

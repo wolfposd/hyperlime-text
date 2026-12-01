@@ -8,7 +8,8 @@
 //! │  └─ editor column (vertical)
 //! │     ├─ tabset_control (TabBar)
 //! │     ├─ embed (the editor text view)
-//! │     └─ find_panel (FindPanel; hidden until shown)
+//! │     ├─ find_panel (FindPanel; hidden until shown)
+//! │     └─ output_panel (build output; replaces the find panel while shown)
 //! ├─ status_bar
 //! └─ quick_panel (absolute overlay; only while shown)
 //! ```
@@ -41,7 +42,7 @@ use std::time::{Duration, Instant};
 
 use hl_fuzzy::Matcher as FuzzyMatcher;
 use hl_keymap::{Key, KeyPress, Modifiers, display_chord};
-use hl_render::TextViewFrame;
+use hl_render::{FOLD_COLUMN, FoldButton, TextViewFrame};
 use hl_selection::Selection;
 use hl_style::{Rgba, ViewColors};
 use hl_text::Region;
@@ -59,6 +60,7 @@ use hl_ui::{
 use serde_json::{Value, json};
 
 use crate::app_event;
+use crate::build_panel::OutputView;
 use crate::document::LayoutEnv as DocLayoutEnv;
 use crate::files::{self, DirEntryInfo};
 use crate::find_ops;
@@ -67,7 +69,7 @@ use crate::mouse::{
     AUTOSCROLL_TICK, ClickTracker, Drag, Granularity, autoscroll_delta, overshoot, unit_at,
 };
 use crate::session::{RunResult, Session};
-use crate::theme::AppStyle;
+use crate::theme::{self, UiTheme};
 use crate::window::DocId;
 
 /// Logical width of the sidebar.
@@ -88,6 +90,7 @@ struct Nodes {
     tabs: NodeId,
     embed: NodeId,
     find: NodeId,
+    output: NodeId,
     status: NodeId,
 }
 
@@ -102,6 +105,10 @@ enum Target {
         file: Option<Box<Target>>,
         line: usize,
     },
+    /// Write `value` to the setting `key` (a theme / colour-scheme picker).
+    Picker(&'static str, String),
+    /// Select a symbol (char range) of the current document.
+    Symbol(std::ops::Range<usize>),
     Nothing,
 }
 
@@ -109,6 +116,17 @@ enum Target {
 enum OverlayKind {
     Palette,
     Goto,
+    /// A quick panel that previews and writes one setting (`theme` or
+    /// `color_scheme`).
+    Picker,
+}
+
+/// State of a settings picker overlay: which setting it writes, and the
+/// view-local value it replaced (restored when the picker is dismissed
+/// without a selection).
+struct PickerState {
+    key: &'static str,
+    saved: Option<Value>,
 }
 
 /// How Goto Anything reads its query.
@@ -120,8 +138,10 @@ enum GotoQuery {
     Line(usize),
     /// `name:N`: line `N` of the file matching `name`.
     FileLine(String, usize),
-    /// `@symbol`.
+    /// `@symbol` in the current file.
     Symbol,
+    /// `file@symbol`: symbols of another file (not supported yet).
+    FileSymbol,
     /// `#word`.
     Word,
 }
@@ -149,10 +169,29 @@ fn parse_goto(q: &str) -> GotoQuery {
             return GotoQuery::FileLine(file.to_string(), line);
         }
     }
-    if q.contains('@') || q.contains('#') {
-        return GotoQuery::Symbol;
+    if q.contains('@') {
+        return GotoQuery::FileSymbol;
+    }
+    if q.contains('#') {
+        return GotoQuery::Word;
     }
     GotoQuery::Files
+}
+
+/// Letter and name shown for a symbol kind.
+fn symbol_kind(k: Option<hl_syntax::SymbolKind>) -> Option<(&'static str, &'static str)> {
+    use hl_syntax::SymbolKind as K;
+    Some(match k? {
+        K::Function => ("f", "function"),
+        K::Class => ("c", "class"),
+        K::Struct => ("s", "struct"),
+        K::Enum => ("e", "enum"),
+        K::Trait => ("t", "trait"),
+        K::Module => ("m", "module"),
+        K::Type => ("T", "type"),
+        K::Constant => ("k", "constant"),
+        K::Section => ("h", "section"),
+    })
 }
 
 /// A file or tab Goto Anything can open.
@@ -170,6 +209,14 @@ struct Overlay {
     query: String,
     mode: GotoQuery,
     entries: Vec<GotoEntry>,
+    /// Set while a settings picker (theme / colour scheme) is open.
+    picker: Option<PickerState>,
+    /// Goto Symbol: the symbols of the current file, read on first use.
+    symbols: Option<Vec<hl_syntax::Symbol>>,
+    /// The caret and scroll before a symbol preview moved them.
+    saved: Option<(Selection, (f32, f32))>,
+    /// A symbol preview moved the caret.
+    previewed: bool,
 }
 
 /// The sidebar's folder model.
@@ -196,6 +243,8 @@ struct EditorInput {
     drag: Option<Drag>,
     autoscroll_last: Option<Instant>,
     last_ime: Option<(i32, i32)>,
+    /// A drag that started on the minimap.
+    minimap_drag: bool,
 }
 
 /// The window shell. See the [module docs](self).
@@ -204,8 +253,10 @@ pub struct Shell {
     pub session: Session,
     ui: Ui,
     n: Nodes,
-    style: AppStyle,
+    style: UiTheme,
     colors: ViewColors,
+    /// The boolean settings the current `style` was built from.
+    theme_bools: HashMap<String, Value>,
     text: Option<Rc<RefCell<dyn TextMeasure>>>,
     metrics: Option<Rc<RefCell<dyn Metrics>>>,
     size_px: (u32, u32),
@@ -219,6 +270,11 @@ pub struct Shell {
     goto_cache: Option<(Vec<PathBuf>, Vec<PathBuf>)>,
     /// The pattern currently outlined in the editor (find panel open).
     outline: Option<(String, hl_search::FindOptions)>,
+    /// The build output version last copied into the output panel.
+    output_version: Option<u64>,
+    /// The completion popup node and what it was last built from.
+    popup_node: Option<NodeId>,
+    popup_state: Option<(crate::language::Popup, hl_ui::Rect)>,
 }
 
 impl std::fmt::Debug for Shell {
@@ -339,6 +395,20 @@ impl Shell {
             .expect("column");
         let find = FindPanel::build(&mut ui, column, FindMode::Find);
         ui.set_hidden(find, true);
+        let output = ui
+            .add(
+                column,
+                "output_panel",
+                LayoutStyle {
+                    width: Length::Fill(1.0),
+                    height: Length::Fixed(200.0),
+                    clip: true,
+                    ..LayoutStyle::default()
+                },
+                OutputView::new(),
+            )
+            .expect("column");
+        ui.set_hidden(output, true);
         let status = StatusBar::build(&mut ui, root);
         ui.set_focus(Some(embed));
         let n = Nodes {
@@ -348,15 +418,22 @@ impl Shell {
             tabs,
             embed,
             find,
+            output,
             status,
         };
         let colors = session.doc.colors();
+        let vs = session.doc.settings().cloned();
+        let settings_map = vs.as_ref().map(|s| s.to_map()).unwrap_or_default();
+        let theme_name = theme::theme_setting(&settings_map);
+        let theme_bools = theme::setting_booleans(&settings_map);
+        let style = UiTheme::build(&theme_name, session.packages(), &colors, &theme_bools);
         let mut shell = Shell {
             session,
             ui,
             n,
-            style: AppStyle::from_colors(&colors),
+            style,
             colors,
+            theme_bools,
             text: None,
             metrics: None,
             size_px: (1000, 700),
@@ -369,12 +446,16 @@ impl Shell {
                 drag: None,
                 autoscroll_last: None,
                 last_ime: None,
+                minimap_drag: false,
             },
             frame: None,
             follow: true,
             message_deadline: None,
             goto_cache: None,
             outline: None,
+            output_version: None,
+            popup_node: None,
+            popup_state: None,
         };
         if let Some(e) = shell.ui.widget_mut::<Embed>(embed) {
             e.bg = Some(colors.background);
@@ -404,6 +485,7 @@ impl Shell {
             UI_FONT_SIZE,
         );
         self.frame = None;
+        self.size_output_panel();
     }
 
     /// The window title.
@@ -473,7 +555,7 @@ impl Shell {
         let env = DocLayoutEnv {
             metrics,
             font: self.session.font().clone(),
-            size_px: self.editor_size(),
+            size_px: self.session.doc.text_area(self.editor_size(), self.scale),
             scale: self.scale,
         };
         self.session.doc.set_layout_env(Some(env));
@@ -518,6 +600,8 @@ impl Shell {
             self.outline = spec;
             self.frame = None;
         }
+        let want = self.session.window().minimap;
+        self.session.doc.set_minimap_override(want);
         if self.frame.is_some() {
             return;
         }
@@ -548,7 +632,96 @@ impl Shell {
     /// (the editor is an embed; see [`editor_frame`](Self::editor_frame)).
     pub fn paint(&mut self) -> DisplayList {
         self.ensure_frame();
+        self.sync_popup();
         self.ui.paint()
+    }
+
+    /// Where the caret's word starts, in window pixels: `(x, y, line
+    /// height)` of the row the caret is on.
+    fn popup_anchor(&mut self, prefix_chars: usize) -> Option<(f32, f32, f32)> {
+        let metrics = self.metrics.clone()?;
+        let frame = self.frame.as_ref()?;
+        let (line, col) = self.session.doc.caret_display();
+        let l = frame::caret_row(frame, line, col)?;
+        let lh = frame::line_height(self.session.font(), frame.scale_factor);
+        let x = metrics.borrow_mut().x_for_col(
+            frame,
+            &frame.lines[l],
+            col.saturating_sub(prefix_chars),
+        );
+        let y = l as f32 * lh - frame.scroll_px.1;
+        let (ox, oy) = self.origin();
+        Some((ox + x, oy + y, lh))
+    }
+
+    /// Creates, moves, updates or removes the completion popup node to
+    /// match the session's popup.
+    fn sync_popup(&mut self) {
+        use crate::completion_popup::CompletionList;
+        let want = self.session.popup().cloned();
+        let anchor = match &want {
+            Some(p) if self.overlay.is_none() => self.popup_anchor(p.prefix.chars().count()),
+            _ => None,
+        };
+        let (Some(p), Some((ax, ay, lh))) = (want, anchor) else {
+            if let Some(n) = self.popup_node.take() {
+                self.ui.remove(n);
+            }
+            self.popup_state = None;
+            return;
+        };
+        let node = match self.popup_node.filter(|n| self.ui.contains(*n)) {
+            Some(n) => n,
+            None => {
+                let Some(n) = self.ui.add(
+                    self.n.root,
+                    "quick_panel",
+                    LayoutStyle {
+                        position: hl_ui::Position::Absolute(hl_ui::Rect::new(0.0, 0.0, 10.0, 10.0)),
+                        clip: true,
+                        ..LayoutStyle::default()
+                    },
+                    CompletionList::default(),
+                ) else {
+                    return;
+                };
+                self.popup_node = Some(n);
+                self.popup_state = None;
+                n
+            }
+        };
+        let s = self.scale;
+        let (win_w, win_h) = (self.size_px.0 as f32 / s, self.size_px.1 as f32 / s);
+        let (w, h) = {
+            let mut tmp = CompletionList::default();
+            tmp.set(&p.items, p.selected);
+            tmp.wanted_size(UI_FONT_SIZE)
+        };
+        let x = (ax / s).min(win_w - w - 4.0).max(0.0);
+        let below = (ay + lh) / s + 2.0;
+        let y = if below + h > win_h - 24.0 {
+            (ay / s - h - 2.0).max(0.0)
+        } else {
+            below
+        };
+        let rect = hl_ui::Rect::new(x, y, w, h);
+        if self.popup_state.as_ref() == Some(&(p.clone(), rect)) {
+            return;
+        }
+        if let Some(l) = self.ui.layout_mut(node) {
+            l.position = hl_ui::Position::Absolute(rect);
+        }
+        if let Some(list) = self.ui.widget_mut::<CompletionList>(node) {
+            list.set(&p.items, p.selected);
+        }
+        self.popup_state = Some((p, rect));
+        self.ensure_layout();
+    }
+
+    /// The popup node's rows as text, for tests.
+    #[cfg(test)]
+    pub fn popup_visible(&self) -> bool {
+        self.popup_node.is_some_and(|n| self.ui.contains(n))
     }
 
     /// The editor's embed node and its frame, valid after [`paint`](Self::paint).
@@ -558,7 +731,7 @@ impl Shell {
 
     /// What to clear the window to.
     pub fn clear_color(&self) -> Rgba {
-        self.style.chrome()
+        self.style.window_bg()
     }
 
     /// Like [`paint`](Self::paint) for snapshots: waits for the highlighter
@@ -569,6 +742,7 @@ impl Shell {
             self.frame = None;
             self.ensure_frame();
         }
+        self.sync_popup();
         self.ui.paint()
     }
 
@@ -576,9 +750,21 @@ impl Shell {
 
     fn sync_ui(&mut self) {
         let colors = self.session.doc.colors();
-        if colors != self.colors {
+        let vs = self.session.doc.settings().cloned();
+        let settings_map = vs.as_ref().map(|s| s.to_map()).unwrap_or_default();
+        let theme_name = theme::theme_setting(&settings_map);
+        let theme_bools = theme::setting_booleans(&settings_map);
+        if colors != self.colors
+            || theme_name != self.style.name()
+            || theme_bools != self.theme_bools
+        {
             self.colors = colors;
-            self.style = AppStyle::from_colors(&colors);
+            self.theme_bools = theme_bools.clone();
+            self.style =
+                UiTheme::build(&theme_name, self.session.packages(), &colors, &theme_bools);
+            // Re-resolve every element's style at the next layout.
+            let _ = self.ui.layout_mut(self.n.root);
+            self.frame = None;
             if let Some(e) = self.ui.widget_mut::<Embed>(self.n.embed) {
                 e.bg = Some(colors.background);
             }
@@ -623,6 +809,7 @@ impl Shell {
             s.set_encoding(info.encoding);
             s.set_syntax(info.syntax);
         }
+        self.sync_output_panel();
         // Sidebar.
         let shown = self.session.window().sidebar_shown();
         self.ui.set_hidden(self.n.sidebar, !shown);
@@ -904,6 +1091,12 @@ impl Shell {
             "hide_overlay" => self.hide_overlay(),
             "show_panel" => self.show_panel(args),
             "hide_panel" => self.hide_panel(),
+            "build_select" => self.open_build_select(),
+            "toggle_minimap" => {
+                let on = !self.session.doc.minimap_on();
+                self.session.window_mut().minimap = Some(on);
+                self.update_layout_env();
+            }
             "toggle_side_bar" => {
                 let w = self.session.window_mut();
                 w.sidebar_visible = !w.sidebar_visible;
@@ -919,6 +1112,14 @@ impl Shell {
                 if let Some(id) = args.get("id").and_then(Value::as_u64) {
                     self.load_folder(id);
                 }
+            }
+            "select_ui_theme" => {
+                let choices = theme::theme_choices(self.session.packages());
+                self.open_picker("theme", choices);
+            }
+            "select_color_scheme" => {
+                let choices = theme::scheme_choices(self.session.packages());
+                self.open_picker("color_scheme", choices);
             }
             "context_menu" | "tab_context_menu" | "status_bar_menu" => {
                 app_event::log(&format!("{name} {args} (menus are not implemented yet)"));
@@ -945,7 +1146,31 @@ impl Shell {
                 let id = a.args["id"].as_u64().unwrap_or_default() - OPEN_FILES;
                 self.run_command("select_tab", &json!({ "id": id }));
             }
-            "quick_panel_highlight" => {}
+            "quick_panel_highlight" => {
+                if let Some(i) = a.args.get("index").and_then(Value::as_u64) {
+                    self.picker_preview(i as usize);
+                }
+                // Goto Symbol previews the highlighted symbol.
+                let target = a
+                    .args
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|i| self.overlay.as_ref()?.targets.get(i as usize).cloned());
+                if let Some(Target::Symbol(r)) = target {
+                    if let Some(o) = &mut self.overlay {
+                        o.previewed = true;
+                    }
+                    self.session.select_region(r);
+                    self.follow = true;
+                    self.frame = None;
+                }
+            }
+            "output_open_line" => {
+                if let Some(l) = a.args.get("line").and_then(Value::as_u64) {
+                    self.session.open_result_at_line(l as usize);
+                    self.drain_session();
+                }
+            }
             "copy" | "cut" => {
                 if let Some(t) = a.args.get("text").and_then(Value::as_str) {
                     self.session.clipboard_set(t.to_string());
@@ -992,6 +1217,10 @@ impl Shell {
     fn show_panel(&mut self, args: &Value) {
         self.hide_overlay();
         let panel = args.get("panel").and_then(Value::as_str).unwrap_or("find");
+        if panel == "output.exec" {
+            self.show_output_panel(args);
+            return;
+        }
         let (mode, incremental) = match panel {
             "find" => (FindMode::Find, false),
             "replace" => (FindMode::Replace, false),
@@ -1023,6 +1252,7 @@ impl Shell {
                 FindPanel::set_pattern(&mut self.ui, self.n.find, &last);
             }
         }
+        self.ui.set_hidden(self.n.output, true);
         self.ui.set_hidden(self.n.find, false);
         FindPanel::focus_find(&mut self.ui, self.n.find);
         self.frame = None;
@@ -1030,8 +1260,104 @@ impl Shell {
 
     fn hide_panel(&mut self) {
         self.ui.set_hidden(self.n.find, true);
+        self.ui.set_hidden(self.n.output, true);
         self.ui.set_focus(Some(self.n.embed));
         self.frame = None;
+    }
+
+    // ---- build output panel -----------------------------------------------------------
+
+    /// True while the build output panel is shown.
+    pub fn output_panel_visible(&self) -> bool {
+        !self.ui.is_hidden(self.n.output)
+    }
+
+    /// The panel takes about 30% of the window height.
+    fn size_output_panel(&mut self) {
+        let h = (self.size_px.1 as f32 / self.scale * 0.3).round().max(80.0);
+        if let Some(l) = self.ui.layout_mut(self.n.output) {
+            l.height = Length::Fixed(h);
+        }
+    }
+
+    /// `show_panel {"panel": "output.exec"}`: replaces the find panel.
+    fn show_output_panel(&mut self, args: &Value) {
+        let toggle = args.get("toggle").and_then(Value::as_bool).unwrap_or(false);
+        if toggle && self.output_panel_visible() {
+            self.hide_panel();
+            return;
+        }
+        self.ui.set_hidden(self.n.find, true);
+        self.size_output_panel();
+        self.ui.set_hidden(self.n.output, false);
+        self.ui.set_focus(Some(self.n.embed));
+        self.output_version = None;
+        self.frame = None;
+    }
+
+    /// Copies the build output into the panel when it changed.
+    fn sync_output_panel(&mut self) {
+        let b = self.session.build_state();
+        if self.output_version == Some(b.version()) {
+            return;
+        }
+        self.output_version = Some(b.version());
+        let lines = b.lines().to_vec();
+        let errors = b.error_lines();
+        let colors = self.session.doc.colors();
+        let font = self.session.font();
+        let family = font.family.clone().unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "Menlo"
+            } else {
+                "DejaVu Sans Mono"
+            }
+            .to_string()
+        });
+        let size = (font.size_pt - 1.0).max(8.0);
+        if let Some(v) = self.ui.widget_mut::<OutputView>(self.n.output) {
+            v.set_lines(lines);
+            v.set_error_lines(errors);
+            v.set_look(
+                colors.background,
+                Rgba::WHITE.with_alpha(215).over(colors.background),
+                Some(family),
+                size,
+            );
+        }
+    }
+
+    /// `build {"select": true}`: a quick panel of systems and variants.
+    fn open_build_select(&mut self) {
+        self.hide_overlay();
+        let choices = self.session.build_choices();
+        if choices.is_empty() {
+            self.set_message("No build systems".into());
+            return;
+        }
+        let mut items = Vec::new();
+        let mut targets = Vec::new();
+        for (label, args) in choices {
+            items.push(QuickPanelItem::new(&label));
+            targets.push(Target::Command("build".into(), args));
+        }
+        self.open_overlay(
+            Overlay {
+                kind: OverlayKind::Palette,
+                panel: self.n.root,
+                targets,
+                query: String::new(),
+                mode: GotoQuery::Files,
+                entries: Vec::new(),
+                picker: None,
+                symbols: None,
+                saved: None,
+                previewed: false,
+            },
+            QuickPanel::new(items),
+            "",
+            "Select build system",
+        );
     }
 
     // ---- quick panel ---------------------------------------------------------------
@@ -1059,11 +1385,32 @@ impl Shell {
             .unwrap_or_default()
     }
 
+    /// Closes the overlay, undoing a symbol preview (cancel).
     fn hide_overlay(&mut self) {
+        self.close_overlay(true);
+    }
+
+    fn close_overlay(&mut self, restore: bool) {
         if let Some(o) = self.overlay.take() {
+            if let Some(p) = &o.picker {
+                // Dismissed without a selection: restore the view-local value
+                // the preview replaced.
+                if let Some(vs) = self.session.doc.settings().cloned() {
+                    match &p.saved {
+                        Some(v) => vs.set(p.key, v.clone()),
+                        None => vs.erase(p.key),
+                    }
+                }
+                self.session.sync_settings();
+            }
             self.ui.remove(o.panel);
             self.ui.set_focus(Some(self.n.embed));
             self.frame = None;
+            if let (true, true, Some((sel, scroll))) = (restore, o.previewed, o.saved) {
+                self.session.doc.view_mut().set_selection(sel);
+                self.session.scroll = scroll;
+                self.follow = false;
+            }
         }
     }
 
@@ -1085,6 +1432,7 @@ impl Shell {
             return;
         }
         self.hide_overlay();
+        self.session.hide_popup();
         let initial = args
             .get("text")
             .and_then(Value::as_str)
@@ -1093,6 +1441,7 @@ impl Shell {
         match kind {
             OverlayKind::Palette => self.open_palette(),
             OverlayKind::Goto => self.open_goto(&initial),
+            OverlayKind::Picker => {}
         }
     }
 
@@ -1121,6 +1470,10 @@ impl Shell {
                 query: String::new(),
                 mode: GotoQuery::Files,
                 entries: Vec::new(),
+                picker: None,
+                symbols: None,
+                saved: None,
+                previewed: false,
             },
             QuickPanel::new(items),
             "",
@@ -1212,11 +1565,78 @@ impl Shell {
                 query: String::new(),
                 mode: GotoQuery::Files,
                 entries,
+                picker: None,
+                symbols: None,
+                saved: Some((
+                    self.session.doc.view().selection().clone(),
+                    self.session.scroll,
+                )),
+                previewed: false,
             },
             QuickPanel::new(items).with_path_matching(true),
             initial,
             "Go to file, @symbol or :line",
         );
+    }
+
+    /// Opens a quick panel over `choices` that previews each row by writing
+    /// it to the view-local setting `key` (`"theme"` or `"color_scheme"`),
+    /// writes the chosen one to the User Preferences on select, and restores
+    /// the previous value on cancel.
+    fn open_picker(&mut self, key: &'static str, choices: Vec<theme::Choice>) {
+        // Only a view-local value is replaced by the preview; a value coming
+        // from a lower layer must stay untouched on cancel.
+        let saved = self.session.doc.settings().and_then(|s| {
+            (s.layer_of(key) == Some(hl_settings::Layer::View))
+                .then(|| s.get(key))
+                .flatten()
+        });
+        let items: Vec<QuickPanelItem> = choices
+            .iter()
+            .map(|c| QuickPanelItem::new(&c.display))
+            .collect();
+        let targets: Vec<Target> = choices
+            .into_iter()
+            .map(|c| Target::Picker(key, c.value))
+            .collect();
+        let placeholder = match key {
+            "theme" => "Select UI theme",
+            _ => "Select color scheme",
+        };
+        self.open_overlay(
+            Overlay {
+                kind: OverlayKind::Picker,
+                panel: self.n.root,
+                targets,
+                query: String::new(),
+                mode: GotoQuery::Files,
+                entries: Vec::new(),
+                picker: Some(PickerState { key, saved }),
+                symbols: None,
+                saved: None,
+                previewed: false,
+            },
+            QuickPanel::new(items),
+            "",
+            placeholder,
+        );
+    }
+
+    /// Previews the highlighted picker row: writes its value to the
+    /// view-local `key` (the style is rebuilt on the next layout).
+    fn picker_preview(&mut self, index: usize) {
+        let Some(o) = &self.overlay else { return };
+        if o.kind != OverlayKind::Picker {
+            return;
+        }
+        let Some(Target::Picker(key, value)) = o.targets.get(index) else {
+            return;
+        };
+        let (key, value) = (*key, Value::String(value.clone()));
+        if let Some(vs) = self.session.doc.settings().cloned() {
+            vs.set(key, value);
+        }
+        self.session.sync_settings();
     }
 
     fn open_overlay(
@@ -1276,14 +1696,26 @@ impl Shell {
             return;
         }
         let mode = parse_goto(&q);
-        let rebuild = mode != o.mode || mode != GotoQuery::Files;
+        let rebuild = mode != o.mode || !matches!(mode, GotoQuery::Files | GotoQuery::Symbol);
         let entries = o.entries.clone();
+        let need_symbols = mode == GotoQuery::Symbol && o.symbols.is_none();
         if let Some(o) = &mut self.overlay {
             o.query = q.clone();
         }
         if !rebuild {
             return;
         }
+        if need_symbols {
+            let syms = self.session.doc.symbols();
+            if let Some(o) = &mut self.overlay {
+                o.symbols = Some(syms);
+            }
+        }
+        let syms = self
+            .overlay
+            .as_ref()
+            .and_then(|o| o.symbols.clone())
+            .unwrap_or_default();
         let (items, targets) = match &mode {
             GotoQuery::Files => Self::goto_items(&entries),
             GotoQuery::Line(n) => (
@@ -1309,8 +1741,26 @@ impl Shell {
                     })
                     .unzip()
             }
-            GotoQuery::Symbol => (
-                vec![QuickPanelItem::new(&q).with_details(["Symbol search is not yet supported"])],
+            GotoQuery::Symbol => {
+                let buf = self.session.doc.view().buffer();
+                syms.iter()
+                    .map(|s| {
+                        let line = buf.line_of(s.region.start) + 1;
+                        let item = QuickPanelItem::new(format!("@{}", s.name))
+                            .with_annotation(format!(":{line}"));
+                        let item = match symbol_kind(s.kind) {
+                            Some((letter, name)) => item.with_kind(letter, name),
+                            None => item,
+                        };
+                        (item, Target::Symbol(s.region.clone()))
+                    })
+                    .unzip()
+            }
+            GotoQuery::FileSymbol => (
+                vec![
+                    QuickPanelItem::new(&q)
+                        .with_details(["Symbols of other files are not yet supported"]),
+                ],
                 vec![Target::Nothing],
             ),
             GotoQuery::Word => (
@@ -1339,7 +1789,7 @@ impl Shell {
         else {
             return;
         };
-        self.hide_overlay();
+        self.close_overlay(false);
         self.run_target(&target);
     }
 
@@ -1361,6 +1811,23 @@ impl Shell {
                     self.run_target(f);
                 }
                 self.goto_line(*line);
+            }
+            Target::Picker(key, value) => {
+                // The view-local preview was restored by hide_overlay; now
+                // persist the choice in the User Preferences and reload.
+                if let Err(e) = self
+                    .session
+                    .save_preference(key, &Value::String(value.clone()))
+                {
+                    app_event::log(&format!("save {key}: {e}"));
+                }
+                let _ = self.ui.layout_mut(self.n.root);
+                self.frame = None;
+            }
+            Target::Symbol(r) => {
+                self.session.select_region(r.clone());
+                self.follow = true;
+                self.frame = None;
             }
             Target::Nothing => {}
         }
@@ -1393,6 +1860,11 @@ impl Shell {
         self.ed.mouse_pos = (x, y);
         self.ui.dispatch(&Event::PointerMove(Point::new(x, y)));
         self.process_actions();
+        self.update_hover();
+        if self.ed.minimap_drag {
+            let (_, ly) = self.local((x, y));
+            self.minimap_scroll(ly);
+        }
         if self.ed.drag.is_some() {
             self.mouse_drag();
         }
@@ -1400,6 +1872,9 @@ impl Shell {
 
     /// The pointer left the window.
     pub fn pointer_left(&mut self) {
+        if self.session.doc.set_fold_hover(false) {
+            self.frame = None;
+        }
         self.ui.dispatch(&Event::PointerLeave);
     }
 
@@ -1431,6 +1906,7 @@ impl Shell {
             self.hide_overlay();
             return;
         }
+        self.session.hide_popup();
         let over_editor = self.over_editor(x, y);
         self.ui.dispatch(&Event::PointerDown {
             pos,
@@ -1440,7 +1916,13 @@ impl Shell {
         });
         self.process_actions();
         if over_editor && button == MouseButton::Left {
-            self.editor_mouse_down(mods_from(mods), u32::from(clicks));
+            let (lx, ly) = self.local((x, y));
+            if self.minimap_left().is_some_and(|l| lx >= l) {
+                self.ed.minimap_drag = true;
+                self.minimap_scroll(ly);
+            } else if !self.fold_click(lx, ly) {
+                self.editor_mouse_down(mods_from(mods), u32::from(clicks));
+            }
         }
     }
 
@@ -1461,6 +1943,7 @@ impl Shell {
     /// Stop any drag selection (button released or focus lost).
     pub fn end_drag(&mut self) {
         self.ed.drag = None;
+        self.ed.minimap_drag = false;
         self.ed.autoscroll_last = None;
     }
 
@@ -1495,11 +1978,100 @@ impl Shell {
         let m = self.metrics.as_ref()?;
         let y = y.clamp(0.0, frame.size_px.1 as f32 - 1.0);
         let buf = self.session.doc.view().buffer();
+        let view_has_folds = !self.session.doc.view().folds().is_empty();
         let hit = m.borrow_mut().hit_test(frame, x, y);
         Some(match hit {
-            Some((i, col)) => buf.line_region(frame.lines[i].number).a + col,
+            Some((i, col)) => {
+                let line = frame.lines[i].number;
+                if view_has_folds {
+                    self.session.doc.view().display_line(line).pos_of(col)
+                } else {
+                    buf.line_region(line).a + col
+                }
+            }
             None => buf.len(),
         })
+    }
+
+    /// Editor-local x where the minimap starts, if it is shown.
+    fn minimap_left(&mut self) -> Option<f32> {
+        let w = self.session.doc.minimap_width_px(self.scale);
+        (w > 0.0).then(|| self.editor_size().0 as f32 - w)
+    }
+
+    /// Scroll the editor so the minimap line at editor-local `y` is centred.
+    fn minimap_scroll(&mut self, y: f32) {
+        self.ensure_frame();
+        let lh = self.line_height_px();
+        if let Some(top) = self.session.doc.minimap_target(y) {
+            let s = &mut self.session;
+            s.doc.scroll_to_visible(top, lh, &mut s.scroll);
+            self.frame = None;
+        }
+    }
+
+    /// Show the open-fold arrows while the pointer is over the gutter.
+    fn update_hover(&mut self) {
+        if !self.session.doc.fold_buttons() {
+            return;
+        }
+        let (x, y) = self.local(self.ed.mouse_pos);
+        let over = self.over_editor(self.ed.mouse_pos.0, self.ed.mouse_pos.1)
+            && y >= 0.0
+            && x < self.gutter_width();
+        if self.session.doc.set_fold_hover(over) {
+            self.frame = None;
+        }
+    }
+
+    /// A click at editor-local `(x, y)` on a fold arrow or a fold marker:
+    /// toggles / unfolds it. True if it was one.
+    fn fold_click(&mut self, x: f32, y: f32) -> bool {
+        self.ensure_frame();
+        let Some(metrics) = self.metrics.clone() else {
+            return false;
+        };
+        let lh = self.line_height_px();
+        let gw = self.gutter_width();
+        let Some(frame) = self.frame.as_ref() else {
+            return false;
+        };
+        let i = ((y + frame.scroll_px.1) / lh).floor();
+        if y < 0.0 || i < 0.0 {
+            return false;
+        }
+        let Some(line) = frame.lines.get(i as usize) else {
+            return false;
+        };
+        let fold_w = (FOLD_COLUMN * self.scale).round();
+        if frame.fold_buttons && x >= gw - fold_w && x < gw {
+            if line.first_row && line.fold_button != FoldButton::None {
+                let n = line.number;
+                self.session
+                    .doc
+                    .run_command("toggle_fold", &json!({"line": n}));
+                self.frame = None;
+                return true;
+            }
+            return false;
+        }
+        let mut hit = None;
+        for &c in &line.fold_markers {
+            let mut m = metrics.borrow_mut();
+            let (x0, x1) = (m.x_for_col(frame, line, c), m.x_for_col(frame, line, c + 1));
+            if x >= x0 && x < x1 {
+                hit = Some(c);
+            }
+        }
+        let Some(col) = hit else { return false };
+        let dl = self.session.doc.view().display_line(line.number);
+        if let Some((_, f)) = dl.markers().into_iter().find(|&(c, _)| c == col) {
+            let probe = Region::new(f.begin() + 1, f.end().max(f.begin() + 1));
+            self.session.doc.view_mut().unfold_regions(&[probe]);
+            self.frame = None;
+            return true;
+        }
+        false
     }
 
     fn set_regions(&mut self, regions: Vec<Region>) {
@@ -1678,6 +2250,15 @@ impl Shell {
             && self.find_panel_visible()
         {
             self.hide_panel();
+            return true;
+        }
+        if self.editor_focused()
+            && press.mods == Modifiers::NONE
+            && self.session.popup().is_some()
+            && matches!(press.key, Key::Up | Key::Down)
+        {
+            self.session
+                .popup_move(if press.key == Key::Down { 1 } else { -1 });
             return true;
         }
         let outcome = self.session.handle_press(press);
@@ -1942,12 +2523,98 @@ mod tests {
             (f.s.session.doc.name().as_str(), f.s.session.doc.caret().0),
             ("a.txt", 1)
         );
-        // @symbol is reported as unsupported.
+        // A plain text file has no symbols; file@symbol is unsupported.
         f.run("show_overlay", json!({"overlay": "goto", "text": "@"}));
         f.typ("x");
+        assert!(f.s.overlay_rows().is_empty());
+        f.run("show_overlay", json!({"overlay": "goto", "text": "b.txt@"}));
         assert_eq!(f.s.overlay_rows().len(), 1);
+    }
+
+    const RS: &[(&str, &str)] = &[
+        (
+            "a.rs",
+            "fn alpha() {}\n\nfn beta() {}\n\nfn gamma() {\n    (1 + (2))\n}\n",
+        ),
+        ("b.txt", "hello_world helper\n"),
+    ];
+
+    fn caret_line(f: &Fx) -> usize {
+        f.s.session.doc.caret().0
+    }
+
+    #[test]
+    fn goto_symbol_lists_filters_previews_and_jumps() {
+        let mut f = fx(RS, false);
+        f.run("show_overlay", json!({"overlay": "goto", "text": "@"}));
+        let mut all = f.s.overlay_rows();
+        all.sort();
+        assert_eq!(all, ["@alpha", "@beta", "@gamma"]);
+        f.typ("gam");
+        assert_eq!(f.s.overlay_rows()[0], "@gamma");
+        // The highlighted symbol is previewed (the caret moved)...
+        assert_eq!(caret_line(&f), 4);
+        // ... and Escape puts everything back.
+        f.key("escape");
+        assert!(!f.s.overlay_visible());
+        assert_eq!(f.s.session.doc.caret(), (0, 0));
+        // Selecting jumps and selects the name.
+        f.run("show_overlay", json!({"overlay": "goto", "text": "@bet"}));
         f.key("enter");
-        assert!(!f.s.overlay_visible() || f.s.overlay_rows().len() == 1);
+        let doc = &f.s.session.doc;
+        let r = doc.view().selection().last().unwrap();
+        assert_eq!(doc.view().buffer().substr(r), "beta");
+        assert_eq!(caret_line(&f), 2);
+    }
+
+    #[test]
+    fn goto_symbol_binding_and_goto_definition_message() {
+        let mut f = fx(RS, false);
+        f.key("super+r");
+        assert!(f.s.overlay_visible());
+        assert_eq!(f.s.overlay_rows().len(), 3);
+        f.key("escape");
+        f.run("select_by_index", json!({"index": 1}));
+        f.run("move_to", json!({"to": "eof"}));
+        f.key("f12");
+        assert_eq!(f.s.status_message(), Some("Definition not found"));
+    }
+
+    #[test]
+    fn completion_popup_is_a_node_near_the_caret() {
+        let mut f = fx(RS, false);
+        f.run("select_by_index", json!({"index": 1}));
+        f.run("move_to", json!({"to": "eof"}));
+        f.typ("he");
+        f.s.paint();
+        assert!(f.s.popup_visible());
+        let n = f.s.popup_node.unwrap();
+        let r = f.s.ui.rect(n).unwrap();
+        let caret_y = f.s.ime_area().map_or(0.0, |a| a.1);
+        assert!(r.y > caret_y, "below the caret: {r:?} vs {caret_y}");
+        // Down moves the highlight, Tab commits and the node goes away.
+        let second = f.s.session.popup().unwrap().items[1].item.trigger.clone();
+        f.key("down");
+        f.key("tab");
+        f.s.paint();
+        assert!(!f.s.popup_visible());
+        assert!(f.text().ends_with(&format!("\n{second}")) || f.text().contains(&second));
+    }
+
+    #[test]
+    fn bracket_outline_reaches_the_frame() {
+        let mut f = fx(RS, false);
+        f.run("move_to", json!({"to": "eof"}));
+        for _ in 0..2 {
+            f.run("move", json!({"by": "lines", "forward": false}));
+        }
+        for _ in 0..5 {
+            f.run("move", json!({"by": "characters", "forward": true}));
+        }
+        f.s.paint();
+        let (_, frame) = f.s.editor_frame().unwrap();
+        let row = frame.lines.iter().find(|l| l.number == 5).unwrap();
+        assert_eq!(row.outlines, vec![(4, 5), (12, 13)]);
     }
 
     #[test]
@@ -2179,5 +2846,254 @@ mod tests {
         f.typ("x");
         f.key("primary+s");
         assert_eq!(f.s.status_message(), Some("Saved a.txt"));
+    }
+
+    // ---- build systems ----
+
+    /// A window whose package set holds a `Tmp` build system running `cmd`.
+    fn build_fx(cmd: &str) -> Fx {
+        let mut f = fx(
+            &[
+                ("a.txt", "alpha\n"),
+                ("x.rs", "fn main() {\n    let a = 1;\n    let bad = 2;\n}\n"),
+            ],
+            true,
+        );
+        let dir = f.s.session.dirs().packages().join("Tmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sys = json!({
+            "name": "Tmp",
+            "shell_cmd": cmd,
+            "file_regex": r"^(?P<file>[^:]+):(?P<line>\d+):(?P<column>\d+): (?P<message>.*)$",
+        });
+        std::fs::write(dir.join("Tmp.sublime-build"), sys.to_string()).unwrap();
+        f.s.session.reload_settings();
+        f
+    }
+
+    fn wait_build(f: &mut Fx) {
+        for _ in 0..1000 {
+            f.s.poll_background();
+            if !f.s.session.build_state().is_running() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("build did not finish");
+    }
+
+    fn proj_file(f: &Fx, name: &str) -> String {
+        f.t.path()
+            .join("proj")
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[test]
+    fn build_streams_output_parses_errors_and_f4_opens_them() {
+        let mut f = build_fx(r"printf 'x.rs:3:5: error: boom\n'; exit 2");
+        f.run("build", json!({}));
+        assert!(f.s.output_panel_visible());
+        wait_build(&mut f);
+        let lines = f.s.session.build_state().lines().to_vec();
+        assert_eq!(lines[0], "x.rs:3:5: error: boom");
+        assert_eq!(lines[1], "");
+        assert!(
+            lines[2].starts_with("[Finished in ") && lines[2].ends_with("s with exit code 2]"),
+            "{lines:?}"
+        );
+        assert_eq!(f.s.session.build_state().error_lines(), vec![0]);
+        let errs = f.s.session.build_state().errors();
+        assert_eq!((errs[0].line, errs[0].column), (Some(3), Some(5)));
+        assert!(errs[0].file.ends_with("proj/x.rs"));
+        // The panel shows it after the next paint.
+        f.s.paint();
+        assert_eq!(
+            f.s.ui
+                .widget::<OutputView>(f.s.n.output)
+                .unwrap()
+                .line_count(),
+            3
+        );
+        // F4 opens x.rs at line 3, column 5 and reports the message.
+        f.run("next_result", json!({}));
+        assert!(f.s.session.doc.path().unwrap().ends_with("x.rs"));
+        assert_eq!(f.s.session.doc.caret(), (2, 4));
+        assert_eq!(f.s.status_message(), Some("error: boom"));
+        // With a single error, prev_result wraps onto it again.
+        f.run("prev_result", json!({}));
+        assert_eq!(f.s.session.doc.caret(), (2, 4));
+    }
+
+    #[test]
+    fn double_click_on_an_error_line_opens_it() {
+        let mut f = build_fx(r"printf 'x.rs:2:1: warning: hmm\n'");
+        f.run("build", json!({}));
+        wait_build(&mut f);
+        f.s.paint();
+        let r = f.s.ui.rect(f.s.n.output).unwrap();
+        // The first output line sits just under the panel's top padding.
+        let (x, y) = (r.x + 40.0, r.y + 14.0);
+        f.s.pointer_down(x, y, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_up(x, y, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_down(x, y, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_up(x, y, MouseButton::Left, Modifiers::NONE);
+        assert!(f.s.session.doc.path().unwrap().ends_with("x.rs"));
+        assert_eq!(f.s.session.doc.caret(), (1, 0));
+    }
+
+    #[test]
+    fn cancel_build_reports_cancelled() {
+        let mut f = build_fx("sleep 30");
+        f.run("build", json!({}));
+        assert!(f.s.session.build_state().is_running());
+        f.run("cancel_build", json!({}));
+        wait_build(&mut f);
+        assert_eq!(
+            f.s.session.build_state().lines().last().unwrap(),
+            "[Cancelled]"
+        );
+    }
+
+    #[test]
+    fn output_panel_replaces_the_find_panel() {
+        let mut f = fx(FILES, false);
+        f.run("show_panel", json!({"panel": "output.exec"}));
+        assert!(f.s.output_panel_visible() && !f.s.find_panel_visible());
+        f.run("show_panel", json!({"panel": "find"}));
+        assert!(!f.s.output_panel_visible() && f.s.find_panel_visible());
+        f.run("show_panel", json!({"panel": "output.exec"}));
+        f.run("hide_panel", json!({}));
+        assert!(!f.s.output_panel_visible() && !f.s.find_panel_visible());
+        // Roughly 30% of the 700px window.
+        f.run("show_panel", json!({"panel": "output.exec"}));
+        f.s.paint();
+        let h = f.s.ui.rect(f.s.n.output).unwrap().h;
+        assert!((205.0..=215.0).contains(&h), "{h}");
+    }
+
+    #[test]
+    fn build_select_lists_systems_with_variants_and_remembers_the_choice() {
+        let mut f = build_fx("true");
+        f.run("build", json!({"select": true}));
+        assert!(f.s.overlay_visible());
+        let rows = f.s.overlay_rows();
+        for want in ["Rust", "Rust - Run", "Tmp", "Make - Clean", "Python"] {
+            assert!(rows.iter().any(|r| r == want), "{want} in {rows:?}");
+        }
+        f.s.overlay_select(rows.iter().position(|r| r == "Tmp").unwrap());
+        assert!(!f.s.overlay_visible());
+        assert_eq!(f.s.session.build_state().choice().unwrap().system, "Tmp");
+        wait_build(&mut f);
+        // Automatic again.
+        f.run("set_build_system", json!({"file": ""}));
+        assert!(f.s.session.build_state().choice().is_none());
+    }
+
+    #[test]
+    fn building_saves_modified_files_first() {
+        let mut f = build_fx("head -1 x.rs");
+        f.run("open_file", json!({"file": proj_file(&f, "x.rs")}));
+        f.typ("// hi");
+        f.run("build", json!({"system": "Tmp"}));
+        wait_build(&mut f);
+        assert_eq!(f.s.session.build_state().lines()[0], "// hifn main() {");
+    }
+
+    #[test]
+    fn automatic_selection_picks_rust_for_rust_files() {
+        let mut f = build_fx("true");
+        f.run("open_file", json!({"file": proj_file(&f, "x.rs")}));
+        let rows: Vec<String> =
+            f.s.session
+                .build_choices()
+                .into_iter()
+                .map(|c| c.0)
+                .collect();
+        let pos = |n: &str| rows.iter().position(|r| r == n).unwrap();
+        // Matching systems (Rust, and Tmp which matches everything) precede
+        // the others.
+        assert!(pos("Rust") < pos("Python") && pos("Tmp") < pos("Python"));
+    }
+
+    const CODE: &str = "fn a() {\n    x;\n}\nz\n";
+
+    #[test]
+    fn gutter_arrow_and_marker_clicks_fold_and_unfold() {
+        let mut f = fx(&[("a.txt", CODE), ("b.txt", "x")], false);
+        f.s.paint();
+        let r = f.s.editor_rect().unwrap();
+        let fr = f.s.editor_frame().unwrap().1;
+        assert!(fr.fold_buttons);
+        assert_eq!(fr.lines[0].fold_button, FoldButton::Open);
+        assert_eq!(fr.lines[1].fold_button, FoldButton::None);
+        // Click the fold column (x in 26..40) of line 0.
+        f.s.pointer_down(r.x + 33.0, r.y + 10.0, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_up(r.x + 33.0, r.y + 10.0, MouseButton::Left, Modifiers::NONE);
+        assert_eq!(f.s.session.doc.view().folds().folded_regions().len(), 1);
+        f.s.paint();
+        let fr = f.s.editor_frame().unwrap().1;
+        let nums: Vec<usize> = fr.lines.iter().map(|l| l.number).collect();
+        assert_eq!(&nums[..2], &[0, 2]);
+        assert_eq!(fr.lines[0].fold_button, FoldButton::Folded);
+        assert_eq!(fr.lines[0].fold_markers, vec![8]);
+        // Clicking the marker (cols 8..9 = x 104..112) unfolds.
+        f.s.pointer_down(r.x + 106.0, r.y + 10.0, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_up(r.x + 106.0, r.y + 10.0, MouseButton::Left, Modifiers::NONE);
+        assert!(f.s.session.doc.view().folds().is_empty());
+        // Clicking text of a folded line puts the caret by buffer position.
+        f.run("fold", Value::Null);
+        f.s.paint();
+        f.s.pointer_down(r.x + 60.0, r.y + 30.0, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_up(r.x + 60.0, r.y + 30.0, MouseButton::Left, Modifiers::NONE);
+        assert_eq!(f.s.session.doc.caret().0, 2);
+    }
+
+    #[test]
+    fn fold_hover_shows_open_arrows_in_the_frame() {
+        let mut f = fx(&[("a.txt", CODE), ("b.txt", "x")], false);
+        f.s.paint();
+        let r = f.s.editor_rect().unwrap();
+        assert!(!f.s.editor_frame().unwrap().1.fold_hover);
+        f.s.pointer_moved(r.x + 10.0, r.y + 10.0);
+        f.s.paint();
+        assert!(f.s.editor_frame().unwrap().1.fold_hover);
+        f.s.pointer_moved(r.x + 200.0, r.y + 10.0);
+        f.s.paint();
+        assert!(!f.s.editor_frame().unwrap().1.fold_hover);
+    }
+
+    #[test]
+    fn toggle_minimap_and_click_scrolls() {
+        let text: String = (0..600).map(|i| format!("line {i}\n")).collect();
+        let mut f = fx(&[("a.txt", &text), ("b.txt", "x")], false);
+        f.s.paint();
+        let r = f.s.editor_rect().unwrap();
+        let fr = f.s.editor_frame().unwrap().1;
+        let mm = fr.minimap.as_ref().expect("minimap on by default");
+        assert_eq!(mm.width_px, 90.0);
+        assert_eq!(fr.size_px.0 as f32, r.w.round());
+        // Click 300px down the minimap: 150 lines of 2px each (the minimap
+        // content is taller than the view, offset 0 at the top).
+        let x = r.x + r.w - 20.0;
+        f.s.pointer_down(x, r.y + 300.0, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_up(x, r.y + 300.0, MouseButton::Left, Modifiers::NONE);
+        assert!(
+            f.s.session.scroll.1 > 100.0 * 20.0,
+            "{:?}",
+            f.s.session.scroll
+        );
+        assert_eq!(
+            f.s.session.doc.caret().0,
+            0,
+            "clicking does not move the caret"
+        );
+        f.run("toggle_minimap", Value::Null);
+        f.s.paint();
+        assert!(f.s.editor_frame().unwrap().1.minimap.is_none());
+        f.run("toggle_minimap", Value::Null);
+        f.s.paint();
+        assert!(f.s.editor_frame().unwrap().1.minimap.is_some());
     }
 }

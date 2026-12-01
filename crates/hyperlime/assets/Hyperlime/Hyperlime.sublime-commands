@@ -1,5 +1,13 @@
 // Command palette entries for Hyperlime's own commands.
 [
+	{ "caption": "Build: Build", "command": "build" },
+	{ "caption": "Build: Choose Build System…", "command": "build", "args": {"select": true} },
+	{ "caption": "Build: Cancel Build", "command": "cancel_build" },
+	{ "caption": "Build: Show Build Results", "command": "show_panel", "args": {"panel": "output.exec"} },
+	{ "caption": "Build: Next Result", "command": "next_result" },
+	{ "caption": "Build: Previous Result", "command": "prev_result" },
 	{ "caption": "Project: Add Folder…", "command": "prompt_add_folder" },
-	{ "caption": "Preferences: Settings", "command": "edit_settings", "args": {"base_file": "${packages}/Default/Preferences.sublime-settings", "user_file": "${packages}/User/Preferences.sublime-settings"} }
+	{ "caption": "Preferences: Settings", "command": "edit_settings", "args": {"base_file": "${packages}/Default/Preferences.sublime-settings", "user_file": "${packages}/User/Preferences.sublime-settings"} },
+	{ "caption": "Preferences: Select UI Theme", "command": "select_ui_theme" },
+	{ "caption": "Preferences: Select Color Scheme", "command": "select_color_scheme" }
 ]

@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use crate::frame::{self, Metrics, Preedit, Viewport};
 use crate::highlight_worker::{Highlights, LineEdit};
+use crate::minimap;
 use crate::wrap::{self, RendererLayout};
 use hl_render::{FontConfig, TextViewFrame};
 
@@ -47,9 +48,9 @@ impl std::fmt::Debug for LayoutEnv {
 pub struct Document {
     view: View,
     /// Background highlighter; see [`crate::highlight_worker`].
-    highlights: Highlights,
-    syntax: SyntaxId,
-    syntaxes: Arc<Syntaxes>,
+    pub(crate) highlights: Highlights,
+    pub(crate) syntax: SyntaxId,
+    pub(crate) syntaxes: Arc<Syntaxes>,
     scheme: ColorScheme,
     path: Option<PathBuf>,
     format: FileFormat,
@@ -71,6 +72,20 @@ pub struct Document {
     scroll_past_end: bool,
     /// Display name of a scratch document (Find Results); no save prompts.
     scratch_name: Option<String>,
+    /// Snippets and completions (see [`crate::language`]).
+    pub(crate) library: Option<crate::language::LibraryHandle>,
+    /// `match_brackets`: outline the bracket pair around the caret.
+    pub(crate) match_brackets: bool,
+    /// `fold_buttons`: fold arrows in the gutter.
+    fold_buttons: bool,
+    /// The pointer is over the gutter (open-fold arrows show).
+    fold_hover: bool,
+    /// `show_minimap` from the settings.
+    minimap_setting: bool,
+    /// The window's `toggle_minimap` state (overrides the setting).
+    minimap_override: Option<bool>,
+    /// Layout of the minimap in the last frame (for clicks).
+    minimap_layout: Option<minimap::Layout>,
 }
 
 impl std::fmt::Debug for Document {
@@ -125,7 +140,7 @@ impl Document {
         let id = detect_syntax(&syntaxes, path.as_deref(), text);
         let highlights = Highlights::new(&syntaxes, id, &scheme, view.buffer().snapshot());
         let hl_lines = view.buffer().line_count();
-        Self {
+        let mut d = Self {
             view,
             highlights,
             syntax: id,
@@ -142,7 +157,18 @@ impl Document {
             match_outline: None,
             scroll_past_end: true,
             scratch_name: None,
-        }
+            fold_buttons: true,
+            fold_hover: false,
+            minimap_setting: true,
+            minimap_override: None,
+            minimap_layout: None,
+            library: None,
+            match_brackets: true,
+        };
+        d.view
+            .set_file_path(d.path.as_ref().map(|p| p.to_string_lossy().into_owned()));
+        d.apply_language();
+        d
     }
 
     /// A scratch document named `name` holding `text`: it is never "dirty"
@@ -214,7 +240,19 @@ impl Document {
         };
         let highlight_line = s.get_bool("highlight_line", true);
         let scroll_past_end = s.get_bool("scroll_past_end", true);
+        let match_brackets = s.get_bool("match_brackets", true);
         let mut changed = false;
+        if self.match_brackets != match_brackets {
+            self.match_brackets = match_brackets;
+            changed = true;
+        }
+        let fold_buttons = s.get_bool("fold_buttons", true);
+        let minimap_setting = s.get_bool("show_minimap", true);
+        if self.fold_buttons != fold_buttons || self.minimap_setting != minimap_setting {
+            self.fold_buttons = fold_buttons;
+            self.minimap_setting = minimap_setting;
+            changed = true;
+        }
         if *self.view.settings() != want {
             let wrap_flipped = self.view.settings().word_wrap != want.word_wrap;
             *self.view.settings_mut() = want.clone();
@@ -292,6 +330,11 @@ impl Document {
         format!("{dot}{} — Hyperlime", self.name())
     }
 
+    /// Base scope of the active syntax (`source.rust`).
+    pub fn syntax_scope(&self) -> String {
+        self.syntaxes.scope(self.syntax)
+    }
+
     /// Name of the active syntax.
     pub fn syntax_name(&self) -> &str {
         self.syntaxes.name(self.syntax)
@@ -318,6 +361,7 @@ impl Document {
                     env.scale,
                     lines,
                     cols,
+                    self.fold_buttons,
                 );
                 self.view.run_command_with_layout(name, args, &mut layout)
             }
@@ -393,6 +437,7 @@ impl Document {
     }
 
     /// `(line, column)` of the last caret.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn caret(&self) -> (usize, usize) {
         let c = self.view.selection().last().map_or(0, |r| r.b);
         self.view.buffer().rowcol(c)
@@ -412,18 +457,21 @@ impl Document {
     /// [`caret`](Self::caret), but column in the displayed line, i.e. moved to
     /// the IME cursor inside the preedit while composing.
     pub fn caret_display(&self) -> (usize, usize) {
-        let (line, col) = self.caret();
+        let buf = self.view.buffer();
+        let caret = self.view.selection().last().map_or(0, |r| r.b);
+        // Folds: the caret is drawn on the displayed line holding it.
+        let line = self.view.fold_index().display_start(buf.line_of(caret));
+        let dl = self.view.display_line(line);
+        let col = dl.col_of(caret);
         let Some(pe) = &self.preedit else {
             return (line, col);
         };
-        let buf = self.view.buffer();
-        let start = buf.line_region(line).a;
         let carets: Vec<usize> = self
             .view
             .selection()
             .iter()
-            .filter(|r| buf.line_of(r.b) == line)
-            .map(|r| r.b - start)
+            .filter(|r| self.view.fold_index().display_start(buf.line_of(r.b)) == line)
+            .map(|r| dl.col_of(r.b))
             .collect();
         (line, pe.caret_pos(&carets, col))
     }
@@ -435,17 +483,147 @@ impl Document {
         let view = &self.view;
         let hl = &mut self.highlights;
         let n = view.buffer().line_count();
+        let idx = view.fold_index();
         let vp = Viewport {
             preedit: self.preedit.as_ref(),
+            fold_buttons: self.fold_buttons,
+            fold_hover: self.fold_hover,
             ..vp.clone()
         };
-        frame::build_frame(view, &vp, &mut |r| hl.spans(r, n))
+        frame::build_frame(view, &vp, &mut |r| {
+            hl.spans_filtered(r, n, |l| !idx.is_hidden(l) || idx.is_hidden_end(l))
+        })
+    }
+
+    /// Whether the minimap is shown: the window's `toggle_minimap` state,
+    /// else the `show_minimap` setting.
+    pub fn minimap_on(&self) -> bool {
+        self.minimap_override.unwrap_or(self.minimap_setting)
+    }
+
+    /// Set (or clear, with `None`) the window's minimap toggle.
+    pub fn set_minimap_override(&mut self, on: Option<bool>) {
+        self.minimap_override = on;
+    }
+
+    /// Width of the minimap column in physical pixels (0 when hidden).
+    pub fn minimap_width_px(&self, scale: f32) -> f32 {
+        if self.minimap_on() {
+            minimap::Geometry::new(scale).width_px
+        } else {
+            0.0
+        }
+    }
+
+    /// The text area size for a view of `size_px` (the minimap takes the
+    /// right edge).
+    pub fn text_area(&self, size_px: (u32, u32), scale: f32) -> (u32, u32) {
+        let w = size_px.0 as f32 - self.minimap_width_px(scale);
+        (w.max(1.0) as u32, size_px.1)
+    }
+
+    /// The pointer is (not) over the gutter: open-fold arrows show while it
+    /// is. Returns true if that changed (the frame must be rebuilt).
+    pub fn set_fold_hover(&mut self, hover: bool) -> bool {
+        let changed = self.fold_hover != hover;
+        self.fold_hover = hover;
+        changed
+    }
+
+    /// Whether the gutter shows fold arrows.
+    pub fn fold_buttons(&self) -> bool {
+        self.fold_buttons
     }
 
     /// Full layout: clamp scroll, optionally scroll the caret into view, and
-    /// build the frame. Shared by the window and the snapshot mode.
+    /// build the frame (with the minimap at the right edge when shown).
+    /// Shared by the window and the snapshot mode.
     #[allow(clippy::too_many_arguments)]
     pub fn layout(
+        &mut self,
+        size_px: (u32, u32),
+        scale_factor: f32,
+        font: &FontConfig,
+        colors: &ViewColors,
+        scroll: &mut (f32, f32),
+        follow_caret: bool,
+        metrics: &mut dyn Metrics,
+    ) -> TextViewFrame {
+        let area = self.text_area(size_px, scale_factor);
+        let mut f = self.layout_text(
+            area,
+            scale_factor,
+            font,
+            colors,
+            scroll,
+            follow_caret,
+            metrics,
+        );
+        if area != size_px {
+            f.size_px = size_px;
+            self.attach_minimap(&mut f, colors, scale_factor);
+        } else {
+            self.minimap_layout = None;
+        }
+        f
+    }
+
+    /// Adds the minimap to a built frame.
+    fn attach_minimap(&mut self, f: &mut TextViewFrame, colors: &ViewColors, scale: f32) {
+        let idx = self.view.fold_index();
+        let total = idx.visible_count(self.view.buffer().line_count());
+        let lh = frame::line_height(&f.font, scale);
+        let h = f.size_px.1 as f32;
+        let top_line = f.lines.first().map_or(0, |l| l.number);
+        let top = idx.visible_index(top_line) as f32 + f.scroll_px.1 / lh;
+        let view_lines = if self.view.settings().word_wrap {
+            let mut seen: Vec<usize> = f.lines.iter().map(|l| l.number).collect();
+            seen.dedup();
+            seen.len() as f32
+        } else {
+            h / lh
+        };
+        let layout = minimap::Layout::new(minimap::Geometry::new(scale), total, top, view_lines, h);
+        let hl = &self.highlights;
+        f.minimap = Some(minimap::build(
+            self.view.buffer(),
+            &idx,
+            &layout,
+            colors,
+            self.view.settings().tab_size,
+            |l| hl.cached_line(l),
+        ));
+        self.minimap_layout = Some(layout);
+    }
+
+    /// Scroll so displayed line `top` (fractional) is at the top of the view
+    /// ([`scroll`](Self::layout)'s unit is pixels unwrapped, a pending delta
+    /// plus the anchor while wrapped).
+    pub fn scroll_to_visible(&mut self, top: f32, lh: f32, scroll: &mut (f32, f32)) {
+        let idx = self.view.fold_index();
+        let top = top.max(0.0);
+        if self.view.settings().word_wrap {
+            let v =
+                (top.floor() as usize).min(idx.visible_count(self.view.buffer().line_count()) - 1);
+            self.wrap_anchor = Some(wrap::Anchor {
+                line: idx.line_at_visible(v),
+                y: top.fract() * lh,
+            });
+            *scroll = (scroll.0, 0.0);
+        } else {
+            scroll.1 = top * lh;
+        }
+    }
+
+    /// The editor top (displayed line) a click at view y `y` on the minimap
+    /// scrolls to, from the last frame's minimap layout.
+    pub fn minimap_target(&self, y: f32) -> Option<f32> {
+        self.minimap_layout.map(|l| l.top_for_y(y))
+    }
+
+    /// The word-wrap-free layout of the text area.
+    #[allow(clippy::too_many_arguments)]
+    fn layout_text(
         &mut self,
         size_px: (u32, u32),
         scale_factor: f32,
@@ -471,13 +649,15 @@ impl Document {
             self.apply_line_highlight(&mut f);
             return f;
         }
+        let idx = self.view.fold_index();
         if let Some(a) = self.wrap_anchor.take() {
             // Leaving word wrap: keep the top line.
-            *scroll = (0.0, a.line as f32 * lh);
+            *scroll = (0.0, idx.visible_index(a.line) as f32 * lh);
         }
-        let n = self.view.buffer().line_count();
+        let n = idx.visible_count(self.view.buffer().line_count());
         if follow_caret {
-            scroll.1 = frame::scroll_y_to_reveal(self.view.caret_line(), scroll.1, lh, h);
+            let vis = idx.visible_index(self.view.caret_line());
+            scroll.1 = frame::scroll_y_to_reveal(vis, scroll.1, lh, h);
         }
         scroll.1 = if self.scroll_past_end {
             frame::clamp_scroll_y(scroll.1, n, lh, h)
@@ -492,6 +672,8 @@ impl Document {
             scroll_px: *scroll,
             gutter: true,
             preedit: None,
+            fold_buttons: false,
+            fold_hover: false,
         };
         let mut f = self.build_frame(&vp);
         let (line, col) = self.caret_display();
@@ -522,6 +704,9 @@ impl Document {
             let buf = self.view.buffer();
             let m = frame::visible_matches(buf, f, pattern, opts);
             frame::apply_outlines(f, buf, &m);
+        }
+        if self.preedit.is_none() {
+            self.apply_bracket_outlines(f);
         }
         if !self.highlight_line {
             for l in &mut f.lines {
@@ -554,6 +739,8 @@ impl Document {
             colors,
             wrap_cols,
             preedit: self.preedit.as_ref(),
+            fold_buttons: self.fold_buttons,
+            fold_hover: self.fold_hover,
         };
         wrap::layout(
             view,
@@ -580,6 +767,8 @@ impl Document {
         atomic_write(path, &bytes)?;
         let renamed = self.path.as_deref() != Some(path);
         self.path = Some(path.to_path_buf());
+        self.view
+            .set_file_path(Some(path.to_string_lossy().into_owned()));
         self.view.mark_saved();
         if renamed {
             let text = self.view.buffer().text();
@@ -595,6 +784,7 @@ impl Document {
                     &self.scheme,
                     self.view.buffer().snapshot(),
                 );
+                self.apply_language();
             }
         }
         Ok(())

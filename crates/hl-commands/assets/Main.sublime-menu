@@ -72,6 +72,11 @@
         "id": "view", "caption": "&View",
         "children": [
             { "id": "side_bar", "caption": "Side &Bar", "command": "toggle_side_bar", "checkbox": true },
+            { "id": "minimap", "caption": "&Minimap", "command": "toggle_minimap", "checkbox": true },
+            { "caption": "-" },
+            { "id": "fold", "caption": "&Fold", "command": "fold" },
+            { "id": "unfold", "caption": "&Unfold", "command": "unfold" },
+            { "id": "unfold_all", "caption": "Unfold &All", "command": "unfold_all" },
             { "caption": "-" },
             { "id": "word_wrap", "caption": "&Word Wrap", "command": "toggle_setting", "args": { "setting": "word_wrap" }, "checkbox": true },
             { "caption": "-" },

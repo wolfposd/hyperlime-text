@@ -18,9 +18,9 @@ use std::rc::Rc;
 use hl_buffer::Buffer;
 use hl_render::{FontConfig, FrameLine, TextViewFrame, WrapRows};
 use hl_style::{StyledSpan, ViewColors};
-use hl_view::{View, WrapLayout};
+use hl_view::{DisplayLine, FoldIndex, View, WrapLayout};
 
-use crate::frame::{Metrics, Preedit, line_height};
+use crate::frame::{Metrics, Preedit, apply_fold_buttons, display_spans, line_height};
 
 /// Minimum digits reserved in the gutter (matches the renderer's default).
 const MIN_DIGITS: usize = 3;
@@ -50,6 +50,10 @@ pub struct Params<'a> {
     pub wrap_cols: usize,
     /// IME composition text, spliced in before wrapping (see [`Preedit`]).
     pub preedit: Option<&'a Preedit>,
+    /// Reserve the gutter fold column and set the fold arrows.
+    pub fold_buttons: bool,
+    /// The pointer is over the gutter (open-fold arrows show).
+    pub fold_hover: bool,
 }
 
 fn gutter_digits(line_count: usize) -> usize {
@@ -64,6 +68,7 @@ pub fn wrap_width_px(
     scale: f32,
     line_count: usize,
     wrap_cols: usize,
+    fold_buttons: bool,
 ) -> f32 {
     let probe = TextViewFrame {
         size_px,
@@ -74,6 +79,9 @@ pub fn wrap_width_px(
         gutter: true,
         gutter_min_digits: gutter_digits(line_count),
         lines: vec![FrameLine::plain(line_count.saturating_sub(1), "")],
+        fold_buttons,
+        fold_hover: false,
+        minimap: None,
     };
     metrics.wrap_width_px(&probe, wrap_cols)
 }
@@ -95,8 +103,17 @@ impl<'a> RendererLayout<'a> {
         scale: f32,
         line_count: usize,
         wrap_cols: usize,
+        fold_buttons: bool,
     ) -> Self {
-        let width_px = wrap_width_px(metrics, font, size_px, scale, line_count, wrap_cols);
+        let width_px = wrap_width_px(
+            metrics,
+            font,
+            size_px,
+            scale,
+            line_count,
+            wrap_cols,
+            fold_buttons,
+        );
         Self {
             metrics,
             font,
@@ -143,6 +160,8 @@ impl WrapLayout for RendererLayout<'_> {
 }
 
 struct Ctx<'a> {
+    view: &'a View,
+    idx: FoldIndex,
     buf: &'a Buffer,
     metrics: &'a mut dyn Metrics,
     p: Params<'a>,
@@ -159,9 +178,19 @@ impl Ctx<'_> {
         self.carets.get(&line).map_or(&[], Vec::as_slice)
     }
 
-    /// The text shown for `line`: the buffer text with the preedit spliced in.
+    /// The displayed line starting at `line` (fold markers included).
+    fn display(&self, line: usize) -> DisplayLine {
+        self.view.display_line(line)
+    }
+
+    /// The text shown for the displayed line starting at `line`: the buffer
+    /// text (folds collapsed) with the preedit spliced in.
     fn text(&self, line: usize) -> String {
-        let text = self.buf.substr(self.buf.line_region(line));
+        let text = if self.idx.is_empty() {
+            self.buf.substr(self.buf.line_region(line))
+        } else {
+            self.display(line).text(self.buf)
+        };
         match self.p.preedit {
             Some(pe) if self.carets.contains_key(&line) => {
                 pe.splice_text(&text, self.carets_of(line))
@@ -190,7 +219,7 @@ impl Ctx<'_> {
                 a.y = 0.0;
                 break;
             }
-            a.line -= 1;
+            a.line = self.idx.display_start(a.line - 1);
             a.y += self.height(a.line);
         }
         loop {
@@ -198,12 +227,13 @@ impl Ctx<'_> {
             if a.y < h {
                 break;
             }
-            if a.line + 1 >= n {
+            let next = self.idx.display_end(a.line) + 1;
+            if next >= n {
                 a.y = (h - self.lh).max(0.0);
                 break;
             }
             a.y -= h;
-            a.line += 1;
+            a.line = next;
         }
     }
 
@@ -213,10 +243,10 @@ impl Ctx<'_> {
         let want = self.p.size_px.1 as f32 / 2.0;
         let n = self.buf.line_count();
         let mut rem = self.height(a.line) - a.y;
-        let mut l = a.line + 1;
+        let mut l = self.idx.display_end(a.line) + 1;
         while rem < want && l < n {
             rem += self.height(l);
-            l += 1;
+            l = self.idx.display_end(l) + 1;
         }
         if rem < want {
             self.shift(a, rem - want);
@@ -226,8 +256,8 @@ impl Ctx<'_> {
     /// Scroll minimally so the row holding the caret is fully visible.
     fn reveal(&mut self, a: &mut Anchor, caret: usize) {
         let h = self.p.size_px.1 as f32;
-        let cl = self.buf.line_of(caret);
-        let mut col = caret - self.buf.line_region(cl).a;
+        let cl = self.idx.display_start(self.buf.line_of(caret));
+        let mut col = self.display(cl).col_of(caret);
         if let Some(pe) = self.p.preedit {
             col = pe.caret_pos(self.carets_of(cl), col);
         }
@@ -244,7 +274,7 @@ impl Ctx<'_> {
         let mut l = a.line;
         while l < cl && dist <= h {
             dist += self.height(l);
-            l += 1;
+            l = self.idx.display_end(l) + 1;
         }
         if l < cl || dist + top_in_line + self.lh > h {
             let mut na = Anchor {
@@ -272,8 +302,19 @@ pub fn layout(
     let buf = view.buffer();
     let n = buf.line_count();
     let lh = line_height(p.font, p.scale);
-    let width = wrap_width_px(metrics, p.font, p.size_px, p.scale, n, p.wrap_cols);
+    let width = wrap_width_px(
+        metrics,
+        p.font,
+        p.size_px,
+        p.scale,
+        n,
+        p.wrap_cols,
+        p.fold_buttons,
+    );
+    let idx = view.fold_index();
     let mut ctx = Ctx {
+        view,
+        idx,
         buf,
         metrics,
         p,
@@ -283,11 +324,9 @@ pub fn layout(
     };
     if p.preedit.is_some() {
         for r in view.selection().iter() {
-            let l = buf.line_of(r.b);
-            ctx.carets
-                .entry(l)
-                .or_default()
-                .push(r.b - buf.line_region(l).a);
+            let l = ctx.idx.display_start(buf.line_of(r.b));
+            let col = ctx.display(l).col_of(r.b);
+            ctx.carets.entry(l).or_default().push(col);
         }
         for v in ctx.carets.values_mut() {
             v.sort_unstable();
@@ -299,7 +338,9 @@ pub fn layout(
         Some(a) => (a, scroll.1),
         None => (
             Anchor {
-                line: ((scroll.1.max(0.0) / lh) as usize).min(n - 1),
+                line: ctx.idx.line_at_visible(
+                    ((scroll.1.max(0.0) / lh) as usize).min(ctx.idx.visible_count(n) - 1),
+                ),
                 y: 0.0,
             },
             0.0,
@@ -317,16 +358,18 @@ pub fn layout(
     build(view, &mut ctx, a, spans)
 }
 
-/// One buffer line's share of a wrapped frame.
+/// One displayed line's share of a wrapped frame.
 struct Emitted {
+    dl: DisplayLine,
+    /// Buffer range the displayed line covers.
     start: usize,
     end: usize,
-    /// Original caret columns of the line (only with a preedit).
+    /// Displayed caret columns of the line (only with a preedit).
     carets: Vec<usize>,
     rows: Rc<WrapRows>,
     /// Index in the frame's `lines` of the first emitted row...
     first_idx: usize,
-    /// ...which is row number `first_row` of the buffer line.
+    /// ...which is row number `first_row` of the displayed line.
     first_row: usize,
     count: usize,
 }
@@ -343,25 +386,29 @@ fn build(
     let top_row = (a.y / lh).floor() as usize;
     let off = (a.y - top_row as f32 * lh).clamp(0.0, lh - 0.01);
     let wanted = ((ctx.p.size_px.1 as f32 + off) / lh).ceil() as usize + 1;
-    let line_spans = spans(a.line..(a.line + wanted).min(n));
+    let hi = ctx
+        .idx
+        .line_at_visible(ctx.idx.visible_index(a.line) + wanted)
+        .min(n);
+    let line_spans = spans(a.line..hi);
 
     let mut lines: Vec<FrameLine> = Vec::with_capacity(wanted);
     let mut emitted: Vec<Emitted> = Vec::new();
     let mut l = a.line;
     while l < n && lines.len() < wanted {
-        let lr = buf.line_region(l);
+        let dl = ctx.display(l);
+        let (start, end) = (buf.line_region(l).a, buf.line_region(dl.end_line).b);
         let text = ctx.text(l);
         let rows = ctx.rows(l);
         let chars: Vec<char> = text.chars().collect();
         let carets = ctx.carets_of(l).to_vec();
-        let mut line_sp = line_spans
-            .get(l - a.line)
-            .map_or_else(Vec::new, Clone::clone);
+        let mut line_sp = display_spans(buf, &dl, &line_spans, a.line, ctx.p.colors.foreground);
         let mut thick = Vec::new();
         if let Some(pe) = ctx.p.preedit.filter(|_| !carets.is_empty()) {
             line_sp = pe.splice_spans(&line_sp, &carets, ctx.p.colors.foreground);
             thick = pe.thick_ranges(&carets);
         }
+        let markers: Vec<usize> = dl.markers().iter().map(|&(c, _)| c).collect();
         let r0 = if l == a.line {
             top_row.min(rows.len() - 1)
         } else {
@@ -380,6 +427,11 @@ fn build(
             fl.last_row = row + 1 == rows.len();
             fl.indent_px = if row == 0 { 0.0 } else { rows.indent_px };
             fl.thick_underlines = thick.clone();
+            fl.fold_markers = markers
+                .iter()
+                .copied()
+                .filter(|&c| c >= s && c < e)
+                .collect();
             fl.spans = line_sp
                 .iter()
                 .filter(|sp| sp.end > s && sp.start < e)
@@ -388,35 +440,33 @@ fn build(
             lines.push(fl);
             count += 1;
         }
+        let next = dl.end_line + 1;
         emitted.push(Emitted {
-            start: lr.a,
-            end: lr.b,
+            dl,
+            start,
+            end,
             carets,
             rows,
             first_idx,
             first_row: r0,
             count,
         });
-        l += 1;
+        l = next;
     }
-    let first_line = a.line;
-    let last_line = l.saturating_sub(1);
 
     for r in view.selection().iter() {
         if !r.is_empty() {
-            let (lb, le) = (buf.line_of(r.begin()), buf.line_of(r.end()));
-            for line in lb.max(first_line)..=le.min(last_line) {
-                let em = &emitted[line - first_line];
+            for em in &emitted {
                 if !(r.begin() <= em.end && r.end() > em.start) {
                     continue;
                 }
-                let mut s = r.begin().max(em.start) - em.start;
-                let mut e = r.end().min(em.end) - em.start;
+                let mut s = em.dl.col_of(r.begin().max(em.start));
+                let mut e = em.dl.col_of(r.end().min(em.end));
                 if let Some(pe) = ctx.p.preedit.filter(|_| !em.carets.is_empty()) {
                     let m = pe.splice_selections(&[(s, e)], &em.carets)[0];
                     (s, e) = m;
                 }
-                let eol = r.end() > em.end && line + 1 < n;
+                let eol = r.end() > em.end && em.dl.end_line + 1 < n;
                 for fl in &mut lines[em.first_idx..em.first_idx + em.count] {
                     let (rs, re) = (fl.row_start, fl.row_start + fl.row_len());
                     if e > s && s < re && e > rs {
@@ -429,10 +479,9 @@ fn build(
             }
         }
         let c = r.b;
-        let cl = buf.line_of(c);
-        if (first_line..=last_line).contains(&cl) && !emitted.is_empty() {
-            let em = &emitted[cl - first_line];
-            let mut col = c - em.start;
+        let cl = ctx.idx.display_start(buf.line_of(c));
+        if let Some(em) = emitted.iter().find(|em| em.dl.line == cl) {
+            let mut col = em.dl.col_of(c);
             for fl in &mut lines[em.first_idx..em.first_idx + em.count] {
                 fl.highlighted = true;
             }
@@ -451,7 +500,7 @@ fn build(
         }
     }
 
-    TextViewFrame {
+    let mut frame = TextViewFrame {
         size_px: ctx.p.size_px,
         scale_factor: ctx.p.scale,
         colors: *ctx.p.colors,
@@ -460,7 +509,14 @@ fn build(
         gutter: true,
         gutter_min_digits: gutter_digits(n),
         lines,
+        fold_buttons: false,
+        fold_hover: false,
+        minimap: None,
+    };
+    if ctx.p.fold_buttons {
+        apply_fold_buttons(view, &mut frame, ctx.p.fold_hover);
     }
+    frame
 }
 
 #[cfg(test)]
@@ -511,6 +567,7 @@ mod tests {
         anchor: Option<Anchor>,
         scroll: (f32, f32),
         preedit: Option<Preedit>,
+        fold_buttons: bool,
     }
 
     impl Setup {
@@ -521,6 +578,7 @@ mod tests {
                 anchor: None,
                 scroll: (0.0, 0.0),
                 preedit: None,
+                fold_buttons: false,
             }
         }
 
@@ -532,6 +590,8 @@ mod tests {
                 colors: &self.colors,
                 wrap_cols: 0,
                 preedit: self.preedit.as_ref(),
+                fold_buttons: self.fold_buttons,
+                fold_hover: false,
             };
             layout(
                 v,
@@ -768,5 +828,36 @@ mod tests {
         s.scroll.1 = 5.0 * s.lh();
         let _ = s.lay(&v, 200, false);
         assert_eq!(s.anchor.map(|a| a.line), Some(2));
+    }
+
+    #[test]
+    fn folded_lines_are_skipped_when_wrapped() {
+        let mut v = wrapped_view("fn a() {\n    aaaa bbbb cccc dddd\n    x\n}\nlast");
+        v.run_command("fold", &serde_json::Value::Null);
+        assert_eq!(v.folds().folded_regions().len(), 1);
+        let mut st = Setup::new();
+        st.fold_buttons = true;
+        let f = st.lay(&v, 600, false);
+        let nums: Vec<usize> = f.lines.iter().map(|l| l.number).collect();
+        assert_eq!(nums, vec![0, 3, 4]);
+        assert_eq!(f.lines[0].text, "fn a() {\u{2026}");
+        assert_eq!(f.lines[0].fold_markers, vec![8]);
+        assert!(f.fold_buttons);
+        assert_eq!(f.lines[0].fold_button, hl_render::FoldButton::Folded);
+        assert_eq!(f.lines[1].fold_button, hl_render::FoldButton::None);
+    }
+
+    #[test]
+    fn wrapped_scroll_counts_visible_lines() {
+        let mut v = wrapped_view("a\n  b\n  c\n  d\ne\nf");
+        v.run_command("fold", &serde_json::Value::Null);
+        let mut st = Setup::new();
+        let lh = st.lh();
+        let f = st.lay(&v, (lh * 2.0) as u32, false);
+        assert_eq!(f.lines[0].number, 0);
+        // Scroll down one displayed line: lands on line 4, not line 1.
+        st.scroll = (0.0, lh);
+        let f = st.lay(&v, (lh * 2.0) as u32, false);
+        assert_eq!(f.lines[0].number, 4);
     }
 }

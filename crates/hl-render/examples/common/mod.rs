@@ -159,5 +159,8 @@ pub fn sample_frame(size_px: (u32, u32), scale: f32, scroll_y: f32) -> TextViewF
         gutter: true,
         gutter_min_digits: 0,
         lines,
+        fold_buttons: false,
+        fold_hover: false,
+        minimap: None,
     }
 }

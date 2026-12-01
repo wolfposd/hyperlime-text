@@ -89,8 +89,13 @@ struct BracketMap {
 
 /// Scan the whole buffer once and pair up brackets with a stack.
 fn build_map(buf: &Buffer) -> BracketMap {
+    build_map_lines(buf, 0..buf.line_count())
+}
+
+/// Like [`build_map`] but only over the buffer lines in `lines`.
+fn build_map_lines(buf: &Buffer, lines: std::ops::Range<usize>) -> BracketMap {
     let mut pts: Vec<(Point, char)> = Vec::new();
-    for line in 0..buf.line_count() {
+    for line in lines {
         let lr = buf.line_region(line);
         let text = buf.substr(lr);
         let mask = quote_mask(&text);
@@ -154,6 +159,29 @@ impl BracketMap {
 /// later optimisation.
 pub fn matching_bracket(buffer: &Buffer, point: Point) -> Option<(Point, Point)> {
     let map = build_map(buffer);
+    if let Some(i) = map.idx_next_to(point) {
+        return map.mate[i].map(|j| {
+            let (a, b) = (map.pts[i].0, map.pts[j].0);
+            (a.min(b), a.max(b))
+        });
+    }
+    map.enclosing(point)
+}
+
+/// [`matching_bracket`] limited to the lines within `window` chars either
+/// side of `point` (whole lines, so up to a line more at each end). For big
+/// files the highlight must not cost O(buffer) per frame; pairs whose other
+/// bracket lies outside the window are not found. Brackets inside the window
+/// pair up as if the window were the whole buffer, so a closing bracket
+/// whose opener is outside the window stays unmatched.
+pub fn matching_bracket_bounded(
+    buffer: &Buffer,
+    point: Point,
+    window: usize,
+) -> Option<(Point, Point)> {
+    let first = buffer.line_of(point.saturating_sub(window));
+    let last = buffer.line_of((point + window).min(buffer.len()));
+    let map = build_map_lines(buffer, first..last + 1);
     if let Some(i) = map.idx_next_to(point) {
         return map.mate[i].map(|j| {
             let (a, b) = (map.pts[i].0, map.pts[j].0);
@@ -231,7 +259,7 @@ mod tests {
     use hl_buffer::Buffer;
     use serde_json::{Value, json};
 
-    use super::matching_bracket;
+    use super::{matching_bracket, matching_bracket_bounded};
     use crate::testing::{assert_view, view};
     use crate::{CommandResult, View};
 
@@ -256,6 +284,19 @@ mod tests {
         assert_eq!(matching_bracket(&b, 5), Some((3, 7)));
         assert_eq!(matching_bracket(&b, 0), None);
         assert_eq!(matching_bracket(&b, 10), None);
+    }
+
+    #[test]
+    fn bounded_matches_inside_window_only() {
+        let b = buf("foo(bar)baz");
+        assert_eq!(matching_bracket_bounded(&b, 4, 100), Some((3, 7)));
+        // A long text between the brackets: the window around the caret on
+        // the opener cannot see the closer.
+        let long = format!("(\n{}\n)", "x\n".repeat(500));
+        let b = buf(&long);
+        assert_eq!(matching_bracket(&b, 0), Some((0, long.chars().count() - 1)));
+        assert_eq!(matching_bracket_bounded(&b, 0, 50), None);
+        assert!(matching_bracket_bounded(&b, 0, 5000).is_some());
     }
 
     #[test]

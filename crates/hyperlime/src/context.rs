@@ -3,6 +3,7 @@
 use std::cell::OnceCell;
 
 use hl_keymap::{ContextQuery, Operator, SelectionContext, StandardContext};
+use hl_syntax::matches_selector;
 use hl_text::Region;
 use serde_json::Value;
 
@@ -17,13 +18,20 @@ const TEXT_CAP: usize = 65_536;
 /// press that reaches no context-bound binding costs nothing.
 ///
 /// Supported: `selection_empty`, `preceding_text`, `following_text`, `text`,
-/// `num_selections`, `setting.*`, `last_command`; `panel_visible`,
-/// `overlay_visible`, `auto_complete_visible` and the snippet field keys are
-/// always false for now. `selector` / `eol_selector` are unknown (hl-syntax
-/// has no "scope at point" API yet), so bindings using them never match.
+/// `num_selections`, `setting.*`, `last_command`, `has_next_field`,
+/// `has_prev_field`, `auto_complete_visible` (see
+/// [`with_popup`](Self::with_popup)), `selector` / `eol_selector` and the
+/// Hyperlime key `snippet_trigger`; `panel_visible` and `overlay_visible`
+/// are always false.
+///
+/// `selector` asks the highlight worker for the scope at the selection's
+/// start (`eol_selector`: at its line's end) with a short timeout (see
+/// [`crate::highlight_worker`]). When the worker does not answer in time the
+/// key is *unknown* and the binding does not match, whatever the operator.
 pub struct DocContext<'a> {
     doc: &'a Document,
     last_command: &'a str,
+    popup: bool,
     base: OnceCell<StandardContext<'static>>,
     with_text: OnceCell<StandardContext<'static>>,
 }
@@ -34,9 +42,46 @@ impl<'a> DocContext<'a> {
         Self {
             doc,
             last_command,
+            popup: false,
             base: OnceCell::new(),
             with_text: OnceCell::new(),
         }
+    }
+
+    /// Declares whether the completion popup is showing
+    /// (`auto_complete_visible`).
+    pub fn with_popup(mut self, visible: bool) -> Self {
+        self.popup = visible;
+        self
+    }
+
+    fn selector_query(
+        &self,
+        key: &str,
+        op: Operator,
+        operand: &Value,
+        match_all: bool,
+    ) -> Option<bool> {
+        let Value::String(sel) = operand else {
+            return Some(false);
+        };
+        let view = self.doc.view();
+        let buf = view.buffer();
+        let mut results = Vec::new();
+        for r in view.selection().iter() {
+            let p = if key == "selector" {
+                r.begin()
+            } else {
+                buf.line_region(buf.line_of(r.end())).b
+            };
+            let scope = self.doc.scope_at(p)?;
+            results.push(matches_selector(&scope, sel) != op.is_negated());
+        }
+        Some(if match_all {
+            results.iter().all(|b| *b)
+        } else {
+            results.iter().any(|b| *b)
+        })
     }
 
     fn build(&self, text: bool) -> StandardContext<'static> {
@@ -67,12 +112,26 @@ impl<'a> DocContext<'a> {
         c.selections = selections;
         c.settings = self.doc.settings().map(|s| s.to_map()).unwrap_or_default();
         c.last_command = self.last_command.to_owned();
+        c.auto_complete_visible = self.popup;
+        c.has_next_field = view.has_next_field();
+        c.has_prev_field = view.has_prev_field();
         c
     }
 }
 
 impl ContextQuery for DocContext<'_> {
     fn query(&self, key: &str, op: Operator, operand: &Value, match_all: bool) -> Option<bool> {
+        match key {
+            "selector" | "eol_selector" => return self.selector_query(key, op, operand, match_all),
+            "snippet_trigger" => {
+                let has = self.doc.tab_trigger().is_some();
+                return Some(match operand {
+                    Value::Bool(b) => (has == *b) != op.is_negated(),
+                    _ => false,
+                });
+            }
+            _ => {}
+        }
         let ctx = if key == "text" {
             self.with_text.get_or_init(|| self.build(true))
         } else {

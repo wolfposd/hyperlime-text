@@ -98,11 +98,9 @@ pub fn render(session: Session, args: &SnapshotArgs) -> Result<Option<RgbaImage>
     if let Some(t) = &args.type_text {
         shell.type_text(t);
     }
-    // Background work (find in files) finishes before the picture is taken.
+    // Background work (find in files, builds) finishes before the picture is taken.
     while shell.session.busy() {
-        if shell.poll_background() {
-            break;
-        }
+        shell.poll_background();
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     // Whole text underlined, the IME cursor after its last char.

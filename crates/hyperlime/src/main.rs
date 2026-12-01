@@ -2,7 +2,9 @@
 
 mod app;
 mod app_event;
+mod build_panel;
 mod commands;
+mod completion_popup;
 mod context;
 mod default_package;
 mod document;
@@ -11,6 +13,8 @@ mod find_ops;
 mod frame;
 mod highlight_worker;
 mod keymap;
+mod language;
+mod minimap;
 mod mouse;
 mod paths;
 #[cfg(test)]

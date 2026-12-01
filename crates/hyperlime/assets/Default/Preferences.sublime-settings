@@ -17,6 +17,13 @@
 	// ---- Colours --------------------------------------------------------
 	// A .sublime-color-scheme resource in any package.
 	"color_scheme": "Packages/Default/Hyperlime Dark.sublime-color-scheme",
+	// The UI theme. Bundled themes:
+	//   "Hyperlime Dark.sublime-theme"
+	//   "Hyperlime Light.sublime-theme"
+	//   "Hyperlime Adaptive.sublime-theme" (colours follow the colour scheme)
+	// A .sublime-theme in any package works too, as a resource path such as
+	// "Packages/MyPackage/MyTheme.sublime-theme".
+	"theme": "Hyperlime Adaptive.sublime-theme",
 	// Tint the line(s) holding a caret.
 	"highlight_line": true,
 
@@ -31,11 +38,19 @@
 	// ---- Wrapping and scrolling -----------------------------------------
 	// Soft-wrap long lines (true or false).
 	"word_wrap": false,
+	// Save every modified file before running a build.
+	"save_all_on_build": true,
 	// Column to wrap at with word_wrap on; 0 wraps at the window edge.
 	"wrap_width": 0,
 	// Allow scrolling the last line up to the middle of the window
 	// (ignored while word_wrap is on).
 	"scroll_past_end": true,
+
+	// Show fold arrows in the gutter (open-fold arrows appear while the
+	// pointer is over the gutter; folded blocks always show one).
+	"fold_buttons": true,
+	// Show the minimap at the right edge of the editor (Toggle Minimap).
+	"show_minimap": true,
 
 	// ---- Editing --------------------------------------------------------
 	// Characters that separate words, besides whitespace. Used by word
@@ -62,6 +77,10 @@
 		"*.jpg", "*.jpeg", "*.png", "*.gif", "*.ttf", "*.tga", "*.dds",
 		"*.ico", "*.eot", "*.pdf", "*.swf", "*.jar", "*.zip",
 	],
+	// Show the completion popup while typing (Ctrl+Space always shows it).
+	"auto_complete": true,
+	// Outline the bracket pair around the caret.
+	"match_brackets": true,
 	// Hyperlime: hide entries ignored by .gitignore in the sidebar.
 	"sidebar_respect_gitignore": true,
 }

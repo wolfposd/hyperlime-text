@@ -47,15 +47,31 @@ pub fn parse_errors(
     line_regex: Option<&str>,
     working_dir: Option<&Path>,
 ) -> Result<Vec<BuildError>> {
+    Ok(
+        parse_errors_with_lines(output_lines, file_regex, line_regex, working_dir)?
+            .into_iter()
+            .map(|(_, e)| e)
+            .collect(),
+    )
+}
+
+/// Like [`parse_errors`], but pairs every error with the 0-based index of the
+/// output line its `file_regex` matched, so a UI can make that line clickable.
+pub fn parse_errors_with_lines(
+    output_lines: &[String],
+    file_regex: &str,
+    line_regex: Option<&str>,
+    working_dir: Option<&Path>,
+) -> Result<Vec<(usize, BuildError)>> {
     let file_re = Regex::new(file_regex).map_err(Error::Regex)?;
     let line_re = match line_regex {
         Some(pattern) => Some(Regex::new(pattern).map_err(Error::Regex)?),
         None => None,
     };
 
-    let mut errors: Vec<BuildError> = Vec::new();
-    let mut pending: Option<BuildError> = None;
-    for raw in output_lines {
+    let mut errors: Vec<(usize, BuildError)> = Vec::new();
+    let mut pending: Option<(usize, BuildError)> = None;
+    for (index, raw) in output_lines.iter().enumerate() {
         let line = raw.as_str();
         if let Some(caps) = file_re.captures(line) {
             if let Some(file) = group(&caps, &["file"], 1) {
@@ -72,14 +88,14 @@ pub fn parse_errors(
                         .unwrap_or_else(|| line.trim().to_owned()),
                 };
                 if err.line.is_some() {
-                    errors.push(err);
+                    errors.push((index, err));
                 } else {
-                    pending = Some(err);
+                    pending = Some((index, err));
                 }
                 continue;
             }
         }
-        if let Some(p) = pending.as_mut() {
+        if let Some((_, p)) = pending.as_mut() {
             if let Some(line_re) = &line_re {
                 if let Some(caps) = line_re.captures(line) {
                     p.line = group(&caps, &["line"], 1).and_then(parse_num).or(p.line);

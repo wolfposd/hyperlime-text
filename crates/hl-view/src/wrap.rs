@@ -179,13 +179,14 @@ impl LineRows {
 pub(crate) fn move_rows(
     buf: &Buffer,
     layout: &mut dyn WrapLayout,
+    folds: &crate::FoldIndex,
     from: Point,
     xpos: Option<f32>,
     forward: bool,
     n: usize,
 ) -> (Point, f32, bool) {
     let nlines = buf.line_count();
-    let mut line = buf.line_of(from);
+    let mut line = folds.display_start(buf.line_of(from));
     let mut cur = LineRows::new(buf, line, layout);
     let mut row = cur.row_of(from);
     let x = xpos.unwrap_or_else(|| layout.x_of(&cur.text, from - cur.start));
@@ -193,8 +194,8 @@ pub(crate) fn move_rows(
         if forward {
             if row + 1 < cur.starts.len() {
                 row += 1;
-            } else if line + 1 < nlines {
-                line += 1;
+            } else if folds.display_end(line) + 1 < nlines {
+                line = folds.display_end(line) + 1;
                 cur = LineRows::new(buf, line, layout);
                 row = 0;
             } else if step == 0 {
@@ -205,7 +206,7 @@ pub(crate) fn move_rows(
         } else if row > 0 {
             row -= 1;
         } else if line > 0 {
-            line -= 1;
+            line = folds.display_start(line - 1);
             cur = LineRows::new(buf, line, layout);
             row = cur.starts.len() - 1;
         } else if step == 0 {

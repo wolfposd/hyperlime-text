@@ -34,6 +34,10 @@
     { "caption": "Selection: Quick Add Next", "command": "find_under_expand" },
 
     { "caption": "View: Toggle Side Bar", "command": "toggle_side_bar" },
+    { "caption": "View: Toggle Minimap", "command": "toggle_minimap" },
+    { "caption": "Code Folding: Fold", "command": "fold" },
+    { "caption": "Code Folding: Unfold", "command": "unfold" },
+    { "caption": "Code Folding: Unfold All", "command": "unfold_all" },
     { "caption": "View: Toggle Full Screen", "command": "toggle_full_screen" },
     { "caption": "View: Toggle Word Wrap", "command": "toggle_setting", "args": { "setting": "word_wrap" } },
     { "caption": "Indentation: Toggle Tabs/Spaces", "command": "toggle_setting", "args": { "setting": "translate_tabs_to_spaces" } },

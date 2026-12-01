@@ -26,6 +26,19 @@ impl Default for FontConfig {
     }
 }
 
+/// The fold arrow of a gutter row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FoldButton {
+    /// No arrow.
+    #[default]
+    None,
+    /// A foldable, currently open block: a down arrow, shown while the
+    /// pointer is over the gutter ([`TextViewFrame::fold_hover`]).
+    Open,
+    /// A folded block: a right arrow, always shown.
+    Folded,
+}
+
 /// One visible row of a buffer line and everything drawn on it.
 ///
 /// Without word wrap a `FrameLine` is a whole buffer line (`row_start == 0`,
@@ -79,6 +92,13 @@ pub struct FrameLine {
     /// selected); draws a one-cell tail after the last character of the
     /// line's last row.
     pub selection_eol: bool,
+    /// Columns (same coordinates as `spans`) of fold marker characters:
+    /// each is one char of `text` drawn inside a rounded box. Empty without
+    /// folds.
+    pub fold_markers: Vec<usize>,
+    /// The gutter fold arrow of this row (only meaningful on the first row
+    /// of a buffer line and with [`TextViewFrame::fold_buttons`]).
+    pub fold_button: FoldButton,
 }
 
 impl FrameLine {
@@ -98,6 +118,8 @@ impl FrameLine {
             outlines: Vec::new(),
             highlighted: false,
             selection_eol: false,
+            fold_markers: Vec::new(),
+            fold_button: FoldButton::None,
         }
     }
 
@@ -135,4 +157,50 @@ pub struct TextViewFrame {
     pub gutter_min_digits: usize,
     /// The visible rows, top to bottom.
     pub lines: Vec<FrameLine>,
+    /// Reserve a narrow fold column in the gutter and draw the
+    /// [`FrameLine::fold_button`] arrows in it.
+    pub fold_buttons: bool,
+    /// The pointer is over the gutter: [`FoldButton::Open`] arrows show.
+    pub fold_hover: bool,
+    /// A minimap drawn at the right edge of the view, or `None`. The text
+    /// area then ends where the minimap begins.
+    pub minimap: Option<MinimapFrame>,
+}
+
+/// One buffer (display) line of the minimap: coloured runs in columns.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MinimapRow {
+    /// `(start_col, end_col, colour)` runs (half-open, char columns of the
+    /// line, sorted). Whitespace is left out by the producer.
+    pub runs: Vec<(u32, u32, hl_style::Rgba)>,
+}
+
+/// The minimap: tiny coloured blocks per line plus the viewport box. All
+/// sizes are physical pixels. Lines are not shaped: each run is a rectangle.
+///
+/// The minimap shows buffer lines (not wrapped rows); the producer decides
+/// which lines are visible and how the minimap scrolls (see
+/// `hyperlime::minimap`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MinimapFrame {
+    /// Width of the minimap column (at the right edge of the view).
+    pub width_px: f32,
+    /// Width of one character column.
+    pub char_px: f32,
+    /// Vertical pitch of one line.
+    pub row_px: f32,
+    /// Y (view coordinates) of the top of `rows[0]` (may be negative).
+    pub top_px: f32,
+    /// The visible lines, top to bottom.
+    pub rows: Vec<MinimapRow>,
+    /// `(top, height)` of the viewport box in view coordinates.
+    pub viewport: (f32, f32),
+    /// Fill of the minimap column (drawn over the editor background).
+    pub background: Option<hl_style::Rgba>,
+    /// Fill of the viewport box.
+    pub viewport_fill: hl_style::Rgba,
+    /// Outline of the viewport box.
+    pub viewport_border: hl_style::Rgba,
+    /// Alpha applied to run colours (0-255).
+    pub run_alpha: u8,
 }

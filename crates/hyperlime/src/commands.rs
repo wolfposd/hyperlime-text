@@ -70,6 +70,16 @@ pub enum Request {
     /// A command only the window shell (UI) can carry out
     /// (`show_overlay`, `toggle_side_bar`, …).
     Shell(String, Value),
+    /// Run a build (`select`, `system`, `variant` arguments).
+    Build(Value),
+    /// Cancel the running build.
+    CancelBuild,
+    /// Step through build errors (`true` = next).
+    NextResult(bool),
+    /// Choose the build system (`file`, `variant`).
+    SetBuildSystem(Value),
+    /// A language command the session carries out ([`LANGUAGE_COMMANDS`]).
+    Language(String, Value),
     /// Play a `.sublime-macro` (`res://Packages/...`, `Packages/...` or a path).
     RunMacroFile(String),
     /// Start or stop macro recording.
@@ -205,6 +215,15 @@ pub const FIND_COMMANDS: &[&str] = &[
     "find_incremental",
 ];
 
+/// Language commands the session carries out on the active document:
+/// completion popup, Tab triggers and Goto Definition.
+pub const LANGUAGE_COMMANDS: &[&str] = &[
+    "auto_complete",
+    "hide_auto_complete",
+    "expand_tab_trigger",
+    "goto_definition",
+];
+
 /// Commands that need the window shell (the UI tree) to run.
 pub const SHELL_COMMANDS: &[&str] = &[
     "show_overlay",
@@ -212,11 +231,15 @@ pub const SHELL_COMMANDS: &[&str] = &[
     "show_panel",
     "hide_panel",
     "toggle_side_bar",
+    "toggle_minimap",
     "slurp_find_string",
     "load_folder",
+    "select_ui_theme",
+    "select_color_scheme",
     "context_menu",
     "tab_context_menu",
     "status_bar_menu",
+    "build_select",
 ];
 
 fn zoom(w: &mut WindowCtx, f: impl Fn(f32) -> f32) {
@@ -287,11 +310,23 @@ pub fn build_registry() -> Reg {
     request(&mut reg, "find_in_files", |a| {
         Ok(Request::FindInFiles(a.clone()))
     });
+    for name in LANGUAGE_COMMANDS {
+        request(&mut reg, name, move |a| {
+            Ok(Request::Language((*name).to_string(), a.clone()))
+        });
+    }
     for name in SHELL_COMMANDS {
         request(&mut reg, name, move |a| {
             Ok(Request::Shell((*name).to_string(), a.clone()))
         });
     }
+    request(&mut reg, "build", |a| Ok(Request::Build(a.clone())));
+    request(&mut reg, "cancel_build", |_| Ok(Request::CancelBuild));
+    request(&mut reg, "next_result", |_| Ok(Request::NextResult(true)));
+    request(&mut reg, "prev_result", |_| Ok(Request::NextResult(false)));
+    request(&mut reg, "set_build_system", |a| {
+        Ok(Request::SetBuildSystem(a.clone()))
+    });
     request(&mut reg, "run_macro_file", |a| {
         str_arg(a, "file")
             .map(Request::RunMacroFile)

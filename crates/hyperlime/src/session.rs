@@ -35,8 +35,11 @@ use crate::default_package;
 use crate::document::Document;
 use crate::find_ops::{self, FindState};
 use crate::keymap::current_platform;
+use crate::language::{LibraryHandle, Popup};
 use crate::paths::DataDirs;
 use crate::window::{DocId, Window};
+
+mod build;
 
 /// Clipboard: the system one, or an in-memory stand-in for tests.
 enum Clip {
@@ -157,11 +160,15 @@ pub struct Session {
     exit: bool,
     font: FontConfig,
     scheme_name: String,
+    theme_name: String,
     messages: Vec<String>,
     shell_requests: Vec<(String, Value)>,
     find: FindState,
     find_scope: Option<Vec<Region>>,
     find_job: Option<FindJob>,
+    build: build::BuildState,
+    library: LibraryHandle,
+    popup: Option<Popup>,
 }
 
 impl std::fmt::Debug for Session {
@@ -207,8 +214,10 @@ impl Session {
             app_event::log(&format!("settings problem: {e}"));
         }
         let keymap = load_keymap(&packages, platform);
+        let library = load_library(&packages);
         let syntaxes = Arc::new(Syntaxes::with_defaults());
-        let doc = Document::untitled(syntaxes.clone(), ColorScheme::default_dark());
+        let mut doc = Document::untitled(syntaxes.clone(), ColorScheme::default_dark());
+        doc.attach_library(library.clone());
         let mut window = Window::new();
         let active_id = window.alloc_id();
         window.add_sheet(active_id, false);
@@ -237,12 +246,17 @@ impl Session {
             exit: false,
             font: FontConfig::default(),
             scheme_name: String::new(),
+            theme_name: String::new(),
             messages: Vec::new(),
             shell_requests: Vec::new(),
             find: FindState::default(),
             find_scope: None,
             find_job: None,
+            build: build::BuildState::default(),
+            library,
+            popup: None,
         };
+        s.reload_build_systems();
         s.attach_settings();
         s.sync_settings();
         for f in folders {
@@ -286,7 +300,6 @@ impl Session {
     }
 
     /// The package overlay.
-    #[cfg(test)]
     pub fn packages(&self) -> &PackageSet {
         &self.packages
     }
@@ -406,7 +419,25 @@ impl Session {
             }
             changed = true;
         }
+        let want_theme = s.get_str("theme", crate::theme::DEFAULT_THEME);
+        if want_theme != self.theme_name {
+            self.theme_name = want_theme;
+            changed = true;
+        }
         changed
+    }
+
+    /// Writes `key` = `value` to the User Preferences through the named
+    /// settings save path (`Packages/User/Preferences.sublime-settings`) and
+    /// re-reads the layered settings, so the change applies at once.
+    pub fn save_preference(&mut self, key: &str, value: &Value) -> Result<(), String> {
+        let prefs = self.store.load_settings("Preferences");
+        prefs.set(key, value.clone());
+        prefs
+            .save(&self.dirs.user())
+            .map_err(|e| format!("save {key}: {e}"))?;
+        self.reload_settings();
+        Ok(())
     }
 
     fn load_scheme(&self, res: &str) -> ColorScheme {
@@ -438,6 +469,10 @@ impl Session {
             app_event::log(&format!("package rescan failed: {e}"));
         }
         self.store.reload(&self.packages);
+        self.reload_build_systems();
+        if let Ok(mut lib) = self.library.write() {
+            *lib = hl_library(&self.packages);
+        }
         for e in self.store.errors() {
             app_event::log(&format!("settings problem: {e}"));
         }
@@ -456,7 +491,7 @@ impl Session {
             .map(|(n, _)| n.to_owned())
             .unwrap_or_default();
         let m = {
-            let ctx = DocContext::new(&self.doc, &last);
+            let ctx = DocContext::new(&self.doc, &last).with_popup(self.popup.is_some());
             self.matcher.feed(&self.keymap, press, &ctx)
         };
         match m {
@@ -474,6 +509,14 @@ impl Session {
     /// requests and re-syncs settings. Unknown commands are consumed and
     /// logged (`HL_LOG`).
     pub fn run_command(&mut self, name: &str, args: &Value) -> RunResult {
+        if name == "commit_completion"
+            && self.popup.is_some()
+            && args.get("text").is_none()
+            && args.get("snippet").is_none()
+        {
+            self.commit_popup();
+            return RunResult::Ran;
+        }
         let mut args = args.clone();
         if name == "paste" && args.get("text").is_none() {
             args = json!({ "text": self.clip.get() });
@@ -510,9 +553,132 @@ impl Session {
         for r in reqs {
             self.handle_request(r);
         }
+        if !crate::commands::LANGUAGE_COMMANDS.contains(&name) {
+            self.update_popup(name, &args);
+        }
         self.refresh_transient();
         self.sync_settings();
         result
+    }
+
+    // ---- language features --------------------------------------------------
+
+    /// The completion popup, if shown.
+    pub fn popup(&self) -> Option<&Popup> {
+        self.popup.as_ref()
+    }
+
+    /// Hides the completion popup.
+    pub fn hide_popup(&mut self) {
+        self.popup = None;
+    }
+
+    /// Moves the popup's highlight by `delta` rows (wrapping).
+    pub fn popup_move(&mut self, delta: isize) {
+        if let Some(p) = &mut self.popup {
+            let n = p.items.len() as isize;
+            p.selected = (p.selected as isize + delta).rem_euclid(n.max(1)) as usize;
+        }
+    }
+
+    /// Inserts the highlighted completion and hides the popup.
+    fn commit_popup(&mut self) {
+        let Some(p) = self.popup.take() else { return };
+        let Some(c) = p.items.get(p.selected) else {
+            return;
+        };
+        let args = match &c.item.insert {
+            hl_snippets::Insert::Text(t) => json!({"prefix": p.prefix, "text": t}),
+            hl_snippets::Insert::Snippet(s) => {
+                json!({"prefix": p.prefix, "snippet": crate::language::trim_snippet(s)})
+            }
+        };
+        self.doc.run_command("commit_completion", &args);
+        self.refresh_transient();
+        self.sync_settings();
+    }
+
+    /// Typing a word char opens or refreshes the popup (setting
+    /// `auto_complete`, at least two chars of prefix); backspace refreshes it
+    /// while shown; every other command hides it.
+    fn update_popup(&mut self, name: &str, args: &Value) {
+        let typed = name == "insert"
+            && args
+                .get("characters")
+                .and_then(Value::as_str)
+                .is_some_and(|c| {
+                    let mut it = c.chars();
+                    matches!((it.next(), it.next()), (Some(ch), None) if ch.is_alphanumeric() || ch == '_')
+                });
+        let refresh = typed || (name == "left_delete" && self.popup.is_some());
+        self.popup = if refresh && self.doc.auto_complete_enabled() {
+            self.doc.compute_popup(2)
+        } else {
+            None
+        };
+    }
+
+    fn language_request(&mut self, name: &str, _args: &Value) {
+        match name {
+            "auto_complete" => self.popup = self.doc.compute_popup(1),
+            "hide_auto_complete" => self.popup = None,
+            "expand_tab_trigger" => {
+                self.popup = None;
+                match self.doc.tab_trigger() {
+                    Some((prefix, body)) => {
+                        self.doc.run_command(
+                            "commit_completion",
+                            &json!({"prefix": prefix, "snippet": body}),
+                        );
+                    }
+                    None => {
+                        self.doc.run_command("insert", &json!({"characters": "\t"}));
+                    }
+                }
+            }
+            "goto_definition" => {
+                self.popup = None;
+                self.goto_definition();
+            }
+            _ => {}
+        }
+    }
+
+    /// Selects `region` of the active document (a symbol).
+    pub fn select_region(&mut self, region: std::ops::Range<usize>) {
+        self.doc
+            .view_mut()
+            .set_selection(hl_selection::Selection::from_regions([Region::new(
+                region.start,
+                region.end,
+            )]));
+    }
+
+    /// Jumps to the definition of the word at the caret: first among the
+    /// symbols of the active document, then of the other open documents.
+    /// Reports "Definition not found" otherwise.
+    pub fn goto_definition(&mut self) {
+        let word = self.doc.word_at_caret();
+        if !word.is_empty() {
+            if let Some(s) = self.doc.symbols().into_iter().find(|s| s.name == word) {
+                self.select_region(s.region);
+                return;
+            }
+            for id in self.window.all_docs() {
+                if id == self.active_id {
+                    continue;
+                }
+                let found = self
+                    .doc_mut(id)
+                    .and_then(|d| d.symbols().into_iter().find(|s| s.name == word));
+                if let Some(s) = found {
+                    self.activate(id);
+                    self.select_region(s.region);
+                    return;
+                }
+            }
+        }
+        self.messages.push("Definition not found".to_string());
     }
 
     fn handle_request(&mut self, r: Request) {
@@ -577,6 +743,11 @@ impl Session {
             Request::Find(name, args) => self.find_command(&name, &args),
             Request::FindInFiles(args) => self.start_find_in_files(&args),
             Request::Shell(name, args) => self.shell_requests.push((name, args)),
+            Request::Build(args) => self.build_command(&args),
+            Request::CancelBuild => self.cancel_build(),
+            Request::NextResult(forward) => self.step_result(forward),
+            Request::SetBuildSystem(args) => self.set_build_system(&args),
+            Request::Language(name, args) => self.language_request(&name, &args),
             Request::RunMacroFile(f) => {
                 if let Err(e) = self.run_macro_file(&f) {
                     eprintln!("hyperlime: run_macro_file {f}: {e}");
@@ -756,6 +927,7 @@ impl Session {
         let id = self.window.alloc_id();
         let vs = self.store.view_settings(Some(doc.syntax_name()));
         doc.attach_settings(vs);
+        doc.attach_library(self.library.clone());
         if let Some(w) = self.wake.clone() {
             doc.set_highlight_wake(move || w());
         }
@@ -818,6 +990,7 @@ impl Session {
                 },
             );
             self.active_id = id;
+            self.popup = None;
             self.doc.poll_highlights();
         }
         self.window.focus(id);
@@ -1183,6 +1356,11 @@ impl Session {
     /// Picks up finished background work (find in files). Returns true if a
     /// tab was opened.
     pub fn poll_background(&mut self) -> bool {
+        let built = self.poll_build();
+        self.poll_find() || built
+    }
+
+    fn poll_find(&mut self) -> bool {
         let Some(job) = &self.find_job else {
             return false;
         };
@@ -1212,7 +1390,7 @@ impl Session {
 
     /// True while a find in files runs.
     pub fn busy(&self) -> bool {
-        self.find_job.is_some()
+        self.find_job.is_some() || self.build.is_running()
     }
 
     // ---- status ----------------------------------------------------------
@@ -1274,6 +1452,18 @@ impl Session {
     }
 }
 
+fn hl_library(packages: &PackageSet) -> hl_snippets::Library {
+    let lib = hl_snippets::Library::load(packages);
+    for (path, e) in &lib.errors {
+        app_event::log(&format!("snippets problem: {path}: {e}"));
+    }
+    lib
+}
+
+fn load_library(packages: &PackageSet) -> LibraryHandle {
+    Arc::new(std::sync::RwLock::new(hl_library(packages)))
+}
+
 /// `path` made absolute and symlink-free when possible.
 pub(crate) fn canon(path: &Path) -> PathBuf {
     std::fs::canonicalize(path)
@@ -1294,6 +1484,10 @@ fn load_keymap(packages: &PackageSet, platform: Platform) -> Keymap {
         km
     }
 }
+
+#[cfg(test)]
+#[path = "language_tests.rs"]
+mod language_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1551,8 +1745,16 @@ mod tests {
             q("last_command", Operator::Equal, json!("move"), false),
             Some(true)
         );
-        // Unknown to us: scope selectors.
-        assert_eq!(q("selector", Operator::Equal, json!("source"), false), None);
+        // Scope selectors are answered by the highlight worker (plain text
+        // here, so `text` matches and `source` does not).
+        assert_eq!(
+            q("selector", Operator::Equal, json!("source"), false),
+            Some(false)
+        );
+        assert_eq!(
+            q("selector", Operator::Equal, json!("text"), false),
+            Some(true)
+        );
         drop(ctx);
         // Selection text and match_all across two selections.
         f.s.run_command("select_all", &Value::Null);

@@ -12,7 +12,7 @@ use glyphon::{
 };
 use hl_style::{Rgba, StyledSpan};
 
-use crate::frame::{FontConfig, FrameLine, TextViewFrame};
+use crate::frame::{FoldButton, FontConfig, FrameLine, TextViewFrame};
 use crate::rects::{RectInstance, RectPipeline};
 use crate::wrap::{self, WrapRows};
 
@@ -22,6 +22,8 @@ const TAB_WIDTH: u16 = 4;
 const TEXT_PAD: f32 = 4.0;
 /// Horizontal padding (logical px) on each side of the line numbers.
 const GUTTER_PAD: f32 = 8.0;
+/// Width (logical px) of the fold column at the right edge of the gutter.
+pub const FOLD_COLUMN: f32 = 14.0;
 /// Caret width in logical px.
 const CARET_WIDTH: f32 = 2.0;
 /// Minimum number of digits reserved in the gutter.
@@ -67,6 +69,8 @@ struct Geometry {
     line_height: f32,
     font_px: f32,
     gutter_w: f32,
+    /// Width of the fold column inside the gutter (0 without fold buttons).
+    fold_w: f32,
     text_left: f32,
 }
 
@@ -361,11 +365,40 @@ impl TextViewRenderer {
                 color: [t[0], t[1], t[2], c.a as f32 / 255.0],
             });
         };
+        // Like `push` but not clipped to the text area (gutter and minimap).
+        let raw = |v: &mut Vec<RectInstance>, x0: f32, y0: f32, x1: f32, y1: f32, c: Rgba| {
+            let (x0, x1, y0, y1) = (x0.round(), x1.round(), y0.round(), y1.round());
+            if x1 <= x0 || y1 <= y0 || c.a == 0 {
+                return;
+            }
+            let t = target(c);
+            v.push(RectInstance {
+                pos: [x0, y0],
+                size: [x1 - x0, y1 - y0],
+                color: [t[0], t[1], t[2], c.a as f32 / 255.0],
+            });
+        };
+        let gutter_fg = colors.gutter_foreground.unwrap_or(fg.with_alpha(128));
+        let mut arrows: Vec<RectInstance> = Vec::new();
         for (i, line) in frame.lines.iter().enumerate() {
             let top = i as f32 * g.line_height - frame.scroll_px.1;
             let bottom = top + g.line_height;
             if bottom < 0.0 || top > h as f32 {
                 continue;
+            }
+            if frame.fold_buttons && line.first_row {
+                let show = match line.fold_button {
+                    FoldButton::None => false,
+                    FoldButton::Open => frame.fold_hover,
+                    FoldButton::Folded => true,
+                };
+                if show {
+                    let cx = g.gutter_w - g.fold_w / 2.0;
+                    let cy = (top + bottom) / 2.0;
+                    let half = (3.0 * scale).round().max(2.0);
+                    let down = line.fold_button == FoldButton::Open;
+                    arrow(&mut arrows, &raw, cx, cy, half, down, gutter_fg);
+                }
             }
             let sl = &self.lines[&keys[i]];
             let n = sl.boundaries.len() - 1;
@@ -376,6 +409,24 @@ impl TextViewRenderer {
             let bx = |c: usize| ox + sl.boundaries[c.clamp(rs, re) - rs];
             if line.highlighted {
                 push(&mut under, 0.0, top, w as f32, bottom, hl_color);
+            }
+            for &c in &line.fold_markers {
+                // A pill a little wider than the marker char, around the
+                // baseline where the ellipsis dots sit.
+                let (xa, xb) = (bx(c), bx(c + 1));
+                let pad = ((xb - xa) * 0.18).round().max(1.0);
+                marker_box(
+                    &mut under,
+                    &push,
+                    (
+                        xa - pad,
+                        top + (g.line_height * 0.32).round(),
+                        xb + pad,
+                        bottom - (g.line_height * 0.12).round(),
+                    ),
+                    scale,
+                    fg.with_alpha(0x40),
+                );
             }
             for s in &line.spans {
                 let (s0, s1) = (s.start.clamp(rs, re), s.end.clamp(rs, re));
@@ -450,15 +501,43 @@ impl TextViewRenderer {
                 color: [t[0], t[1], t[2], gc.a as f32 / 255.0],
             });
         }
+        if let Some(m) = &frame.minimap {
+            let left = w as f32 - m.width_px;
+            if let Some(bg) = m.background {
+                raw(&mut under, left, 0.0, w as f32, h as f32, bg);
+            }
+            let (vt, vh) = m.viewport;
+            raw(&mut under, left, vt, w as f32, vt + vh, m.viewport_fill);
+            let bh = ((m.row_px * 0.6).round()).max(1.0);
+            for (i, row) in m.rows.iter().enumerate() {
+                let y = m.top_px + i as f32 * m.row_px + ((m.row_px - bh) / 2.0).floor();
+                if y + bh < 0.0 || y > h as f32 {
+                    continue;
+                }
+                for &(a, b, c) in &row.runs {
+                    let x0 = left + a as f32 * m.char_px;
+                    let x1 = (left + b as f32 * m.char_px).min(w as f32);
+                    raw(&mut over, x0, y, x1, y + bh, c.with_alpha(m.run_alpha));
+                }
+            }
+            let t = scale.round().max(1.0);
+            let (x0, x1, y0, y1) = (left, w as f32, vt, vt + vh);
+            let c = m.viewport_border;
+            raw(&mut over, x0, y0, x1, y0 + t, c);
+            raw(&mut over, x0, y1 - t, x1, y1, c);
+            raw(&mut over, x0, y0, x0 + t, y1, c);
+            raw(&mut over, x1 - t, y0, x1, y1, c);
+        }
+        over.extend(arrows);
         self.n_under = under.len() as u32;
         self.n_over = over.len() as u32;
         under.extend(over);
         self.rects.upload(device, queue, (w, h), &under);
 
         // ---- text ----
-        let gutter_fg = colors.gutter_foreground.unwrap_or(fg.with_alpha(128));
         let pad = (GUTTER_PAD * scale).round();
         let mut areas: Vec<TextArea<'_>> = Vec::with_capacity(keys.len() * 2);
+        let text_right = w as f32 - frame.minimap.as_ref().map_or(0.0, |m| m.width_px);
         let full = |left: f32, right: f32| TextBounds {
             left: left as i32,
             top: 0,
@@ -472,7 +551,7 @@ impl TextViewRenderer {
                 left: g.text_left + frame.lines[i].indent_px,
                 top,
                 scale: 1.0,
-                bounds: full(g.gutter_w, w as f32),
+                bounds: full(g.gutter_w, text_right),
                 default_color: to_glyphon(fg),
                 custom_glyphs: &[],
             });
@@ -481,10 +560,10 @@ impl TextViewRenderer {
                 let width = sl.boundaries.last().copied().unwrap_or(0.0);
                 areas.push(TextArea {
                     buffer: &sl.buffer,
-                    left: g.gutter_w - pad - width,
+                    left: g.gutter_w - g.fold_w - pad - width,
                     top,
                     scale: 1.0,
-                    bounds: full(0.0, g.gutter_w),
+                    bounds: full(0.0, g.gutter_w - g.fold_w),
                     default_color: to_glyphon(gutter_fg),
                     custom_glyphs: &[],
                 });
@@ -549,6 +628,11 @@ impl TextViewRenderer {
         let scale = frame.scale_factor;
         let line_height = Self::line_height_px(&frame.font, scale);
         let font_px = frame.font.size_pt * scale;
+        let fold_w = if frame.gutter && frame.fold_buttons {
+            (FOLD_COLUMN * scale).round()
+        } else {
+            0.0
+        };
         let gutter_w = if frame.gutter {
             let max = frame.lines.iter().map(|l| l.number + 1).max().unwrap_or(1);
             let min_digits = if frame.gutter_min_digits == 0 {
@@ -558,7 +642,7 @@ impl TextViewRenderer {
             };
             let digits = max.to_string().len().max(min_digits);
             let cell = self.cell_width(&frame.font, scale);
-            (cell * digits as f32 + 2.0 * (GUTTER_PAD * scale).round()).ceil()
+            (cell * digits as f32 + 2.0 * (GUTTER_PAD * scale).round()).ceil() + fold_w
         } else {
             0.0
         };
@@ -566,6 +650,7 @@ impl TextViewRenderer {
             line_height,
             font_px,
             gutter_w,
+            fold_w,
             text_left: gutter_w + (TEXT_PAD * scale).round() - frame.scroll_px.0,
         }
     }
@@ -690,6 +775,52 @@ impl TextViewRenderer {
         );
         key
     }
+}
+
+type Push<'a> = dyn Fn(&mut Vec<RectInstance>, f32, f32, f32, f32, Rgba) + 'a;
+
+/// A triangle arrow made of 1px strips: pointing down (open) or right
+/// (folded), centred on `(cx, cy)` with half-size `half`.
+fn arrow(
+    out: &mut Vec<RectInstance>,
+    raw: &Push<'_>,
+    cx: f32,
+    cy: f32,
+    half: f32,
+    down: bool,
+    c: Rgba,
+) {
+    let n = half as i32;
+    for k in 0..=n {
+        let span = (n - k) as f32;
+        let off = k as f32 - half / 2.0;
+        if down {
+            raw(out, cx - span, cy + off, cx + span + 1.0, cy + off + 1.0, c);
+        } else {
+            raw(out, cx + off, cy - span, cx + off + 1.0, cy + span + 1.0, c);
+        }
+    }
+}
+
+/// A rounded box (corners cut in two steps) for fold markers.
+fn marker_box(
+    out: &mut Vec<RectInstance>,
+    push: &Push<'_>,
+    (x0, y0, x1, y1): (f32, f32, f32, f32),
+    scale: f32,
+    c: Rgba,
+) {
+    let r = (2.0 * scale).round().max(1.0);
+    push(out, x0 + r, y0, x1 - r, y1, c);
+    push(
+        out,
+        x0 + r / 2.0,
+        y0 + r / 2.0,
+        x1 - r / 2.0,
+        y1 - r / 2.0,
+        c,
+    );
+    push(out, x0, y0 + r, x1, y1 - r, c);
 }
 
 fn to_glyphon(c: Rgba) -> Color {

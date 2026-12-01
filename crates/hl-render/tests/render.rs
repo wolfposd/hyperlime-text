@@ -29,6 +29,9 @@ fn frame(lines: Vec<FrameLine>) -> TextViewFrame {
         gutter: false,
         gutter_min_digits: 0,
         lines,
+        fold_buttons: false,
+        fold_hover: false,
+        minimap: None,
     }
 }
 
@@ -136,4 +139,66 @@ fn gutter_and_scale() {
     assert_eq!(img.pixel(w as u32 + 40, 150), [10, 20, 30, 255]);
     // x_for_col(0) sits right of the gutter.
     assert!(g.renderer().x_for_col(&f, &f.lines[0].clone(), 0) > w);
+}
+
+#[test]
+fn minimap_is_drawn_at_the_right_edge_and_text_is_clipped() {
+    let Some(mut g) = gpu() else { return };
+    let mut f = frame(vec![FrameLine::plain(0, "abc")]);
+    let red = Rgba::rgb(255, 0, 0);
+    f.minimap = Some(hl_render::MinimapFrame {
+        width_px: 60.0,
+        char_px: 1.0,
+        row_px: 4.0,
+        top_px: 0.0,
+        rows: vec![hl_render::MinimapRow {
+            runs: vec![(0, 10, red)],
+        }],
+        viewport: (0.0, 40.0),
+        background: Some(Rgba::rgb(0, 0, 0)),
+        viewport_fill: Rgba::rgb(0, 255, 0).with_alpha(255),
+        viewport_border: Rgba::rgb(0, 255, 0),
+        run_alpha: 255,
+    });
+    let img = g.render(&f);
+    // Inside the viewport box, in the run: red; below the box: the minimap
+    // background; left of the minimap: the view background.
+    assert_eq!(img.pixel(262, 1), [255, 0, 0, 255]);
+    assert_eq!(img.pixel(300, 100), [0, 0, 0, 255]);
+    assert_eq!(img.pixel(300, 20), [0, 255, 0, 255]);
+    let bg = f.colors.background;
+    assert_eq!(img.pixel(200, 100), [bg.r, bg.g, bg.b, 255]);
+}
+
+#[test]
+fn fold_buttons_widen_the_gutter_and_draw_arrows() {
+    let Some(mut g) = gpu() else { return };
+    let mut f = frame(vec![FrameLine::plain(0, "x")]);
+    f.gutter = true;
+    let plain = g.renderer().gutter_width_px(&f);
+    f.fold_buttons = true;
+    f.lines[0].fold_button = hl_render::FoldButton::Folded;
+    let wide = g.renderer().gutter_width_px(&f);
+    assert_eq!(wide, plain + hl_render::FOLD_COLUMN);
+    let img = g.render(&f);
+    // Some pixel of the fold column differs from the gutter colour.
+    let gut = f.colors.gutter.unwrap();
+    let lh = hl_render::TextViewRenderer::line_height_px(&f.font, 1.0) as u32;
+    let found = (wide as u32 - 14..wide as u32)
+        .flat_map(|x| (0..lh).map(move |y| (x, y)))
+        .any(|(x, y)| img.pixel(x, y) != [gut.r, gut.g, gut.b, 255]);
+    assert!(found, "arrow drawn");
+    // Open arrows only show while hovering the gutter.
+    f.lines[0].fold_button = hl_render::FoldButton::Open;
+    let img = g.render(&f);
+    let found = (wide as u32 - 14..wide as u32)
+        .flat_map(|x| (0..lh).map(move |y| (x, y)))
+        .any(|(x, y)| img.pixel(x, y) != [gut.r, gut.g, gut.b, 255]);
+    assert!(!found, "open arrow hidden without hover");
+    f.fold_hover = true;
+    let img = g.render(&f);
+    let found = (wide as u32 - 14..wide as u32)
+        .flat_map(|x| (0..lh).map(move |y| (x, y)))
+        .any(|(x, y)| img.pixel(x, y) != [gut.r, gut.g, gut.b, 255]);
+    assert!(found, "open arrow shown on hover");
 }

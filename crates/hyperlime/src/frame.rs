@@ -4,9 +4,9 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use hl_render::{FontConfig, FrameLine, TextViewFrame, TextViewRenderer, WrapRows};
+use hl_render::{FoldButton, FontConfig, FrameLine, TextViewFrame, TextViewRenderer, WrapRows};
 use hl_style::{FontStyle, Rgba, Style, StyledSpan, ViewColors};
-use hl_view::View;
+use hl_view::{DisplayLine, Piece, View};
 
 /// Everything besides the document needed to build a frame.
 #[derive(Clone, Debug)]
@@ -26,6 +26,10 @@ pub struct Viewport<'a> {
     pub gutter: bool,
     /// IME composition text to draw at every caret.
     pub preedit: Option<&'a Preedit>,
+    /// Reserve the gutter fold column and set the fold arrows.
+    pub fold_buttons: bool,
+    /// The pointer is over the gutter (open-fold arrows show).
+    pub fold_hover: bool,
 }
 
 /// IME composition ("preedit", "marked") text, drawn inline at every caret
@@ -423,7 +427,9 @@ pub fn apply_outlines(
 }
 
 /// Build the frame for the visible lines. `spans` supplies styled spans for a
-/// range of lines (one `Vec` per line).
+/// range of lines (one `Vec` per line). Folded regions collapse: each frame
+/// line is a *displayed* line (see [`hl_view::DisplayLine`]), numbered by its
+/// first buffer line, and scrolling counts displayed lines only.
 pub fn build_frame(
     view: &View,
     vp: &Viewport<'_>,
@@ -431,49 +437,59 @@ pub fn build_frame(
 ) -> TextViewFrame {
     let buf = view.buffer();
     let n = buf.line_count();
+    let idx = view.fold_index();
+    let nvis = idx.visible_count(n);
     let lh = line_height(vp.font, vp.scale_factor);
-    let sy = clamp_scroll_y(vp.scroll_px.1, n, lh, vp.size_px.1 as f32);
-    let first = ((sy / lh).floor() as usize).min(n - 1);
-    let off = (sy - first as f32 * lh).clamp(0.0, lh - 0.01);
+    let sy = clamp_scroll_y(vp.scroll_px.1, nvis, lh, vp.size_px.1 as f32);
+    let first_v = ((sy / lh).floor() as usize).min(nvis - 1);
+    let off = (sy - first_v as f32 * lh).clamp(0.0, lh - 0.01);
     let count = ((vp.size_px.1 as f32 + off) / lh).ceil() as usize + 1;
-    let last = (first + count).min(n);
+    let last_v = (first_v + count).min(nvis);
 
-    let regions: Vec<_> = (first..last).map(|l| buf.line_region(l)).collect();
-    let mut lines: Vec<FrameLine> = (first..last)
-        .zip(&regions)
-        .map(|(l, r)| FrameLine::plain(l, buf.substr(*r)))
+    let dls: Vec<DisplayLine> = (first_v..last_v)
+        .map(|v| view.display_line(idx.line_at_visible(v)))
         .collect();
-    for (line, sp) in lines.iter_mut().zip(spans(first..last)) {
-        line.spans = sp;
+    let first = dls.first().map_or(0, |d| d.line);
+    let last = dls.last().map_or(first, |d| d.end_line) + 1;
+    let line_spans = spans(first..last);
+    let mut lines: Vec<FrameLine> = Vec::with_capacity(dls.len());
+    for dl in &dls {
+        let mut fl = if dl.has_markers() {
+            FrameLine::plain(dl.line, dl.text(buf))
+        } else {
+            FrameLine::plain(dl.line, buf.substr(buf.line_region(dl.line)))
+        };
+        fl.spans = display_spans(buf, dl, &line_spans, first, vp.colors.foreground);
+        fl.fold_markers = dl.markers().iter().map(|&(c, _)| c).collect();
+        lines.push(fl);
     }
 
+    let n_lines = dls.len();
+    let find = |line: usize| {
+        let d = idx.display_start(line);
+        dls.binary_search_by_key(&d, |dl| dl.line).ok()
+    };
     for r in view.selection().iter() {
         if !r.is_empty() {
-            let (lb, le) = (buf.line_of(r.begin()), buf.line_of(r.end()));
-            for l in lb.max(first)..=le.min(last.saturating_sub(1)) {
-                if l < first {
+            for (dl, fl) in dls.iter().zip(&mut lines) {
+                let (start, end) = (buf.line_region(dl.line).a, buf.line_region(dl.end_line).b);
+                if r.begin() > end || r.end() <= start {
                     continue;
                 }
-                let lr = regions[l - first];
-                let fl = &mut lines[l - first];
-                if r.begin() <= lr.b && r.end() > lr.a {
-                    let s = r.begin().max(lr.a) - lr.a;
-                    let e = r.end().min(lr.b) - lr.a;
-                    if e > s {
-                        fl.selections.push((s, e));
-                    }
+                let s = dl.col_of(r.begin().max(start));
+                let e = dl.col_of(r.end().min(end));
+                if e > s {
+                    fl.selections.push((s, e));
                 }
-                if r.begin() <= lr.b && r.end() > lr.b && l + 1 < n {
+                if r.end() > end && dl.end_line + 1 < n {
                     fl.selection_eol = true;
                 }
             }
         }
         let c = r.b;
-        let cl = buf.line_of(c);
-        if (first..last).contains(&cl) {
-            let fl = &mut lines[cl - first];
-            fl.carets.push(c - regions[cl - first].a);
-            fl.highlighted = true;
+        if let Some(i) = find(buf.line_of(c)).filter(|&i| i < n_lines) {
+            lines[i].carets.push(dls[i].col_of(c));
+            lines[i].highlighted = true;
         }
     }
 
@@ -483,7 +499,7 @@ pub fn build_frame(
         }
     }
 
-    TextViewFrame {
+    let mut frame = TextViewFrame {
         size_px: vp.size_px,
         scale_factor: vp.scale_factor,
         colors: *vp.colors,
@@ -492,6 +508,83 @@ pub fn build_frame(
         gutter: vp.gutter,
         gutter_min_digits: 0,
         lines,
+        fold_buttons: false,
+        fold_hover: false,
+        minimap: None,
+    };
+    if vp.fold_buttons {
+        apply_fold_buttons(view, &mut frame, vp.fold_hover);
+    }
+    frame
+}
+
+/// Styled spans of the displayed line `dl` in displayed columns: the spans
+/// of each buffer piece shifted into place, and a muted span on markers.
+/// `line_spans[i]` holds the spans of buffer line `first + i`.
+pub fn display_spans(
+    buf: &hl_buffer::Buffer,
+    dl: &DisplayLine,
+    line_spans: &[Vec<StyledSpan>],
+    first: usize,
+    fg: Rgba,
+) -> Vec<StyledSpan> {
+    let get = |l: usize| line_spans.get(l - first).map_or(&[][..], Vec::as_slice);
+    if !dl.has_markers() {
+        return get(dl.line).to_vec();
+    }
+    let mut out = Vec::new();
+    let mut off = 0;
+    for p in &dl.pieces {
+        match p {
+            Piece::Text(r) => {
+                let l = buf.line_of(r.begin());
+                let ls = buf.line_region(l).a;
+                let (a, b) = (r.begin() - ls, r.end() - ls);
+                for sp in get(l) {
+                    let (s, e) = (sp.start.max(a), sp.end.min(b));
+                    if e > s {
+                        out.push(StyledSpan {
+                            start: off + s - a,
+                            end: off + e - a,
+                            style: sp.style,
+                        });
+                    }
+                }
+                off += r.size();
+            }
+            Piece::Marker(_) => {
+                out.push(StyledSpan {
+                    start: off,
+                    end: off + 1,
+                    style: Style {
+                        foreground: fg.with_alpha(0xa0),
+                        background: None,
+                        font_style: FontStyle::default(),
+                    },
+                });
+                off += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Sets the gutter fold arrows of `frame` (and reserves the fold column).
+pub fn apply_fold_buttons(view: &View, frame: &mut TextViewFrame, hover: bool) {
+    frame.fold_buttons = true;
+    frame.fold_hover = hover;
+    let idx_marker = |fl: &FrameLine| !fl.fold_markers.is_empty();
+    for fl in &mut frame.lines {
+        if !fl.first_row {
+            continue;
+        }
+        fl.fold_button = if idx_marker(fl) {
+            FoldButton::Folded
+        } else if view.is_foldable_line(fl.number) {
+            FoldButton::Open
+        } else {
+            FoldButton::None
+        };
     }
 }
 
@@ -509,6 +602,8 @@ mod tests {
             scroll_px: (0.0, sy),
             gutter: true,
             preedit: None,
+            fold_buttons: false,
+            fold_hover: false,
         }
     }
 
@@ -717,6 +812,68 @@ mod tests {
         assert_eq!(fr.lines[0].spans[0].start, 2);
         assert!(fr.lines[2].spans.is_empty() && fr.lines[2].carets.is_empty());
         assert!(fr.lines[0].highlighted);
+    }
+
+    fn folded(text: &str) -> View {
+        let mut v = hl_view::View::with_text(text);
+        v.run_command("fold", &serde_json::Value::Null);
+        v
+    }
+
+    #[test]
+    fn folded_blocks_collapse_into_one_displayed_line() {
+        let v = folded("fn a() {\n    x;\n    y;\n}\nlast");
+        assert_eq!(v.folds().folded_regions().len(), 1);
+        let f = build(&v, 400, 0.0);
+        let rows: Vec<(usize, &str)> = f
+            .lines
+            .iter()
+            .map(|l| (l.number, l.text.as_str()))
+            .collect();
+        assert_eq!(rows, vec![(0, "fn a() {\u{2026}"), (3, "}"), (4, "last")]);
+        assert_eq!(f.lines[0].fold_markers, vec![8]);
+        // Caret was on the first line: still drawn there, before the marker.
+        assert_eq!(f.lines[0].carets, vec![0]);
+    }
+
+    #[test]
+    fn spans_and_selections_map_through_folds() {
+        let v = {
+            let mut v = hl_view::View::with_text("ab\ncd\nef");
+            v.fold_regions(vec![hl_text::Region::new(2, 7)]);
+            v
+        };
+        let (font, c) = (FontConfig::default(), colors());
+        let vpt = vp(&font, &c, 400, 0.0);
+        // Spans: "ab" bold, "ef" bold; the tail "f" keeps its colour.
+        let mut f = build_frame(&v, &vpt, &mut |_| {
+            vec![vec![sp(0, 2, true)], vec![], vec![sp(0, 2, true)]]
+        });
+        assert_eq!(f.lines.len(), 1);
+        assert_eq!(f.lines[0].text, "ab\u{2026}f");
+        let got: Vec<(usize, usize)> = f.lines[0].spans.iter().map(|s| (s.start, s.end)).collect();
+        // "ab", the muted marker, and the tail "f" (the end of "ef" after the fold).
+        assert_eq!(got, vec![(0, 2), (2, 3), (3, 4)]);
+        f.lines.clear();
+        // Selecting the whole fold highlights the marker only.
+        let mut v = v;
+        v.run_command("select_all", &serde_json::Value::Null);
+        let f = build_frame(&v, &vpt, &mut |_| Vec::new());
+        assert_eq!(f.lines[0].selections, vec![(0, 4)]);
+    }
+
+    #[test]
+    fn scrolling_counts_displayed_lines() {
+        let text: String = (0..100).map(|i| format!("l{i}\n  c\n")).collect();
+        let mut v = hl_view::View::with_text(&text);
+        v.run_command("fold_by_level", &serde_json::json!({"level": 1}));
+        // 100 displayed lines + the empty last line.
+        let lh = line_height(&FontConfig::default(), 1.0);
+        let f = build(&v, 200, lh * 10.0);
+        assert_eq!(f.lines[0].number, 20);
+        assert_eq!(f.lines[1].number, 22);
+        let f = build(&v, 200, 1e9);
+        assert!(f.lines[0].number > 150);
     }
 
     struct Fake;

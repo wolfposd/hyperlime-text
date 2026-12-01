@@ -80,7 +80,8 @@
 //!   commented; block mode wraps/unwraps each selection (or its line).
 //! - `move_to {"to": "brackets"}` jumps to the match of the bracket next
 //!   to the caret, or to the opening bracket of the innermost enclosing pair;
-//!   [`matching_bracket`] exposes the pair for highlighting.
+//!   [`matching_bracket`] exposes the pair for highlighting
+//!   ([`matching_bracket_bounded`] scans only a window around the caret).
 //!   `expand_selection {"to": "brackets"}` selects the contents of the
 //!   nearest enclosing pair, then the pair including its brackets, then
 //!   keeps stepping outward; `{"to": "indentation"}` selects the
@@ -92,6 +93,12 @@
 //!   a single char that makes the line up to the caret match
 //!   `decrease_indent_pattern` dedents the line one level. Both patterns are
 //!   `regex`-crate patterns, matched up to the caret, and inert when `None`.
+//! - Folding (`fold`, `unfold`, `unfold_all`, `fold_by_level {"level": n}`,
+//!   `toggle_fold {"line": n}`): see the [`folds`] module. Folds map through
+//!   edits and editing inside a fold unfolds it. Caret motion treats a fold as
+//!   one step (left/right jump over it, up/down move by displayed lines) and a
+//!   selection that ends up strictly inside a fold unfolds it, except right
+//!   after a fold command (which moves such carets to the fold start).
 //! - `transpose` swaps the two characters around each caret (at the buffer
 //!   end the last two; nothing at the start or across a newline), or rotates
 //!   the texts of two or more selections.
@@ -103,6 +110,8 @@ mod clock;
 mod commands;
 mod comment;
 mod fields;
+mod fold_commands;
+pub mod folds;
 mod indent_rules;
 mod line_commands;
 mod motion;
@@ -124,8 +133,9 @@ use hl_selection::Selection;
 use hl_text::{Change, Region};
 use hl_undo::UndoHistory;
 
-pub use brackets::matching_bracket;
+pub use brackets::{matching_bracket, matching_bracket_bounded};
 pub use clock::{Clock, ManualClock, MonotonicClock};
+pub use folds::{DisplayLine, FoldIndex, Folds, MARKER_CHAR, Piece};
 pub use wrap::{MonospaceLayout, WrapLayout};
 
 /// Per-view editing settings.
@@ -232,6 +242,11 @@ pub const COMMAND_NAMES: &[&str] = &[
     "commit_completion",
     "toggle_comment",
     "transpose",
+    "fold",
+    "unfold",
+    "unfold_all",
+    "fold_by_level",
+    "toggle_fold",
 ];
 
 /// Outcome of [`View::run_command`].
@@ -271,6 +286,8 @@ pub struct View {
     pub(crate) snippet: Option<fields::Session>,
     pub(crate) file_path: Option<String>,
     pub(crate) snippet_resolver: Option<SnippetResolver>,
+    pub(crate) folds: Folds,
+    pub(crate) folds_seen: u64,
 }
 
 impl fmt::Debug for View {
@@ -314,6 +331,8 @@ impl View {
             snippet: None,
             file_path: None,
             snippet_resolver: None,
+            folds: Folds::new(),
+            folds_seen: taken,
         }
     }
 
@@ -366,7 +385,9 @@ impl View {
             .iter()
             .map(|s| (s.region, s.xpos))
             .collect();
+        self.sync_folds();
         self.set_regions(items);
+        self.unfold_selection_hits();
     }
 
     /// The line of the last selection's caret, for scrolling into view.
@@ -383,3 +404,6 @@ impl View {
         changes
     }
 }
+
+#[cfg(test)]
+mod fold_tests;

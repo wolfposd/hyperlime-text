@@ -29,6 +29,9 @@ fn frame(lines: Vec<FrameLine>) -> TextViewFrame {
         gutter: false,
         gutter_min_digits: 0,
         lines,
+        fold_buttons: false,
+        fold_hover: false,
+        minimap: None,
     }
 }
 
