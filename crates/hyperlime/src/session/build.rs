@@ -113,6 +113,27 @@ impl BuildState {
         self.choice.as_ref()
     }
 
+    /// The remembered choice as `(system, variant)`.
+    pub(super) fn choice_pair(&self) -> Option<(String, Option<String>)> {
+        self.choice
+            .as_ref()
+            .map(|c| (c.system.clone(), c.variant.clone()))
+    }
+
+    /// Remembers a choice if the system exists.
+    pub(super) fn set_choice(&mut self, choice: Option<(String, Option<String>)>) {
+        self.choice = choice
+            .filter(|(s, _)| self.find(s).is_some())
+            .map(|(system, variant)| Choice { system, variant });
+    }
+
+    /// Adds `system` (replacing a same-named one).
+    pub(super) fn add_system(&mut self, system: BuildSystem, resource: String) {
+        let name = system.name.clone();
+        self.systems.retain(|k| k.system.name != name);
+        self.systems.push(Known { system, resource });
+    }
+
     fn find(&self, name: &str) -> Option<&BuildSystem> {
         self.systems
             .iter()
@@ -176,9 +197,30 @@ impl Session {
         &self.build
     }
 
+    /// The `Tools > Build System` list: (name, resource) of every discovered
+    /// system, and the name of the chosen one (`None` is Automatic).
+    pub fn build_system_list(&self) -> (Vec<(String, String)>, Option<String>) {
+        let systems = self
+            .build
+            .systems
+            .iter()
+            .map(|k| {
+                (
+                    k.system.name.clone().unwrap_or_else(|| k.resource.clone()),
+                    k.resource.clone(),
+                )
+            })
+            .collect();
+        (
+            systems,
+            self.build.choice.as_ref().map(|c| c.system.clone()),
+        )
+    }
+
     /// Re-reads the `.sublime-build` files (after a package rescan).
     pub(super) fn reload_build_systems(&mut self) {
         self.build.systems = discover(&self.packages);
+        self.add_project_build_systems();
         if let Some(c) = &self.build.choice
             && self.build.find(&c.system).is_none()
         {
@@ -204,7 +246,7 @@ impl Session {
             })
             .or_else(|| folders.first().cloned());
         ctx.file = file;
-        ctx.project = None;
+        ctx.project = self.project().map(|p| p.file.clone());
         ctx.packages = Some(self.dirs.packages());
         ctx.platform = Platform::current();
         ctx

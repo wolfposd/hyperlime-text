@@ -143,6 +143,8 @@ pub struct Menu {
 /// A menu item with its state resolved against a registry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedItem {
+    /// The item's merge `id`, if it has one.
+    pub id: Option<String>,
     /// Caption (command `description` override applied); empty for separators.
     pub caption: String,
     /// Mnemonic character.
@@ -153,6 +155,8 @@ pub struct ResolvedItem {
     pub args: Value,
     /// False if the command is disabled or not registered.
     pub enabled: bool,
+    /// Whether the item has a check mark slot (`"checkbox": true`).
+    pub checkbox: bool,
     /// Check mark state (only ever true for checkbox items).
     pub checked: bool,
     /// False if the command is hidden, a submenu has no visible children, or a
@@ -237,11 +241,13 @@ fn resolve_list<A, W, T>(
         .map(|it| {
             let children = resolve_list(&it.children, registry, env);
             let mut r = ResolvedItem {
+                id: it.id.clone(),
                 caption: it.caption.clone().unwrap_or_default(),
                 mnemonic: it.mnemonic,
                 command: it.command.clone(),
                 args: it.args.clone(),
                 enabled: true,
+                checkbox: it.checkbox,
                 checked: false,
                 visible: true,
                 separator: it.separator,

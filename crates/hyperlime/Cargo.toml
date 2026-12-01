@@ -30,6 +30,7 @@ hl-build = { path = "../hl-build" }
 hl-snippets = { path = "../hl-snippets" }
 ignore = "0.4"
 dirs = "6"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 wgpu = { version = "30", default-features = false, features = ["wgsl", "metal", "vulkan", "dx12", "gles"] }
 winit = "0.30"
@@ -37,6 +38,13 @@ pollster = "0.4"
 arboard = "3"
 rfd = "0.15"
 png = "0.18"
+trash = "5.2"
+encoding_rs = "0.8.35"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Native menu bar (macOS only; see src/menus.rs). Default features pull in GTK
+# on Linux, which we do not use.
+muda = { version = "0.17", default-features = false }
 
 [dev-dependencies]
 tempfile = "3.27.0"

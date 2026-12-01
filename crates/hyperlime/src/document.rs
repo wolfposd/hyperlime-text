@@ -202,6 +202,66 @@ impl Document {
         &self.format
     }
 
+    /// Changes the format used by the next save (line endings, encoding,
+    /// BOM). The buffer is untouched.
+    pub fn set_format(&mut self, format: FileFormat) {
+        self.format = format;
+    }
+
+    /// Adopts `path` as the document's path (a file renamed on disk).
+    pub fn set_path(&mut self, path: PathBuf) {
+        self.view
+            .set_file_path(Some(path.to_string_lossy().into_owned()));
+        self.path = Some(path);
+    }
+
+    /// Reads `path` decoded as `encoding` (a BOM of that encoding is
+    /// dropped and remembered) into a new document with this one's syntaxes
+    /// and colour scheme. Line endings are detected as for any file.
+    pub fn reopen_with_encoding(
+        &self,
+        path: &Path,
+        encoding: &'static encoding_rs::Encoding,
+    ) -> io::Result<Self> {
+        let bytes = fs::read(path)?;
+        let bom = encoding_rs::Encoding::for_bom(&bytes).is_some_and(|(e, _)| e == encoding);
+        let (text, _) = encoding.decode_with_bom_removal(&bytes);
+        let line_ending = bio::LineEnding::detect(&text);
+        let text = hl_buffer::normalize_newlines(&text);
+        Ok(Self::from_parts(
+            self.syntaxes.clone(),
+            self.scheme.clone(),
+            Some(path.to_path_buf()),
+            &text,
+            FileFormat {
+                encoding,
+                bom,
+                line_ending,
+            },
+        ))
+    }
+
+    /// Switches the syntax (Set Syntax): settings layer, highlighting and
+    /// comment / indent metadata follow.
+    pub fn set_syntax_id(&mut self, id: SyntaxId) {
+        if id == self.syntax {
+            return;
+        }
+        self.syntax = id;
+        if let Some(st) = &self.settings {
+            st.set_syntax(Some(self.syntaxes.name(id)));
+        }
+        self.highlights.reset(
+            &self.syntaxes,
+            id,
+            &self.scheme,
+            self.view.buffer().snapshot(),
+        );
+        self.hl_lines = self.view.buffer().line_count();
+        self.apply_language();
+        self.apply_settings();
+    }
+
     /// The layered settings handle, once attached.
     pub fn settings(&self) -> Option<&hl_settings::ViewSettings> {
         self.settings.as_ref()

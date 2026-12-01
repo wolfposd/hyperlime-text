@@ -100,6 +100,11 @@ pub enum Request {
     SaveMacro(Option<String>),
     /// Open a user settings file (`${packages}` is expanded).
     EditSettings(Option<String>),
+    /// A project command ([`crate::project::COMMANDS`]) with its arguments.
+    Project(String, Value),
+    /// A command the session carries out in `session/ext.rs`
+    /// ([`EXT_COMMANDS`]).
+    Ext(String, Value),
 }
 
 /// State the window commands act on.
@@ -241,6 +246,22 @@ pub const LANGUAGE_COMMANDS: &[&str] = &[
     "goto_definition",
 ];
 
+/// Session commands implemented in `session/ext.rs`: tab closing, file
+/// format (line endings, encoding), syntax, indentation conversion, `about`
+/// and full screen.
+pub const EXT_COMMANDS: &[&str] = &[
+    "close_others",
+    "close_to_right",
+    "set_line_endings",
+    "set_encoding",
+    "reopen_with_encoding",
+    "set_file_type",
+    "expand_tabs",
+    "unexpand_tabs",
+    "toggle_full_screen",
+    "about",
+];
+
 /// Commands that need the window shell (the UI tree) to run.
 pub const SHELL_COMMANDS: &[&str] = &[
     "show_overlay",
@@ -257,6 +278,13 @@ pub const SHELL_COMMANDS: &[&str] = &[
     "tab_context_menu",
     "status_bar_menu",
     "build_select",
+    "reveal_in_side_bar",
+    "sidebar_new_file",
+    "sidebar_new_folder",
+    "sidebar_rename",
+    "sidebar_delete",
+    "sidebar_reveal",
+    "sidebar_copy_path",
 ];
 
 fn zoom(w: &mut WindowCtx, f: impl Fn(f32) -> f32) {
@@ -351,6 +379,11 @@ pub fn build_registry() -> Reg {
             Ok(Request::Language((*name).to_string(), a.clone()))
         });
     }
+    for name in EXT_COMMANDS {
+        request(&mut reg, name, move |a| {
+            Ok(Request::Ext((*name).to_string(), a.clone()))
+        });
+    }
     for name in SHELL_COMMANDS {
         request(&mut reg, name, move |a| {
             Ok(Request::Shell((*name).to_string(), a.clone()))
@@ -377,6 +410,11 @@ pub fn build_registry() -> Reg {
             str_arg(a, "file").or_else(|| str_arg(a, "name")),
         ))
     });
+    for name in crate::project::COMMANDS {
+        request(&mut reg, name, move |a| {
+            Ok(Request::Project((*name).to_string(), a.clone()))
+        });
+    }
     request(&mut reg, "edit_settings", |a| {
         Ok(Request::EditSettings(str_arg(a, "user_file")))
     });

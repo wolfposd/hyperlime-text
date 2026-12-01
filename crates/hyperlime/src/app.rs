@@ -38,14 +38,18 @@ use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
-use winit::window::{CursorIcon, Icon, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Icon, Window, WindowId};
 
 use crate::app_event::{self, AppEvent};
 use crate::frame::Preedit;
 use crate::highlight_worker::HighlightsReady;
+use crate::hot_exit::{self, SessionFile};
 use crate::keymap::{self, press_from_event};
+use crate::menus::MenuBar;
 use crate::session::{AppRequest, Session};
 use crate::shell::Shell;
+
+mod persist;
 
 static ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/hyperlime-256.png");
 
@@ -91,10 +95,17 @@ struct App {
     /// The most recently focused window (Finder opens go there).
     last_focused: Option<WindowId>,
     proxy: EventLoopProxy<AppEvent>,
+    /// The session of the last run, restored when the first window opens.
+    restore: Option<SessionFile>,
+    /// Saves the hot exit session periodically.
+    autosave: hot_exit::Autosaver,
+    /// The native menu bar (macOS), created once the loop runs.
+    menubar: Option<MenuBar>,
 }
 
-/// Run the editor on `session`.
-pub fn run(session: Session) {
+/// Run the editor on `session`; `restore` is the hot exit session of the
+/// last run (its first window is restored into `session`).
+pub fn run(session: Session, restore: Option<SessionFile>) {
     let el = EventLoop::<AppEvent>::with_user_event()
         .build()
         .expect("event loop");
@@ -112,6 +123,9 @@ pub fn run(session: Session) {
         initial: Some(session),
         last_focused: None,
         proxy,
+        restore,
+        autosave: hot_exit::Autosaver::new(hot_exit::AUTOSAVE_INTERVAL, Instant::now()),
+        menubar: None,
     };
     el.run_app(&mut app).expect("run");
 }
@@ -290,6 +304,7 @@ impl App {
         el: &ActiveEventLoop,
         mut session: Session,
         near: Option<WindowId>,
+        geometry: Option<crate::workspace::Geometry>,
     ) -> WindowId {
         wake_on_highlights(&mut session, &self.proxy);
         let mut shell = Shell::new(session);
@@ -306,6 +321,11 @@ impl App {
         {
             let l: LogicalPosition<f64> = pos.to_logical(w.scale_factor());
             attrs = attrs.with_position(LogicalPosition::new(l.x + 28.0, l.y + 28.0));
+        }
+        if let Some(g) = geometry {
+            attrs = attrs
+                .with_inner_size(LogicalSize::new(g.w, g.h))
+                .with_position(LogicalPosition::new(g.x, g.y));
         }
         let window = Arc::new(el.create_window(attrs).expect("window"));
         window.set_ime_allowed(true);
@@ -358,6 +378,7 @@ impl App {
         ws.request_redraw();
         self.windows.push(ws);
         self.last_focused = Some(id);
+        self.sync_window_counts();
         id
     }
 
@@ -368,10 +389,26 @@ impl App {
         let reqs = self.windows[idx].shell.take_app_requests();
         for r in reqs {
             match r {
+                AppRequest::ToggleFullScreen => {
+                    let w = &self.windows[idx].gfx.window;
+                    let on = w.fullscreen().is_none();
+                    w.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+                }
                 AppRequest::NewWindow => {
                     match self.windows[idx].shell.session.new_window_session() {
                         Ok(s) => {
-                            self.create_window(el, s, Some(id));
+                            self.create_window(el, s, Some(id), None);
+                        }
+                        Err(e) => app_event::log(&format!("new window: {e}")),
+                    }
+                }
+                AppRequest::OpenIn(path) => {
+                    match self.windows[idx].shell.session.new_window_session() {
+                        Ok(mut s) => {
+                            if let Err(e) = s.open_here(&path) {
+                                app_event::log(&format!("open {}: {e}", path.display()));
+                            }
+                            self.create_window(el, s, Some(id), None);
                         }
                         Err(e) => app_event::log(&format!("new window: {e}")),
                     }
@@ -385,12 +422,13 @@ impl App {
                 // The quitting window was already confirmed; ask the others.
                 let mut others_ok = true;
                 for (i, o) in self.windows.iter_mut().enumerate() {
-                    if i != idx && !o.shell.session.confirm_close() {
+                    if i != idx && !o.shell.session.confirm_quit() {
                         others_ok = false;
                         break;
                     }
                 }
                 if others_ok {
+                    self.persist_all();
                     self.windows.clear();
                     el.exit();
                 } else {
@@ -405,10 +443,41 @@ impl App {
         w.request_redraw();
     }
 
+    /// Brings the menu bar's states up to date with the focused window.
+    fn sync_menus(&mut self) {
+        let Some(i) = self.target_window() else {
+            return;
+        };
+        let Some(bar) = self.menubar.as_mut() else {
+            return;
+        };
+        let entries = self.windows[i].shell.session.main_menu_entries();
+        bar.sync(&entries);
+    }
+
+    /// Runs the command of menu item `id` in the focused window.
+    fn run_menu_item(&mut self, el: &ActiveEventLoop, id: &str) {
+        let Some((cmd, args)) = self.menubar.as_ref().and_then(|b| b.action(id)) else {
+            return;
+        };
+        let Some(i) = self.target_window() else {
+            return;
+        };
+        self.windows[i].shell.run_command(&cmd, &args);
+        self.after_input(el, i);
+        self.sync_menus();
+    }
+
     /// Closes the window `id`; the app exits with its last window.
     fn close_window(&mut self, el: &ActiveEventLoop, id: WindowId) {
         if let Some(i) = self.index_of(id) {
+            if self.windows.len() == 1 {
+                self.persist_all();
+            } else {
+                self.windows[i].shell.session.save_workspace();
+            }
             self.windows.remove(i);
+            self.sync_window_counts();
         }
         if self.last_focused == Some(id) {
             self.last_focused = self.windows.first().map(WindowState::id);
@@ -436,8 +505,10 @@ impl ApplicationHandler<AppEvent> for App {
                 if let Some(i) = self.target_window() {
                     self.windows[i].shell.open_files(&paths);
                     self.after_input(el, i);
+                    self.sync_menus();
                 }
             }
+            AppEvent::Menu(id) => self.run_menu_item(el, &id),
             AppEvent::SettingsChanged => {
                 for w in &mut self.windows {
                     if w.shell.reload_settings() {
@@ -465,6 +536,11 @@ impl ApplicationHandler<AppEvent> for App {
                 (a, b) => a.or(b),
             };
         }
+        self.autosave_tick(now);
+        let next = Some(self.autosave.next_deadline())
+            .into_iter()
+            .chain(next)
+            .min();
         el.set_control_flow(match next {
             Some(at) => ControlFlow::WaitUntil(at),
             None => ControlFlow::Wait,
@@ -473,7 +549,15 @@ impl ApplicationHandler<AppEvent> for App {
 
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if let Some(session) = self.initial.take() {
-            self.create_window(el, session, None);
+            let restore = self.restore.take();
+            self.open_initial_windows(el, session, restore);
+            let proxy = std::sync::Mutex::new(self.proxy.clone());
+            self.menubar = Some(MenuBar::new(move |id| {
+                if let Ok(p) = proxy.lock() {
+                    let _ = p.send_event(AppEvent::Menu(id));
+                }
+            }));
+            self.sync_menus();
         }
     }
 
@@ -481,13 +565,14 @@ impl ApplicationHandler<AppEvent> for App {
         let Some(idx) = self.index_of(id) else { return };
         match event {
             WindowEvent::CloseRequested => {
-                if self.windows[idx].shell.session.confirm_close() {
+                if self.windows[idx].shell.session.confirm_close_window() {
                     self.close_window(el, id);
                 }
                 return;
             }
             WindowEvent::Focused(true) => {
                 self.last_focused = Some(id);
+                self.sync_menus();
                 return;
             }
             WindowEvent::RedrawRequested => {
@@ -507,6 +592,7 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 w.handle_key(&event);
                 self.after_input(el, idx);
+                self.sync_menus();
             }
             WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
                 w.shell.set_ime_preedit(Preedit::from_ime(&text, cursor));
@@ -515,6 +601,7 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::Ime(Ime::Commit(s)) => {
                 w.shell.commit_text(&s);
                 self.after_input(el, idx);
+                self.sync_menus();
             }
             WindowEvent::Ime(Ime::Disabled) => w.shell.set_ime_preedit(None),
             WindowEvent::Focused(false) => w.shell.focus_lost(),
@@ -538,6 +625,9 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 w.update_cursor();
                 self.after_input(el, idx);
+                if state == ElementState::Released {
+                    self.sync_menus();
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let lh = w.shell.line_height_px();

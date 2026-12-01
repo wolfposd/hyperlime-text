@@ -13,6 +13,8 @@ pub enum AppEvent {
     HighlightsReady,
     /// The OS asked us to open these files (Finder, Dock drop, `open -a`).
     OpenFiles(Vec<PathBuf>),
+    /// A native menu item was chosen (its id; see [`crate::menus`]).
+    Menu(String),
     /// A `.sublime-settings` file changed on disk.
     SettingsChanged,
 }

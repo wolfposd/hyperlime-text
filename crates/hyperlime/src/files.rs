@@ -98,6 +98,21 @@ impl FileFilter {
         }
     }
 
+    /// This filter plus a project folder's own patterns (`binary` also
+    /// takes the folder's `index_exclude_patterns`).
+    pub fn extended<'a>(
+        &self,
+        folders: &[String],
+        files: &[String],
+        binary: impl IntoIterator<Item = &'a String>,
+    ) -> FileFilter {
+        let mut f = self.clone();
+        f.folders.extend(folders.iter().cloned());
+        f.files.extend(files.iter().cloned());
+        f.binary.extend(binary.into_iter().cloned());
+        f
+    }
+
     fn matcher(patterns: impl IntoIterator<Item = String>) -> Gitignore {
         let mut b = GitignoreBuilder::new("");
         for p in patterns {

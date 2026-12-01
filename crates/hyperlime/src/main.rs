@@ -8,27 +8,35 @@ mod completion_popup;
 mod context;
 mod default_package;
 mod document;
+mod file_format;
 mod files;
 mod find_ops;
 mod frame;
 mod highlight_worker;
+mod hot_exit;
+mod input_panel;
 mod keymap;
 mod language;
+mod menu_model;
+mod menus;
 mod minimap;
 mod mouse;
 mod paths;
 #[cfg(test)]
 mod perf_bench;
+mod project;
 mod session;
 mod shell;
+mod sidebar_ops;
 mod snapshot;
 mod theme;
 mod window;
+mod workspace;
 mod wrap;
 
 use std::path::PathBuf;
 
-const USAGE: &str = "Usage: hyperlime [FILE|DIR]...\n       hyperlime --snapshot OUT.png [--size WxH] [--scale N] [--folder DIR] [--commands JSON] [--settings JSON] [--type TEXT] [FILE...]";
+const USAGE: &str = "Usage: hyperlime [--project FILE.sublime-project] [FILE|DIR]...\n       hyperlime --snapshot OUT.png [--size WxH] [--scale N] [--folder DIR] [--commands JSON] [--settings JSON] [--type TEXT] [FILE...]";
 
 fn main() {
     if let Err(e) = real_main() {
@@ -41,6 +49,7 @@ fn real_main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut folders: Vec<PathBuf> = Vec::new();
+    let mut projects: Vec<PathBuf> = Vec::new();
     let mut snap: Option<PathBuf> = None;
     let mut size = (1000, 700);
     let mut scale = 2.0f32;
@@ -64,6 +73,7 @@ fn real_main() -> Result<(), String> {
             "--scale" => {
                 scale = value("--scale")?.parse().map_err(|_| "bad --scale")?;
             }
+            "--project" => projects.push(app::path_arg(&value("--project")?)),
             "--folder" => folders.push(app::path_arg(&value("--folder")?)),
             "--commands" => commands = snapshot::parse_commands(&value("--commands")?)?,
             "--settings" => settings = snapshot::parse_settings(&value("--settings")?)?,
@@ -88,7 +98,18 @@ fn real_main() -> Result<(), String> {
             preedit,
         });
     }
-    let session = session::Session::with_args(paths::DataDirs::from_env(), &paths, &folders, true)?;
-    app::run(session);
+    // Without anything to open the last session comes back (hot exit).
+    let bare = paths.is_empty() && folders.is_empty() && projects.is_empty();
+    let mut session =
+        session::Session::with_args(paths::DataDirs::from_env(), &paths, &folders, true)?;
+    for p in &projects {
+        session.open_in_window_or_new(p);
+    }
+    let restore = if bare && session.persist_enabled() {
+        hot_exit::read(session.dirs())
+    } else {
+        None
+    };
+    app::run(session, restore);
     Ok(())
 }

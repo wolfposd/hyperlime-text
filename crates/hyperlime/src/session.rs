@@ -42,6 +42,9 @@ use crate::paths::DataDirs;
 use crate::window::{DocId, Layout, Window};
 
 mod build;
+mod ext;
+mod menus;
+mod projects;
 
 /// Clipboard: the system one, or an in-memory stand-in for tests.
 enum Clip {
@@ -98,10 +101,14 @@ pub enum RunResult {
 
 /// What a window asks the application (the process around all windows) to
 /// do. Taken by the shell ([`Session::take_app_requests`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppRequest {
     /// Open another window.
     NewWindow,
+    /// Open a project file (or a folder) in a new window.
+    OpenIn(PathBuf),
+    /// Toggle full screen for the window.
+    ToggleFullScreen,
 }
 
 /// A document that is open but not the active one.
@@ -191,6 +198,8 @@ pub struct Session {
     build: build::BuildState,
     library: LibraryHandle,
     popup: Option<Popup>,
+    /// Project, find history and window count (see [`projects`]).
+    pw: projects::ProjectState,
 }
 
 impl std::fmt::Debug for Session {
@@ -229,7 +238,12 @@ impl Session {
     /// tab.
     pub fn new_window_session(&self) -> Result<Session, String> {
         let shared = Shared {
-            store: self.store.clone(),
+            // A project's settings layer belongs to its window only.
+            store: if self.pw.project.is_some() {
+                SettingsStore::new(&self.packages, self.platform, None)
+            } else {
+                self.store.clone()
+            },
             keymap: self.keymap.clone(),
             syntaxes: self.syntaxes.clone(),
             library: self.library.clone(),
@@ -317,6 +331,7 @@ impl Session {
             build: build::BuildState::default(),
             library,
             popup: None,
+            pw: projects::ProjectState::default(),
         };
         s.reload_build_systems();
         s.attach_settings();
@@ -327,6 +342,8 @@ impl Session {
         for f in files {
             if f.is_dir() {
                 s.add_folder(f);
+            } else if crate::project::is_project_file(f) {
+                s.open_in_window_or_new(f);
             } else {
                 s.open_path_result(f, false)
                     .map_err(|e| format!("{}: {e}", f.display()))?;
@@ -772,12 +789,12 @@ impl Session {
             }
             Request::Close => self.close_active(),
             Request::CloseWindow => {
-                if self.confirm_close() {
+                if self.confirm_close_window() {
                     self.exit = true;
                 }
             }
             Request::Exit => {
-                if self.confirm_close() {
+                if self.confirm_quit() {
                     self.exit = true;
                     self.quit_all = true;
                 }
@@ -808,17 +825,12 @@ impl Session {
                     && let Some(ps) = rfd::FileDialog::new().pick_files()
                 {
                     for p in ps {
-                        self.open_path(&p);
+                        self.open_path_or_project(&p);
                     }
                 }
             }
-            Request::PromptAddFolder => {
-                if self.interactive
-                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
-                {
-                    self.add_folder(&dir);
-                }
-            }
+            Request::PromptAddFolder => self.prompt_add_folder(),
+            Request::Project(name, args) => self.project_command(&name, &args),
             Request::OpenFile { file, transient } => {
                 let p = self.expand(&file);
                 if transient {
@@ -878,6 +890,7 @@ impl Session {
             }
             Request::SaveMacro(name) => self.save_macro(name),
             Request::EditSettings(file) => self.edit_settings(file),
+            Request::Ext(name, args) => self.ext_command(&name, &args),
         }
     }
 
@@ -1328,7 +1341,7 @@ impl Session {
     pub fn open_files(&mut self, paths: &[PathBuf]) {
         app_event::log(&format!("open-files event: {paths:?}"));
         for p in paths {
-            self.open_path(p);
+            self.open_path_or_project(p);
         }
     }
 
@@ -1602,8 +1615,6 @@ impl Session {
         }
         let where_text = args.get("where").and_then(Value::as_str).unwrap_or("");
         let mut filter = WhereFilter::parse(where_text);
-        let excludes = self.file_filter().exclude_tokens();
-        filter.add_excludes(excludes.iter().map(String::as_str));
         let open = self.open_paths();
         let mut roots: Vec<PathBuf> = Vec::new();
         for (sp, excluded) in &filter.specials {
@@ -1626,6 +1637,17 @@ impl Session {
             };
         }
         roots.dedup();
+        // Global patterns plus each folder's own (the tokens apply to every
+        // root, so one folder's patterns also skip matches in the others).
+        let mut excludes: Vec<String> = self.file_filter().exclude_tokens();
+        for r in &roots {
+            for t in self.file_filter_for(r).exclude_tokens() {
+                if !excludes.contains(&t) {
+                    excludes.push(t);
+                }
+            }
+        }
+        filter.add_excludes(excludes.iter().map(String::as_str));
         let mut req = FilesRequest::new(&st.pattern, st.opts.clone(), roots);
         req.filter = filter;
         let (tx, rx) = mpsc::channel();

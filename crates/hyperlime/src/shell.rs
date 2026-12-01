@@ -75,12 +75,16 @@ use crate::document::LayoutEnv as DocLayoutEnv;
 use crate::files::{self, DirEntryInfo};
 use crate::find_ops;
 use crate::frame::{self, Metrics};
+use crate::menu_model::Entry as MenuEntry;
 use crate::mouse::{
     AUTOSCROLL_TICK, ClickTracker, Drag, Granularity, autoscroll_delta, overshoot, unit_at,
 };
 use crate::session::{AppRequest, RunResult, Session};
 use crate::theme::{self, UiTheme};
 use crate::window::{DocId, Layout};
+
+mod menus;
+mod project;
 
 /// Logical width of the sidebar.
 pub const SIDEBAR_WIDTH: f32 = 240.0;
@@ -140,6 +144,8 @@ enum Target {
     Picker(&'static str, String),
     /// Select a symbol (char range) of the current document.
     Symbol(std::ops::Range<usize>),
+    /// Open a submenu at a window position (physical px).
+    Menu(Vec<MenuEntry>, (f32, f32)),
     Nothing,
 }
 
@@ -150,6 +156,8 @@ enum OverlayKind {
     /// A quick panel that previews and writes one setting (`theme` or
     /// `color_scheme`).
     Picker,
+    /// A popup menu (see `menus`).
+    Menu,
 }
 
 /// State of a settings picker overlay: which setting it writes, and the
@@ -326,6 +334,12 @@ pub struct Shell {
     /// The completion popup node and what it was last built from.
     popup_node: Option<NodeId>,
     popup_state: Option<(crate::language::Popup, hl_ui::Rect)>,
+    /// The input panel (sidebar prompts); see `menus`.
+    input: Option<menus::InputState>,
+    /// The last path `sidebar_reveal` was asked for (tests do not spawn the
+    /// file manager).
+    #[cfg(test)]
+    revealed_in_finder: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Shell {
@@ -552,10 +566,16 @@ impl Shell {
             output_version: None,
             popup_node: None,
             popup_state: None,
+            input: None,
+            #[cfg(test)]
+            revealed_in_finder: None,
         };
         if let Some(e) = shell.ui.widget_mut::<Embed>(embed) {
             e.bg = Some(colors.background);
         }
+        shell.load_find_history();
+        let queued = shell.session.take_app_requests();
+        shell.app_requests.extend(queued);
         shell
     }
 
@@ -587,7 +607,7 @@ impl Shell {
 
     /// The window title.
     pub fn title(&self) -> String {
-        self.session.doc.title()
+        self.session.window_title()
     }
 
     /// True once a command asked to quit.
@@ -1253,7 +1273,7 @@ impl Shell {
             .max_by_key(|f| f.components().count())
             .cloned()
             .unwrap_or_else(|| dir.to_path_buf());
-        let filter = self.session.file_filter();
+        let filter = self.session.file_filter_for(&root);
         let listing: Vec<DirEntryInfo> = files::read_dir_sorted(dir, &root, &filter)
             .unwrap_or_else(|e| {
                 app_event::log(&format!("read {}: {e}", dir.display()));
@@ -1289,9 +1309,10 @@ impl Shell {
             self.tree.next_id += 1;
             let id = self.tree.next_id;
             self.tree.paths.insert(id, f.clone());
-            let name = f
-                .file_name()
-                .map_or_else(|| f.display().to_string(), |n| n.to_string_lossy().into());
+            let name = self.session.folder_label(&f).unwrap_or_else(|| {
+                f.file_name()
+                    .map_or_else(|| f.display().to_string(), |n| n.to_string_lossy().into())
+            });
             let children = self.dir_entries(&f);
             roots.push(
                 Entry::folder(id, name)
@@ -1382,6 +1403,7 @@ impl Shell {
             "show_panel" => self.show_panel(args),
             "hide_panel" => self.hide_panel(),
             "build_select" => self.open_build_select(),
+            "select_project" => self.open_project_picker(),
             "toggle_minimap" => {
                 let on = !self.session.doc.minimap_on();
                 self.session.window_mut().minimap = Some(on);
@@ -1411,9 +1433,9 @@ impl Shell {
                 let choices = theme::scheme_choices(self.session.packages());
                 self.open_picker("color_scheme", choices);
             }
-            "context_menu" | "tab_context_menu" | "status_bar_menu" => {
-                app_event::log(&format!("{name} {args} (menus are not implemented yet)"));
-            }
+            "context_menu" | "tab_context_menu" | "status_bar_menu" | "reveal_in_side_bar"
+            | "sidebar_new_file" | "sidebar_new_folder" | "sidebar_rename" | "sidebar_delete"
+            | "sidebar_reveal" | "sidebar_copy_path" => self.menu_command(name, args),
             other => app_event::log(&format!("unhandled shell command {other}")),
         }
     }
@@ -1426,6 +1448,8 @@ impl Shell {
                 }
             }
             "quick_panel_cancel" => self.hide_overlay(),
+            "input_panel_accept" => self.input_accept(),
+            "input_panel_cancel" => self.close_input(),
             "open_file"
                 if a.args.get("path").is_none()
                     && a.args
@@ -1731,7 +1755,7 @@ impl Shell {
         match kind {
             OverlayKind::Palette => self.open_palette(),
             OverlayKind::Goto => self.open_goto(&initial),
-            OverlayKind::Picker => {}
+            OverlayKind::Picker | OverlayKind::Menu => {}
         }
     }
 
@@ -1796,7 +1820,12 @@ impl Shell {
         let files = match &self.goto_cache {
             Some((key, files)) if *key == folders => files.clone(),
             _ => {
-                let files = files::list_files(&folders, GOTO_FILE_CAP, &self.session.file_filter());
+                let mut files = Vec::new();
+                for f in &folders {
+                    let filter = self.session.file_filter_for(f);
+                    let room = GOTO_FILE_CAP.saturating_sub(files.len());
+                    files.extend(files::list_files(std::slice::from_ref(f), room, &filter));
+                }
                 self.goto_cache = Some((folders, files.clone()));
                 files
             }
@@ -1931,16 +1960,34 @@ impl Shell {
 
     fn open_overlay(
         &mut self,
-        mut overlay: Overlay,
+        overlay: Overlay,
         panel: QuickPanel,
         initial: &str,
         placeholder: &str,
     ) {
         let w = self.size_px.0 as f32 / self.scale;
+        self.open_overlay_at(
+            overlay,
+            panel,
+            QuickPanel::top_centre(w),
+            initial,
+            placeholder,
+        );
+    }
+
+    /// [`open_overlay`](Self::open_overlay) at a given logical rectangle.
+    fn open_overlay_at(
+        &mut self,
+        mut overlay: Overlay,
+        panel: QuickPanel,
+        rect: hl_ui::Rect,
+        initial: &str,
+        placeholder: &str,
+    ) {
         let node = QuickPanel::build_with(
             &mut self.ui,
             self.n.root,
-            QuickPanel::top_centre(w),
+            rect,
             panel.with_max_rows(10),
             placeholder,
         );
@@ -2119,6 +2166,7 @@ impl Shell {
                 self.follow = true;
                 self.frame = None;
             }
+            Target::Menu(entries, (x, y)) => self.open_menu(entries.clone(), *x, *y),
             Target::Nothing => {}
         }
     }
@@ -2266,6 +2314,10 @@ impl Shell {
             self.hide_overlay();
             return;
         }
+        if self.input_outside(pos) {
+            self.close_input();
+            return;
+        }
         if button == MouseButton::Left
             && let Some(sp) = self.splitter_at(x, y)
         {
@@ -2291,6 +2343,10 @@ impl Shell {
             mods: mods_from(mods),
         });
         self.process_actions();
+        if over_editor && button == MouseButton::Right {
+            self.editor_context_menu(x, y);
+            return;
+        }
         if over_editor && button == MouseButton::Left {
             let (lx, ly) = self.local((x, y));
             if self.minimap_left().is_some_and(|l| lx >= l) {
@@ -3748,5 +3804,49 @@ mod tests {
         f.run("close_window", Value::Null);
         assert!(f.s.exit_requested());
         assert!(!f.s.session.quit_requested());
+    }
+    #[test]
+    fn project_name_in_title_folder_name_in_sidebar_and_quick_switch() {
+        let mut f = fx(FILES, false);
+        let root = crate::session::canon(f.t.path());
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let file = root.join("demo.sublime-project");
+        std::fs::write(
+            &file,
+            r#"{ "folders": [ { "path": "src", "name": "Sources" } ] }"#,
+        )
+        .unwrap();
+        // Nothing recent yet: a message, no panel.
+        f.run("prompt_select_workspace", json!({}));
+        assert!(!f.s.overlay_visible());
+        // This window has tabs, so the project asks for a new window.
+        f.run("open_project_or_workspace", json!({ "file": file }));
+        assert_eq!(f.s.take_app_requests(), [AppRequest::OpenIn(file.clone())]);
+        // A fresh window takes it.
+        let session = f.s.session.new_window_session().unwrap();
+        let mut g = Shell::new(session);
+        g.set_gfx(
+            Rc::new(RefCell::new(MonoMeasure)),
+            Rc::new(RefCell::new(Fake)),
+        );
+        g.resize((1000, 700), 1.0);
+        g.run_command("open_project_or_workspace", &json!({ "file": file }));
+        assert_eq!(g.title(), "untitled \u{2014} demo \u{2014} Hyperlime");
+        g.paint();
+        let t = g.ui.widget::<TreeView>(g.n.tree).unwrap();
+        let labels: Vec<String> = t
+            .visible_rows()
+            .iter()
+            .map(|(id, _)| t.node(*id).unwrap().entry.label.clone())
+            .collect();
+        assert!(labels.contains(&"Sources".to_string()), "{labels:?}");
+        // Quick Switch Project lists the recent project.
+        g.run_command("prompt_select_workspace", &json!({}));
+        assert!(g.overlay_visible());
+        assert!(
+            g.overlay_rows()[0].starts_with("demo"),
+            "{:?}",
+            g.overlay_rows()
+        );
     }
 }

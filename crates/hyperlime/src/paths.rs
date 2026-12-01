@@ -10,7 +10,8 @@
 //! `HYPERLIME_DATA_DIR` overrides the whole directory (tests, snapshots and
 //! portable setups). Inside it: `Packages/` (loose packages, with
 //! `Packages/User` for the user's own settings, keymaps and macros) and
-//! `Installed Packages/` (`.sublime-package` zips).
+//! `Installed Packages/` (`.sublime-package` zips). `Local/` holds the hot exit
+//! session (`Session.hyperlime_session`) and the recent projects list.
 
 use std::path::PathBuf;
 
@@ -56,6 +57,21 @@ impl DataDirs {
     /// `Packages/User/Preferences.sublime-settings`.
     pub fn user_preferences(&self) -> PathBuf {
         self.user().join("Preferences.sublime-settings")
+    }
+
+    /// `Local`: state Hyperlime keeps for itself (session, recent list).
+    pub fn local(&self) -> PathBuf {
+        self.root.join("Local")
+    }
+
+    /// `Local/Session.hyperlime_session`: the hot exit state of all windows.
+    pub fn session_file(&self) -> PathBuf {
+        self.local().join("Session.hyperlime_session")
+    }
+
+    /// `Local/Recent.json`: recently opened projects and folders.
+    pub fn recent_file(&self) -> PathBuf {
+        self.local().join("Recent.json")
     }
 
     /// Creates `Packages/User` and `Installed Packages` if missing.

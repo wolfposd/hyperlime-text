@@ -83,4 +83,11 @@
 	"match_brackets": true,
 	// Hyperlime: hide entries ignored by .gitignore in the sidebar.
 	"sidebar_respect_gitignore": true,
+	// Quit without asking about unsaved changes: every window comes back
+	// at the next start with its unsaved text (and the last window can be
+	// closed without a prompt).
+	"hot_exit": true,
+	// Reopen the files and folders of the last session at start-up (the
+	// text of unsaved buffers needs "hot_exit").
+	"remember_open_files": true,
 }

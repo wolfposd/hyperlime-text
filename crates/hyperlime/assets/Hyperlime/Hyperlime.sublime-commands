@@ -18,6 +18,11 @@
 	{ "caption": "Window: New Window", "command": "new_window" },
 	{ "caption": "Window: Close Window", "command": "close_window" },
 	{ "caption": "Project: Add Folder…", "command": "prompt_add_folder" },
+	{ "caption": "Project: Open Project…", "command": "prompt_open_project_or_workspace" },
+	{ "caption": "Project: Quick Switch Project", "command": "prompt_select_workspace" },
+	{ "caption": "Project: Save As…", "command": "save_project_as" },
+	{ "caption": "Project: Close Project", "command": "close_project" },
+	{ "caption": "Project: Edit Project", "command": "edit_project" },
 	{ "caption": "Preferences: Settings", "command": "edit_settings", "args": {"base_file": "${packages}/Default/Preferences.sublime-settings", "user_file": "${packages}/User/Preferences.sublime-settings"} },
 	{ "caption": "Preferences: Select UI Theme", "command": "select_ui_theme" },
 	{ "caption": "Preferences: Select Color Scheme", "command": "select_color_scheme" }

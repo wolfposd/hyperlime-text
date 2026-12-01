@@ -1,0 +1,418 @@
+//! Session commands behind the menus: closing tabs in bulk, line endings,
+//! encodings, syntax, indentation conversion, `about`, full screen, and the
+//! bookkeeping after files were renamed or deleted from the sidebar.
+//!
+//! Every command here is queued as a `Request::Ext` by the registry
+//! ([`crate::commands::EXT_COMMANDS`]) and carried out by
+//! [`Session::ext_command`].
+
+use std::path::Path;
+
+use hl_syntax::SyntaxId;
+use hl_text::Region;
+use serde_json::{Value, json};
+
+use super::{AppRequest, Session};
+use crate::file_format::{parse_encoding, parse_line_ending};
+use crate::window::DocId;
+
+impl Session {
+    /// Carries out one of [`EXT_COMMANDS`](crate::commands::EXT_COMMANDS).
+    pub(super) fn ext_command(&mut self, name: &str, args: &Value) {
+        match name {
+            "close_others" => self.close_around(args, false),
+            "close_to_right" => self.close_around(args, true),
+            "set_line_endings" => self.set_line_endings(args),
+            "set_encoding" => self.set_encoding(args),
+            "reopen_with_encoding" => self.reopen_with_encoding(args),
+            "set_file_type" => self.set_file_type(args),
+            "expand_tabs" => self.convert_indentation(args, true),
+            "unexpand_tabs" => self.convert_indentation(args, false),
+            "toggle_full_screen" => self.app_requests.push(AppRequest::ToggleFullScreen),
+            "about" => self.messages.push(format!(
+                "Hyperlime {} - an open-source, Sublime-compatible editor",
+                env!("CARGO_PKG_VERSION")
+            )),
+            other => self.messages.push(format!("unhandled command {other}")),
+        }
+    }
+
+    /// The tab a menu command refers to: `args.id`, else the active tab.
+    fn target_tab(&self, args: &Value) -> DocId {
+        args.get("id")
+            .and_then(Value::as_u64)
+            .filter(|id| self.window.contains(*id))
+            .unwrap_or(self.active_id)
+    }
+
+    /// `close_others` (`right == false`) and `close_to_right`: closes the
+    /// other tabs of the group of tab `id` (default the active one), or
+    /// those right of it. Stops at the first tab the user refuses to close.
+    fn close_around(&mut self, args: &Value, right: bool) {
+        let keep = self.target_tab(args);
+        let Some(g) = self.window.group_of(keep) else {
+            return;
+        };
+        let sheets = self.window.groups[g].sheets.clone();
+        let at = sheets.iter().position(|&s| s == keep).unwrap_or(0);
+        let doomed: Vec<DocId> = if right {
+            sheets[at + 1..].to_vec()
+        } else {
+            sheets.into_iter().filter(|&s| s != keep).collect()
+        };
+        for id in doomed {
+            if !self.close_tab(id) {
+                break;
+            }
+        }
+        self.activate(keep);
+    }
+
+    fn set_line_endings(&mut self, args: &Value) {
+        let Some(le) = args
+            .get("type")
+            .and_then(Value::as_str)
+            .and_then(parse_line_ending)
+        else {
+            self.messages.push("set_line_endings: bad \"type\"".into());
+            return;
+        };
+        let mut f = *self.doc.format();
+        f.line_ending = le;
+        self.doc.set_format(f);
+    }
+
+    fn set_encoding(&mut self, args: &Value) {
+        let Some((encoding, bom)) = args
+            .get("encoding")
+            .and_then(Value::as_str)
+            .and_then(parse_encoding)
+        else {
+            self.messages.push("set_encoding: unknown encoding".into());
+            return;
+        };
+        let mut f = *self.doc.format();
+        f.encoding = encoding;
+        f.bom = bom;
+        self.doc.set_format(f);
+    }
+
+    /// Re-reads the file of the active tab with another encoding. Refused
+    /// for unsaved tabs and for tabs with unsaved changes.
+    fn reopen_with_encoding(&mut self, args: &Value) {
+        let Some((encoding, _)) = args
+            .get("encoding")
+            .and_then(Value::as_str)
+            .and_then(parse_encoding)
+        else {
+            self.messages
+                .push("reopen_with_encoding: unknown encoding".into());
+            return;
+        };
+        let Some(path) = self.doc.path().map(Path::to_path_buf) else {
+            self.messages.push("Save the file before reopening".into());
+            return;
+        };
+        if self.doc.view().is_dirty() {
+            self.messages
+                .push("Save or revert the changes before reopening".into());
+            return;
+        }
+        match self.doc.reopen_with_encoding(&path, encoding) {
+            Ok(mut doc) => {
+                if let Some(vs) = self.doc.settings().cloned() {
+                    doc.attach_settings(vs);
+                }
+                doc.attach_library(self.library.clone());
+                if let Some(w) = self.wake.clone() {
+                    doc.set_highlight_wake(move || w());
+                }
+                self.doc = doc;
+            }
+            Err(e) => self.messages.push(format!("Reopen failed: {e}")),
+        }
+    }
+
+    /// The syntax a `set_file_type` argument names: a base scope, a syntax
+    /// name, or a path whose file stem is a syntax name (case-insensitive).
+    fn resolve_syntax(&self, s: &str) -> Option<SyntaxId> {
+        let syn = &self.syntaxes;
+        if let Some(id) = syn.by_scope(s).or_else(|| syn.by_name(s)) {
+            return Some(id);
+        }
+        let stem = Path::new(s).file_stem()?.to_string_lossy().to_lowercase();
+        syn.ids().find(|&id| syn.name(id).to_lowercase() == stem)
+    }
+
+    fn set_file_type(&mut self, args: &Value) {
+        let Some(s) = args.get("syntax").and_then(Value::as_str) else {
+            self.messages.push("set_file_type needs \"syntax\"".into());
+            return;
+        };
+        match self.resolve_syntax(s) {
+            Some(id) => self.doc.set_syntax_id(id),
+            None => self.messages.push(format!("No syntax {s}")),
+        }
+    }
+
+    /// `expand_tabs` / `unexpand_tabs`: converts the leading whitespace of
+    /// every line to spaces (`to_spaces`) or tabs, as one undo step. With
+    /// `"set_translate_tabs": true` it also sets `translate_tabs_to_spaces`
+    /// to match.
+    fn convert_indentation(&mut self, args: &Value, to_spaces: bool) {
+        let tab = self.doc.view().settings().tab_size.max(1);
+        let specs = {
+            let buf = self.doc.view().buffer();
+            let mut specs: Vec<(Region, String)> = Vec::new();
+            for line in 0..buf.line_count() {
+                let r = buf.line_region(line);
+                let text = buf.substr(r);
+                let lead: String = text
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .collect();
+                if lead.is_empty() {
+                    continue;
+                }
+                let mut width = 0;
+                for c in lead.chars() {
+                    width = if c == '\t' {
+                        (width / tab + 1) * tab
+                    } else {
+                        width + 1
+                    };
+                }
+                let new = if to_spaces {
+                    " ".repeat(width)
+                } else {
+                    format!("{}{}", "\t".repeat(width / tab), " ".repeat(width % tab))
+                };
+                if new != lead {
+                    specs.push((Region::new(r.a, r.a + lead.chars().count()), new));
+                }
+            }
+            specs
+        };
+        let name = if to_spaces {
+            "expand_tabs"
+        } else {
+            "unexpand_tabs"
+        };
+        self.doc.view_mut().apply_replacements(name, specs, false);
+        if args
+            .get("set_translate_tabs")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            self.run_command(
+                "set_setting",
+                &json!({"setting": "translate_tabs_to_spaces", "value": to_spaces}),
+            );
+        }
+    }
+
+    /// Points open documents at the new location after `old` was renamed to
+    /// `new` (a file, or a folder holding open files).
+    pub fn path_renamed(&mut self, old: &Path, new: &Path) {
+        for id in self.window.all_docs() {
+            let Some(d) = self.doc_mut(id) else { continue };
+            let Some(p) = d.path().map(Path::to_path_buf) else {
+                continue;
+            };
+            if let Ok(rest) = p.strip_prefix(old) {
+                d.set_path(if rest.as_os_str().is_empty() {
+                    new.to_path_buf()
+                } else {
+                    new.join(rest)
+                });
+            }
+        }
+    }
+
+    /// Closes the tabs of files at or under `path` (deleted from disk),
+    /// without asking about unsaved changes.
+    pub fn path_deleted(&mut self, path: &Path) {
+        for id in self.window.all_docs() {
+            let hit = self
+                .doc_ref(id)
+                .and_then(|d| d.path())
+                .is_some_and(|p| p.starts_with(path));
+            if hit {
+                self.remove_tab(id);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::DataDirs;
+    use std::path::PathBuf;
+
+    struct Fx {
+        t: tempfile::TempDir,
+        s: Session,
+    }
+
+    fn fx(files: &[(&str, &[u8])]) -> Fx {
+        let t = tempfile::tempdir().unwrap();
+        let mut opened: Vec<PathBuf> = Vec::new();
+        for (n, c) in files {
+            let p = t.path().join(n);
+            std::fs::write(&p, c).unwrap();
+            opened.push(p);
+        }
+        let s =
+            Session::with_args(DataDirs::at(t.path().join("data")), &opened, &[], false).unwrap();
+        Fx { t, s }
+    }
+
+    fn titles(s: &Session) -> Vec<String> {
+        s.sheet_infos().into_iter().map(|i| i.title).collect()
+    }
+
+    #[test]
+    fn close_others_and_to_the_right() {
+        let mut f = fx(&[
+            ("a.txt", b"a"),
+            ("b.txt", b"b"),
+            ("c.txt", b"c"),
+            ("d.txt", b"d"),
+        ]);
+        let ids = f.s.doc_ids();
+        assert_eq!(ids.len(), 4);
+        // Close the tabs right of b.
+        f.s.run_command("close_to_right", &json!({ "id": ids[1] }));
+        assert_eq!(titles(&f.s), ["a.txt", "b.txt"]);
+        // Close the others of b (the active tab is d's neighbour now).
+        f.s.run_command("close_others", &json!({ "id": ids[1] }));
+        assert_eq!(titles(&f.s), ["b.txt"]);
+        assert_eq!(f.s.active_id(), ids[1]);
+        // Without an id the active tab is the reference.
+        f.s.run_command("new_file", &Value::Null);
+        f.s.run_command("close_others", &Value::Null);
+        assert_eq!(f.s.sheet_infos().len(), 1);
+    }
+
+    #[test]
+    fn set_line_endings_changes_what_save_writes() {
+        let mut f = fx(&[("a.txt", b"one\ntwo\n")]);
+        for (ty, bytes) in [
+            ("windows", &b"one\r\ntwo\r\n"[..]),
+            ("cr", b"one\rtwo\r"),
+            ("unix", b"one\ntwo\n"),
+        ] {
+            f.s.run_command("set_line_endings", &json!({ "type": ty }));
+            assert!(f.s.save());
+            assert_eq!(std::fs::read(f.t.path().join("a.txt")).unwrap(), bytes);
+        }
+        assert_eq!(f.s.status_info().line_endings, "Unix");
+        f.s.run_command("set_line_endings", &json!({ "type": "windows" }));
+        assert_eq!(f.s.status_info().line_endings, "Windows");
+    }
+
+    #[test]
+    fn set_encoding_changes_what_save_writes() {
+        let mut f = fx(&[("a.txt", "h\u{e9}".as_bytes())]);
+        let read = |f: &Fx| std::fs::read(f.t.path().join("a.txt")).unwrap();
+        f.s.run_command("set_encoding", &json!({ "encoding": "UTF-8 with BOM" }));
+        f.s.save();
+        assert_eq!(read(&f), b"\xEF\xBB\xBFh\xC3\xA9");
+        f.s.run_command("set_encoding", &json!({ "encoding": "UTF-16 LE" }));
+        f.s.save();
+        assert_eq!(read(&f), b"h\x00\xE9\x00");
+        f.s.run_command(
+            "set_encoding",
+            &json!({ "encoding": "Western (Windows 1252)" }),
+        );
+        f.s.save();
+        assert_eq!(read(&f), b"h\xE9");
+        assert_eq!(f.s.status_info().encoding, "windows-1252");
+        f.s.run_command("set_encoding", &json!({ "encoding": "bogus" }));
+        assert_eq!(f.s.status_info().encoding, "windows-1252");
+    }
+
+    #[test]
+    fn reopen_with_encoding_rereads_the_file() {
+        let mut f = fx(&[("a.txt", b"caf\xE9\n")]);
+        // Not valid UTF-8: opened as windows-1252 already; force UTF-16 LE
+        // bytes to be read as windows-1252 instead.
+        std::fs::write(f.t.path().join("a.txt"), b"h\x00i\x00").unwrap();
+        f.s.run_command("reopen_with_encoding", &json!({ "encoding": "UTF-16 LE" }));
+        assert_eq!(f.s.doc.view().buffer().text(), "hi");
+        assert_eq!(f.s.status_info().encoding, "UTF-16LE");
+        // Dirty documents are not reloaded.
+        f.s.run_command("insert", &json!({ "characters": "x" }));
+        f.s.run_command("reopen_with_encoding", &json!({ "encoding": "UTF-8" }));
+        assert_eq!(f.s.doc.view().buffer().text(), "xhi");
+        assert!(
+            f.s.take_messages()
+                .iter()
+                .any(|m| m.contains("Save or revert"))
+        );
+    }
+
+    #[test]
+    fn set_file_type_by_scope_name_and_path() {
+        let mut f = fx(&[("a.txt", b"fn main() {}\n")]);
+        assert_eq!(f.s.status_info().syntax, "Plain Text");
+        f.s.run_command("set_file_type", &json!({ "syntax": "source.rust" }));
+        assert_eq!(f.s.status_info().syntax, "Rust");
+        f.s.run_command("set_file_type", &json!({ "syntax": "Plain Text" }));
+        assert_eq!(f.s.status_info().syntax, "Plain Text");
+        f.s.run_command(
+            "set_file_type",
+            &json!({ "syntax": "Packages/Rust/Rust.sublime-syntax" }),
+        );
+        assert_eq!(f.s.status_info().syntax, "Rust");
+        f.s.run_command("set_file_type", &json!({ "syntax": "Nope" }));
+        assert_eq!(f.s.status_info().syntax, "Rust");
+        assert!(f.s.take_messages().iter().any(|m| m.contains("No syntax")));
+    }
+
+    #[test]
+    fn indentation_conversion_round_trips_and_is_one_undo_step() {
+        let mut f = fx(&[("a.txt", b"\tone\n    two\n  \tthree\nx\ty\n")]);
+        f.s.run_command("set_setting", &json!({"setting": "tab_size", "value": 4}));
+        f.s.run_command("expand_tabs", &json!({ "set_translate_tabs": true }));
+        assert_eq!(
+            f.s.doc.view().buffer().text(),
+            "    one\n    two\n    three\nx\ty\n"
+        );
+        assert!(f.s.status_info().indentation.starts_with("Spaces"));
+        f.s.run_command("unexpand_tabs", &json!({ "set_translate_tabs": true }));
+        assert_eq!(
+            f.s.doc.view().buffer().text(),
+            "\tone\n\ttwo\n\tthree\nx\ty\n"
+        );
+        assert!(f.s.status_info().indentation.starts_with("Tab Size"));
+        f.s.run_command("undo", &Value::Null);
+        assert_eq!(
+            f.s.doc.view().buffer().text(),
+            "    one\n    two\n    three\nx\ty\n"
+        );
+    }
+
+    #[test]
+    fn renamed_and_deleted_paths_update_open_tabs() {
+        let mut f = fx(&[("a.txt", b"a"), ("b.txt", b"b")]);
+        let a = f.t.path().join("a.txt");
+        let renamed = f.t.path().join("z.txt");
+        f.s.path_renamed(&a, &renamed);
+        assert_eq!(titles(&f.s), ["z.txt", "b.txt"]);
+        let z = f.s.doc_ids()[0];
+        assert_eq!(f.s.document(z).unwrap().path(), Some(renamed.as_path()));
+        f.s.path_deleted(&renamed);
+        assert_eq!(titles(&f.s), ["b.txt"]);
+    }
+
+    #[test]
+    fn about_and_full_screen() {
+        let mut f = fx(&[("a.txt", b"a")]);
+        f.s.run_command("about", &Value::Null);
+        assert!(f.s.take_messages().iter().any(|m| m.contains("Hyperlime")));
+        f.s.run_command("toggle_full_screen", &Value::Null);
+        assert_eq!(f.s.take_app_requests(), [AppRequest::ToggleFullScreen]);
+    }
+}

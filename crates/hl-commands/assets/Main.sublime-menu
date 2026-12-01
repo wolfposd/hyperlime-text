@@ -80,6 +80,19 @@
             { "caption": "-" },
             { "id": "word_wrap", "caption": "&Word Wrap", "command": "toggle_setting", "args": { "setting": "word_wrap" }, "checkbox": true },
             { "caption": "-" },
+            {
+                "id": "layout", "caption": "&Layout",
+                "children": [
+                    { "caption": "&Single", "command": "set_layout", "args": { "cols": [0.0, 1.0], "rows": [0.0, 1.0], "cells": [[0, 0, 1, 1]] } },
+                    { "caption": "Columns: &2", "command": "set_layout", "args": { "cols": [0.0, 0.5, 1.0], "rows": [0.0, 1.0], "cells": [[0, 0, 1, 1], [1, 0, 2, 1]] } },
+                    { "caption": "Columns: &3", "command": "set_layout", "args": { "cols": [0.0, 0.33, 0.66, 1.0], "rows": [0.0, 1.0], "cells": [[0, 0, 1, 1], [1, 0, 2, 1], [2, 0, 3, 1]] } },
+                    { "caption": "Columns: &4", "command": "set_layout", "args": { "cols": [0.0, 0.25, 0.5, 0.75, 1.0], "rows": [0.0, 1.0], "cells": [[0, 0, 1, 1], [1, 0, 2, 1], [2, 0, 3, 1], [3, 0, 4, 1]] } },
+                    { "caption": "&Rows: 2", "command": "set_layout", "args": { "cols": [0.0, 1.0], "rows": [0.0, 0.5, 1.0], "cells": [[0, 0, 1, 1], [0, 1, 1, 2]] } },
+                    { "caption": "R&ows: 3", "command": "set_layout", "args": { "cols": [0.0, 1.0], "rows": [0.0, 0.33, 0.66, 1.0], "cells": [[0, 0, 1, 1], [0, 1, 1, 2], [0, 2, 1, 3]] } },
+                    { "caption": "&Grid: 4", "command": "set_layout", "args": { "cols": [0.0, 0.5, 1.0], "rows": [0.0, 0.5, 1.0], "cells": [[0, 0, 1, 1], [1, 0, 2, 1], [0, 1, 1, 2], [1, 1, 2, 2]] } }
+                ]
+            },
+            { "caption": "-" },
             { "id": "full_screen", "caption": "Enter &Full Screen", "command": "toggle_full_screen" }
         ]
     },
@@ -94,6 +107,11 @@
         "id": "tools", "caption": "&Tools",
         "children": [
             { "id": "command_palette", "caption": "Command &Palette…", "command": "show_overlay", "args": { "overlay": "command_palette" } },
+            { "caption": "-" },
+            { "id": "build", "caption": "&Build", "command": "build" },
+            { "id": "cancel_build", "caption": "&Cancel Build", "command": "cancel_build" },
+            // Filled in by the app with Automatic and the discovered systems.
+            { "id": "build_system", "caption": "Build S&ystem", "children": [] },
             { "caption": "-" },
             {
                 "id": "macros", "caption": "&Macros",
