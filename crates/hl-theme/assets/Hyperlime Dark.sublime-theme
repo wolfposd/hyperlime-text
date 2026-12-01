@@ -33,6 +33,7 @@
         "fg_dim": "color(var(fg) a(0.62))",
         "fg_faint": "color(var(fg) a(0.40))",
         "match": "color(var(accent) l(+ 14%))",
+        "drop_overlay": "color(var(accent) a(0.16))",
         "focus_ring": "color(var(accent) a(0.85))",
         "on_accent": "#ffffff",
     },
@@ -75,6 +76,19 @@
             "parents": [{ "class": "sidebar_tree", "attributes": ["focused"] }],
             "layer0.tint": "var(selected)",
         },
+
+        // --- Splitters (the 1px divider between editor groups) ----------
+        // Light and Adaptive extend this file and inherit these rules; their
+        // `border_strong` / `accent` variables recolour them.
+        { "class": "splitter_control", "layer0.tint": "var(border_strong)" },
+        { "class": "splitter_control", "attributes": ["hover"], "layer0.tint": "var(focus_ring)" },
+        { "class": "splitter_control", "attributes": ["pressed"], "layer0.tint": "var(accent)" },
+
+        // --- Tab drag and drop between groups ----------------------------
+        // The insertion marker in a tab bar, and the tint of a group an
+        // editor-area drop would land in.
+        { "class": "tab_drop_indicator", "layer0.tint": "var(accent)", "layer0.radius": 1 },
+        { "class": "tab_drop_overlay", "layer0.tint": "var(drop_overlay)" },
 
         // --- Tabs -------------------------------------------------------
         {

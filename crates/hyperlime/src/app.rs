@@ -97,7 +97,9 @@ struct App {
     proxy: EventLoopProxy<AppEvent>,
     /// The session of the last run, restored when the first window opens.
     restore: Option<SessionFile>,
-    /// Saves the hot exit session periodically.
+    /// What the command line asks to open, on top of the restored session.
+    launch: crate::startup::Launch,
+    /// Saves the hot exit session (debounced, in the background).
     autosave: hot_exit::Autosaver,
     /// The native menu bar (macOS), created once the loop runs.
     menubar: Option<MenuBar>,
@@ -105,7 +107,7 @@ struct App {
 
 /// Run the editor on `session`; `restore` is the hot exit session of the
 /// last run (its first window is restored into `session`).
-pub fn run(session: Session, restore: Option<SessionFile>) {
+pub fn run(session: Session, restore: Option<SessionFile>, launch: crate::startup::Launch) {
     let el = EventLoop::<AppEvent>::with_user_event()
         .build()
         .expect("event loop");
@@ -118,13 +120,15 @@ pub fn run(session: Session, restore: Option<SessionFile>) {
     hl_macos::install_open_files_handler(move |paths| {
         let _ = open_proxy.send_event(AppEvent::OpenFiles(paths));
     });
+    let dirs = session.dirs().clone();
     let mut app = App {
         windows: Vec::new(),
         initial: Some(session),
         last_focused: None,
         proxy,
         restore,
-        autosave: hot_exit::Autosaver::new(hot_exit::AUTOSAVE_INTERVAL, Instant::now()),
+        launch,
+        autosave: hot_exit::Autosaver::new(dirs, hot_exit::AUTOSAVE_INTERVAL, Instant::now()),
         menubar: None,
     };
     el.run_app(&mut app).expect("run");
@@ -470,6 +474,7 @@ impl App {
 
     /// Closes the window `id`; the app exits with its last window.
     fn close_window(&mut self, el: &ActiveEventLoop, id: WindowId) {
+        self.autosave.mark_changed(Instant::now());
         if let Some(i) = self.index_of(id) {
             if self.windows.len() == 1 {
                 self.persist_all();
@@ -492,6 +497,8 @@ impl ApplicationHandler<AppEvent> for App {
     fn user_event(&mut self, el: &ActiveEventLoop, ev: AppEvent) {
         match ev {
             AppEvent::HighlightsReady => {
+                // Background opens (and the like) finish here.
+                self.autosave.mark_changed(Instant::now());
                 for i in 0..self.windows.len() {
                     let w = &mut self.windows[i];
                     if w.shell.session.poll_all_highlights() {
@@ -502,13 +509,17 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             AppEvent::OpenFiles(paths) => {
+                self.autosave.mark_changed(Instant::now());
                 if let Some(i) = self.target_window() {
                     self.windows[i].shell.open_files(&paths);
                     self.after_input(el, i);
                     self.sync_menus();
                 }
             }
-            AppEvent::Menu(id) => self.run_menu_item(el, &id),
+            AppEvent::Menu(id) => {
+                self.autosave.mark_changed(Instant::now());
+                self.run_menu_item(el, &id);
+            }
             AppEvent::SettingsChanged => {
                 for w in &mut self.windows {
                     if w.shell.reload_settings() {
@@ -550,7 +561,8 @@ impl ApplicationHandler<AppEvent> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if let Some(session) = self.initial.take() {
             let restore = self.restore.take();
-            self.open_initial_windows(el, session, restore);
+            let launch = std::mem::take(&mut self.launch);
+            self.open_initial_windows(el, session, restore, &launch);
             let proxy = std::sync::Mutex::new(self.proxy.clone());
             self.menubar = Some(MenuBar::new(move |id| {
                 if let Ok(p) = proxy.lock() {
@@ -572,6 +584,7 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::Focused(true) => {
                 self.last_focused = Some(id);
+                self.autosave.mark_changed(Instant::now());
                 self.sync_menus();
                 return;
             }
@@ -583,7 +596,11 @@ impl ApplicationHandler<AppEvent> for App {
         }
         let w = &mut self.windows[idx];
         match event {
-            WindowEvent::Resized(size) => w.resize(size),
+            WindowEvent::Resized(size) => {
+                w.resize(size);
+                self.autosave.mark_changed(Instant::now());
+            }
+            WindowEvent::Moved(_) => self.autosave.mark_changed(Instant::now()),
             WindowEvent::ScaleFactorChanged { .. } => {
                 let size = w.gfx.window.inner_size();
                 w.resize(size);
@@ -591,6 +608,7 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::ModifiersChanged(m) => w.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 w.handle_key(&event);
+                self.autosave.mark_changed(Instant::now());
                 self.after_input(el, idx);
                 self.sync_menus();
             }
@@ -600,6 +618,7 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::Ime(Ime::Commit(s)) => {
                 w.shell.commit_text(&s);
+                self.autosave.mark_changed(Instant::now());
                 self.after_input(el, idx);
                 self.sync_menus();
             }
@@ -623,6 +642,7 @@ impl ApplicationHandler<AppEvent> for App {
                     ElementState::Pressed => w.shell.pointer_down(x, y, b, mods),
                     ElementState::Released => w.shell.pointer_up(x, y, b, mods),
                 }
+                self.autosave.mark_changed(Instant::now());
                 w.update_cursor();
                 self.after_input(el, idx);
                 if state == ElementState::Released {
@@ -636,6 +656,7 @@ impl ApplicationHandler<AppEvent> for App {
                     MouseScrollDelta::PixelDelta(p) => (p.x as f32, p.y as f32),
                 };
                 w.shell.scroll(w.mouse_pos.0, w.mouse_pos.1, dx, dy);
+                self.autosave.mark_changed(Instant::now());
                 w.request_redraw();
             }
             _ => {}

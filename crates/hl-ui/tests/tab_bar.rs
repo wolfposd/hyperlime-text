@@ -450,14 +450,21 @@ fn drag_past_half_a_neighbour_emits_move_tab_on_release() {
     a = up(&mut ui, 121.0, MouseButton::Left);
     assert_eq!(
         cmds(&a),
-        [("move_tab".to_string(), json!({"id": 1, "index": 1}))]
+        [
+            ("drag_tab_start".to_string(), json!({"id": 1})),
+            ("move_tab".to_string(), json!({"id": 1, "index": 1}))
+        ]
     );
     // Release before the neighbour's midpoint: no move.
     let a = down(&mut ui, 120.0, MouseButton::Left, 1);
     assert_eq!(cmds(&a), [("select_tab".to_string(), json!({"id": 2}))]);
     move_to(&mut ui, 110.0);
     let a = up(&mut ui, 110.0, MouseButton::Left);
-    assert!(a.is_empty(), "released left of the midpoint: no move_tab");
+    assert_eq!(
+        cmds(&a),
+        [("drag_tab_start".to_string(), json!({"id": 2}))],
+        "released left of the midpoint: no move_tab"
+    );
     // Drag tab 2 left past tab 1's midpoint: moves to index 1.
     let a = down(&mut ui, 200.0, MouseButton::Left, 1);
     assert_eq!(cmds(&a), [("select_tab".to_string(), json!({"id": 3}))]);
@@ -465,7 +472,10 @@ fn drag_past_half_a_neighbour_emits_move_tab_on_release() {
     let a = up(&mut ui, 110.0, MouseButton::Left);
     assert_eq!(
         cmds(&a),
-        [("move_tab".to_string(), json!({"id": 3, "index": 1}))]
+        [
+            ("drag_tab_start".to_string(), json!({"id": 3})),
+            ("move_tab".to_string(), json!({"id": 3, "index": 1}))
+        ]
     );
     // Drag all the way right: index 2.
     down(&mut ui, 40.0, MouseButton::Left, 1);
@@ -473,12 +483,69 @@ fn drag_past_half_a_neighbour_emits_move_tab_on_release() {
     let a = up(&mut ui, 300.0, MouseButton::Left);
     assert_eq!(
         cmds(&a),
-        [("move_tab".to_string(), json!({"id": 1, "index": 2}))]
+        [
+            ("drag_tab_start".to_string(), json!({"id": 1})),
+            ("move_tab".to_string(), json!({"id": 1, "index": 2}))
+        ]
     );
     // A plain click (no movement past the threshold) never emits move_tab.
     let mut a = click(&mut ui, 40.0);
     assert_eq!(cmds(&a), [("select_tab".to_string(), json!({"id": 1}))]);
     a.clear();
+}
+
+#[test]
+fn drag_survives_a_tab_resync_and_announces_itself_once() {
+    let tabs = || vec![Tab::new(1, "a"), Tab::new(2, "b"), Tab::new(3, "c")];
+    let (mut ui, id) = setup(tabs());
+    down(&mut ui, 130.0, MouseButton::Left, 1);
+    // The app re-syncs the tabs (e.g. after select_tab) mid-drag.
+    ui.widget_mut::<TabBar>(id).unwrap().set_tabs(tabs());
+    move_to(&mut ui, 100.0);
+    move_to(&mut ui, 30.0);
+    let a = up(&mut ui, 30.0, MouseButton::Left);
+    assert_eq!(
+        cmds(&a),
+        [
+            ("drag_tab_start".to_string(), json!({"id": 2})),
+            ("move_tab".to_string(), json!({"id": 2, "index": 0}))
+        ]
+    );
+    // A tab that disappears mid-drag cancels it.
+    down(&mut ui, 40.0, MouseButton::Left, 1);
+    ui.widget_mut::<TabBar>(id)
+        .unwrap()
+        .set_tabs(vec![Tab::new(2, "b"), Tab::new(3, "c")]);
+    move_to(&mut ui, 150.0);
+    let a = up(&mut ui, 150.0, MouseButton::Left);
+    assert!(cmds(&a).iter().all(|c| c.0 != "move_tab"), "{a:?}");
+}
+
+#[test]
+fn releasing_far_below_the_strip_does_not_reorder_and_maps_insertion_points() {
+    let (mut ui, id) = setup(vec![Tab::new(1, "a"), Tab::new(2, "b"), Tab::new(3, "c")]);
+    down(&mut ui, 40.0, MouseButton::Left, 1);
+    ui.dispatch(&Event::PointerMove(Point::new(150.0, 200.0)));
+    ui.dispatch(&Event::PointerUp {
+        pos: Point::new(150.0, 200.0),
+        button: MouseButton::Left,
+        mods: Mods::default(),
+    });
+    let a = ui.take_actions();
+    assert_eq!(
+        cmds(&a),
+        [("drag_tab_start".to_string(), json!({"id": 1}))],
+        "no move_tab when released far below the strip"
+    );
+    let content = ui.content_rect(id).unwrap();
+    let b = bar(&ui, id);
+    assert_eq!(b.insertion_index(content.x + 10.0, content), 0);
+    assert_eq!(b.insertion_index(content.x + 100.0, content), 1);
+    assert_eq!(b.insertion_index(content.x + 150.0, content), 2);
+    assert_eq!(b.insertion_index(content.x + 399.0, content), 3);
+    assert_eq!(b.boundary_x(0, content), content.x);
+    assert_eq!(b.boundary_x(2, content), content.x + 2.0 * MIN_W);
+    assert_eq!(b.boundary_x(3, content), content.x + 3.0 * MIN_W);
 }
 
 #[test]

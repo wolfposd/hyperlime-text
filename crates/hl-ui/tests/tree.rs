@@ -455,3 +455,45 @@ fn absolute_zero_size_fits_content_and_ui_emit() {
     ui.emit(pop, "close_popup", json!({}));
     assert_eq!(ui.take_actions()[0].command, "close_popup");
 }
+
+#[test]
+fn splitter_paints_a_fallback_line_only_without_theme_layers() {
+    use hl_ui::widgets::{Container, Splitter};
+    let mut ui = Ui::new("window", Container);
+    let root = ui.root();
+    let n = ui
+        .add(
+            root,
+            "splitter_control",
+            LayoutStyle {
+                width: Length::Fixed(1.0),
+                height: Length::Fixed(50.0),
+                ..LayoutStyle::default()
+            },
+            Splitter,
+        )
+        .unwrap();
+    ui.set_viewport(Size::new(100.0, 100.0), 1.0, 10.0);
+    let mut text = MonoMeasure;
+    ui.layout(&mut LayoutEnv {
+        styles: &PlainStyle::default(),
+        text: &mut text,
+    });
+    let rects = |ui: &mut Ui| {
+        ui.paint()
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Rect { rect, color, .. } if rect.w == 1.0 => Some(*color),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let idle = rects(&mut ui);
+    assert_eq!(idle.len(), 1, "{idle:?}");
+    assert_eq!(idle[0].a, 51);
+    ui.set_attr(n, "hover", true);
+    assert_eq!(rects(&mut ui)[0].a, 100);
+    ui.set_attr(n, "pressed", true);
+    assert_eq!(rects(&mut ui)[0].a, 160);
+}

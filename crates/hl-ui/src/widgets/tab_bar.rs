@@ -48,6 +48,12 @@
 //! - `tab_context_menu {"id", "x", "y"}` — right click on a tab (physical px).
 //! - `move_tab {"id", "index"}` — a tab dragged horizontally and released
 //!   past the midpoint of a neighbour; `index` is the tab's new position.
+//!   Nothing is emitted when it is released well outside the strip.
+//! - `drag_tab_start {"id"}` — a press on a tab turned into a drag (once per
+//!   drag). The pointer stays captured by the strip, so the app can follow
+//!   the drag (e.g. to drop the tab into another group) with its own pointer
+//!   tracking; [`TabBar::insertion_index`] and [`TabBar::boundary_x`] map
+//!   a pointer position to an insertion point and back.
 //!
 //! # Mouse and scrolling
 //!
@@ -131,6 +137,9 @@ pub enum TabHit {
 /// An in-progress tab drag.
 #[derive(Clone, Copy, Debug)]
 struct Drag {
+    /// The dragged tab's id (the index is re-resolved when the tabs are
+    /// replaced mid-drag).
+    id: u64,
     index: usize,
     start_x: f32,
     x: f32,
@@ -234,7 +243,12 @@ impl TabBar {
             .collect();
         self.hover = None;
         self.pending_close = None;
-        self.drag = None;
+        // An app typically re-syncs the tabs right after `select_tab`, while
+        // the button is still down: the drag survives as long as its tab does.
+        self.drag = self.drag.and_then(|d| {
+            let index = self.tabs.iter().position(|t| t.id == d.id)?;
+            Some(Drag { index, ..d })
+        });
         self.set_scroll_offset(self.scroll_offset());
     }
 
@@ -318,6 +332,29 @@ impl TabBar {
             left += w;
         }
         None
+    }
+
+    /// The position a tab dropped at window x `x` would take among all the
+    /// tabs: the number of tabs whose midpoint is left of `x`.
+    pub fn insertion_index(&self, x: f32, content: Rect) -> usize {
+        let x = x - content.x + self.scroll_offset();
+        let mut left = 0.0;
+        let mut n = 0;
+        for i in 0..self.tabs.len() {
+            let w = self.width(i);
+            if left + w / 2.0 < x {
+                n += 1;
+            }
+            left += w;
+        }
+        n
+    }
+
+    /// The window x of the boundary before tab `index` (`index == len` is the
+    /// right end of the last tab), given the strip's `content` rectangle.
+    pub fn boundary_x(&self, index: usize, content: Rect) -> f32 {
+        let left: f32 = (0..index.min(self.tabs.len())).map(|i| self.width(i)).sum();
+        (content.x + left - self.scroll_offset()).clamp(content.x, content.right())
     }
 
     // ---- scrolling ----
@@ -482,11 +519,16 @@ impl Widget for TabBar {
                     Some(TabHit::Tab(i)) | Some(TabHit::Close(i)) => Some(i),
                     None => None,
                 };
+                let mut started = None;
                 if let Some(d) = &mut self.drag {
                     d.x = p.x;
                     if !d.active && (d.x - d.start_x).abs() > DRAG_THRESHOLD * cx.scale {
                         d.active = true;
+                        started = Some(d.id);
                     }
+                }
+                if let Some(id) = started {
+                    cx.emit("drag_tab_start", json!({ "id": id }));
                 }
                 cx.request_paint();
                 if hit.is_some() || self.drag.is_some() {
@@ -524,6 +566,7 @@ impl Widget for TabBar {
                                 let id = self.tabs[i].id;
                                 cx.emit("select_tab", json!({ "id": id }));
                                 self.drag = Some(Drag {
+                                    id,
                                     index: i,
                                     start_x: pos.x,
                                     x: pos.x,
@@ -574,7 +617,14 @@ impl Widget for TabBar {
                     return Handled::Yes;
                 }
                 if let Some(d) = self.drag.take() {
-                    if d.active {
+                    // Released well outside the strip (the app may drop the
+                    // tab into another group): no reorder.
+                    let tol = content.h;
+                    let outside = pos.y < content.y - tol
+                        || pos.y > content.bottom() + tol
+                        || pos.x < content.x
+                        || pos.x > content.right();
+                    if d.active && !outside {
                         // Insertion index: non-dragged tabs whose midpoint is
                         // left of the pointer; releasing past half of a
                         // neighbour therefore moves the tab.

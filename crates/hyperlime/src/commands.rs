@@ -40,8 +40,16 @@ pub enum Request {
     FocusGroup(usize),
     /// Focus the next (`true`) or previous group.
     FocusNeighbouringGroup(bool),
-    /// Move the active tab to a group.
-    MoveToGroup(usize),
+    /// Move a tab (the active one without `id`) to a group, at `index`
+    /// (right of the group's selected tab without it), and focus it there.
+    MoveToGroup {
+        /// The target group.
+        group: usize,
+        /// The tab; the active tab if absent.
+        id: Option<DocId>,
+        /// Position in the target group.
+        index: Option<usize>,
+    },
     /// Open a new untitled tab.
     NewFile,
     /// Show the open dialog.
@@ -315,7 +323,11 @@ pub fn build_registry() -> Reg {
         group_arg(a).map(Request::FocusGroup)
     });
     request(&mut reg, "move_to_group", |a| {
-        group_arg(a).map(Request::MoveToGroup)
+        Ok(Request::MoveToGroup {
+            group: group_arg(a)?,
+            id: a.get("id").and_then(Value::as_u64),
+            index: a.get("index").and_then(Value::as_u64).map(|i| i as usize),
+        })
     });
     request(&mut reg, "focus_neighboring_group", |_| {
         Ok(Request::FocusNeighbouringGroup(true))

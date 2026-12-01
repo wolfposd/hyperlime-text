@@ -811,9 +811,14 @@ impl Session {
                 self.focus_group(n);
             }
             Request::FocusNeighbouringGroup(forward) => self.focus_neighbouring_group(forward),
-            Request::MoveToGroup(n) => {
-                self.move_to_group(n);
-            }
+            Request::MoveToGroup { group, id, index } => match id {
+                Some(id) => {
+                    self.move_tab_to_group(id, group, index);
+                }
+                None => {
+                    self.move_to_group(group);
+                }
+            },
             Request::NewFile => {
                 let doc = Document::untitled(self.syntaxes.clone(), self.doc.scheme().clone());
                 // Always a new tab: replacing a pristine untitled tab with
@@ -1085,6 +1090,17 @@ impl Session {
             self.popup = None;
         }
         moved
+    }
+
+    /// Moves tab `id` to group `n` at `index` (right of the group's selected
+    /// tab if `None`), selects it there and focuses the group.
+    pub fn move_tab_to_group(&mut self, id: DocId, n: usize, index: Option<usize>) -> bool {
+        if !self.window.move_sheet_to_group(id, n, index) {
+            return false;
+        }
+        self.activate(id);
+        self.popup = None;
+        true
     }
 
     /// The selected document of group `g`.

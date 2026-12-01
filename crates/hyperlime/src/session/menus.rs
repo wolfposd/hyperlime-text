@@ -60,7 +60,15 @@ impl Session {
         let sheets = &self.window.groups[g].sheets;
         let index = sheets.iter().position(|&s| s == id).unwrap_or(0);
         let has_path = self.doc_ref(id).is_some_and(|d| d.path().is_some());
-        menu_model::tab_menu(&self.shortcuts(), id, index, sheets.len(), has_path)
+        menu_model::tab_menu(
+            &self.shortcuts(),
+            id,
+            index,
+            sheets.len(),
+            has_path,
+            self.window.groups.len(),
+            g,
+        )
     }
 
     /// The context menu of a status bar segment.

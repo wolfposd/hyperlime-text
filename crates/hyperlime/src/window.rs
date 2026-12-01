@@ -416,13 +416,24 @@ impl Window {
     /// it there and focuses that group. The group it leaves selects a
     /// neighbour. False if `id` is not open or `index` does not exist.
     pub fn move_to_group(&mut self, id: DocId, index: usize) -> bool {
+        self.move_sheet_to_group(id, index, None)
+    }
+
+    /// Like [`move_to_group`](Self::move_to_group) but inserting at position
+    /// `at` of the target group (clamped; within the same group this
+    /// reorders). `None` puts it right of the target's selected tab.
+    pub fn move_sheet_to_group(&mut self, id: DocId, index: usize, at: Option<usize>) -> bool {
         let Some(from) = self.group_of(id) else {
             return false;
         };
         if index >= self.groups.len() {
             return false;
         }
-        if from != index {
+        if from == index {
+            if let Some(at) = at {
+                self.move_sheet(id, at);
+            }
+        } else {
             let g = &mut self.groups[from];
             let i = g.sheets.iter().position(|&s| s == id).unwrap_or(0);
             g.sheets.remove(i);
@@ -434,10 +445,14 @@ impl Window {
                     .copied();
             }
             let to = &mut self.groups[index];
-            let at = to
-                .active
-                .and_then(|a| to.sheets.iter().position(|&s| s == a))
-                .map_or(to.sheets.len(), |i| i + 1);
+            let at = at.map_or_else(
+                || {
+                    to.active
+                        .and_then(|a| to.sheets.iter().position(|&s| s == a))
+                        .map_or(to.sheets.len(), |i| i + 1)
+                },
+                |a| a.min(to.sheets.len()),
+            );
             to.sheets.insert(at, id);
         }
         self.groups[index].active = Some(id);

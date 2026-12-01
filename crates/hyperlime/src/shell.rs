@@ -62,7 +62,7 @@ use hl_ui::widgets::status_bar::StatusBar;
 use hl_ui::widgets::tab_bar::{Tab, TabBar};
 use hl_ui::widgets::text_line::TextLine;
 use hl_ui::widgets::tree_view::{Entry, TreeView};
-use hl_ui::widgets::{Container, Embed};
+use hl_ui::widgets::{Container, Embed, Splitter};
 use hl_ui::{
     Action, Axis, DisplayList, Event, KeyCode, KeyInput, LayoutEnv, LayoutStyle, Length, Mods,
     MouseButton, NodeId, Point, Size, TextMeasure, Ui,
@@ -101,6 +101,34 @@ struct GroupNodes {
     container: NodeId,
     tabs: NodeId,
     embed: NodeId,
+}
+
+/// The visible 1px line of one interior splitter.
+#[derive(Clone, Copy, Debug)]
+struct DividerNode {
+    node: NodeId,
+    /// A column splitter (between left and right groups)?
+    vertical: bool,
+    /// The grid line index.
+    index: usize,
+}
+
+/// A tab being dragged by its tab bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TabDrag {
+    id: DocId,
+    /// The group whose bar the drag started in.
+    from: usize,
+}
+
+/// Where a dragged tab would land.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DropTarget {
+    /// The target group (never the source group).
+    pub group: usize,
+    /// The insertion index when over the group's tab bar; `None` over its
+    /// editor (the tab is appended).
+    pub index: Option<usize>,
 }
 
 /// What the side frames were built from: each group's document and embed
@@ -323,6 +351,16 @@ pub struct Shell {
     seen_group: usize,
     /// A splitter drag: (vertical?, grid line index).
     splitter: Option<(bool, usize)>,
+    /// The visible lines of the interior splitters.
+    dividers: Vec<DividerNode>,
+    /// The rectangle (logical px, relative to the area) of each divider.
+    divider_rects: Vec<hl_ui::Rect>,
+    /// A tab drag in progress (announced by the tab bar).
+    tab_drag: Option<TabDrag>,
+    /// Where the dragged tab would be dropped (another group).
+    tab_drop: Option<DropTarget>,
+    /// The drop indicator node.
+    drop_node: Option<NodeId>,
     /// Requests for the application, taken by [`Shell::take_app_requests`].
     app_requests: Vec<AppRequest>,
     message_deadline: Option<Instant>,
@@ -559,6 +597,11 @@ impl Shell {
             side_dirty: true,
             seen_group: 0,
             splitter: None,
+            dividers: Vec::new(),
+            divider_rects: Vec::new(),
+            tab_drag: None,
+            tab_drop: None,
+            drop_node: None,
             app_requests: Vec::new(),
             message_deadline: None,
             goto_cache: None,
@@ -690,11 +733,115 @@ impl Shell {
             self.group_rects[i] = Some(rect);
             changed = true;
         }
+        changed |= self.sync_dividers(aw, ah);
         if changed {
             self.frame = None;
             self.side_dirty = true;
         }
         changed
+    }
+
+    /// Creates, moves and removes the divider nodes so there is one 1px line
+    /// per interior splitter, drawn in the gap between the groups. True if a
+    /// node changed.
+    fn sync_dividers(&mut self, aw: f32, ah: f32) -> bool {
+        let layout = self.session.window().layout.clone();
+        let mut want: Vec<(bool, usize, hl_ui::Rect)> = Vec::new();
+        for (vertical, lines, other) in [
+            (true, &layout.cols, &layout.rows),
+            (false, &layout.rows, &layout.cols),
+        ] {
+            for (j, &line) in lines
+                .iter()
+                .enumerate()
+                .take(lines.len().saturating_sub(1))
+                .skip(1)
+            {
+                // The extent along the line: the cells touching it.
+                let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+                for c in &layout.cells {
+                    let (a, b, p, q) = if vertical {
+                        (c[0], c[2], c[1], c[3])
+                    } else {
+                        (c[1], c[3], c[0], c[2])
+                    };
+                    if a == j || b == j {
+                        lo = lo.min(other[p]);
+                        hi = hi.max(other[q]);
+                    }
+                }
+                if lo >= hi {
+                    continue;
+                }
+                let at = (line * if vertical { aw } else { ah }).round() - GROUP_GAP;
+                let (start, end) = if vertical {
+                    ((lo * ah).round(), (hi * ah).round())
+                } else {
+                    ((lo * aw).round(), (hi * aw).round())
+                };
+                let rect = if vertical {
+                    hl_ui::Rect::new(at, start, GROUP_GAP, end - start)
+                } else {
+                    hl_ui::Rect::new(start, at, end - start, GROUP_GAP)
+                };
+                want.push((vertical, j, rect));
+            }
+        }
+        let mut changed = false;
+        while self.dividers.len() > want.len() {
+            if let Some(d) = self.dividers.pop() {
+                self.ui.remove(d.node);
+            }
+            self.divider_rects.pop();
+            changed = true;
+        }
+        for (i, (vertical, index, rect)) in want.into_iter().enumerate() {
+            if i >= self.dividers.len() {
+                let node = self
+                    .ui
+                    .add(
+                        self.n.area,
+                        "splitter_control",
+                        LayoutStyle {
+                            position: hl_ui::Position::Absolute(rect),
+                            ..LayoutStyle::default()
+                        },
+                        Splitter,
+                    )
+                    .expect("area");
+                self.dividers.push(DividerNode {
+                    node,
+                    vertical,
+                    index,
+                });
+                self.divider_rects.push(rect);
+                changed = true;
+                continue;
+            }
+            self.dividers[i].vertical = vertical;
+            self.dividers[i].index = index;
+            if self.divider_rects[i] != rect {
+                if let Some(l) = self.ui.layout_mut(self.dividers[i].node) {
+                    l.position = hl_ui::Position::Absolute(rect);
+                }
+                self.divider_rects[i] = rect;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Marks the divider under the pointer (`hover`) or being dragged
+    /// (`pressed`) so the theme can brighten it.
+    fn update_divider_state(&mut self, hot: Option<(bool, usize)>) {
+        let dragging = self.splitter;
+        for d in self.dividers.clone() {
+            let this = Some((d.vertical, d.index));
+            self.ui
+                .set_attr(d.node, "pressed", dragging.is_some() && dragging == this);
+            self.ui
+                .set_attr(d.node, "hover", dragging.is_none() && hot == this);
+        }
     }
 
     /// The editor's rectangle in window pixels (the embed node).
@@ -1448,6 +1595,13 @@ impl Shell {
                 }
             }
             "quick_panel_cancel" => self.hide_overlay(),
+            "drag_tab_start" => {
+                if let Some(id) = a.args.get("id").and_then(Value::as_u64)
+                    && let Some(from) = self.session.window().group_of(id)
+                {
+                    self.tab_drag = Some(TabDrag { id, from });
+                }
+            }
             "input_panel_accept" => self.input_accept(),
             "input_panel_cancel" => self.close_input(),
             "open_file"
@@ -2206,6 +2360,122 @@ impl Shell {
         None
     }
 
+    /// The group whose cell contains the window point (tab bar or editor).
+    /// Unlike [`group_at_point`](Self::group_at_point) it ignores overlay
+    /// nodes, and the divider gaps belong to the group on their left / top.
+    fn group_cell_at(&self, pos: Point) -> Option<usize> {
+        let area = self.ui.rect(self.n.area)?;
+        if !area.contains(pos) {
+            return None;
+        }
+        let (x, y) = ((pos.x - area.x) / self.scale, (pos.y - area.y) / self.scale);
+        self.group_rects.iter().position(|r| {
+            r.is_some_and(|r| {
+                x >= r.x && x < r.right() + GROUP_GAP && y >= r.y && y < r.bottom() + GROUP_GAP
+            })
+        })
+    }
+
+    /// Follows a tab drag: where would the tab land if released at `(x, y)`?
+    fn update_tab_drop(&mut self, x: f32, y: f32) {
+        let Some(drag) = self.tab_drag else { return };
+        let pos = Point::new(x, y);
+        let target = self
+            .group_cell_at(pos)
+            .filter(|&g| g != drag.from)
+            .map(|group| {
+                let nodes = self.groups[group];
+                let over_bar = self
+                    .ui
+                    .rect(nodes.tabs)
+                    .is_some_and(|r| y >= r.y && y < r.bottom());
+                let index = over_bar
+                    .then(|| {
+                        let content = self.ui.content_rect(nodes.tabs)?;
+                        let bar = self.ui.widget::<TabBar>(nodes.tabs)?;
+                        Some(bar.insertion_index(x, content))
+                    })
+                    .flatten();
+                DropTarget { group, index }
+            });
+        self.set_tab_drop(target);
+    }
+
+    /// Sets the drop target and shows / moves / hides the indicator.
+    fn set_tab_drop(&mut self, target: Option<DropTarget>) {
+        if self.tab_drop == target && (target.is_none() == self.drop_node.is_none()) {
+            return;
+        }
+        self.tab_drop = target;
+        if let Some(n) = self.drop_node.take() {
+            self.ui.remove(n);
+        }
+        let Some(t) = target else { return };
+        let Some(area) = self.ui.rect(self.n.area) else {
+            return;
+        };
+        let nodes = self.groups[t.group];
+        let s = self.scale;
+        let rect = match t.index {
+            None => self.group_rects.get(t.group).copied().flatten(),
+            Some(i) => {
+                let content = self.ui.content_rect(nodes.tabs);
+                let bar = self.ui.rect(nodes.tabs);
+                match (content, bar, self.ui.widget::<TabBar>(nodes.tabs)) {
+                    (Some(c), Some(b), Some(w)) => {
+                        let x = w.boundary_x(i, c);
+                        Some(hl_ui::Rect::new(
+                            (x - area.x) / s - 1.0,
+                            (b.y - area.y) / s,
+                            2.0,
+                            b.h / s,
+                        ))
+                    }
+                    _ => None,
+                }
+            }
+        };
+        let Some(rect) = rect else { return };
+        let node = self
+            .ui
+            .add(
+                self.n.area,
+                if t.index.is_some() {
+                    "tab_drop_indicator"
+                } else {
+                    "tab_drop_overlay"
+                },
+                LayoutStyle {
+                    position: hl_ui::Position::Absolute(rect),
+                    ..LayoutStyle::default()
+                },
+                Container,
+            )
+            .expect("area");
+        self.drop_node = Some(node);
+    }
+
+    /// The target the tab drag would currently drop on, if any.
+    #[cfg(test)]
+    pub fn tab_drop_target(&self) -> Option<DropTarget> {
+        self.tab_drop
+    }
+
+    /// The button went up: drop the dragged tab into the target group.
+    fn finish_tab_drag(&mut self) {
+        let drag = self.tab_drag.take();
+        let target = self.tab_drop;
+        self.set_tab_drop(None);
+        if let (Some(d), Some(t)) = (drag, target)
+            && self.session.move_tab_to_group(d.id, t.group, t.index)
+        {
+            self.drain_session();
+            self.frame = None;
+            self.side_dirty = true;
+            self.follow = true;
+        }
+    }
+
     /// The splitter under the window point: `(vertical, grid line)`.
     fn splitter_at(&self, x: f32, y: f32) -> Option<(bool, usize)> {
         let area = self.ui.rect(self.n.area)?;
@@ -2261,12 +2531,17 @@ impl Shell {
     pub fn pointer_moved(&mut self, x: f32, y: f32) {
         self.ensure_layout();
         self.ed.mouse_pos = (x, y);
+        let hot = self.splitter.or_else(|| self.splitter_at(x, y));
+        self.update_divider_state(hot);
         if self.splitter.is_some() {
             self.drag_splitter(x, y);
             return;
         }
         self.ui.dispatch(&Event::PointerMove(Point::new(x, y)));
         self.process_actions();
+        if self.tab_drag.is_some() {
+            self.update_tab_drop(x, y);
+        }
         self.update_hover();
         if self.ed.minimap_drag {
             let (_, ly) = self.local((x, y));
@@ -2283,6 +2558,7 @@ impl Shell {
             self.frame = None;
         }
         self.ui.dispatch(&Event::PointerLeave);
+        self.update_divider_state(None);
     }
 
     /// True if the pointer at `(x, y)` is over the editor (text cursor).
@@ -2322,6 +2598,7 @@ impl Shell {
             && let Some(sp) = self.splitter_at(x, y)
         {
             self.splitter = Some(sp);
+            self.update_divider_state(Some(sp));
             return;
         }
         self.session.hide_popup();
@@ -2361,6 +2638,9 @@ impl Shell {
     /// A mouse button went up.
     pub fn pointer_up(&mut self, x: f32, y: f32, button: MouseButton, mods: Modifiers) {
         self.ensure_layout();
+        if button == MouseButton::Left && self.tab_drag.is_some() {
+            self.update_tab_drop(x, y);
+        }
         self.ui.dispatch(&Event::PointerUp {
             pos: Point::new(x, y),
             button,
@@ -2368,13 +2648,18 @@ impl Shell {
         });
         self.process_actions();
         if button == MouseButton::Left {
+            self.finish_tab_drag();
             self.splitter = None;
+            let hot = self.splitter_at(x, y);
+            self.update_divider_state(hot);
             self.end_drag();
         }
     }
 
     /// Stop any drag selection (button released or focus lost).
     pub fn end_drag(&mut self) {
+        self.tab_drag = None;
+        self.set_tab_drop(None);
         self.ed.drag = None;
         self.ed.minimap_drag = false;
         self.ed.autoscroll_last = None;
@@ -3657,6 +3942,220 @@ mod tests {
         f.s.paint();
         assert_eq!(f.s.session.window().active_group, 0);
         assert!(f.s.title().contains("b.txt"));
+    }
+
+    fn press(f: &mut Fx, x: f32, y: f32) {
+        f.s.pointer_down(x, y, MouseButton::Left, Modifiers::NONE);
+    }
+
+    fn release(f: &mut Fx, x: f32, y: f32) {
+        f.s.pointer_up(x, y, MouseButton::Left, Modifiers::NONE);
+    }
+
+    #[test]
+    fn dragging_a_tab_across_the_bar_reorders_it() {
+        let mut f = fx(FILES, false);
+        f.s.paint();
+        let r = f.s.ui.rect(f.s.groups[0].tabs).unwrap();
+        let y = r.y + r.h / 2.0;
+        press(&mut f, r.x + 30.0, y);
+        f.s.pointer_moved(r.x + 60.0, y);
+        f.s.pointer_moved(r.x + 150.0, y);
+        release(&mut f, r.x + 150.0, y);
+        f.s.paint();
+        assert_eq!(group_tabs(&f, 0), ["b.txt", "a.txt"]);
+    }
+
+    #[test]
+    fn dragging_an_unselected_tab_left_reorders_it() {
+        let mut f = fx(FILES, false);
+        f.s.paint();
+        let r = f.s.ui.rect(f.s.groups[0].tabs).unwrap();
+        let y = r.y + r.h / 2.0;
+        // b.txt is the second tab and not selected.
+        press(&mut f, r.x + 130.0, y);
+        f.s.pointer_moved(r.x + 100.0, y);
+        f.s.pointer_moved(r.x + 20.0, y);
+        release(&mut f, r.x + 20.0, y);
+        f.s.paint();
+        assert_eq!(group_tabs(&f, 0), ["b.txt", "a.txt"]);
+    }
+
+    /// Two columns: `b.txt` on the left, `a.txt` (focused) on the right.
+    fn split_fx() -> Fx {
+        let mut f = fx(FILES, false);
+        layout(&mut f, TWO_COLS);
+        f.run("move_to_group", json!({"group": 1}));
+        f.s.paint();
+        assert_eq!(group_tabs(&f, 0), ["b.txt"]);
+        assert_eq!(group_tabs(&f, 1), ["a.txt"]);
+        f
+    }
+
+    fn bar_y(f: &Fx, g: usize) -> f32 {
+        let r = f.s.ui.rect(f.s.groups[g].tabs).unwrap();
+        r.y + r.h / 2.0
+    }
+
+    #[test]
+    fn dragging_a_tab_onto_another_groups_tab_bar_inserts_it_there() {
+        let mut f = split_fx();
+        let (r0, r1) = (
+            f.s.ui.rect(f.s.groups[0].tabs).unwrap(),
+            f.s.ui.rect(f.s.groups[1].tabs).unwrap(),
+        );
+        assert!(f.s.tab_drop_target().is_none());
+        // Grab b.txt in the left bar, leave it, hover the left end of the
+        // right bar (before a.txt).
+        {
+            let y = bar_y(&f, 0);
+            press(&mut f, r0.x + 30.0, y);
+        }
+        f.s.pointer_moved(r0.x + 60.0, bar_y(&f, 0));
+        assert!(f.s.tab_drop_target().is_none(), "still over its own bar");
+        f.s.pointer_moved(r1.x + 10.0, bar_y(&f, 1));
+        assert_eq!(
+            f.s.tab_drop_target(),
+            Some(DropTarget {
+                group: 1,
+                index: Some(0)
+            })
+        );
+        assert!(f.s.drop_node.is_some(), "an insertion marker is shown");
+        // Past a.txt's midpoint: after it.
+        f.s.pointer_moved(r1.x + 70.0, bar_y(&f, 1));
+        assert_eq!(f.s.tab_drop_target().unwrap().index, Some(1));
+        f.s.pointer_moved(r1.x + 10.0, bar_y(&f, 1));
+        {
+            let y = bar_y(&f, 1);
+            release(&mut f, r1.x + 10.0, y);
+        }
+        f.s.paint();
+        assert!(f.s.tab_drop_target().is_none() && f.s.drop_node.is_none());
+        assert_eq!(group_tabs(&f, 1), ["b.txt", "a.txt"]);
+        assert_eq!(f.s.session.window().active_group, 1);
+        assert!(f.s.title().contains("b.txt"), "the moved tab is focused");
+    }
+
+    #[test]
+    fn dragging_a_tab_onto_another_groups_editor_appends_it() {
+        let mut f = split_fx();
+        let r0 = f.s.ui.rect(f.s.groups[0].tabs).unwrap();
+        let e1 = group_rect(&f, 1);
+        {
+            let y = bar_y(&f, 0);
+            press(&mut f, r0.x + 30.0, y);
+        }
+        f.s.pointer_moved(r0.x + 60.0, bar_y(&f, 0));
+        f.s.pointer_moved(e1.x + 50.0, e1.y + 80.0);
+        assert_eq!(
+            f.s.tab_drop_target(),
+            Some(DropTarget {
+                group: 1,
+                index: None
+            })
+        );
+        assert!(f.s.drop_node.is_some(), "the target group is highlighted");
+        release(&mut f, e1.x + 50.0, e1.y + 80.0);
+        f.s.paint();
+        assert_eq!(group_tabs(&f, 1), ["a.txt", "b.txt"]);
+        assert!(f.s.title().contains("b.txt"));
+        assert_eq!(f.s.session.window().active_group, 1);
+        assert!(f.s.drop_node.is_none());
+    }
+
+    #[test]
+    fn dropping_a_tab_on_its_own_groups_editor_does_nothing() {
+        let mut f = split_fx();
+        let r1 = f.s.ui.rect(f.s.groups[1].tabs).unwrap();
+        let e1 = group_rect(&f, 1);
+        {
+            let y = bar_y(&f, 1);
+            press(&mut f, r1.x + 30.0, y);
+        }
+        f.s.pointer_moved(r1.x + 60.0, bar_y(&f, 1));
+        f.s.pointer_moved(e1.x + 50.0, e1.y + 80.0);
+        assert!(f.s.tab_drop_target().is_none());
+        assert!(f.s.drop_node.is_none());
+        release(&mut f, e1.x + 50.0, e1.y + 80.0);
+        f.s.paint();
+        assert_eq!(group_tabs(&f, 1), ["a.txt"]);
+        assert_eq!(group_tabs(&f, 0), ["b.txt"]);
+    }
+
+    #[test]
+    fn leaving_every_group_cancels_the_drop() {
+        let mut f = split_fx();
+        let r1 = f.s.ui.rect(f.s.groups[1].tabs).unwrap();
+        let r0 = f.s.ui.rect(f.s.groups[0].tabs).unwrap();
+        {
+            let y = bar_y(&f, 0);
+            press(&mut f, r0.x + 30.0, y);
+        }
+        f.s.pointer_moved(r0.x + 60.0, bar_y(&f, 0));
+        f.s.pointer_moved(r1.x + 10.0, bar_y(&f, 1));
+        assert!(f.s.tab_drop_target().is_some());
+        f.s.pointer_moved(5.0, 690.0);
+        assert!(f.s.tab_drop_target().is_none());
+        release(&mut f, 5.0, 690.0);
+        f.s.paint();
+        assert_eq!(group_tabs(&f, 0), ["b.txt"]);
+        assert_eq!(group_tabs(&f, 1), ["a.txt"]);
+    }
+
+    #[test]
+    fn move_to_group_in_the_tab_context_menu() {
+        let mut f = split_fx();
+        let id = f.s.session.window().groups[0].sheets[0];
+        let entries = f.s.session.tab_menu_entries(id);
+        let sub = entries
+            .iter()
+            .find(|e| e.caption == "Move to Group")
+            .unwrap();
+        let captions: Vec<_> = sub.children.iter().map(|e| e.caption.clone()).collect();
+        assert_eq!(captions, ["Group 2"], "only the other groups are listed");
+        let c = &sub.children[0];
+        f.run(c.command.as_deref().unwrap(), c.args.clone());
+        f.s.paint();
+        assert_eq!(group_tabs(&f, 1), ["a.txt", "b.txt"]);
+        assert_eq!(f.s.session.window().active_group, 1);
+        // The existing shortcut command still moves the active tab.
+        f.run("move_to_group", json!({"group": 0}));
+        f.s.paint();
+        assert_eq!(group_tabs(&f, 0).last().map(String::as_str), Some("b.txt"));
+    }
+
+    #[test]
+    fn interior_splitters_get_a_visible_themed_divider() {
+        let mut f = fx(FILES, false);
+        assert!(f.s.dividers.is_empty(), "a single group has no divider");
+        layout(&mut f, GRID);
+        assert_eq!(f.s.dividers.len(), 2, "one column and one row splitter");
+        for d in f.s.dividers.clone() {
+            let r = f.s.ui.rect(d.node).unwrap();
+            if d.vertical {
+                assert!(r.w == 1.0 && r.h > 100.0, "{r:?}");
+            } else {
+                assert!(r.h == 1.0 && r.w > 100.0, "{r:?}");
+            }
+        }
+        layout(&mut f, TWO_COLS);
+        assert_eq!(f.s.dividers.len(), 1);
+        // Hovering brightens it, dragging presses it.
+        let area = f.s.ui.rect(f.s.n.area).unwrap();
+        let (x, y) = (area.x + area.w * 0.5, area.y + 100.0);
+        f.s.pointer_moved(x, y);
+        let n = f.s.dividers[0].node;
+        assert!(f.s.ui.attrs(n).unwrap().has("hover"));
+        f.s.pointer_down(x, y, MouseButton::Left, Modifiers::NONE);
+        assert!(f.s.ui.attrs(n).unwrap().has("pressed"));
+        f.s.pointer_up(x, y, MouseButton::Left, Modifiers::NONE);
+        assert!(!f.s.ui.attrs(n).unwrap().has("pressed"));
+        layout(
+            &mut f,
+            r#"{"cols": [0.0, 1.0], "rows": [0.0, 1.0], "cells": [[0,0,1,1]]}"#,
+        );
+        assert!(f.s.dividers.is_empty());
     }
 
     #[test]

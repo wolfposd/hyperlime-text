@@ -12,6 +12,7 @@ mod file_format;
 mod files;
 mod find_ops;
 mod frame;
+mod headless;
 mod highlight_worker;
 mod hot_exit;
 mod input_panel;
@@ -29,6 +30,7 @@ mod session;
 mod shell;
 mod sidebar_ops;
 mod snapshot;
+mod startup;
 mod theme;
 mod window;
 mod workspace;
@@ -57,6 +59,8 @@ fn real_main() -> Result<(), String> {
     let mut settings = serde_json::Map::new();
     let mut preedit = None;
     let mut type_text = None;
+    let mut dump_session = false;
+    let mut headless_edit = None;
     while let Some(a) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match a.as_str() {
@@ -80,6 +84,11 @@ fn real_main() -> Result<(), String> {
             "--type" => type_text = Some(value("--type")?),
             // Hidden: render as if TEXT were being composed (for testing).
             "--preedit" => preedit = Some(value("--preedit")?),
+            // Hidden: window-less hot exit checks, see `headless`.
+            "--dump-session" => dump_session = true,
+            "--headless-edit" => {
+                headless_edit = Some(snapshot::parse_commands(&value("--headless-edit")?)?);
+            }
             s if app_event::is_psn_arg(s) => {}
             s if s.starts_with("--") => return Err(format!("unknown option {s}\n{USAGE}")),
             _ => paths.push(app::path_arg(&a)),
@@ -98,18 +107,21 @@ fn real_main() -> Result<(), String> {
             preedit,
         });
     }
-    // Without anything to open the last session comes back (hot exit).
-    let bare = paths.is_empty() && folders.is_empty() && projects.is_empty();
-    let mut session =
-        session::Session::with_args(paths::DataDirs::from_env(), &paths, &folders, true)?;
-    for p in &projects {
-        session.open_in_window_or_new(p);
+    let launch = startup::Launch::classify(&paths, &folders, &projects);
+    if dump_session {
+        return headless::dump(paths::DataDirs::from_env(), &launch);
     }
-    let restore = if bare && session.persist_enabled() {
+    if let Some(commands) = headless_edit {
+        return headless::edit(paths::DataDirs::from_env(), &launch, &commands);
+    }
+    // The last session always comes back (hot exit); the arguments are
+    // opened on top of it, see `startup`.
+    let session = session::Session::with_args(paths::DataDirs::from_env(), &[], &[], true)?;
+    let restore = if session.persist_enabled() {
         hot_exit::read(session.dirs())
     } else {
         None
     };
-    app::run(session, restore);
+    app::run(session, restore, launch);
     Ok(())
 }

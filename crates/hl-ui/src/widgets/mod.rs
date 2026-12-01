@@ -38,6 +38,34 @@ impl Widget for Container {
     widget_any!();
 }
 
+/// The thin divider between two panes (class `splitter_control`).
+///
+/// The theme colours it through the usual background layers (`layer0.tint`,
+/// with `hover` / `pressed` attribute rules). When the theme gives the node no
+/// layer at all it paints a fallback line: the foreground at about 20%
+/// alpha, brighter while hovered or pressed.
+#[derive(Debug, Default)]
+pub struct Splitter;
+
+impl Widget for Splitter {
+    fn paint(&self, cx: &mut PaintCx<'_>) {
+        if !cx.style.layers.is_empty() {
+            return;
+        }
+        let alpha = if cx.attrs.has("pressed") {
+            160
+        } else if cx.attrs.has("hover") {
+            100
+        } else {
+            51
+        };
+        let color = cx.text_style().color.with_alpha(alpha);
+        cx.list.rect(cx.rect, color);
+    }
+
+    widget_any!();
+}
+
 /// A region painted by someone else (an editor text view): fills `bg`, then
 /// emits [`DrawCmd::Embed`] for its rectangle. It is focusable so a click
 /// moves focus to it, and it handles no events itself: the app asks

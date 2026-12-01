@@ -227,19 +227,40 @@ pub fn tab_menu(
     index: usize,
     count: usize,
     has_path: bool,
+    groups: usize,
+    group: usize,
 ) -> Vec<Entry> {
     let by_id = json!({ "id": id });
-    vec![
+    let mut entries = vec![
         Entry::item("Close", "close_tab", by_id.clone())
             .with_shortcut(shortcuts.text("close", &json!({}))),
         Entry::item("Close Other Tabs", "close_others", by_id.clone()).enabled(count > 1),
         Entry::item("Close Tabs to the Right", "close_to_right", by_id.clone())
             .enabled(index + 1 < count),
         Entry::separator(),
+    ];
+    if groups > 1 {
+        // "Move to Group ›": the other groups, numbered like the
+        // ctrl+shift+1..4 shortcuts.
+        let others = (0..groups)
+            .filter(|&g| g != group)
+            .map(|g| {
+                Entry::item(
+                    &format!("Group {}", g + 1),
+                    "move_to_group",
+                    json!({ "id": id, "group": g }),
+                )
+            })
+            .collect();
+        entries.push(Entry::submenu("Move to Group", others));
+        entries.push(Entry::separator());
+    }
+    entries.push(
         Entry::item("New File", "new_file", json!({}))
             .with_shortcut(shortcuts.text("new_file", &json!({}))),
-        Entry::item("Reveal in Side Bar", "reveal_in_side_bar", by_id).enabled(has_path),
-    ]
+    );
+    entries.push(Entry::item("Reveal in Side Bar", "reveal_in_side_bar", by_id).enabled(has_path));
+    entries
 }
 
 /// The sidebar context menu for `target`: a folder (`is_dir`) or a file;
@@ -542,7 +563,7 @@ mod tests {
     fn tab_menu_enables_by_position() {
         let km = Keymap::hyperlime_default(Platform::Osx);
         let sc = shortcuts(&km);
-        let es = tab_menu(&sc, 7, 0, 3, true);
+        let es = tab_menu(&sc, 7, 0, 3, true, 1, 0);
         assert_eq!(
             captions(&es),
             [
@@ -557,10 +578,22 @@ mod tests {
         assert!(es.iter().filter(|e| !e.separator).all(|e| e.enabled));
         assert_eq!(es[0].args, json!({"id": 7}));
         assert_eq!(es[0].shortcut.as_deref(), Some("\u{2318}W"));
-        let last = tab_menu(&sc, 7, 2, 3, false);
+        let last = tab_menu(&sc, 7, 2, 3, false, 1, 0);
         assert!(!last[2].enabled && !last[5].enabled && last[1].enabled);
-        let only = tab_menu(&sc, 7, 0, 1, true);
+        let only = tab_menu(&sc, 7, 0, 1, true, 1, 0);
         assert!(!only[1].enabled && !only[2].enabled);
+    }
+
+    #[test]
+    fn tab_menu_lists_the_other_groups() {
+        let km = Keymap::hyperlime_default(Platform::Osx);
+        let sc = shortcuts(&km);
+        let es = tab_menu(&sc, 7, 0, 3, true, 3, 1);
+        let sub = es.iter().find(|e| e.caption == "Move to Group").unwrap();
+        assert!(sub.is_submenu());
+        assert_eq!(captions(&sub.children), ["Group 1", "Group 3"]);
+        assert_eq!(sub.children[1].command.as_deref(), Some("move_to_group"));
+        assert_eq!(sub.children[1].args, json!({"id": 7, "group": 2}));
     }
 
     #[test]

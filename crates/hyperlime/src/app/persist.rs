@@ -11,10 +11,8 @@ use super::{App, WindowState};
 use crate::app_event;
 use crate::hot_exit::SessionFile;
 use crate::session::Session;
+use crate::startup::{self, Launch};
 use crate::workspace::{Geometry, WindowSnapshot};
-
-/// Smallest window size a stored geometry may restore.
-const MIN_RESTORED: f64 = 200.0;
 
 impl WindowState {
     /// Where the window is, in logical pixels.
@@ -30,15 +28,6 @@ impl WindowState {
             h: size.height,
         })
     }
-}
-
-/// A stored geometry that is worth restoring (sane size).
-pub(super) fn usable(g: Option<Geometry>) -> Option<Geometry> {
-    g.filter(|g| {
-        g.w >= MIN_RESTORED
-            && g.h >= MIN_RESTORED
-            && [g.x, g.y, g.w, g.h].iter().all(|v| v.is_finite())
-    })
 }
 
 impl App {
@@ -70,7 +59,11 @@ impl App {
                 snap
             })
             .collect();
-        SessionFile::new(windows)
+        let mut file = SessionFile::new(windows);
+        file.focused = self
+            .target_window()
+            .map(|i| i.min(self.windows.len().saturating_sub(1)));
+        file
     }
 
     /// Quit: saves the session file and every project window's workspace.
@@ -82,19 +75,12 @@ impl App {
             return;
         }
         let file = self.snapshot_all();
-        if let Some(dirs) = self.windows.first().map(|w| w.shell.session.dirs().clone()) {
-            self.autosave.save_now(&dirs, &file);
-        }
+        self.autosave.save_now(&file);
     }
 
-    /// Records the state at start-up as already saved, so an untouched start
-    /// leaves the previous session file alone.
-    pub(super) fn set_autosave_baseline(&mut self) {
-        let file = self.snapshot_all();
-        self.autosave.set_baseline(&file);
-    }
-
-    /// Saves the session if the timer ran out and something changed.
+    /// Saves the session if the debounce or the periodic timer ran out and
+    /// something changed. The snapshot is taken here; the file is written on
+    /// a background thread.
     pub(super) fn autosave_tick(&mut self, now: Instant) {
         if !self.autosave.due(now) || self.windows.is_empty() {
             return;
@@ -105,44 +91,47 @@ impl App {
             return;
         }
         let file = self.snapshot_all();
-        let dirs = self.windows[0].shell.session.dirs().clone();
-        if self.autosave.save_if_changed(&dirs, &file, now) {
+        if self.autosave.save_if_changed(&file, now) {
             app_event::log("session saved");
         }
     }
 
-    /// Opens the windows of the last session (`first` is the one the app
-    /// started with); with no stored session just `first`.
+    /// Opens the windows of the last session and then what the command line
+    /// asked for (see [`crate::startup`]); `first` is the session the app
+    /// started with.
     pub(super) fn open_initial_windows(
         &mut self,
         el: &ActiveEventLoop,
-        mut first: Session,
+        first: Session,
         restore: Option<SessionFile>,
+        launch: &Launch,
     ) {
-        let mut rest = Vec::new();
-        let mut geometry = None;
-        if let Some(file) = restore {
-            let mut windows = file.windows.into_iter();
-            if let Some(w0) = windows.next() {
-                first.restore_window(&w0);
-                geometry = usable(w0.geometry);
-                rest = windows.collect();
+        let baseline = restore.clone();
+        let st = startup::start(first, restore, launch);
+        let mut focused_id = None;
+        for (i, o) in st.windows.into_iter().enumerate() {
+            let id = self.create_window(el, o.session, None, o.geometry);
+            if i == st.focused {
+                focused_id = Some(id);
             }
         }
-        self.create_window(el, first, None, geometry);
-        for snap in rest {
-            match self.windows[0].shell.session.new_window_session() {
-                Ok(mut s) => {
-                    s.restore_window(&snap);
-                    self.create_window(el, s, None, usable(snap.geometry));
-                }
-                Err(e) => app_event::log(&format!("restore window: {e}")),
-            }
-        }
+        self.last_focused = focused_id.or(self.last_focused);
         self.sync_window_counts();
-        self.set_autosave_baseline();
-        // Requests the first session queued while it was built (extra
-        // project files on the command line).
-        self.after_input(el, 0);
+        // An untouched start leaves the previous session file alone; what
+        // the command line changed is saved soon.
+        match baseline {
+            Some(b) => self.autosave.set_baseline(&b),
+            None => {
+                let file = self.snapshot_all();
+                self.autosave.set_baseline(&file);
+            }
+        }
+        if !launch.is_empty() {
+            self.autosave.mark_changed(Instant::now());
+        }
+        // Requests the first session queued while it was built.
+        for i in 0..self.windows.len() {
+            self.after_input(el, i);
+        }
     }
 }
