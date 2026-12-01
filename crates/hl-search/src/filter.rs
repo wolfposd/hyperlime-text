@@ -57,14 +57,20 @@ struct Matcher {
 
 impl Matcher {
     fn new(token: &str) -> Option<Matcher> {
+        // Glob patterns and globset's candidate normalization use `/` on
+        // every platform, so convert Windows separators in the token.
+        #[cfg(not(unix))]
+        let token: &str = &token.replace('\\', "/");
         let (body, dir) = match token.strip_suffix('/') {
             Some(b) if !b.is_empty() => (b, true),
             _ => (token, false),
         };
-        let absolute = body.starts_with('/');
+        // Absolute on the host platform: `/...` everywhere, plus `C:\...`,
+        // `C:/...` and UNC paths on Windows.
+        let absolute = body.starts_with('/') || Path::new(body).is_absolute();
         let has_slash = body.contains('/');
         let (kind, pattern) = if dir || has_slash {
-            let abs = body.starts_with('/') || body.starts_with("**");
+            let abs = absolute || body.starts_with("**");
             let body = body.strip_prefix("./").unwrap_or(body);
             let p = if abs {
                 body.to_string()
