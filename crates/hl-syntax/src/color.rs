@@ -35,6 +35,17 @@ pub(crate) fn parse_with(s: &str, vars: &dyn Vars, depth: u32) -> Result<Rgba, S
     if s.is_empty() {
         return Err("empty colour".into());
     }
+    // Real-world schemes leave trailing parentheses off (for example
+    // `color(var(a) blend(#000 92%)`); close them at the outermost level.
+    let closed;
+    let s = if depth == 0
+        && let Some(missing) = unclosed_parens(s)
+    {
+        closed = format!("{s}{}", ")".repeat(missing));
+        closed.as_str()
+    } else {
+        s
+    };
     if s.starts_with('#') {
         return Rgba::from_hex(s).ok_or_else(|| format!("invalid hex colour '{s}'"));
     }
@@ -53,6 +64,20 @@ pub(crate) fn parse_with(s: &str, vars: &dyn Vars, depth: u32) -> Result<Rgba, S
         };
     }
     named(s).ok_or_else(|| format!("unknown colour '{s}'"))
+}
+
+/// How many `)` are missing at the end of `s`, if any (never when a `)`
+/// has no matching `(`).
+fn unclosed_parens(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for c in s.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+    (depth > 0).then_some(depth)
 }
 
 /// True if the `(` at `open` is closed by the final char of `s`.
@@ -645,9 +670,22 @@ mod tests {
         assert!(parse_color("color()").is_err());
         assert!(parse_color("color(red frob(1))").is_err());
         assert!(parse_color("color(red alpha(abc))").is_err());
-        assert!(parse_color("color(red alpha(0.5)").is_err());
+        assert!(parse_color("color(red alpha(0.5)))").is_err());
         assert!(parse_color("var(x)").is_err());
         assert!(parse_color("frob(1 2 3)").is_err());
         assert!(parse_color("rgb(1 2 3) x").is_err());
+    }
+
+    #[test]
+    fn missing_closing_parens_are_added() {
+        assert_eq!(
+            parse_color("color(red alpha(0.5)"),
+            parse_color("color(red alpha(0.5))")
+        );
+        assert_eq!(
+            parse_color("color(#fff blend(#000 50%"),
+            parse_color("color(#fff blend(#000 50%))")
+        );
+        assert!(parse_color("rgb(1 2 3))").is_err());
     }
 }

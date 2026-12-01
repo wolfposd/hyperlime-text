@@ -39,3 +39,7 @@ See [PLAN.md](PLAN.md) for the architecture and roadmap.
 ## Licence
 
 MIT. See [LICENSE](LICENSE).
+
+Bundled third-party files:
+
+- `crates/hyperlime/assets/Xcode Colors/`: the Xcode Colors colour schemes by Koen Lageveen ([braver/XcodeColors](https://github.com/braver/XcodeColors)), MIT. See the `LICENSE` file in that folder.
