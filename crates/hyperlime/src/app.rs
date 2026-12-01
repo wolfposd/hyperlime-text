@@ -14,6 +14,17 @@
 //! when the last window closes (macOS apps usually keep running without
 //! windows; that is not implemented).
 //!
+//! # Dragging a tab to another window
+//!
+//! The source window's shell reports a tab drag ([`Shell::tab_drag_id`]);
+//! from then on every pointer event (in the source, which keeps the mouse
+//! capture, or in any other window) is turned into a logical screen point
+//! and given to [`crate::tab_drag::decide`] together with the visible
+//! windows in focus order. Over another window that window shows the drop
+//! indicator ([`Shell::foreign_tab_hover`]); on release the tab is moved
+//! there ([`Session::move_doc_to_group`]) or, over no window, torn off into
+//! a new window. Escape cancels (the shell abandons its drag).
+//!
 //! IME: `set_ime_allowed(true)`; `Ime::Commit` inserts text and the IME
 //! candidate window follows the caret. The pre-edit (marked) text is drawn
 //! inline at every caret (see [`Preedit`]) and cleared on commit, an empty
@@ -48,6 +59,7 @@ use crate::keymap::{self, press_from_event};
 use crate::menus::MenuBar;
 use crate::session::{AppRequest, Session};
 use crate::shell::Shell;
+use crate::tab_drag::{self, Outcome, WinGeom};
 
 mod persist;
 
@@ -86,6 +98,18 @@ struct WindowState {
     cursor: CursorIcon,
 }
 
+/// Two distinct elements of a slice, mutably.
+fn two_mut<T>(v: &mut [T], i: usize, j: usize) -> (&mut T, &mut T) {
+    assert_ne!(i, j);
+    if i < j {
+        let (a, b) = v.split_at_mut(j);
+        (&mut a[i], &mut b[0])
+    } else {
+        let (a, b) = v.split_at_mut(i);
+        (&mut b[0], &mut a[j])
+    }
+}
+
 struct App {
     /// The open windows, in creation order (the first is the "first
     /// window" CLI arguments opened in).
@@ -94,6 +118,13 @@ struct App {
     initial: Option<Session>,
     /// The most recently focused window (Finder opens go there).
     last_focused: Option<WindowId>,
+    /// Every window, most recently focused first (the stacking order the
+    /// tab drag uses to pick the window under the pointer).
+    focus_order: Vec<WindowId>,
+    /// The window a tab is being dragged out of, while the drag lasts.
+    drag_src: Option<WindowId>,
+    /// The other window currently showing a drop indicator.
+    drag_hover: Option<WindowId>,
     proxy: EventLoopProxy<AppEvent>,
     /// The session of the last run, restored when the first window opens.
     restore: Option<SessionFile>,
@@ -125,6 +156,9 @@ pub fn run(session: Session, restore: Option<SessionFile>, launch: crate::startu
         windows: Vec::new(),
         initial: Some(session),
         last_focused: None,
+        focus_order: Vec::new(),
+        drag_src: None,
+        drag_hover: None,
         proxy,
         restore,
         launch,
@@ -184,6 +218,48 @@ impl WindowState {
 
     fn request_redraw(&self) {
         self.gfx.window.request_redraw();
+    }
+
+    /// The logical screen position of the client area.
+    fn client_origin(&self) -> Option<(f64, f64)> {
+        let w = &self.gfx.window;
+        let p: LogicalPosition<f64> = w.inner_position().ok()?.to_logical(w.scale_factor());
+        Some((p.x, p.y))
+    }
+
+    /// A window-local physical position as a logical screen point.
+    fn screen_point(&self, local: (f32, f32)) -> Option<(f64, f64)> {
+        Some(tab_drag::screen_point(
+            self.client_origin()?,
+            self.gfx.window.scale_factor(),
+            local,
+        ))
+    }
+
+    /// The window's rectangles in logical screen space; `None` while it is
+    /// minimised or hidden.
+    fn geom(&self) -> Option<WinGeom<WindowId>> {
+        let w = &self.gfx.window;
+        if w.is_minimized() == Some(true) || w.is_visible() == Some(false) {
+            return None;
+        }
+        let sf = w.scale_factor();
+        let rect = |p: PhysicalPosition<i32>, s: PhysicalSize<u32>| {
+            let p: LogicalPosition<f64> = p.to_logical(sf);
+            let s: LogicalSize<f64> = s.to_logical(sf);
+            tab_drag::Rect {
+                x: p.x,
+                y: p.y,
+                w: s.width,
+                h: s.height,
+            }
+        };
+        Some(WinGeom {
+            key: w.id(),
+            outer: rect(w.outer_position().ok()?, w.outer_size()),
+            client: rect(w.inner_position().ok()?, w.inner_size()),
+            scale: sf,
+        })
     }
 
     fn handle_key(&mut self, ev: &KeyEvent) {
@@ -302,6 +378,190 @@ impl App {
             })
     }
 
+    /// Makes `id` the most recently focused window.
+    fn note_focus(&mut self, id: WindowId) {
+        self.last_focused = Some(id);
+        self.focus_order.retain(|&w| w != id);
+        self.focus_order.insert(0, id);
+    }
+
+    /// The visible windows, topmost (most recently focused) first.
+    fn geoms(&self) -> Vec<WinGeom<WindowId>> {
+        let mut order = self.focus_order.clone();
+        let missing: Vec<WindowId> = self
+            .windows
+            .iter()
+            .map(WindowState::id)
+            .filter(|id| !order.contains(id))
+            .collect();
+        order.extend(missing);
+        order
+            .into_iter()
+            .filter_map(|id| self.windows[self.index_of(id)?].geom())
+            .collect()
+    }
+
+    /// Whether the drag source still has its tab drag going.
+    fn drag_active(&self) -> bool {
+        self.drag_src
+            .and_then(|id| self.index_of(id))
+            .is_some_and(|i| self.windows[i].shell.tab_drag_id().is_some())
+    }
+
+    /// Drops every cross-window drag indicator and forgets the drag.
+    fn end_cross_drag(&mut self) {
+        self.drag_src = None;
+        if let Some(h) = self.drag_hover.take()
+            && let Some(i) = self.index_of(h)
+        {
+            self.windows[i].shell.foreign_tab_hover(None);
+            self.windows[i].request_redraw();
+        }
+    }
+
+    /// Called after pointer or key input in window `id`: follows a tab drag
+    /// across windows (shows the drop indicator in the window under the
+    /// pointer, hides it in the others).
+    fn track_tab_drag(&mut self, id: WindowId) {
+        let Some(i) = self.index_of(id) else { return };
+        if self.drag_src.is_none() && self.windows[i].shell.tab_drag_id().is_some() {
+            self.drag_src = Some(id);
+        }
+        let Some(src) = self.drag_src else { return };
+        if !self.drag_active() {
+            // Cancelled (Escape, focus loss) or finished.
+            self.end_cross_drag();
+            return;
+        }
+        let Some(p) = self.windows[i].screen_point(self.windows[i].mouse_pos) else {
+            return;
+        };
+        let geoms = self.geoms();
+        let target = match tab_drag::decide(src, &geoms, p) {
+            Outcome::MoveTo(k) => Some(k),
+            _ => None,
+        };
+        if self.drag_hover != target
+            && let Some(old) = self.drag_hover.take()
+            && let Some(oi) = self.index_of(old)
+        {
+            self.windows[oi].shell.foreign_tab_hover(None);
+            self.windows[oi].request_redraw();
+        }
+        if let Some(t) = target
+            && let Some(g) = geoms.iter().find(|g| g.key == t)
+            && let Some(ti) = self.index_of(t)
+        {
+            let local = tab_drag::to_local(g, p);
+            self.windows[ti].shell.foreign_tab_hover(Some(local));
+            self.windows[ti].request_redraw();
+            self.drag_hover = Some(t);
+            // The source's own groups must not light up under the
+            // covering window.
+            if let Some(si) = self.index_of(src) {
+                self.windows[si].shell.foreign_tab_hover(None);
+                self.windows[si].request_redraw();
+            }
+        }
+    }
+
+    /// The mouse button went up at window `id` during a tab drag. True if
+    /// the app took the drop (another window or a new window); false when it
+    /// stays inside the source window (the shell handles that itself).
+    fn release_tab_drag(&mut self, el: &ActiveEventLoop, id: WindowId) -> bool {
+        let (Some(src), Some(i)) = (self.drag_src, self.index_of(id)) else {
+            return false;
+        };
+        let Some(si) = self.index_of(src) else {
+            return false;
+        };
+        let Some(drag_id) = self.windows[si].shell.tab_drag_id() else {
+            return false;
+        };
+        let Some(p) = self.windows[i].screen_point(self.windows[i].mouse_pos) else {
+            return false;
+        };
+        let geoms = self.geoms();
+        let outcome = tab_drag::decide(src, &geoms, p);
+        if outcome == Outcome::InSource && src == id {
+            return false;
+        }
+        // Take the drag away from the shell and let its tab bar let go of
+        // the pointer (its reorder is suppressed).
+        let sw = &mut self.windows[si];
+        sw.shell.abandon_tab_drag();
+        let (x, y) = sw.mouse_pos;
+        sw.shell
+            .pointer_up(x, y, UiButton::Left, keymap::modifiers(sw.modifiers));
+        match outcome {
+            Outcome::InSource => {}
+            Outcome::MoveTo(dst) => {
+                if let (Some(g), Some(di)) =
+                    (geoms.iter().find(|g| g.key == dst), self.index_of(dst))
+                    && di != si
+                {
+                    let local = tab_drag::to_local(g, p);
+                    let (a, b) = two_mut(&mut self.windows, si, di);
+                    b.shell.foreign_tab_hover(Some(local));
+                    let target = b.shell.tab_drop_target();
+                    b.shell.foreign_tab_hover(None);
+                    let (group, index) = target.map_or((None, None), |t| (Some(t.group), t.index));
+                    if a.shell
+                        .session
+                        .move_doc_to_group(drag_id, &mut b.shell.session, group, index)
+                        .is_some()
+                    {
+                        a.shell.tabs_changed();
+                        b.shell.tabs_changed();
+                        a.request_redraw();
+                        b.request_redraw();
+                        b.gfx.window.focus_window();
+                        self.note_focus(dst);
+                    }
+                }
+            }
+            Outcome::TearOff(at) => self.tear_off(el, si, drag_id, at),
+        }
+        self.end_cross_drag();
+        self.autosave.mark_changed(Instant::now());
+        self.sync_menus();
+        true
+    }
+
+    /// Moves tab `doc` of the window at `si` into a new window whose title
+    /// bar opens under the screen point `at`.
+    fn tear_off(
+        &mut self,
+        el: &ActiveEventLoop,
+        si: usize,
+        doc: crate::window::DocId,
+        at: (f64, f64),
+    ) {
+        let src = &mut self.windows[si];
+        let sf = src.gfx.window.scale_factor();
+        let size: LogicalSize<f64> = src.gfx.window.inner_size().to_logical(sf);
+        let src_id = src.id();
+        let mut session = match src.shell.session.new_window_session() {
+            Ok(s) => s,
+            Err(e) => {
+                app_event::log(&format!("new window: {e}"));
+                return;
+            }
+        };
+        if src
+            .shell
+            .session
+            .move_doc_to_group(doc, &mut session, None, None)
+            .is_none()
+        {
+            return;
+        }
+        src.shell.tabs_changed();
+        src.request_redraw();
+        let geometry = tab_drag::tear_off_geometry(at, (size.width, size.height));
+        self.create_window(el, session, Some(src_id), Some(geometry));
+    }
+
     /// Creates a window (surface, renderers, shell) around `session`.
     fn create_window(
         &mut self,
@@ -381,7 +641,7 @@ impl App {
         };
         ws.request_redraw();
         self.windows.push(ws);
-        self.last_focused = Some(id);
+        self.note_focus(id);
         self.sync_window_counts();
         id
     }
@@ -484,8 +744,17 @@ impl App {
             self.windows.remove(i);
             self.sync_window_counts();
         }
+        self.focus_order.retain(|&w| w != id);
+        if self.drag_src == Some(id) || self.drag_hover == Some(id) {
+            self.drag_src = None;
+            self.drag_hover = None;
+        }
         if self.last_focused == Some(id) {
-            self.last_focused = self.windows.first().map(WindowState::id);
+            self.last_focused = self
+                .focus_order
+                .first()
+                .copied()
+                .or_else(|| self.windows.first().map(WindowState::id));
         }
         if self.windows.is_empty() {
             el.exit();
@@ -583,7 +852,7 @@ impl ApplicationHandler<AppEvent> for App {
                 return;
             }
             WindowEvent::Focused(true) => {
-                self.last_focused = Some(id);
+                self.note_focus(id);
                 self.autosave.mark_changed(Instant::now());
                 self.sync_menus();
                 return;
@@ -608,6 +877,7 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::ModifiersChanged(m) => w.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 w.handle_key(&event);
+                self.track_tab_drag(id);
                 self.autosave.mark_changed(Instant::now());
                 self.after_input(el, idx);
                 self.sync_menus();
@@ -628,6 +898,7 @@ impl ApplicationHandler<AppEvent> for App {
                 w.mouse_pos = (position.x as f32, position.y as f32);
                 w.shell.pointer_moved(w.mouse_pos.0, w.mouse_pos.1);
                 w.update_cursor();
+                self.track_tab_drag(id);
                 self.after_input(el, idx);
             }
             WindowEvent::CursorLeft { .. } => {
@@ -636,6 +907,13 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let Some(b) = ui_button(button) else { return };
+                if state == ElementState::Released
+                    && b == UiButton::Left
+                    && self.release_tab_drag(el, id)
+                {
+                    return;
+                }
+                let w = &mut self.windows[idx];
                 let mods = keymap::modifiers(w.modifiers);
                 let (x, y) = w.mouse_pos;
                 match state {

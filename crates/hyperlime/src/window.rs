@@ -285,6 +285,24 @@ impl Window {
         }
     }
 
+    /// Open `id` as a permanent tab in group `group` (the active one if
+    /// `None`) at position `at` (clamped; right of the group's selected tab
+    /// if `None`), select it and focus that group.
+    pub fn add_sheet_to(&mut self, id: DocId, group: Option<usize>, at: Option<usize>) {
+        if let Some(g) = group.filter(|&g| g < self.groups.len()) {
+            self.active_group = g;
+        }
+        match at {
+            None => self.add_sheet(id, false),
+            Some(at) => {
+                let g = self.group_mut();
+                let at = at.min(g.sheets.len());
+                g.sheets.insert(at, id);
+                g.active = Some(id);
+            }
+        }
+    }
+
     /// Put `id` in the place of `old` (used to swap a preview for another).
     pub fn replace_sheet(&mut self, old: DocId, id: DocId, transient: bool) {
         for g in &mut self.groups {

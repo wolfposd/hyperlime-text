@@ -357,8 +357,12 @@ pub struct Shell {
     divider_rects: Vec<hl_ui::Rect>,
     /// A tab drag in progress (announced by the tab bar).
     tab_drag: Option<TabDrag>,
-    /// Where the dragged tab would be dropped (another group).
+    /// Where the dragged tab would be dropped (another group, or this
+    /// window when the tab comes from another window).
     tab_drop: Option<DropTarget>,
+    /// The tab drag was cancelled or handed to another window: the tab bar
+    /// still holds the pointer, so its `move_tab` at the release is ignored.
+    tab_drag_abandoned: bool,
     /// The drop indicator node.
     drop_node: Option<NodeId>,
     /// Requests for the application, taken by [`Shell::take_app_requests`].
@@ -601,6 +605,7 @@ impl Shell {
             divider_rects: Vec::new(),
             tab_drag: None,
             tab_drop: None,
+            tab_drag_abandoned: false,
             drop_node: None,
             app_requests: Vec::new(),
             message_deadline: None,
@@ -1595,6 +1600,7 @@ impl Shell {
                 }
             }
             "quick_panel_cancel" => self.hide_overlay(),
+            "move_tab" if self.tab_drag_abandoned => {}
             "drag_tab_start" => {
                 if let Some(id) = a.args.get("id").and_then(Value::as_u64)
                     && let Some(from) = self.session.window().group_of(id)
@@ -2376,29 +2382,73 @@ impl Shell {
         })
     }
 
+    /// Where a tab released at window point `(x, y)` would land: the group
+    /// under it (never `exclude`) and, over its tab bar, the insertion index.
+    fn drop_target_at(&self, x: f32, y: f32, exclude: Option<usize>) -> Option<DropTarget> {
+        let group = self
+            .group_cell_at(Point::new(x, y))
+            .filter(|&g| Some(g) != exclude)?;
+        let nodes = self.groups[group];
+        let over_bar = self
+            .ui
+            .rect(nodes.tabs)
+            .is_some_and(|r| y >= r.y && y < r.bottom());
+        let index = over_bar
+            .then(|| {
+                let content = self.ui.content_rect(nodes.tabs)?;
+                let bar = self.ui.widget::<TabBar>(nodes.tabs)?;
+                Some(bar.insertion_index(x, content))
+            })
+            .flatten();
+        Some(DropTarget { group, index })
+    }
+
     /// Follows a tab drag: where would the tab land if released at `(x, y)`?
     fn update_tab_drop(&mut self, x: f32, y: f32) {
         let Some(drag) = self.tab_drag else { return };
-        let pos = Point::new(x, y);
-        let target = self
-            .group_cell_at(pos)
-            .filter(|&g| g != drag.from)
-            .map(|group| {
-                let nodes = self.groups[group];
-                let over_bar = self
-                    .ui
-                    .rect(nodes.tabs)
-                    .is_some_and(|r| y >= r.y && y < r.bottom());
-                let index = over_bar
-                    .then(|| {
-                        let content = self.ui.content_rect(nodes.tabs)?;
-                        let bar = self.ui.widget::<TabBar>(nodes.tabs)?;
-                        Some(bar.insertion_index(x, content))
-                    })
-                    .flatten();
-                DropTarget { group, index }
-            });
+        let target = self.drop_target_at(x, y, Some(drag.from));
         self.set_tab_drop(target);
+    }
+
+    /// The document whose tab is being dragged from this window, if any.
+    pub fn tab_drag_id(&self) -> Option<DocId> {
+        self.tab_drag.map(|d| d.id)
+    }
+
+    /// Gives up the tab drag of this window (Escape, or the app takes the
+    /// drop to another window / a new window). Returns the dragged document.
+    /// The tab bar's own press stays until the button is released; its
+    /// reorder is suppressed.
+    pub fn abandon_tab_drag(&mut self) -> Option<DocId> {
+        let id = self.tab_drag_id();
+        if id.is_some() {
+            self.tab_drag = None;
+            self.tab_drag_abandoned = true;
+            self.set_tab_drop(None);
+        }
+        id
+    }
+
+    /// A tab from another window is dragged over this one: shows where it
+    /// would land when `pos` (physical px, window-local) is given, hides the
+    /// indicator on `None`. Any group qualifies.
+    pub fn foreign_tab_hover(&mut self, pos: Option<(f32, f32)>) {
+        self.ensure_layout();
+        let target = pos.and_then(|(x, y)| self.drop_target_at(x, y, None));
+        self.set_tab_drop(target);
+    }
+
+    /// The drop target of the last hover: group and insertion index.
+    pub fn tab_drop_target(&self) -> Option<DropTarget> {
+        self.tab_drop
+    }
+
+    /// Documents came or went behind the shell's back (a tab moved between
+    /// windows): refresh everything derived from the session.
+    pub fn tabs_changed(&mut self) {
+        self.drain_session();
+        self.invalidate();
+        self.follow = true;
     }
 
     /// Sets the drop target and shows / moves / hides the indicator.
@@ -2453,12 +2503,6 @@ impl Shell {
             )
             .expect("area");
         self.drop_node = Some(node);
-    }
-
-    /// The target the tab drag would currently drop on, if any.
-    #[cfg(test)]
-    pub fn tab_drop_target(&self) -> Option<DropTarget> {
-        self.tab_drop
     }
 
     /// The button went up: drop the dragged tab into the target group.
@@ -2649,6 +2693,7 @@ impl Shell {
         self.process_actions();
         if button == MouseButton::Left {
             self.finish_tab_drag();
+            self.tab_drag_abandoned = false;
             self.splitter = None;
             let hot = self.splitter_at(x, y);
             self.update_divider_state(hot);
@@ -2940,6 +2985,10 @@ impl Shell {
     /// A key press. `text` is what the key would type (for unbound keys).
     /// Returns true if the press was used.
     pub fn key(&mut self, press: KeyPress, text: Option<&str>) -> bool {
+        if press.key == Key::Escape && press.mods == Modifiers::NONE && self.tab_drag.is_some() {
+            self.abandon_tab_drag();
+            return true;
+        }
         self.ensure_layout();
         self.update_layout_env();
         if !self.editor_focused() {
@@ -4101,6 +4150,142 @@ mod tests {
         f.s.paint();
         assert_eq!(group_tabs(&f, 0), ["b.txt"]);
         assert_eq!(group_tabs(&f, 1), ["a.txt"]);
+    }
+
+    /// A second window (shell) for `f`'s app, with a split layout.
+    fn other_window(f: &Fx) -> Shell {
+        let mut g = Shell::new(f.s.session.new_window_session().unwrap());
+        g.set_gfx(
+            Rc::new(RefCell::new(MonoMeasure)),
+            Rc::new(RefCell::new(Fake)),
+        );
+        g.resize((1000, 700), 1.0);
+        g.run_command("set_layout", &serde_json::from_str(TWO_COLS).unwrap());
+        g.paint();
+        g
+    }
+
+    /// Starts dragging b.txt out of the left group (it becomes "in flight").
+    fn start_drag(f: &mut Fx) -> DocId {
+        let r0 = f.s.ui.rect(f.s.groups[0].tabs).unwrap();
+        let y = r0.y + r0.h / 2.0;
+        press(f, r0.x + 30.0, y);
+        f.s.pointer_moved(r0.x + 60.0, y);
+        f.s.tab_drag_id().expect("drag announced")
+    }
+
+    #[test]
+    fn a_tab_from_another_window_shows_drop_indicators_here() {
+        let f = split_fx();
+        let mut g = other_window(&f);
+        let r1 = g.ui.rect(g.groups[1].tabs).unwrap();
+        let e0 = g.ui.rect(g.groups[0].embed).unwrap();
+        // Over a tab bar: an insertion marker, any group qualifies.
+        g.foreign_tab_hover(Some((r1.x + 10.0, r1.y + r1.h / 2.0)));
+        let t = g.tab_drop_target().unwrap();
+        assert_eq!((t.group, t.index.is_some()), (1, true));
+        assert!(g.drop_node.is_some());
+        // Over the left group's editor: the group overlay.
+        g.foreign_tab_hover(Some((e0.x + 20.0, e0.y + 40.0)));
+        assert_eq!(
+            g.tab_drop_target(),
+            Some(DropTarget {
+                group: 0,
+                index: None
+            })
+        );
+        // Leaving clears it.
+        g.foreign_tab_hover(None);
+        assert!(g.tab_drop_target().is_none() && g.drop_node.is_none());
+        g.foreign_tab_hover(Some((-5.0, -5.0)));
+        assert!(g.tab_drop_target().is_none());
+    }
+
+    #[test]
+    fn the_drag_survives_the_pointer_leaving_the_window() {
+        let mut f = split_fx();
+        let id = start_drag(&mut f);
+        f.s.pointer_moved(-300.0, 400.0);
+        f.s.pointer_moved(2400.0, 900.0);
+        assert_eq!(f.s.tab_drag_id(), Some(id));
+        f.s.pointer_left();
+        assert_eq!(f.s.tab_drag_id(), Some(id));
+    }
+
+    #[test]
+    fn an_abandoned_drag_does_not_reorder_when_the_button_goes_up() {
+        let mut f = split_fx();
+        // Two tabs in the left group so a reorder would be visible.
+        f.run("move_to_group", json!({"group": 0}));
+        f.s.paint();
+        assert_eq!(group_tabs(&f, 0).len(), 2);
+        let before = group_tabs(&f, 0);
+        let r0 = f.s.ui.rect(f.s.groups[0].tabs).unwrap();
+        let y = r0.y + r0.h / 2.0;
+        press(&mut f, r0.x + 30.0, y);
+        f.s.pointer_moved(r0.x + 60.0, y);
+        assert!(f.s.abandon_tab_drag().is_some());
+        f.s.pointer_moved(r0.x + 190.0, y);
+        release(&mut f, r0.x + 190.0, y);
+        f.s.paint();
+        assert_eq!(group_tabs(&f, 0), before);
+        // A later ordinary drag works again.
+        press(&mut f, r0.x + 30.0, y);
+        f.s.pointer_moved(r0.x + 60.0, y);
+        f.s.pointer_moved(r0.x + 190.0, y);
+        release(&mut f, r0.x + 190.0, y);
+        f.s.paint();
+        assert_ne!(group_tabs(&f, 0), before);
+    }
+
+    #[test]
+    fn escape_cancels_a_tab_drag() {
+        let mut f = split_fx();
+        let r1 = f.s.ui.rect(f.s.groups[1].tabs).unwrap();
+        start_drag(&mut f);
+        f.s.pointer_moved(r1.x + 10.0, r1.y + r1.h / 2.0);
+        assert!(f.s.tab_drop_target().is_some());
+        f.key("escape");
+        assert!(f.s.tab_drag_id().is_none() && f.s.tab_drop_target().is_none());
+        release(&mut f, r1.x + 10.0, r1.y + r1.h / 2.0);
+        f.s.paint();
+        assert_eq!(group_tabs(&f, 0), ["b.txt"], "nothing moved");
+        assert_eq!(group_tabs(&f, 1), ["a.txt"]);
+    }
+
+    #[test]
+    fn a_tab_dropped_in_another_window_leaves_both_shells_consistent() {
+        let mut f = split_fx();
+        let mut g = other_window(&f);
+        let id = start_drag(&mut f);
+        let r1 = g.ui.rect(g.groups[1].tabs).unwrap();
+        g.foreign_tab_hover(Some((r1.x + 10.0, r1.y + r1.h / 2.0)));
+        let t = g.tab_drop_target().unwrap();
+        g.foreign_tab_hover(None);
+        f.s.abandon_tab_drag();
+        let r0 = f.s.ui.rect(f.s.groups[0].tabs).unwrap();
+        release(&mut f, r0.x + 60.0, r0.y + r0.h / 2.0);
+        assert!(
+            f.s.session
+                .move_doc_to_group(id, &mut g.session, Some(t.group), t.index)
+                .is_some()
+        );
+        f.s.tabs_changed();
+        g.tabs_changed();
+        f.s.paint();
+        g.paint();
+        let tabs = |g: &Shell, n: usize| -> Vec<String> {
+            g.ui.widget::<TabBar>(g.groups[n].tabs)
+                .unwrap()
+                .tabs()
+                .iter()
+                .map(|t| t.title.clone())
+                .collect()
+        };
+        assert_eq!(group_tabs(&f, 1), ["a.txt"]);
+        assert_eq!(tabs(&g, 1), ["b.txt"]);
+        assert!(g.title().contains("b.txt"), "{}", g.title());
+        assert!(g.drop_node.is_none());
     }
 
     #[test]

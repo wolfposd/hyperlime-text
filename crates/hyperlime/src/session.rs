@@ -111,6 +111,19 @@ pub enum AppRequest {
     ToggleFullScreen,
 }
 
+/// What [`Session::move_doc_to_group`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveOutcome {
+    /// The tab now lives in the other window under this id.
+    Moved(DocId),
+    /// The other window already had the file: its tab was selected and the
+    /// clean dragged copy closed.
+    Merged,
+    /// The other window already had the file and the dragged copy has
+    /// unsaved changes: nothing moved, the other window was told.
+    KeptBoth,
+}
+
 /// A document that is open but not the active one.
 struct Parked {
     doc: Document,
@@ -1180,21 +1193,82 @@ impl Session {
         }
     }
 
-    /// Moves tab `id` into another window's session (no save prompt: the
-    /// document keeps its unsaved state). False if it is not open here.
-    /// (No UI for it yet: tabs cannot be dragged between windows.)
-    #[allow(dead_code)]
-    pub fn move_doc_to(&mut self, id: DocId, dest: &mut Session) -> bool {
+    /// Moves tab `id` into another window's session `dest`, into its group
+    /// `group` (the focused one if `None` or out of range) at tab position
+    /// `index` (right of the group's selected tab if `None`), and selects it
+    /// there. No save prompt: the whole [`Document`] travels, so unsaved
+    /// text, selections, folds, undo history, syntax and the scroll position
+    /// are kept (the view settings are re-read from `dest`; the tab becomes
+    /// a permanent one). A pristine untitled tab that is `dest`'s only tab
+    /// is replaced.
+    ///
+    /// If `dest` already shows the same file the existing tab is selected
+    /// instead: a clean dragged copy is dropped ([`MoveOutcome::Merged`]); a
+    /// dirty one stays here untouched and `dest` reports it
+    /// ([`MoveOutcome::KeptBoth`]), so no edits are ever lost. `None` if
+    /// `id` is not open here.
+    pub fn move_doc_to_group(
+        &mut self,
+        id: DocId,
+        dest: &mut Session,
+        group: Option<usize>,
+        index: Option<usize>,
+    ) -> Option<MoveOutcome> {
         if !self.window.contains(id) {
-            return false;
+            return None;
         }
-        match self.remove_tab(id) {
-            Some(doc) => {
-                dest.install(doc, false);
-                true
+        let existing = self
+            .doc_ref(id)
+            .and_then(Document::path)
+            .and_then(|p| dest.doc_for_path(p));
+        if let Some(existing) = existing {
+            dest.activate(existing);
+            let dirty = self.doc_ref(id).is_some_and(|d| d.view().is_dirty());
+            if dirty {
+                let name = dest.doc.name().to_string();
+                dest.messages
+                    .push(format!("{name} is already open here; kept both copies"));
+                return Some(MoveOutcome::KeptBoth);
             }
-            None => false,
+            self.remove_tab(id);
+            return Some(MoveOutcome::Merged);
         }
+        let parked = self.remove_tab_parked(id)?;
+        let new_id = dest.adopt_tab(parked, group, index);
+        Some(MoveOutcome::Moved(new_id))
+    }
+
+    /// Adds a document that came from another window as a permanent tab
+    /// (see [`move_doc_to_group`](Self::move_doc_to_group)).
+    fn adopt_tab(&mut self, parked: Parked, group: Option<usize>, index: Option<usize>) -> DocId {
+        let Parked { mut doc, scroll } = parked;
+        let id = self.window.alloc_id();
+        let vs = self.store.view_settings(Some(doc.syntax_name()));
+        doc.attach_settings(vs);
+        doc.attach_library(self.library.clone());
+        if let Some(w) = self.wake.clone() {
+            doc.set_highlight_wake(move || w());
+        }
+        self.parked.insert(id, Parked { doc, scroll });
+        let pristine = self.window.sheets().len() == 1
+            && self.window.groups.len() == 1
+            && self.window.active() == Some(self.active_id)
+            && self.doc.is_pristine();
+        let replaced = if pristine {
+            let old = self.active_id;
+            self.window.replace_sheet(old, id, false);
+            Some(old)
+        } else {
+            self.window.add_sheet_to(id, group, index);
+            None
+        };
+        self.activate(id);
+        if let Some(old) = replaced {
+            self.drop_doc(old);
+        }
+        self.popup = None;
+        self.sync_settings();
+        id
     }
 
     /// Paths of every open file.
@@ -1455,6 +1529,12 @@ impl Session {
     /// the focused one the focus goes to the group's next tab, else to a
     /// neighbouring group that has tabs, else to a fresh untitled tab.
     fn remove_tab(&mut self, id: DocId) -> Option<Document> {
+        self.remove_tab_parked(id).map(|p| p.doc)
+    }
+
+    /// [`remove_tab`](Self::remove_tab) that also hands back the scroll
+    /// position.
+    fn remove_tab_parked(&mut self, id: DocId) -> Option<Parked> {
         let gi = self.window.group_of(id)?;
         let was_active = id == self.active_id;
         let next = self.window.close(id);
@@ -1500,7 +1580,7 @@ impl Session {
             }
         }
         self.reg.forget_view(id);
-        self.parked.remove(&id).map(|p| p.doc)
+        self.parked.remove(&id)
     }
 
     /// True when it is fine to close document `id` (clean, saved, or
@@ -2689,13 +2769,153 @@ mod tests {
         let ids = one.s.doc_ids();
         one.s.activate(ids[0]);
         one.s.run_command("insert", &json!({"characters": "X"}));
-        assert!(one.s.move_doc_to(ids[0], &mut two));
+        assert!(matches!(
+            one.s.move_doc_to_group(ids[0], &mut two, None, None),
+            Some(MoveOutcome::Moved(_))
+        ));
         assert_eq!(one.s.doc_ids().len(), 1);
         assert_eq!(one.s.doc.name(), "b.txt");
         assert_eq!(two.doc_ids().len(), 1, "it replaced the pristine untitled");
         assert_eq!(two.doc.name(), "a.txt");
         assert!(two.doc.view().is_dirty(), "unsaved changes travel along");
         assert!(two.doc.view().buffer().text().starts_with("Xalpha"));
-        assert!(!one.s.move_doc_to(ids[0], &mut two), "no longer open here");
+        assert!(
+            one.s
+                .move_doc_to_group(ids[0], &mut two, None, None)
+                .is_none(),
+            "no longer open here"
+        );
+    }
+
+    fn names(s: &Session, g: usize) -> Vec<String> {
+        s.window().groups[g]
+            .sheets
+            .iter()
+            .map(|&id| s.doc_ref(id).unwrap().name().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_moved_tab_lands_in_the_chosen_group_and_index_with_its_state() {
+        let mut one = two_files();
+        let mut two = one.s.new_window_session().unwrap();
+        let c = one.t.path().join("c.txt");
+        std::fs::write(&c, "gamma\n").unwrap();
+        two.open_path(&c);
+        two.run_command("new_file", &Value::Null);
+        two.run_command("set_layout", &serde_json::from_str(COLS2).unwrap());
+        assert_eq!(names(&two, 0), ["c.txt", "untitled"]);
+        // Dirty a.txt, select something, scroll, then move it.
+        let a = one.s.doc_ids()[0];
+        one.s.activate(a);
+        one.s.run_command("insert", &json!({"characters": "X"}));
+        one.s.run_command("select_all", &Value::Null);
+        one.s.scroll = (0.0, 42.0);
+        let out = one.s.move_doc_to_group(a, &mut two, Some(0), Some(1));
+        let Some(MoveOutcome::Moved(new_id)) = out else {
+            panic!("{out:?}")
+        };
+        assert_eq!(names(&two, 0), ["c.txt", "a.txt", "untitled"]);
+        assert_eq!(two.window().active_group, 0);
+        assert_eq!(two.active_id(), new_id);
+        assert_eq!(two.doc.name(), "a.txt");
+        // Unsaved text, selection, scroll and undo history travelled.
+        assert!(two.doc.view().is_dirty());
+        assert_eq!(two.doc.view().buffer().text(), "Xalpha\n");
+        assert_eq!(two.doc.view().selection().iter().next().unwrap().size(), 7);
+        assert_eq!(two.scroll, (0.0, 42.0));
+        two.run_command("undo", &Value::Null);
+        assert_eq!(two.doc.view().buffer().text(), "alpha\n");
+        // The source window lost the tab and shows its neighbour.
+        assert_eq!(names(&one.s, 0), ["b.txt"]);
+        assert_eq!(one.s.doc.name(), "b.txt");
+        // Another one, appended to the other group (right of its selection).
+        let b = one.s.doc_ids()[0];
+        one.s.move_doc_to_group(b, &mut two, Some(1), None);
+        assert_eq!(names(&two, 1), ["b.txt"]);
+        assert_eq!(two.window().active_group, 1);
+        // The source keeps a window with an untitled tab (the last-tab rule).
+        assert_eq!(names(&one.s, 0), ["untitled"]);
+        assert!(one.s.doc.is_pristine());
+        // A group that does not exist falls back to the focused one.
+        let mut three = two.new_window_session().unwrap();
+        let x = two.doc_ids()[0];
+        two.move_doc_to_group(x, &mut three, Some(9), Some(9));
+        assert_eq!(three.doc_ids().len(), 1);
+    }
+
+    #[test]
+    fn tearing_a_tab_off_fills_a_new_window_with_just_that_document() {
+        let mut one = two_files();
+        let a = one.s.doc_ids()[0];
+        one.s.activate(a);
+        one.s.run_command("insert", &json!({"characters": "X"}));
+        let mut fresh = one.s.new_window_session().unwrap();
+        assert!(fresh.doc.is_pristine());
+        assert!(matches!(
+            one.s.move_doc_to_group(a, &mut fresh, None, None),
+            Some(MoveOutcome::Moved(_))
+        ));
+        assert_eq!(names(&fresh, 0), ["a.txt"], "the untitled tab was replaced");
+        assert!(fresh.doc.view().is_dirty());
+        assert_eq!(fresh.doc.view().buffer().text(), "Xalpha\n");
+        assert_eq!(names(&one.s, 0), ["b.txt"]);
+    }
+
+    #[test]
+    fn a_moved_preview_tab_becomes_permanent() {
+        let mut one = two_files();
+        let c = one.t.path().join("c.txt");
+        std::fs::write(&c, "gamma\n").unwrap();
+        one.s.open_transient(&c);
+        let id = one.s.active_id();
+        assert_eq!(one.s.window().transient, Some(id));
+        let mut two = one.s.new_window_session().unwrap();
+        let Some(MoveOutcome::Moved(n)) = one.s.move_doc_to_group(id, &mut two, None, None) else {
+            panic!()
+        };
+        assert_eq!(one.s.window().transient, None);
+        assert_eq!(two.window().transient, None);
+        // A later preview in the new window does not replace it.
+        two.open_transient(&one.t.path().join("b.txt"));
+        assert!(two.window().contains(n));
+        assert_eq!(two.doc_ids().len(), 2);
+    }
+
+    #[test]
+    fn dropping_a_file_the_target_already_has_focuses_the_existing_tab() {
+        let mut one = two_files();
+        let mut two = one.s.new_window_session().unwrap();
+        let a_path = one.t.path().join("a.txt");
+        two.open_path(&a_path);
+        two.run_command("new_file", &Value::Null);
+        assert_ne!(two.doc.name(), "a.txt");
+        let a = one.s.doc_ids()[0];
+        // Clean: the dragged copy is dropped, the existing tab selected.
+        assert_eq!(
+            one.s.move_doc_to_group(a, &mut two, None, None),
+            Some(MoveOutcome::Merged)
+        );
+        assert_eq!(two.doc.name(), "a.txt");
+        assert_eq!(two.doc_ids().len(), 2, "no duplicate");
+        assert_eq!(names(&one.s, 0), ["b.txt"]);
+        // Dirty: nothing is lost, both stay, the target says so.
+        let mut three = one.s.new_window_session().unwrap();
+        three.open_path(&a_path);
+        let mut four = one.s.new_window_session().unwrap();
+        four.open_path(&a_path);
+        three.run_command("insert", &json!({"characters": "Z"}));
+        let id = three.active_id();
+        assert_eq!(
+            three.move_doc_to_group(id, &mut four, None, None),
+            Some(MoveOutcome::KeptBoth)
+        );
+        assert_eq!(three.doc.view().buffer().text(), "Zalpha\n");
+        assert_eq!(four.doc.view().buffer().text(), "alpha\n");
+        assert!(
+            four.take_messages()
+                .iter()
+                .any(|m| m.contains("already open"))
+        );
     }
 }
