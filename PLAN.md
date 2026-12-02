@@ -423,6 +423,15 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
 - Tests: cross-line branches, an edit recolouring the line above it (highlighter and worker cache), and 200 random edits on a branch-heavy JavaScript file compared with a fresh highlighter.
 - Performance (release, ignored benchmarks): Rust 50k lines unchanged (≈16 lines/ms full parse, 1.8 ms edit + revalidate); JavaScript 35k lines with many branch points 5× faster than before (3.4 s vs 17.9 s full parse, 9.7 ms vs 18 ms edit + revalidate, 10.8 ms vs 47 ms for 60 visible lines).
 
+**Wave G3: project symbol index (done)**
+- `crate::symbol_index`: a worker thread per window walks the folders with the Goto Anything filter plus `index_exclude_patterns` (default `*.log`; `index_files` turns it off) and indexes each file by its syntax in one parse: definitions (`showInIndexedSymbolList`) and references (`showInIndexedReferenceList`; a built-in lowest-priority rule makes calls, `variable.function`, references, since Sublime's comes from its Default package). Files over 2 MB or not UTF-8 are skipped, at most 100k files.
+- Entries keep the file's mtime and size: a rescan only re-reads changed files; saving re-indexes the file at once; a rescan every 60 s catches changes made outside the editor; `rebuild_index` starts over.
+- `index_cache` (Hyperlime setting, on by default): the index is kept in `Cache/Symbol Index/<folders hash>.json`, loaded when the window opens and written when the worker goes idle, so a restart only re-reads changed files.
+- Lookups merge the open files' current (unsaved) text over their index entries, the active file first.
+- Commands: `goto_definition` and `goto_reference` (F12 / Shift+F12; several results open a quick panel with kind badges and `file:line`), `goto_symbol_in_project` (Ctrl/Cmd+Shift+R), `rebuild_index`; menu and palette entries.
+- Plugin API: `window.lookup_symbol_in_index` / `_in_open_files`, `lookup_references_in_index` / `_in_open_files`, `symbol_locations(sym, source, type, kind_id, kind_letter)`.
+- Not yet: the hover popup with definitions and references (`show_definitions`); an "Indexing" status; file-system watching instead of the periodic rescan; per-project-folder `index_exclude_patterns`.
+
 ### Working method
 - Sonnet subagents build crates and features; Haiku does config, docs and small fixes; the lead writes interface-heavy code (`hl-ui`, shared types) and reviews every hand-back with tests, snapshots and spot reads.
 - Independent crates share the main checkout; work touching the same files runs in separate git worktrees and is merged by the lead. Worktrees branch from `origin/main`, so push before starting them.

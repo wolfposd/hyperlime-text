@@ -57,6 +57,9 @@ pub enum SymbolList {
     Local,
     /// The project-wide index (`showInIndexedSymbolList`).
     Indexed,
+    /// References in the project-wide index (`showInIndexedReferenceList`,
+    /// e.g. function calls), for Goto Reference.
+    References,
 }
 
 /// A compiled `symbolTransformation`: `s/regex/replacement/flags;...`
@@ -247,6 +250,8 @@ pub struct SymbolRule {
     pub show: Option<bool>,
     /// `showInIndexedSymbolList`.
     pub show_indexed: Option<bool>,
+    /// `showInIndexedReferenceList`.
+    pub show_references: Option<bool>,
     /// `symbolTransformation`.
     pub transform: Option<Transform>,
     /// `symbolIndexTransformation`.
@@ -320,15 +325,22 @@ impl PrefSet {
         }
         let show = settings.get("showInSymbolList").and_then(flag);
         let show_indexed = settings.get("showInIndexedSymbolList").and_then(flag);
+        let show_references = settings.get("showInIndexedReferenceList").and_then(flag);
         let tr = string("symbolTransformation").map(|s| Transform::parse(&s));
         let tr_idx = string("symbolIndexTransformation").map(|s| Transform::parse(&s));
-        if show.is_some() || show_indexed.is_some() || tr.is_some() || tr_idx.is_some() {
+        if show.is_some()
+            || show_indexed.is_some()
+            || show_references.is_some()
+            || tr.is_some()
+            || tr_idx.is_some()
+        {
             p.symbol = Some(Arc::new(SymbolRule {
                 selector_text: scope.to_owned(),
                 selector: Selector::parse(scope),
                 order,
                 show,
                 show_indexed,
+                show_references,
                 transform: tr,
                 transform_indexed: tr_idx,
             }));
@@ -386,6 +398,8 @@ impl Metadata {
             let (s, t) = match list {
                 SymbolList::Local => (r.show, r.transform.as_ref()),
                 SymbolList::Indexed => (r.show_indexed, r.transform_indexed.as_ref()),
+                // References are indexed by their plain name.
+                SymbolList::References => (r.show_references, None),
             };
             if let Some(s) = s
                 && show.is_none_or(|(sc, o, _)| key > (sc, o))
@@ -588,6 +602,26 @@ pub(crate) fn fallbacks() -> Vec<PrefSet> {
             order,
             show: Some(true),
             show_indexed: Some(true),
+            show_references: None,
+            transform: None,
+            transform_indexed: None,
+        })),
+        ..PrefSet::default()
+    });
+    // References (Goto Reference): calls. Sublime's rule comes from its
+    // Default package, which is not redistributed; package rules for the
+    // same scopes come later and win.
+    let refs = "variable.function";
+    let order = out.len();
+    out.push(PrefSet {
+        selector: Some(Selector::parse(refs)),
+        symbol: Some(Arc::new(SymbolRule {
+            selector_text: refs.to_owned(),
+            selector: Selector::parse(refs),
+            order,
+            show: None,
+            show_indexed: None,
+            show_references: Some(true),
             transform: None,
             transform_indexed: None,
         })),

@@ -107,6 +107,11 @@ impl Highlighter {
         self.symbols_for(buf, metadata, SymbolList::Indexed)
     }
 
+    /// The references for the project index (`showInIndexedReferenceList`).
+    pub fn indexed_references(&self, buf: &dyn LineSource, metadata: &Metadata) -> Vec<Symbol> {
+        self.symbols_for(buf, metadata, SymbolList::References)
+    }
+
     /// Scans the whole buffer once (from the first checkpoint; nothing is
     /// cached, run it on the worker thread) and collects the contiguous runs
     /// of text, within one line, whose scope stack the metadata's symbol
@@ -119,9 +124,22 @@ impl Highlighter {
         metadata: &Metadata,
         list: SymbolList,
     ) -> Vec<Symbol> {
-        let mut cache: HashMap<Vec<Scope>, Resolved<'_>> = HashMap::new();
-        let mut out = Vec::new();
-        let mut run: Option<Run<'_>> = None;
+        self.symbols_for_lists(buf, metadata, &[list])
+            .pop()
+            .unwrap_or_default()
+    }
+
+    /// [`symbols_for`](Self::symbols_for) for several lists in one pass
+    /// (one parse of the buffer): one result per entry of `lists`.
+    pub fn symbols_for_lists(
+        &self,
+        buf: &dyn LineSource,
+        metadata: &Metadata,
+        lists: &[SymbolList],
+    ) -> Vec<Vec<Symbol>> {
+        let mut cache: HashMap<Vec<Scope>, Vec<Resolved<'_>>> = HashMap::new();
+        let mut out: Vec<Vec<Symbol>> = vec![Vec::new(); lists.len()];
+        let mut runs: Vec<Option<Run<'_>>> = (0..lists.len()).map(|_| None).collect();
 
         let finish = |run: Option<Run<'_>>, out: &mut Vec<Symbol>| {
             let Some(r) = run else { return };
@@ -145,60 +163,64 @@ impl Highlighter {
             if !cache.contains_key(key) {
                 let strings: Vec<String> = key.iter().map(|s| s.build_string()).collect();
                 let refs: Vec<&str> = strings.iter().map(String::as_str).collect();
-                let (shown, transform) = metadata.resolve_symbol(&refs, list);
-                cache.insert(
-                    key.to_vec(),
-                    Resolved {
-                        shown,
-                        transform,
-                        kind: if shown { kind_of(&strings) } else { None },
-                        scope: if shown {
-                            scope_string(path)
-                        } else {
-                            String::new()
-                        },
-                    },
-                );
-            }
-            let res = &cache[key];
-            let continues = run
-                .as_ref()
-                .is_some_and(|r| r.line == line && r.end == bytes.start);
-            if !res.shown || !continues {
-                finish(run.take(), &mut out);
-            }
-            if !res.shown {
-                return;
+                let resolved = lists
+                    .iter()
+                    .map(|&list| {
+                        let (shown, transform) = metadata.resolve_symbol(&refs, list);
+                        Resolved {
+                            shown,
+                            transform,
+                            kind: if shown { kind_of(&strings) } else { None },
+                            scope: if shown {
+                                scope_string(path)
+                            } else {
+                                String::new()
+                            },
+                        }
+                    })
+                    .collect();
+                cache.insert(key.to_vec(), resolved);
             }
             let content_end = bytes
                 .end
                 .min(text.strip_suffix('\n').map_or(text.len(), str::len));
-            if bytes.start >= content_end {
-                return;
-            }
-            let piece = &text[bytes.start..content_end];
-            match run.as_mut() {
-                Some(r) => {
-                    r.name.push_str(piece);
-                    r.end = bytes.end;
-                    r.chars += piece.chars().count();
+            for (i, res) in cache[key].iter().enumerate() {
+                let run = &mut runs[i];
+                let continues = run
+                    .as_ref()
+                    .is_some_and(|r| r.line == line && r.end == bytes.start);
+                if !res.shown || !continues {
+                    finish(run.take(), &mut out[i]);
                 }
-                None => {
-                    let line_start = buf.full_line_region(line).begin();
-                    run = Some(Run {
-                        name: piece.to_owned(),
-                        line,
-                        end: bytes.end,
-                        char_start: line_start + text[..bytes.start].chars().count(),
-                        chars: piece.chars().count(),
-                        transform: res.transform,
-                        kind: res.kind,
-                        scope: res.scope.clone(),
-                    });
+                if !res.shown || bytes.start >= content_end {
+                    continue;
+                }
+                let piece = &text[bytes.start..content_end];
+                match run.as_mut() {
+                    Some(r) => {
+                        r.name.push_str(piece);
+                        r.end = bytes.end;
+                        r.chars += piece.chars().count();
+                    }
+                    None => {
+                        let line_start = buf.full_line_region(line).begin();
+                        *run = Some(Run {
+                            name: piece.to_owned(),
+                            line,
+                            end: bytes.end,
+                            char_start: line_start + text[..bytes.start].chars().count(),
+                            chars: piece.chars().count(),
+                            transform: res.transform,
+                            kind: res.kind,
+                            scope: res.scope.clone(),
+                        });
+                    }
                 }
             }
         });
-        finish(run.take(), &mut out);
+        for (i, run) in runs.into_iter().enumerate() {
+            finish(run, &mut out[i]);
+        }
         out
     }
 }

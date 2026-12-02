@@ -1,0 +1,498 @@
+//! The window's side of the project symbol index (see
+//! [`crate::symbol_index`]): keeping it pointed at the folders and
+//! settings, re-indexing saved files, lookups that merge in the open files
+//! (their current, possibly unsaved text wins over the index), and the
+//! commands built on them: `goto_definition`, `goto_reference` and
+//! `goto_symbol_in_project`. Several results open a quick panel (the
+//! `show_locations` shell request); choosing one opens the file at the
+//! symbol ([`Session::open_location`]).
+
+use std::path::{Path, PathBuf};
+
+use hl_selection::Selection;
+use hl_text::Region;
+use serde_json::{Value, json};
+
+use super::Session;
+use crate::symbol_index::{self, Config, Location, SymbolIndex, Which};
+use crate::window::DocId;
+
+/// Where lookups look (`sublime.SymbolSource`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The index and the open files.
+    Any,
+    /// The index only (open files as last saved).
+    Index,
+    /// The open files only.
+    OpenFiles,
+}
+
+impl Session {
+    /// Points the symbol index at the window's folders and the index
+    /// settings (`index_files`, `index_exclude_patterns`, `index_cache`),
+    /// starting or stopping it. Cheap unless the folders changed or `force`
+    /// (after a settings reload).
+    pub fn sync_symbol_index(&mut self, force: bool) {
+        let folders = &self.window.folders;
+        if !force && self.index_folders.as_ref() == Some(folders) {
+            return;
+        }
+        self.index_folders = Some(folders.clone());
+        let vs = self.store.view_settings(None);
+        if folders.is_empty() || !vs.get_bool("index_files", true) {
+            self.symbol_index = None;
+            return;
+        }
+        let exclude: Vec<String> = match vs.get("index_exclude_patterns") {
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect(),
+            _ => vec!["*.log".to_owned()],
+        };
+        let filter = crate::files::FileFilter::from_settings(&vs).extended(&[], &[], &exclude);
+        let cache_file = vs
+            .get_bool("index_cache", true)
+            .then(|| symbol_index::cache_file_for(&self.dirs.cache(), folders));
+        let config = Config {
+            roots: folders.clone(),
+            filter,
+            cache_file,
+        };
+        let syntaxes = (*self.syntaxes).clone();
+        self.symbol_index
+            .get_or_insert_with(|| SymbolIndex::new(syntaxes))
+            .configure(config);
+    }
+
+    /// The window's symbol index, if it has folders and `index_files` is on.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn symbol_index(&self) -> Option<&SymbolIndex> {
+        self.symbol_index.as_ref()
+    }
+
+    /// Tells the index a file was written.
+    pub(super) fn index_saved(&mut self, path: Option<PathBuf>) {
+        if let (Some(ix), Some(p)) = (self.symbol_index.as_mut(), path) {
+            ix.saved(&p);
+        }
+    }
+
+    /// The open tabs' definitions or references from their current text.
+    fn open_file_locations(&mut self, name: Option<&str>, which: Which) -> Vec<Location> {
+        let mut out = Vec::new();
+        for id in self.window.all_docs() {
+            let Some(doc) = self.doc_mut(id) else {
+                continue;
+            };
+            let path = doc.path().map(Path::to_path_buf).unwrap_or_default();
+            let syntax = doc.syntax_name().to_owned();
+            let Some((defs, refs)) = doc.index_lists() else {
+                continue;
+            };
+            let list = match which {
+                Which::Definitions => defs,
+                Which::References => refs,
+            };
+            let buf = doc.view().buffer();
+            for s in list {
+                if name.is_some_and(|n| n != s.name) {
+                    continue;
+                }
+                let (row, col) = buf.rowcol(s.region.start);
+                out.push(Location {
+                    path: path.clone(),
+                    name: s.name,
+                    row,
+                    col,
+                    kind: match which {
+                        Which::Definitions => s.kind.map(|k| symbol_index::kind_name(k).to_owned()),
+                        Which::References => None,
+                    },
+                    syntax: syntax.clone(),
+                    doc: Some(id),
+                });
+            }
+        }
+        out
+    }
+
+    /// Where `name` is defined or referenced. With [`Source::Any`], the
+    /// open files (current text) replace their index entries; the active
+    /// file's come first.
+    pub fn symbol_locations(&mut self, name: &str, which: Which, source: Source) -> Vec<Location> {
+        let open = if source == Source::Index {
+            Vec::new()
+        } else {
+            self.open_file_locations(Some(name), which)
+        };
+        let indexed = match (&self.symbol_index, source) {
+            (Some(ix), Source::Any | Source::Index) => ix.lookup(name, which),
+            _ => Vec::new(),
+        };
+        self.merge_locations(open, indexed, source)
+    }
+
+    /// Every definition in the project and the open files (Goto Symbol in
+    /// Project).
+    pub fn project_symbols(&mut self) -> Vec<Location> {
+        let open = self.open_file_locations(None, Which::Definitions);
+        let indexed = self
+            .symbol_index
+            .as_ref()
+            .map(SymbolIndex::all_symbols)
+            .unwrap_or_default();
+        self.merge_locations(open, indexed, Source::Any)
+    }
+
+    fn merge_locations(
+        &self,
+        mut open: Vec<Location>,
+        indexed: Vec<Location>,
+        source: Source,
+    ) -> Vec<Location> {
+        let active = self.active_id;
+        open.sort_by_key(|l| (l.doc != Some(active), l.path.clone(), l.row, l.col));
+        if source == Source::OpenFiles {
+            return open;
+        }
+        // Open files are covered by their current text, also when they
+        // have no symbols of that name any more.
+        let open_docs: Vec<PathBuf> = if source == Source::Any {
+            self.window
+                .all_docs()
+                .into_iter()
+                .filter_map(|id| self.doc_ref(id)?.path().map(super::canon))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        open.extend(
+            indexed
+                .into_iter()
+                .filter(|l| !open_docs.contains(&super::canon(&l.path))),
+        );
+        open
+    }
+
+    /// `goto_definition` / `goto_reference`: the word at the caret (or the
+    /// `symbol` argument) looked up in the open files and the index. One
+    /// result opens it, several open a quick panel.
+    pub(super) fn goto_symbol(&mut self, args: &Value, which: Which) {
+        let word = args
+            .get("symbol")
+            .and_then(Value::as_str)
+            .map_or_else(|| self.doc.word_at_caret(), str::to_owned);
+        if word.is_empty() {
+            self.messages.push(match which {
+                Which::Definitions => "Definition not found".to_owned(),
+                Which::References => "Reference not found".to_owned(),
+            });
+            return;
+        }
+        let mut found = self.symbol_locations(&word, which, Source::Any);
+        if which == Which::References {
+            // The caret's own occurrence is not a place to go.
+            let caret = self
+                .doc
+                .view()
+                .buffer()
+                .rowcol(self.doc.view().selection().last().map_or(0, |r| r.begin()));
+            found.retain(|l| {
+                !(l.doc == Some(self.active_id)
+                    && l.row == caret.0
+                    && (l.col..=l.col + l.name.chars().count()).contains(&caret.1))
+            });
+        }
+        match found.as_slice() {
+            [] => self.messages.push(match which {
+                Which::Definitions => format!("Definition of {word} not found"),
+                Which::References => format!("Reference to {word} not found"),
+            }),
+            [one] => {
+                let one = one.clone();
+                self.open_location(&one);
+            }
+            _ => {
+                let title = match which {
+                    Which::Definitions => format!("Definitions of {word}"),
+                    Which::References => format!("References to {word}"),
+                };
+                self.show_locations(&title, &found);
+            }
+        }
+    }
+
+    /// `goto_symbol_in_project`: a quick panel of every definition.
+    pub(super) fn goto_symbol_in_project(&mut self) {
+        let all = self.project_symbols();
+        if all.is_empty() {
+            self.messages.push(if self.symbol_index.is_some() {
+                "No symbols indexed yet".to_owned()
+            } else {
+                "No symbols (add a folder to index the project)".to_owned()
+            });
+            return;
+        }
+        self.show_locations("Goto Symbol in Project", &all);
+    }
+
+    /// Asks the shell for a quick panel of `locs` (see
+    /// `Shell::open_locations`).
+    fn show_locations(&mut self, title: &str, locs: &[Location]) {
+        let items: Vec<Value> = locs
+            .iter()
+            .map(|l| {
+                json!({
+                    "name": l.name,
+                    "path": l.path,
+                    "display": self.display_path(&l.path, l.doc),
+                    "row": l.row,
+                    "col": l.col,
+                    "kind": l.kind,
+                    "doc": l.doc,
+                })
+            })
+            .collect();
+        self.shell_requests.push((
+            "show_locations".into(),
+            json!({"title": title, "locations": items}),
+        ));
+    }
+
+    /// `path` relative to the window's folder that holds it (else as is);
+    /// an unsaved tab's name.
+    pub fn display_path(&self, path: &Path, doc: Option<DocId>) -> String {
+        if path.as_os_str().is_empty() {
+            return doc
+                .and_then(|d| self.doc_ref(d))
+                .map_or_else(String::new, |d| d.name());
+        }
+        self.window
+            .folders
+            .iter()
+            .find_map(|f| path.strip_prefix(f).ok())
+            .map_or_else(
+                || path.to_string_lossy().into_owned(),
+                |r| r.to_string_lossy().into_owned(),
+            )
+    }
+
+    /// Opens `loc` (its tab, or its file) with the caret on the symbol.
+    pub fn open_location(&mut self, loc: &Location) {
+        let tab = loc.doc.filter(|&d| self.window.contains(d)).or_else(|| {
+            (!loc.path.as_os_str().is_empty())
+                .then(|| self.doc_for_path(&loc.path))
+                .flatten()
+        });
+        match tab {
+            Some(d) => {
+                self.activate(d);
+            }
+            None if !loc.path.as_os_str().is_empty() => self.open_path(&loc.path),
+            None => return,
+        }
+        let buf = self.doc.view().buffer();
+        let row = loc.row.min(buf.line_count().saturating_sub(1));
+        let line = buf.line_region(row);
+        let pt = (line.a + loc.col).min(line.b);
+        let end = (pt + loc.name.chars().count()).min(line.b);
+        self.doc
+            .view_mut()
+            .set_selection(Selection::from_regions([Region::new(pt, end)]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+
+    use crate::paths::DataDirs;
+    use crate::session::Session;
+    use crate::symbol_index::Which;
+
+    use super::Source;
+
+    const A_RS: &str = "fn shared() {}\nfn only_a() {\n    shared();\n}\n";
+    const B_RS: &str = "fn shared() {}\nfn only_b() {}\n";
+
+    struct Fx {
+        _t: tempfile::TempDir,
+        root: std::path::PathBuf,
+        data: std::path::PathBuf,
+        s: Session,
+    }
+
+    /// A window on a folder with a.rs (open) and b.rs (not open), after the
+    /// index has caught up. `prefs` are written as User Preferences first.
+    fn fx(prefs: Option<&str>) -> Fx {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.rs"), A_RS).unwrap();
+        std::fs::write(root.join("b.rs"), B_RS).unwrap();
+        let data = t.path().join("data");
+        let dirs = DataDirs::at(&data);
+        if let Some(p) = prefs {
+            std::fs::create_dir_all(dirs.user()).unwrap();
+            std::fs::write(dirs.user_preferences(), p).unwrap();
+        }
+        let mut s = Session::with_args(
+            dirs,
+            &[root.join("a.rs")],
+            std::slice::from_ref(&root),
+            false,
+        )
+        .unwrap();
+        s.sync_settings();
+        if let Some(ix) = s.symbol_index() {
+            assert!(ix.wait_idle(Duration::from_secs(120)));
+        }
+        Fx {
+            _t: t,
+            root,
+            data,
+            s,
+        }
+    }
+
+    fn caret_on(f: &mut Fx, row: usize, col: usize) {
+        let buf = f.s.doc.view().buffer();
+        let pt = buf.line_region(row).a + col;
+        f.s.doc
+            .view_mut()
+            .set_selection(hl_selection::Selection::from_regions([
+                hl_text::Region::point(pt),
+            ]));
+    }
+
+    fn locations_request(f: &mut Fx) -> Vec<Value> {
+        let reqs = f.s.take_shell_requests();
+        let (_, args) = reqs
+            .iter()
+            .find(|(n, _)| n == "show_locations")
+            .expect("a quick panel of locations");
+        args["locations"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn goto_definition_reference_and_symbol_in_project() {
+        let mut f = fx(None);
+        let a = f.root.join("a.rs");
+        let b = f.root.join("b.rs");
+        // One definition: jump to it (in the open file).
+        caret_on(&mut f, 1, 5); // on `only_a`
+        f.s.run_command("goto_definition", &Value::Null);
+        assert_eq!(f.s.doc.path(), Some(a.as_path()));
+        let sel = f.s.doc.view().selection().last().unwrap();
+        assert_eq!((sel.begin(), sel.end()), (18, 24), "only_a selected");
+
+        // Two definitions of `shared` (a.rs open, b.rs indexed): a panel,
+        // the active file first.
+        caret_on(&mut f, 2, 6);
+        f.s.run_command("goto_definition", &Value::Null);
+        let locs = locations_request(&mut f);
+        let files: Vec<&str> = locs
+            .iter()
+            .map(|l| l["display"].as_str().unwrap())
+            .collect();
+        assert_eq!(files, ["a.rs", "b.rs"]);
+        assert_eq!(locs[1]["row"], json!(0));
+        assert_eq!(locs[0]["kind"], json!("function"));
+
+        // Opening b.rs's location selects the name there.
+        let loc =
+            f.s.symbol_locations("shared", Which::Definitions, Source::Index);
+        let in_b = loc.iter().find(|l| l.path == b).unwrap().clone();
+        f.s.open_location(&in_b);
+        assert_eq!(f.s.doc.path(), Some(b.as_path()));
+        let sel = f.s.doc.view().selection().last().unwrap();
+        assert_eq!((sel.begin(), sel.end()), (3, 9));
+
+        // References: from b.rs's definition, the one call in a.rs.
+        caret_on(&mut f, 0, 4);
+        f.s.run_command("goto_reference", &Value::Null);
+        assert_eq!(f.s.doc.path(), Some(a.as_path()));
+        let sel = f.s.doc.view().selection().last().unwrap();
+        assert_eq!(f.s.doc.view().buffer().rowcol(sel.begin()), (2, 4));
+
+        // Goto Symbol in Project lists both files' definitions.
+        f.s.run_command("goto_symbol_in_project", &Value::Null);
+        let names: Vec<String> = locations_request(&mut f)
+            .iter()
+            .map(|l| {
+                format!(
+                    "{}@{}",
+                    l["name"].as_str().unwrap(),
+                    l["display"].as_str().unwrap()
+                )
+            })
+            .collect();
+        for want in ["shared@a.rs", "only_a@a.rs", "shared@b.rs", "only_b@b.rs"] {
+            assert!(names.iter().any(|n| n == want), "{want} in {names:?}");
+        }
+
+        // Nothing found: a message.
+        f.s.run_command("goto_definition", &json!({"symbol": "missing"}));
+        assert!(
+            f.s.take_messages()
+                .iter()
+                .any(|m| m == "Definition of missing not found")
+        );
+    }
+
+    #[test]
+    fn open_files_override_the_index_and_saves_reindex() {
+        let mut f = fx(None);
+        // An unsaved definition is found in the open file only.
+        f.s.run_command("move_to", &json!({"to": "eof"}));
+        f.s.run_command("insert", &json!({"characters": "fn fresh() {}\n"}));
+        let any =
+            f.s.symbol_locations("fresh", Which::Definitions, Source::Any);
+        assert_eq!(any.len(), 1);
+        assert_eq!(any[0].doc, Some(f.s.active_id()));
+        assert!(
+            f.s.symbol_locations("fresh", Which::Definitions, Source::Index)
+                .is_empty()
+        );
+        // Saving re-indexes it.
+        assert!(f.s.save());
+        assert!(
+            f.s.symbol_index()
+                .unwrap()
+                .wait_idle(Duration::from_secs(120))
+        );
+        assert_eq!(
+            f.s.symbol_locations("fresh", Which::Definitions, Source::Index)
+                .len(),
+            1
+        );
+        // The index is cached under Cache/Symbol Index (index_cache is on).
+        let dir = f.data.join("Cache").join("Symbol Index");
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(files.len(), 1, "{dir:?}");
+    }
+
+    #[test]
+    fn index_settings() {
+        // index_files off: no index, lookups see the open files only.
+        let mut f = fx(Some(r#"{"index_files": false}"#));
+        assert!(f.s.symbol_index().is_none());
+        assert!(
+            f.s.symbol_locations("only_b", Which::Definitions, Source::Any)
+                .is_empty()
+        );
+        assert_eq!(
+            f.s.symbol_locations("only_a", Which::Definitions, Source::Any)
+                .len(),
+            1
+        );
+        // index_cache off: indexed, nothing written.
+        let f = fx(Some(r#"{"index_cache": false}"#));
+        assert!(f.s.symbol_index().is_some());
+        assert!(!f.data.join("Cache").join("Symbol Index").exists());
+    }
+}

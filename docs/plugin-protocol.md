@@ -284,8 +284,11 @@ Syntaxes of a newly installed package are only picked up on the next start.
 | `sheet.is_transient` / `sheet.is_selected` | `sheet_id` | bool |
 | `sheet.close` | `sheet_id` | bool |
 | `window.select_sheets` | `sheet_ids` | `null` (each sheet's group selects it; the last one becomes the active sheet) |
-| `window.lookup_symbol_in_index` | `symbol` | `[{path, display_name, row, col, syntax}]` — the project index is not built yet, so this scans the open files |
-| `window.lookup_symbol_in_open_files` | `symbol` | same, over the open files |
+| `window.lookup_symbol_in_index` | `symbol` | `[{path, display_name, row, col, syntax, type, kind}]`: definitions from the project symbol index (files as last saved). `type` is 1 (definition) or 2 (reference); `kind` is `[id, letter, name]` or null |
+| `window.lookup_symbol_in_open_files` | `symbol` | same, from the open files' current text |
+| `window.lookup_references_in_index` | `symbol` | references (`showInIndexedReferenceList`, by default calls: `variable.function`) from the index |
+| `window.lookup_references_in_open_files` | `symbol` | same, from the open files |
+| `window.symbol_locations` | `symbol`, `source`? (`SYMBOL_SOURCE_*`: 0 any, 1 index, 2 open files), `type`? (`SYMBOL_TYPE_*`: 0 any, 1 definitions, 2 references) | the locations; with `source` 0 an open file's current text replaces its index entries. The Python side filters by `kind_id` / `kind_letter` |
 | `window.show_quick_panel` | `items` (str, `[str,..]` rows or `{trigger, details, annotation, kind}`), `flags` (`MONOSPACE_FONT`/`KEEP_OPEN_ON_FOCUS_LOST` accepted, not rendered yet), `selected_index`, `placeholder`, `token` | `null`; later `callback` notifications with `[index]` (`-1` = cancelled) on the select token and, if `highlight_token` is set, `[index]` per highlight. Opening a new panel cancels the open one (its token fires `-1`) |
 | `window.show_input_panel` | `caption`, `initial_text`, `done_token`, `change_token`?, `cancel_token`? | `0` (the input field is an `hl-ui` widget, not a Document, so there is no input view id; Python gets `None`); later `callback`s with `[text]` on done/change and `[]` on cancel |
 | `window.create_output_panel` | `name`, `unlisted` | `view_id` of a hidden scratch document (no tab, not in `window.views()`), shown as a real editor view while its panel is visible; an existing panel of that name is returned as is. Works during command hooks and command queries too (panels live in the session; a panel created during a query is not shown) |

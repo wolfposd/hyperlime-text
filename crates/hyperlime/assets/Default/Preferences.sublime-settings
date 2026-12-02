@@ -88,6 +88,15 @@
 	"auto_complete": true,
 	// Outline the bracket pair around the caret.
 	"match_brackets": true,
+	// Index the symbols of the open folders (Goto Symbol in Project,
+	// Goto Definition and Goto Reference across files).
+	"index_files": true,
+	// Files the index leaves out (name globs, besides the folder, file and
+	// binary patterns above).
+	"index_exclude_patterns": ["*.log"],
+	// Hyperlime: keep the symbol index in the Cache folder between
+	// sessions, so a restart only re-reads the files that changed.
+	"index_cache": true,
 	// Hyperlime: hide entries ignored by .gitignore in the sidebar.
 	"sidebar_respect_gitignore": true,
 	// Quit without asking about unsaved changes: every window comes back

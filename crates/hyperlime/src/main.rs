@@ -35,6 +35,7 @@ mod shell;
 mod sidebar_ops;
 mod snapshot;
 mod startup;
+mod symbol_index;
 mod tab_drag;
 mod theme;
 mod window;

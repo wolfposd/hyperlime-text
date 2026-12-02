@@ -692,45 +692,67 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             st.touched.insert(key);
             Ok(Value::Null)
         }
-        // The symbol index over the project is not built yet: both lookups
-        // scan the open files (see docs/plugin-protocol.md).
-        "window.lookup_symbol_in_index" | "window.lookup_symbol_in_open_files" => {
+        // The project symbol index (session/symbols.rs). `symbol_locations`
+        // takes `source` (sublime.SYMBOL_SOURCE_*: 0 any, 1 index, 2 open
+        // files) and `type` (SYMBOL_TYPE_*: 0 any, 1 definition, 2
+        // reference); the lookup_* methods are its fixed forms.
+        "window.lookup_symbol_in_index"
+        | "window.lookup_symbol_in_open_files"
+        | "window.lookup_references_in_index"
+        | "window.lookup_references_in_open_files"
+        | "window.symbol_locations" => {
+            use crate::session::symbols::Source;
+            use crate::symbol_index::Which;
             let symbol = s(p, "symbol")?;
+            let (source, types): (Source, &[(Which, u8)]) = match m {
+                "window.lookup_symbol_in_index" => (Source::Index, &[(Which::Definitions, 1)]),
+                "window.lookup_symbol_in_open_files" => {
+                    (Source::OpenFiles, &[(Which::Definitions, 1)])
+                }
+                "window.lookup_references_in_index" => (Source::Index, &[(Which::References, 2)]),
+                "window.lookup_references_in_open_files" => {
+                    (Source::OpenFiles, &[(Which::References, 2)])
+                }
+                _ => {
+                    let source = match p.get("source").and_then(Value::as_u64) {
+                        Some(1) => Source::Index,
+                        Some(2) => Source::OpenFiles,
+                        _ => Source::Any,
+                    };
+                    let types: &[(Which, u8)] = match p.get("type").and_then(Value::as_u64) {
+                        Some(1) => &[(Which::Definitions, 1)],
+                        Some(2) => &[(Which::References, 2)],
+                        _ => &[(Which::Definitions, 1), (Which::References, 2)],
+                    };
+                    (source, types)
+                }
+            };
             let ses = ses_of(ws, key)?;
-            let folders = ses.window().folders.clone();
             let mut out = Vec::new();
-            for d in ses.doc_ids() {
-                let Some(doc) = ses.document_mut(d) else {
-                    continue;
-                };
-                let Some(path) = doc.path().map(|p| p.to_path_buf()) else {
-                    continue;
-                };
-                let syntax = doc.syntax_name().to_owned();
-                for sym in doc.symbols() {
-                    if sym.name != symbol {
-                        continue;
+            for &(which, ty) in types {
+                for l in ses.symbol_locations(symbol, which, source) {
+                    if l.path.as_os_str().is_empty() {
+                        continue; // an unsaved tab: no path to report
                     }
-                    let (row, col) = doc.view().buffer().rowcol(sym.region.start);
-                    // display_name is the path relative to the first folder
-                    // (paths may differ in symlinked prefixes, so try the
-                    // canonical form too).
-                    let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
-                    let display = folders
-                        .first()
-                        .and_then(|f| {
-                            path.strip_prefix(f)
-                                .ok()
-                                .or_else(|| canon.strip_prefix(f).ok())
-                                .map(|r| r.to_string_lossy().into_owned())
-                        })
-                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                    let display = ses.display_path(&l.path, l.doc);
+                    let kind = l.kind.as_deref().map(|k| {
+                        let kind = hl_snippets::Kind::named(match k {
+                            "class" | "struct" | "enum" | "trait" | "type" => "type",
+                            "module" => "namespace",
+                            "constant" => "variable",
+                            "section" => "navigation",
+                            other => other,
+                        });
+                        json!([kind.id(), kind.letter, k])
+                    });
                     out.push(json!({
-                        "path": path,
+                        "path": l.path,
                         "display_name": display,
-                        "row": row,
-                        "col": col,
-                        "syntax": syntax,
+                        "row": l.row,
+                        "col": l.col,
+                        "syntax": l.syntax,
+                        "type": ty,
+                        "kind": kind,
                     }));
                 }
             }
@@ -1641,7 +1663,9 @@ pub fn serve_session(
         }
         "window.find_output_panel" if this_window => {
             let name = s(&p, "name")?;
-            Ok(or_zero(ses.find_output_panel(name).map(|d| view_id(key, d))))
+            Ok(or_zero(
+                ses.find_output_panel(name).map(|d| view_id(key, d)),
+            ))
         }
         "window.destroy_output_panel" if this_window => {
             let name = s(&p, "name")?.to_owned();

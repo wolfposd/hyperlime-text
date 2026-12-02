@@ -162,6 +162,8 @@
 	{ "keys": ["ctrl+g"], "command": "show_overlay", "args": {"overlay": "goto", "text": ":"} },
 	{ "keys": ["ctrl+;"], "command": "show_overlay", "args": {"overlay": "goto", "text": "#"} },
 	{ "keys": ["f12"], "command": "goto_definition" },
+	{ "keys": ["shift+f12"], "command": "goto_reference" },
+	{ "keys": ["super+shift+r"], "command": "goto_symbol_in_project" },
 	{ "keys": ["super+alt+down"], "command": "goto_definition" },
 	{ "keys": ["ctrl+-"], "command": "jump_back" },
 	{ "keys": ["ctrl+shift+-"], "command": "jump_forward" },

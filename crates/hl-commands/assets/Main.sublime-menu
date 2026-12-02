@@ -100,7 +100,11 @@
         "id": "goto", "caption": "&Goto",
         "children": [
             { "caption": "Goto &Anything…", "command": "show_overlay", "args": { "overlay": "goto", "show_files": true } },
-            { "caption": "Goto &Line…", "command": "show_overlay", "args": { "overlay": "goto", "text": ":" } }
+            { "caption": "Goto &Line…", "command": "show_overlay", "args": { "overlay": "goto", "text": ":" } },
+            { "caption": "-" },
+            { "caption": "Goto Symbol in &Project…", "command": "goto_symbol_in_project" },
+            { "caption": "Goto &Definition", "command": "goto_definition" },
+            { "caption": "Goto &Reference", "command": "goto_reference" }
         ]
     },
     {

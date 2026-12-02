@@ -489,6 +489,19 @@ class F3ApiTests(HostTestCase):
         self.assertEqual(self.win.lookup_symbol_in_open_files("nope"), [])
         self.assertEqual(self.win.symbol_locations("foo")[0].col, 4)
 
+    def test_reference_lookups_and_symbol_location_filters(self):
+        v = self.view
+        v.retarget("/tmp/proj/main.py")
+        self.editor.views[self.vid]["text"] += "foo(1)\nx = foo(2)\n"
+        refs = self.win.lookup_references_in_index("foo")
+        self.assertEqual([(r.row, r.col, r.type) for r in refs], [(3, 0, 2), (4, 4, 2)])
+        self.assertEqual(len(self.win.lookup_references_in_open_files("foo")), 2)
+        both = self.win.symbol_locations("foo")
+        self.assertEqual(sorted(l.type for l in both), [1, 2, 2])
+        only_refs = self.win.symbol_locations(
+            "foo", sublime.SYMBOL_SOURCE_INDEX, sublime.SYMBOL_TYPE_REFERENCE)
+        self.assertEqual(len(only_refs), 2)
+
     def test_env_and_settings_edges(self):
         self.assertEqual(sublime.executable_path(), "/usr/bin/hyperlime")
         s = sublime.load_settings("some/dir/Preferences.sublime-settings")

@@ -257,6 +257,9 @@ pub const LANGUAGE_COMMANDS: &[&str] = &[
     "hide_auto_complete",
     "expand_tab_trigger",
     "goto_definition",
+    "goto_reference",
+    "goto_symbol_in_project",
+    "rebuild_index",
     "show_scope_name",
 ];
 

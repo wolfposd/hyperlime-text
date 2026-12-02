@@ -46,7 +46,7 @@ use std::time::Duration;
 
 use hl_buffer::{BufferSnapshot, LineSource};
 use hl_style::StyledSpan;
-use hl_syntax::{ColorScheme, Highlighter, Metadata, Symbol, SyntaxId, Syntaxes};
+use hl_syntax::{ColorScheme, Highlighter, Metadata, Symbol, SymbolList, SyntaxId, Syntaxes};
 
 /// Lines parsed between two looks at the worker's inbox (about 30 ms of
 /// parsing with the pure-Rust regex engine).
@@ -100,6 +100,11 @@ enum Request {
     Symbols {
         metadata: Box<Metadata>,
         reply: Sender<Answer<Vec<Symbol>>>,
+    },
+    /// The index lists: `(definitions, references)`.
+    IndexSymbols {
+        metadata: Box<Metadata>,
+        reply: Sender<Answer<IndexLists>>,
     },
     /// Turn background parsing past the viewport on or off.
     #[cfg_attr(not(test), allow(dead_code))] // only the benchmark turns it off
@@ -167,6 +172,19 @@ impl Worker {
                 let _ = reply.send(Answer {
                     version: self.snap.version(),
                     value,
+                });
+            }
+            Request::IndexSymbols { metadata, reply } => {
+                let mut lists = self.hl.symbols_for_lists(
+                    &self.snap,
+                    &metadata,
+                    &[SymbolList::Indexed, SymbolList::References],
+                );
+                let refs = lists.pop().unwrap_or_default();
+                let defs = lists.pop().unwrap_or_default();
+                let _ = reply.send(Answer {
+                    version: self.snap.version(),
+                    value: (defs, refs),
                 });
             }
             Request::Symbols { metadata, reply } => {
@@ -312,6 +330,9 @@ fn map_spans(spans: &[StyledSpan], e: LineEdit) -> Vec<StyledSpan> {
 type ScopeEntry = ((u64, u64, usize), Option<String>);
 /// Cached symbols: `((epoch, version), symbols)`.
 type SymbolEntry = ((u64, u64), Vec<Symbol>);
+/// The project index's lists of a buffer: `(definitions, references)`.
+pub type IndexLists = (Vec<Symbol>, Vec<Symbol>);
+type IndexEntry = ((u64, u64), IndexLists);
 
 /// UI-side handle to the highlighter worker. See the [module docs](self).
 pub struct Highlights {
@@ -329,6 +350,7 @@ pub struct Highlights {
     scope_cache: RefCell<Vec<ScopeEntry>>,
     /// The symbols of one `(epoch, version)`.
     symbol_cache: RefCell<Option<SymbolEntry>>,
+    index_cache: RefCell<Option<IndexEntry>>,
 }
 
 impl std::fmt::Debug for Highlights {
@@ -384,6 +406,7 @@ impl Highlights {
             visible: 0..0,
             scope_cache: RefCell::new(Vec::new()),
             symbol_cache: RefCell::new(None),
+            index_cache: RefCell::new(None),
         }
     }
 
@@ -434,6 +457,7 @@ impl Highlights {
         self.requested = None;
         self.scope_cache.borrow_mut().clear();
         *self.symbol_cache.borrow_mut() = None;
+        *self.index_cache.borrow_mut() = None;
         let _ = self.tx.send(Request::Reset {
             epoch: self.epoch,
             syntaxes: syntaxes.clone(),
@@ -595,6 +619,32 @@ impl Highlights {
             return None;
         }
         *self.symbol_cache.borrow_mut() = Some((key, answer.value.clone()));
+        Some(answer.value)
+    }
+
+    /// The buffer's lists for the project index (`showInIndexedSymbolList`
+    /// definitions, `showInIndexedReferenceList` references), like
+    /// [`symbols`](Self::symbols): waited for at most `timeout`, cached
+    /// until the text or syntax changes.
+    pub fn index_symbols(&self, metadata: &Metadata, timeout: Duration) -> Option<IndexLists> {
+        let key = (self.epoch, self.version);
+        if let Some((k, v)) = &*self.index_cache.borrow()
+            && *k == key
+        {
+            return Some(v.clone());
+        }
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(Request::IndexSymbols {
+                metadata: Box::new(metadata.clone()),
+                reply,
+            })
+            .ok()?;
+        let answer = rx.recv_timeout(timeout).ok()?;
+        if answer.version != self.version {
+            return None;
+        }
+        *self.index_cache.borrow_mut() = Some((key, answer.value.clone()));
         Some(answer.value)
     }
 

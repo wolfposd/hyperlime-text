@@ -676,8 +676,7 @@ impl PluginHost {
             .peer
             .call_nested_only("command.query", params, FAST_TIMEOUT, &mut |m, p| {
                 serve(api, m, p)
-            })
-        {
+            }) {
             Ok(v) => Some(v),
             Err(e) => {
                 app_event::log(&format!("command.query {name}: {e}"));

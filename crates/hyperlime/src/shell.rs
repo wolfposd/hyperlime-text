@@ -185,6 +185,9 @@ enum Target {
     Picker(&'static str, String),
     /// Select a symbol (char range) of the current document.
     Symbol(std::ops::Range<usize>),
+    /// Open a symbol location (Goto Definition / Reference / Symbol in
+    /// Project).
+    Location(Box<crate::symbol_index::Location>),
     /// Open a submenu at a window position (physical px).
     Menu(Vec<MenuEntry>, (f32, f32)),
     Nothing,
@@ -286,6 +289,17 @@ fn symbol_kind(
         K::Constant => ("k", "constant", "variable"),
         K::Section => ("h", "section", "navigation"),
     })
+}
+
+/// The kind-badge category of an index kind name (`class` is a type).
+fn k_category(kind: &str) -> &str {
+    match kind {
+        "class" | "struct" | "enum" | "trait" | "type" => "type",
+        "module" => "namespace",
+        "constant" => "variable",
+        "section" => "navigation",
+        other => other,
+    }
 }
 
 /// A file or tab Goto Anything can open.
@@ -2522,6 +2536,7 @@ impl Shell {
             "hide_panel" => self.hide_panel(),
             "build_select" => self.open_build_select(),
             "paste_from_history" => self.open_paste_history(),
+            "show_locations" => self.open_locations(args),
             "select_project" => self.open_project_picker(),
             "toggle_minimap" => {
                 let on = !self.session.doc.minimap_on();
@@ -2925,6 +2940,66 @@ impl Shell {
             QuickPanel::new(items),
             "",
             "Paste from history",
+        );
+    }
+
+    /// The `show_locations` shell request (Goto Definition / Reference with
+    /// several results, Goto Symbol in Project): a quick panel of symbols
+    /// with their file and line; choosing one opens it.
+    fn open_locations(&mut self, args: &Value) {
+        self.hide_overlay();
+        let title = args.get("title").and_then(Value::as_str).unwrap_or("");
+        let Some(list) = args.get("locations").and_then(Value::as_array) else {
+            return;
+        };
+        let mut items = Vec::with_capacity(list.len());
+        let mut targets = Vec::with_capacity(list.len());
+        for v in list {
+            let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+            let num = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0) as usize;
+            let loc = crate::symbol_index::Location {
+                path: PathBuf::from(text("path")),
+                name: text("name"),
+                row: num("row"),
+                col: num("col"),
+                kind: v.get("kind").and_then(Value::as_str).map(str::to_owned),
+                syntax: String::new(),
+                doc: v.get("doc").and_then(Value::as_u64),
+            };
+            let mut item = QuickPanelItem::new(&loc.name).with_details([format!(
+                "{}:{}",
+                text("display"),
+                loc.row + 1
+            )]);
+            if let Some(k) = &loc.kind {
+                let kind = hl_snippets::Kind::named(k_category(k));
+                if !kind.letter.is_empty() {
+                    item = item.with_kind(kind.letter.clone(), k.clone());
+                    if let Some(c) = crate::completion_popup::kind_color(&kind.category) {
+                        item = item.with_kind_color(c);
+                    }
+                }
+            }
+            items.push(item);
+            targets.push(Target::Location(Box::new(loc)));
+        }
+        self.open_overlay(
+            Overlay {
+                kind: OverlayKind::Palette,
+                panel: self.n.root,
+                targets,
+                query: String::new(),
+                mode: GotoQuery::Files,
+                entries: Vec::new(),
+                picker: None,
+                symbols: None,
+                saved: None,
+                previewed: false,
+                input: None,
+            },
+            QuickPanel::new(items),
+            "",
+            title,
         );
     }
 
@@ -3518,6 +3593,10 @@ impl Shell {
                 self.frame = None;
             }
             Target::Menu(entries, (x, y)) => self.open_menu(entries.clone(), *x, *y),
+            Target::Location(loc) => {
+                self.session.open_location(loc);
+                self.drain_session();
+            }
             Target::Nothing => {}
         }
     }
@@ -6281,6 +6360,36 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
         f.s.paint();
         let h = f.s.ui.rect(f.s.n.output).unwrap().h;
         assert!((205.0..=215.0).contains(&h), "{h}");
+    }
+
+    #[test]
+    fn goto_symbol_in_project_lists_and_opens_indexed_symbols() {
+        let mut f = fx(
+            &[
+                ("a.rs", "fn alpha() {}\n"),
+                ("b.rs", "fn beta() {}\n"),
+                ("c.rs", "\n\nfn gamma_closed() {}\n"),
+            ],
+            true,
+        );
+        f.s.session.sync_settings();
+        let ix = f.s.session.symbol_index().expect("indexed");
+        assert!(ix.wait_idle(std::time::Duration::from_secs(120)));
+        // The default key binding (Ctrl/Cmd+Shift+R) opens the panel.
+        f.key("primary+shift+r");
+        assert!(f.s.overlay_visible());
+        let rows = f.s.overlay_rows();
+        for want in ["alpha", "beta", "gamma_closed"] {
+            assert!(rows.iter().any(|r| r == want), "{want} in {rows:?}");
+        }
+        // Choosing the closed file's symbol opens it at the symbol.
+        let i = rows.iter().position(|r| r == "gamma_closed").unwrap();
+        f.s.overlay_select(i);
+        assert!(!f.s.overlay_visible());
+        let doc = &f.s.session.doc;
+        assert!(doc.path().unwrap().ends_with("c.rs"));
+        let sel = doc.view().selection().last().unwrap();
+        assert_eq!(doc.view().buffer().rowcol(sel.begin()), (2, 3));
     }
 
     #[test]

@@ -122,6 +122,16 @@ impl Document {
             .unwrap_or_default()
     }
 
+    /// The document's lists for the project index (definitions and
+    /// references of the current text, see [`crate::symbol_index`]): a
+    /// full parse on the worker, cached per text version; `None` if the
+    /// worker is too slow.
+    pub fn index_lists(&mut self) -> Option<crate::highlight_worker::IndexLists> {
+        self.sync_highlighter();
+        let md = self.metadata();
+        self.highlights.index_symbols(&md, SYMBOL_TIMEOUT)
+    }
+
     /// Gives the document the snippet library: the view resolves
     /// `insert_snippet {"name"}` through it.
     pub fn attach_library(&mut self, lib: LibraryHandle) {

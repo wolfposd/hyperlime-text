@@ -48,6 +48,10 @@
 
     { "caption": "Goto: Anything…", "command": "show_overlay", "args": { "overlay": "goto", "show_files": true } },
     { "caption": "Goto: Line…", "command": "show_overlay", "args": { "overlay": "goto", "text": ":" } },
+    { "caption": "Goto: Symbol in Project…", "command": "goto_symbol_in_project" },
+    { "caption": "Goto: Definition", "command": "goto_definition" },
+    { "caption": "Goto: Reference", "command": "goto_reference" },
+    { "caption": "Index: Rebuild", "command": "rebuild_index" },
     { "caption": "Find: Find…", "command": "show_panel", "args": { "panel": "find" } },
     { "caption": "Find: Replace…", "command": "show_panel", "args": { "panel": "replace" } },
 

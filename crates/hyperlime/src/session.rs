@@ -48,6 +48,7 @@ mod marks;
 mod menus;
 mod panels;
 mod projects;
+pub(crate) mod symbols;
 
 /// Points minihtml's `res://Packages/...` image sources at the package
 /// files under `dirs` (a lazily scanned, private package set, so rendering
@@ -250,6 +251,11 @@ pub struct Session {
     completion_hook: Option<CompletionHook>,
     /// Paths of closed tabs, newest last (`reopen_last_file`).
     closed_files: Vec<PathBuf>,
+    /// The project symbol index (see `session/symbols.rs`), while the
+    /// window has folders and `index_files` is on.
+    symbol_index: Option<crate::symbol_index::SymbolIndex>,
+    /// The folders the index was last configured for.
+    index_folders: Option<Vec<PathBuf>>,
     /// The view stack and the jump history (see `session/history.rs`).
     history: history::History,
     /// Texts copied or cut, newest last (`paste_from_history`).
@@ -478,6 +484,8 @@ impl Session {
             completion_query: None,
             completion_hook: None,
             closed_files: Vec::new(),
+            symbol_index: None,
+            index_folders: None,
             history: history::History::default(),
             clip_history: Vec::new(),
             pw: projects::ProjectState::default(),
@@ -667,6 +675,7 @@ impl Session {
     /// Applies the layered settings to the document and the presentation.
     /// Returns true if anything visible changed.
     pub fn sync_settings(&mut self) -> bool {
+        self.sync_symbol_index(false);
         let mut changed = self.doc.apply_settings();
         // Hidden documents (output panels) follow their own view settings.
         for p in self.parked.values_mut() {
@@ -749,6 +758,7 @@ impl Session {
         install_image_loader(&self.dirs);
         self.store.reload(&self.packages);
         self.reload_syntaxes();
+        self.sync_symbol_index(true);
         self.reload_build_systems();
         if let Ok(mut lib) = self.library.write() {
             *lib = hl_library(&self.packages);
@@ -1108,7 +1118,7 @@ impl Session {
         }
     }
 
-    fn language_request(&mut self, name: &str, _args: &Value) {
+    fn language_request(&mut self, name: &str, args: &Value) {
         match name {
             "auto_complete" => self.open_popup(0),
             "hide_auto_complete" => self.close_popup(),
@@ -1128,8 +1138,23 @@ impl Session {
             }
             "goto_definition" => {
                 self.close_popup();
-                self.goto_definition();
+                self.goto_symbol(args, crate::symbol_index::Which::Definitions);
             }
+            "goto_reference" => {
+                self.close_popup();
+                self.goto_symbol(args, crate::symbol_index::Which::References);
+            }
+            "goto_symbol_in_project" => {
+                self.close_popup();
+                self.goto_symbol_in_project();
+            }
+            "rebuild_index" => match self.symbol_index.as_mut() {
+                Some(ix) => {
+                    ix.rebuild();
+                    self.messages.push("Rebuilding the index".into());
+                }
+                None => self.messages.push("No folders to index".into()),
+            },
             "show_scope_name" => {
                 let caret = self.doc.view().selection().last().map_or(0, |r| r.b);
                 let scope = self.doc.scope_or_base(caret);
@@ -1147,33 +1172,6 @@ impl Session {
                 region.start,
                 region.end,
             )]));
-    }
-
-    /// Jumps to the definition of the word at the caret: first among the
-    /// symbols of the active document, then of the other open documents.
-    /// Reports "Definition not found" otherwise.
-    pub fn goto_definition(&mut self) {
-        let word = self.doc.word_at_caret();
-        if !word.is_empty() {
-            if let Some(s) = self.doc.symbols().into_iter().find(|s| s.name == word) {
-                self.select_region(s.region);
-                return;
-            }
-            for id in self.window.all_docs() {
-                if id == self.active_id {
-                    continue;
-                }
-                let found = self
-                    .doc_mut(id)
-                    .and_then(|d| d.symbols().into_iter().find(|s| s.name == word));
-                if let Some(s) = found {
-                    self.activate(id);
-                    self.select_region(s.region);
-                    return;
-                }
-            }
-        }
-        self.messages.push("Definition not found".to_string());
     }
 
     fn handle_request(&mut self, r: Request) {
@@ -2143,8 +2141,12 @@ impl Session {
             let Some(d) = self.doc_mut(id) else { continue };
             let r = d.save();
             let name = d.name();
+            let path = d.path().map(Path::to_path_buf);
             match r {
-                Ok(()) => self.messages.push(format!("Saved {name}")),
+                Ok(()) => {
+                    self.messages.push(format!("Saved {name}"));
+                    self.index_saved(path);
+                }
                 Err(e) => self.report_error("Save failed", &e.to_string()),
             }
         }
@@ -2168,6 +2170,8 @@ impl Session {
         match f(&mut self.doc) {
             Ok(()) => {
                 self.messages.push(format!("Saved {}", self.doc.name()));
+                let path = self.doc.path().map(Path::to_path_buf);
+                self.index_saved(path);
                 self.refresh_transient();
                 self.window.make_permanent(self.active_id);
                 true

@@ -2153,13 +2153,37 @@ fn window_layout_sheets_and_symbols() {
     assert_eq!(arr[0]["syntax"], json!("Rust"));
     assert!(arr[0]["path"].as_str().unwrap().ends_with("main.rs"));
     assert_eq!(arr[0]["display_name"], json!("main.rs")); // relative to the folder
-    // The project index is not built: the same answer for now.
+    // The project index (main.rs and b.rs on disk) gives the same answer
+    // once it has caught up.
+    f.ws.shells[0].session.sync_settings();
+    let idle = f.ws.shells[0]
+        .session
+        .symbol_index()
+        .expect("the folder is indexed")
+        .wait_idle(std::time::Duration::from_secs(120));
+    assert!(idle);
     assert_eq!(
         f.ok(
             "window.lookup_symbol_in_index",
             json!({"window_id": k, "symbol": "helper"})
         ),
         locs
+    );
+    // symbol_locations: both lists by default; `type` 1 = definitions,
+    // 2 = references; kinds come as [id, letter, name].
+    let any = f.ok(
+        "window.symbol_locations",
+        json!({"window_id": k, "symbol": "other"}),
+    );
+    assert_eq!(any.as_array().unwrap().len(), 1);
+    assert_eq!(any[0]["type"], json!(1));
+    assert_eq!(any[0]["kind"], json!([3, "f", "function"]));
+    assert_eq!(
+        f.ok(
+            "window.lookup_references_in_index",
+            json!({"window_id": k, "symbol": "other"})
+        ),
+        json!([])
     );
     assert_eq!(
         f.ok(
@@ -3864,9 +3888,7 @@ fn session_query_context_reads_window_and_settings_files() {
         call(&mut f, "view.window", json!({"view_id": v})),
         Ok(json!(k))
     );
-    assert!(
-        call(&mut f, "window.folders", json!({"window_id": k + 1})).is_err()
-    );
+    assert!(call(&mut f, "window.folders", json!({"window_id": k + 1})).is_err());
     // Writes work, like LSP's inlay-hint command does from is_enabled:
     // named settings, the window's own settings and output panels.
     let prefs = json!({"target": {"file": "Preferences.sublime-settings"}});
@@ -4001,10 +4023,7 @@ fn set_project_data_updates_the_project_file_and_folders() {
     )
     .unwrap();
     let mut f = f;
-    f.ws.shells[0]
-        .session
-        .open_project(&project)
-        .unwrap();
+    f.ws.shells[0].session.open_project(&project).unwrap();
     assert_eq!(f.ws.shells[0].session.window().folders.len(), 1);
     f.ok(
         "window.set_project_data",
@@ -4048,7 +4067,10 @@ fn packages_changed_loads_new_package_syntaxes() {
     )
     .unwrap();
     f.ok("app.packages_changed", json!({}));
-    let found = f.ok("app.find_syntax_by_name", json!({"name": "NewPkg Server Output"}));
+    let found = f.ok(
+        "app.find_syntax_by_name",
+        json!({"name": "NewPkg Server Output"}),
+    );
     assert_eq!(found[0]["scope"], json!("output.newpkg.log"));
     let v = f.view();
     f.ok(

@@ -654,9 +654,10 @@ class SymbolLocation(object):
 
 
 def _symbol_location_of(d):
+    kind = d.get("kind")
     return SymbolLocation(d.get("path", ""), d.get("display_name", ""),
                           d.get("row", 0), d.get("col", 0), d.get("syntax", ""),
-                          d.get("type", 0), d.get("kind"))
+                          d.get("type", 0), tuple(kind) if kind else None)
 
 
 class Sheet(object):
@@ -2186,18 +2187,38 @@ class Window(object):
         return True
 
     def lookup_symbol_in_index(self, symbol):
-        """Locations of ``symbol`` across the project. The project index is
-        not built yet, so this scans the open files."""
+        """Definitions of ``symbol`` in the project index."""
         return [_symbol_location_of(d) for d in
                 self._c("window.lookup_symbol_in_index", symbol=symbol) or []]
 
     def lookup_symbol_in_open_files(self, symbol):
-        """Locations of ``symbol`` in the open files."""
+        """Definitions of ``symbol`` in the open files."""
         return [_symbol_location_of(d) for d in
                 self._c("window.lookup_symbol_in_open_files", symbol=symbol) or []]
 
-    def symbol_locations(self, sym, source=0, type=0, kind_id=0, kind_letter=""):
-        return self.lookup_symbol_in_index(sym)
+    def lookup_references_in_index(self, symbol):
+        """References to ``symbol`` in the project index."""
+        return [_symbol_location_of(d) for d in
+                self._c("window.lookup_references_in_index", symbol=symbol) or []]
+
+    def lookup_references_in_open_files(self, symbol):
+        """References to ``symbol`` in the open files."""
+        return [_symbol_location_of(d) for d in
+                self._c("window.lookup_references_in_open_files", symbol=symbol) or []]
+
+    def symbol_locations(self, sym, source=SYMBOL_SOURCE_ANY, type=SYMBOL_TYPE_ANY,
+                         kind_id=KIND_ID_AMBIGUOUS, kind_letter=""):
+        """Definitions and/or references of ``sym`` (``source``: index, open
+        files or both; ``type``: definitions, references or both), optionally
+        only those of one kind."""
+        locs = [_symbol_location_of(d) for d in
+                self._c("window.symbol_locations", symbol=sym, source=int(source),
+                        type=int(type)) or []]
+        if kind_id != KIND_ID_AMBIGUOUS or kind_letter:
+            locs = [l for l in locs if l.kind and
+                    (kind_id == KIND_ID_AMBIGUOUS or l.kind[0] == kind_id) and
+                    (not kind_letter or l.kind[1] == kind_letter)]
+        return locs
 
     def bring_to_front(self):
         pass

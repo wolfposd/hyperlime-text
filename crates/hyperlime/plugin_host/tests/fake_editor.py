@@ -321,6 +321,37 @@ class FakeEditor(object):
     def api_window_lookup_symbol_in_open_files(self, window_id, symbol):
         return self._symbols(window_id, symbol)
 
+    def api_window_lookup_references_in_index(self, window_id, symbol):
+        return self._references(window_id, symbol)
+
+    def api_window_lookup_references_in_open_files(self, window_id, symbol):
+        return self._references(window_id, symbol)
+
+    def api_window_symbol_locations(self, window_id, symbol, source=0, type=0):
+        out = []
+        if type in (0, 1):
+            out += [dict(d, type=1) for d in self._symbols(window_id, symbol)]
+        if type in (0, 2):
+            out += self._references(window_id, symbol)
+        return out
+
+    def _references(self, window_id, symbol):
+        """Calls: ``name(`` not preceded by def/fn."""
+        out = []
+        for vid in self.windows[window_id]["views"]:
+            v = self.views[vid]
+            if v["path"] is None:
+                continue
+            for m in re.finditer(r"(?<!def )(?<!fn )\b(\w+)\(", v["text"]):
+                if m.group(1) != symbol:
+                    continue
+                before = v["text"][:m.start(1)]
+                out.append({"path": v["path"], "display_name": v["path"],
+                            "row": before.count("\n"),
+                            "col": m.start(1) - (before.rfind("\n") + 1),
+                            "syntax": "Plain Text", "type": 2})
+        return out
+
     def _symbols(self, window_id, symbol):
         out = []
         for vid in self.windows[window_id]["views"]:
