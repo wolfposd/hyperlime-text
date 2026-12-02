@@ -217,6 +217,9 @@ pub struct Session {
     dirs: DataDirs,
     platform: Platform,
     syntaxes: Arc<Syntaxes>,
+    /// The `.sublime-syntax` resources the registry was built from, so a
+    /// reload can tell whether anything changed.
+    syntax_resources: Vec<String>,
     clip: Clip,
     interactive: bool,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -427,6 +430,7 @@ impl Session {
         let mut window = Window::new();
         let active_id = window.alloc_id();
         window.add_sheet(active_id, false);
+        let syntax_resources = packages.find_resources("*.sublime-syntax");
         let mut s = Session {
             key: NEXT_WINDOW_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             unknown: Vec::new(),
@@ -446,6 +450,7 @@ impl Session {
             matcher: Matcher::new(),
             dirs,
             platform,
+            syntax_resources,
             syntaxes,
             clip: if interactive {
                 Clip::System(arboard::Clipboard::new().ok())
@@ -551,31 +556,35 @@ impl Session {
     /// the caption of commands that describe themselves. Plugin commands
     /// are queried in the host (`command.query`), cached for this call (one
     /// palette open).
-    pub fn palette_entries(&self) -> Vec<hl_commands::PaletteEntry> {
-        let env = hl_commands::Env {
-            app: &(),
-            window: &self.win,
-            view: Some(&self.doc),
-        };
+    pub fn palette_entries(&mut self) -> Vec<hl_commands::PaletteEntry> {
         let pal = Palette::from_packages(&self.packages, self.platform);
         let mut cache = HashMap::new();
-        pal.entries
-            .iter()
-            .filter_map(|e| {
-                let st = match self.reg.query(&env, &e.command, &e.args) {
+        let mut out = Vec::new();
+        for e in pal.entries {
+            let st = {
+                let env = hl_commands::Env {
+                    app: &(),
+                    window: &self.win,
+                    view: Some(&self.doc),
+                };
+                match self.reg.query(&env, &e.command, &e.args) {
                     Some(st) => Some(st),
                     None => self.plugin_command_state(&mut cache, &e.command, &e.args),
-                }?;
-                if !st.visible || !st.enabled {
-                    return None;
                 }
-                let mut out = e.clone();
-                if let Some(d) = st.description.filter(|d| !d.is_empty()) {
-                    out.caption = d;
-                }
-                Some(out)
-            })
-            .collect()
+            };
+            let Some(st) = st else {
+                continue;
+            };
+            if !st.visible || !st.enabled {
+                continue;
+            }
+            let mut entry = e.clone();
+            if let Some(d) = st.description.filter(|d| !d.is_empty()) {
+                entry.caption = d;
+            }
+            out.push(entry);
+        }
+        out
     }
 
     /// The command palette from all packages.
@@ -739,6 +748,7 @@ impl Session {
         }
         install_image_loader(&self.dirs);
         self.store.reload(&self.packages);
+        self.reload_syntaxes();
         self.reload_build_systems();
         if let Ok(mut lib) = self.library.write() {
             *lib = hl_library(&self.packages);
@@ -748,6 +758,25 @@ impl Session {
         }
         app_event::log("settings reloaded");
         self.sync_settings()
+    }
+
+    /// Rebuilds the syntax registry when the packages' `.sublime-syntax`
+    /// resources changed (a package installed or removed during the
+    /// session); open documents re-resolve their syntax and re-highlight.
+    /// A no-op when the set of resources is unchanged.
+    pub fn reload_syntaxes(&mut self) {
+        let paths = self.packages.find_resources("*.sublime-syntax");
+        if paths == self.syntax_resources {
+            return;
+        }
+        self.syntax_resources = paths;
+        let syn = Arc::new(load_syntaxes(&self.packages));
+        self.syntaxes = syn.clone();
+        self.doc.replace_syntaxes(syn.clone());
+        for p in self.parked.values_mut() {
+            p.doc.replace_syntaxes(syn.clone());
+        }
+        app_event::log("syntaxes reloaded");
     }
 
     // ---- commands ---------------------------------------------------------
@@ -1483,7 +1512,7 @@ impl Session {
     /// resolve. `None` when the host can't answer (down, slow, not a
     /// plugin command).
     fn plugin_command_state(
-        &self,
+        &mut self,
         cache: &mut HashMap<(String, Value), Option<hl_commands::CommandState>>,
         name: &str,
         args: &Value,
@@ -1494,7 +1523,7 @@ impl Session {
             return v.clone();
         }
         let st = (|| {
-            let host = self.plugins.as_ref()?;
+            let host = self.plugins.clone()?;
             let mut h = host.try_borrow_mut().ok()?;
             let kind = h.commands().kind_of(name)?.to_owned();
             let view = crate::plugins::view_id(self.key, self.active_id);
@@ -1538,6 +1567,16 @@ impl Session {
     /// The settings store (plugins' `load_settings`).
     pub fn settings_store(&self) -> &SettingsStore {
         &self.store
+    }
+
+    /// The current `color_scheme` setting (what `sublime.ui_info` reports).
+    pub fn scheme_name(&self) -> &str {
+        &self.scheme_name
+    }
+
+    /// The current `theme` setting (what `sublime.ui_info` reports).
+    pub fn theme_name(&self) -> &str {
+        &self.theme_name
     }
 
     /// Shows `m` in the status bar.

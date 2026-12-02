@@ -471,6 +471,35 @@ impl Document {
         self.apply_settings();
     }
 
+    /// Swaps in a rebuilt syntax registry (a package was installed or
+    /// removed during the session): re-resolves this view's syntax by name
+    /// (falling back to detection) and re-highlights with the new set.
+    pub fn replace_syntaxes(&mut self, syntaxes: Arc<Syntaxes>) {
+        if Arc::ptr_eq(&self.syntaxes, &syntaxes) {
+            return;
+        }
+        let name = self.syntaxes.name(self.syntax).to_owned();
+        self.syntaxes = syntaxes;
+        let id = self.syntaxes.by_name(&name).unwrap_or_else(|| {
+            let line = self.view.buffer().line_region(0);
+            let text = self.view.buffer().substr(line);
+            detect_syntax(&self.syntaxes, self.path.as_deref(), &text)
+        });
+        self.syntax = id;
+        if let Some(st) = &self.settings {
+            st.set_syntax(Some(self.syntaxes.name(id)));
+        }
+        self.highlights.reset(
+            &self.syntaxes,
+            id,
+            &self.scheme,
+            self.view.buffer().snapshot(),
+        );
+        self.hl_lines = self.view.buffer().line_count();
+        self.apply_language();
+        self.apply_settings();
+    }
+
     /// The layered settings handle, once attached.
     pub fn settings(&self) -> Option<&hl_settings::ViewSettings> {
         self.settings.as_ref()

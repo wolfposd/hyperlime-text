@@ -21,7 +21,7 @@ impl Session {
         Shortcuts::new(&self.keymap, self.platform)
     }
 
-    fn resolve_menu(&self, name: &str, dynamic: &HashMap<&str, Vec<Entry>>) -> Vec<Entry> {
+    fn resolve_menu(&mut self, name: &str, dynamic: &HashMap<&str, Vec<Entry>>) -> Vec<Entry> {
         let mut menu = Menu::default();
         menu.add_packages(&self.packages, name, self.platform);
         for e in &menu.errors {
@@ -44,7 +44,7 @@ impl Session {
     /// (plugin commands) against the host, then recomputes submenu
     /// visibility.
     fn apply_plugin_states(
-        &self,
+        &mut self,
         items: &mut [hl_commands::menu::ResolvedItem],
         cache: &mut HashMap<(String, Value), Option<hl_commands::CommandState>>,
     ) {
@@ -68,7 +68,7 @@ impl Session {
 
     /// The menu bar's menus (File, Edit, …) from the `Main.sublime-menu`
     /// files of all packages, with Tools > Build System filled in.
-    pub fn main_menu_entries(&self) -> Vec<Entry> {
+    pub fn main_menu_entries(&mut self) -> Vec<Entry> {
         let (systems, current) = self.build_system_list();
         let mut dynamic = HashMap::new();
         dynamic.insert(
@@ -79,7 +79,7 @@ impl Session {
     }
 
     /// The editor's context menu from the `Context.sublime-menu` files.
-    pub fn context_menu_entries(&self) -> Vec<Entry> {
+    pub fn context_menu_entries(&mut self) -> Vec<Entry> {
         self.resolve_menu("Context", &HashMap::new())
     }
 

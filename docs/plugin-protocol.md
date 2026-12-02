@@ -145,6 +145,13 @@ on the typing path) and the normal timeout for the rest; while it waits, the
 host's API calls get read-only access to the queried view, like
 `event.query_context`.
 
+While the editor waits in a `command.query` made from the palette or the
+menus (which carries the whole session), the served API additionally allows
+the writes plugins do from `is_enabled` / `is_visible` on first query:
+`window.create_output_panel` / `find_output_panel` / `destroy_output_panel`
+/ `panels` and `settings.set` / `erase` / `save` for that window's own
+settings, named settings files and the queried view.
+
 ### Notifications
 
 - `commands.list_request` is not needed: the host *pushes* its commands (see
@@ -207,6 +214,7 @@ Every method answers a JSON value. `view.*` take `view_id`, `window.*` take
 | `app.find_syntax_by_scope` | `scope` | `[{...}]` (exact base scope match) |
 | `app.find_syntax_for_file` | `path`, `first_line`? | `{...}` (first line, then extension; `Plain Text` as fallback) |
 | `app.syntax_from_path` | `path` | `{...}` (by file name / extension only) |
+| `app.ui_info` | — | `{"system": "osx"/"linux"/"windows", "theme": <str>, "color_scheme": <str>}` (`sublime.ui_info()`) |
 
 **Settings**
 
@@ -261,7 +269,7 @@ Syntaxes of a newly installed package are only picked up on the next start.
 | `window.run_command` | `name`, `args` | `null` |
 | `window.folders` | — | `[str]` |
 | `window.project_file_name` | — | str or `null` |
-| `window.project_data` / `window.set_project_data` | — / `data` | object or `null` / `null` |
+| `window.project_data` / `window.set_project_data` | — / `data` | object or `null` / `null`. `set_project_data` replaces the data and its folders and writes the project file when there is one; on a window without a project file the data is kept in memory (Sublime stores it in the workspace) and served by `project_data` |
 | `window.extract_variables` | — | object (`file`, `file_path`, `file_name`, `file_base_name`, `file_extension`, `folder`, `packages`, `platform`, `project*`) |
 | `window.layout` / `window.get_layout` | — | `{"cols": [..], "rows": [..], "cells": [[x1,y1,x2,y2], ..]}` (the group layout) |
 | `window.set_layout` | `layout` | `null` (validated like the native `set_layout`; tabs of removed groups move to the last group) |
@@ -280,7 +288,7 @@ Syntaxes of a newly installed package are only picked up on the next start.
 | `window.lookup_symbol_in_open_files` | `symbol` | same, over the open files |
 | `window.show_quick_panel` | `items` (str, `[str,..]` rows or `{trigger, details, annotation, kind}`), `flags` (`MONOSPACE_FONT`/`KEEP_OPEN_ON_FOCUS_LOST` accepted, not rendered yet), `selected_index`, `placeholder`, `token` | `null`; later `callback` notifications with `[index]` (`-1` = cancelled) on the select token and, if `highlight_token` is set, `[index]` per highlight. Opening a new panel cancels the open one (its token fires `-1`) |
 | `window.show_input_panel` | `caption`, `initial_text`, `done_token`, `change_token`?, `cancel_token`? | `0` (the input field is an `hl-ui` widget, not a Document, so there is no input view id; Python gets `None`); later `callback`s with `[text]` on done/change and `[]` on cancel |
-| `window.create_output_panel` | `name`, `unlisted` | `view_id` of a hidden scratch document (no tab, not in `window.views()`), shown as a real editor view while its panel is visible; an existing panel of that name is returned as is. Works during command hooks too (panels live in the session) |
+| `window.create_output_panel` | `name`, `unlisted` | `view_id` of a hidden scratch document (no tab, not in `window.views()`), shown as a real editor view while its panel is visible; an existing panel of that name is returned as is. Works during command hooks and command queries too (panels live in the session; a panel created during a query is not shown) |
 | `window.find_output_panel` | `name` | `view_id` or 0 |
 | `window.destroy_output_panel` | `name` | `null` (hides the panel if shown, drops the document) |
 | `window.panels` | — | `["output.NAME", ..]` (listed panels only) |

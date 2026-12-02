@@ -626,26 +626,28 @@ impl PluginHost {
         args: &Value,
         what: &Value,
     ) -> Option<Value> {
-        self.query_command_with(view, kind, key, name, args, what, &mut |m, p| {
+        self.query_command_with(view, kind, key, name, args, what, &mut |_api, m, p| {
             api::serve_doc(doc, view, m, p)
         })
     }
 
     /// Like [`query_command_doc`](Self::query_command_doc), from a place
-    /// that has the whole (read-only) session: the host's API calls may also
-    /// read that window (folders, project, views) and settings files.
+    /// that has the whole session: the host's API calls may also read that
+    /// window (folders, project, views) and settings files, create output
+    /// panels and write settings (LSP's inlay-hint command does that from
+    /// `is_enabled`).
     #[allow(clippy::too_many_arguments)]
     pub fn query_command_session(
         &mut self,
-        ses: &crate::session::Session,
+        ses: &mut crate::session::Session,
         view: u64,
         kind: &str,
         name: &str,
         args: &Value,
         what: &Value,
     ) -> Option<Value> {
-        self.query_command_with(view, kind, ses.key(), name, args, what, &mut |m, p| {
-            api::serve_session(ses, view, m, p)
+        self.query_command_with(view, kind, ses.key(), name, args, what, &mut |api, m, p| {
+            api::serve_session(ses, api, view, m, p)
         })
     }
 
@@ -658,9 +660,10 @@ impl PluginHost {
         name: &str,
         args: &Value,
         what: &Value,
-        serve: &mut dyn FnMut(&str, Value) -> api::R,
+        serve: &mut dyn FnMut(&mut ApiState, &str, Value) -> api::R,
     ) -> Option<Value> {
         let proc = self.proc.as_mut()?;
+        let api = &mut self.api;
         let params = json!({
             "kind": kind,
             "name": name,
@@ -671,7 +674,9 @@ impl PluginHost {
         });
         match proc
             .peer
-            .call_nested_only("command.query", params, FAST_TIMEOUT, serve)
+            .call_nested_only("command.query", params, FAST_TIMEOUT, &mut |m, p| {
+                serve(api, m, p)
+            })
         {
             Ok(v) => Some(v),
             Err(e) => {

@@ -530,6 +530,12 @@ def score_selector(scope, selector):
     return _hl_ipc.call("app.score_selector", scope=scope, selector=selector)
 
 
+def ui_info():
+    """Information about the user interface, with the top-level keys
+    ``system``, ``theme`` and ``color_scheme``."""
+    return dict(_hl_ipc.call("app.ui_info") or {})
+
+
 def find_resources(pattern):
     """Resource paths (``Packages/...``) whose file name matches ``pattern``."""
     return list(_hl_ipc.call("app.find_resources", pattern=pattern) or [])

@@ -19,6 +19,11 @@ def html_sheet_set_contents(sheet_id, contents):
     sublime.HtmlSheet(sheet_id).set_contents(contents)
 
 
+def ui_info():
+    """The UI information dict (LSP and friends call this directly)."""
+    return sublime.ui_info()
+
+
 def __getattr__(name):
     if name.startswith("__"):
         raise AttributeError(name)

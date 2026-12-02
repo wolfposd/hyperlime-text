@@ -174,6 +174,16 @@ fn app(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             s(p, "scope")?,
             s(p, "selector")?
         ))),
+        // `sublime.ui_info()`: the documented top-level keys; the values are
+        // this session's platform and the theme / colour scheme settings.
+        "app.ui_info" => {
+            let ses = any_session(ws)?;
+            Ok(json!({
+                "system": ses.platform().name().to_lowercase(),
+                "theme": ses.theme_name(),
+                "color_scheme": ses.scheme_name(),
+            }))
+        }
         "app.find_resources" => {
             let pat = s(p, "pattern")?;
             Ok(json!(any_session(ws)?.packages().find_resources(pat)))
@@ -626,9 +636,13 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
         "window.project_file_name" => Ok(ses_of(ws, key)?
             .project()
             .map_or(Value::Null, |pr| json!(pr.file))),
-        "window.project_data" => Ok(ses_of(ws, key)?
-            .project()
-            .map_or(Value::Null, |pr| Value::Object(pr.raw.clone()))),
+        "window.project_data" => Ok(ses_of(ws, key)?.project_data()),
+        "window.set_project_data" => {
+            let data = p.get("data").cloned().unwrap_or(Value::Null);
+            ses_of(ws, key)?.set_project_data(data)?;
+            st.touched.insert(key);
+            Ok(Value::Null)
+        }
         "window.extract_variables" => Ok(extract_variables(key, ses_of(ws, key)?)),
         "window.status_message" => {
             ses_of(ws, key)?.push_message(s(p, "message")?.to_owned());
@@ -1559,9 +1573,17 @@ pub fn serve_doc_mut(doc: &mut Document, id: u64, st: &mut ApiState, m: &str, p:
 
 /// Answers API calls made while the editor waits for a command query
 /// (palette, menus) with the session `ses` in hand: reads of that window
-/// (folders, project, views, groups) and of settings files, plus everything
-/// [`serve_doc`] allows for its active document `id`.
-pub fn serve_session(ses: &crate::session::Session, id: u64, m: &str, p: Value) -> R {
+/// (folders, project, views, groups) and of settings files, everything
+/// [`serve_doc`] allows for its active document `id`, plus what plugins do
+/// from `is_enabled` / `is_visible` when first queried (LSP's inlay-hint
+/// command creates its output panel and writes settings there).
+pub fn serve_session(
+    ses: &mut crate::session::Session,
+    st: &mut ApiState,
+    id: u64,
+    m: &str,
+    p: Value,
+) -> R {
     let key = ses.key();
     let this_window = p.get("window_id").and_then(Value::as_u64) == Some(key);
     match m {
@@ -1569,9 +1591,12 @@ pub fn serve_session(ses: &crate::session::Session, id: u64, m: &str, p: Value) 
         "window.project_file_name" if this_window => {
             Ok(ses.project().map_or(Value::Null, |pr| json!(pr.file)))
         }
-        "window.project_data" if this_window => Ok(ses
-            .project()
-            .map_or(Value::Null, |pr| Value::Object(pr.raw.clone()))),
+        "window.project_data" if this_window => Ok(ses.project_data()),
+        "window.set_project_data" if this_window => {
+            let data = p.get("data").cloned().unwrap_or(Value::Null);
+            ses.set_project_data(data)?;
+            Ok(Value::Null)
+        }
         "window.extract_variables" if this_window => Ok(extract_variables(key, ses)),
         "window.views" if this_window => Ok(json!(view_ids(ses))),
         "window.num_groups" if this_window => Ok(json!(ses.window().groups.len())),
@@ -1598,8 +1623,107 @@ pub fn serve_session(ses: &crate::session::Session, id: u64, m: &str, p: Value) 
                 _ => Value::Object(t.to_map()),
             })
         }
+        // Writes from `is_enabled` / `is_visible`: the window's own
+        // settings, named settings files (kept alive in `st.named`, so
+        // later `settings.save` sees the edits) and the queried view's
+        // settings.
+        "settings.set" | "settings.erase" | "settings.save" => {
+            settings_write(ses, st, id, m, &p, this_window)
+        }
+        // Panel calls from `is_enabled` / `is_visible` (no shell while the
+        // editor waits: creating a panel does not show it).
+        "window.create_output_panel" if this_window => {
+            let name = s(&p, "name")?.to_owned();
+            let unlisted = p.get("unlisted").and_then(Value::as_bool).unwrap_or(false);
+            let d = ses.create_output_panel(&name, unlisted);
+            st.touched.insert(key);
+            Ok(json!(view_id(key, d)))
+        }
+        "window.find_output_panel" if this_window => {
+            let name = s(&p, "name")?;
+            Ok(or_zero(ses.find_output_panel(name).map(|d| view_id(key, d))))
+        }
+        "window.destroy_output_panel" if this_window => {
+            let name = s(&p, "name")?.to_owned();
+            ses.destroy_output_panel(&name);
+            st.touched.insert(key);
+            Ok(Value::Null)
+        }
+        "window.panels" if this_window => Ok(json!(ses.panel_names())),
         _ => serve_doc(&ses.doc, id, m, p),
     }
+}
+
+/// `settings.set` / `settings.erase` / `settings.save` during a command
+/// query: the queried window's own settings, named settings files, or the
+/// queried view's settings. Anything else is an error.
+fn settings_write(
+    ses: &mut crate::session::Session,
+    st: &mut ApiState,
+    id: u64,
+    m: &str,
+    p: &Value,
+    this_window: bool,
+) -> R {
+    if m == "settings.save" {
+        let base = s(p, "file")?;
+        let base = base.strip_suffix(".sublime-settings").unwrap_or(base);
+        let user = ses.dirs().user();
+        let n = st
+            .named
+            .entry(base.to_owned())
+            .or_insert_with(|| ses.settings_store().load_settings(base))
+            .clone();
+        n.save(&user).map_err(|e| e.to_string())?;
+        return Ok(Value::Null);
+    }
+    let t = &p["target"];
+    let k = s(p, "key")?;
+    let value = p.get("value").cloned().unwrap_or(Value::Null);
+    let mut touched = false;
+    let r = if let Some(w) = t.get("window").and_then(Value::as_u64) {
+        if w != ses.key() {
+            Err(format!("{m}: only the queried window is available here"))
+        } else {
+            let map = ses.window_settings_mut();
+            match m {
+                "settings.set" => {
+                    map.insert(k.to_owned(), value);
+                }
+                _ => {
+                    map.remove(k);
+                }
+            }
+            touched = true;
+            Ok(Value::Null)
+        }
+    } else if let Some(name) = t.get("file").and_then(Value::as_str) {
+        let base = name.strip_suffix(".sublime-settings").unwrap_or(name);
+        let n = st
+            .named
+            .entry(base.to_owned())
+            .or_insert_with(|| ses.settings_store().load_settings(base))
+            .clone();
+        match m {
+            "settings.set" => n.set(k, value),
+            _ => n.erase(k),
+        }
+        Ok(Value::Null)
+    } else if t.get("view").and_then(Value::as_u64) == Some(id) {
+        let v = ses.doc.settings().cloned().ok_or("view has no settings")?;
+        match m {
+            "settings.set" => v.set(k, value),
+            _ => v.erase(k),
+        }
+        touched = true;
+        Ok(Value::Null)
+    } else {
+        Err(format!("{m}: target not available here"))
+    };
+    if touched && this_window {
+        st.touched.insert(ses.key());
+    }
+    r
 }
 
 /// Answers API calls made while the editor waits inside a key lookup

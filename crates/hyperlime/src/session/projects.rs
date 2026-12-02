@@ -33,6 +33,10 @@ use crate::workspace::{
 pub(super) struct ProjectState {
     /// The open project, if any.
     pub project: Option<Project>,
+    /// Project data of a window without a project file (`window
+    /// .set_project_data` on it is kept in memory, like Sublime keeps it in
+    /// the workspace).
+    pub projectless_data: Option<serde_json::Map<String, Value>>,
     /// Patterns of the find panel's history (kept by the shell).
     pub find_history: Vec<String>,
     /// How many windows the app has open.
@@ -378,6 +382,41 @@ impl Session {
     /// The open project.
     pub fn project(&self) -> Option<&Project> {
         self.pw.project.as_ref()
+    }
+
+    /// The window's project data: the open project's, else the data a
+    /// plugin set on a window without a project file.
+    pub fn project_data(&self) -> Value {
+        match &self.pw.project {
+            Some(p) => Value::Object(p.raw.clone()),
+            None => self
+                .pw
+                .projectless_data
+                .clone()
+                .map_or(Value::Null, Value::Object),
+        }
+    }
+
+    /// `window.set_project_data(data)`: replaces the project data and its
+    /// folders, and writes the project file when there is one. A window
+    /// without a project file keeps the data in memory (Sublime stores it
+    /// in the workspace).
+    pub fn set_project_data(&mut self, data: Value) -> Result<(), String> {
+        let Value::Object(raw) = data else {
+            return Err("project data must be a JSON object".into());
+        };
+        let Some(old) = &self.pw.project else {
+            self.pw.projectless_data = Some(raw);
+            return Ok(());
+        };
+        let file = old.file.clone();
+        let text = serde_json::to_string(&Value::Object(raw)).map_err(|e| e.to_string())?;
+        let project = Project::parse(&text, &file)?;
+        self.attach_project(project);
+        if let Some(p) = &self.pw.project {
+            p.save().map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     /// The window title: `name — Hyperlime`, with the project's name

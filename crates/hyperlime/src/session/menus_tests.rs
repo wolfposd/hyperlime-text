@@ -24,7 +24,7 @@ fn find<'a>(es: &'a [Entry], caption: &str) -> &'a Entry {
 
 #[test]
 fn main_menu_has_the_top_level_menus_with_shortcuts() {
-    let (_t, s) = session();
+    let (_t, mut s) = session();
     let m = s.main_menu_entries();
     let tops: Vec<&str> = m.iter().map(|e| e.caption.as_str()).collect();
     assert_eq!(
@@ -160,7 +160,7 @@ fn tab_and_status_entries_reflect_the_document() {
 
 #[test]
 fn context_menu_entries_come_from_the_context_file() {
-    let (_t, s) = session();
+    let (_t, mut s) = session();
     let cm = s.context_menu_entries();
     let caps: Vec<&str> = cm
         .iter()

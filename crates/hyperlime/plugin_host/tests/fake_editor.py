@@ -157,6 +157,9 @@ class FakeEditor(object):
     def api_app_syntax_from_path(self, path):
         return self._fake_syntax_for(path)
 
+    def api_app_ui_info(self):
+        return {"system": "linux", "theme": "", "color_scheme": ""}
+
     # -- settings -------------------------------------------------------------------
 
     def _settings(self, target):
@@ -719,6 +722,10 @@ class FakeEditor(object):
         return []
 
     def api_window_project_data(self, window_id):
+        return None
+
+    def api_window_set_project_data(self, window_id, data):
+        self.windows[window_id]["project_data"] = data
         return None
 
     def api_window_project_file_name(self, window_id):

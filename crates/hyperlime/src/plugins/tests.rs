@@ -3833,38 +3833,90 @@ fn restricted_context_answers_window_reads() {
 
 #[test]
 fn session_query_context_reads_window_and_settings_files() {
-    let f = fx("text\n");
+    let mut f = fx("text\n");
     let (k, v) = (f.key(), f.view());
-    let ses = &f.ws.shells[0].session;
-    let call = |m: &str, p: Value| api::serve_session(ses, v, m, p);
+    let call = |f: &mut Fx, m: &str, p: Value| {
+        api::serve_session(&mut f.ws.shells[0].session, &mut f.st, v, m, p)
+    };
+    let folders = json!(f.ws.shells[0].session.window().folders);
     assert_eq!(
-        call("window.folders", json!({"window_id": k})),
-        Ok(json!(ses.window().folders))
+        call(&mut f, "window.folders", json!({"window_id": k})),
+        Ok(folders)
     );
     assert_eq!(
-        call("window.views", json!({"window_id": k})),
+        call(&mut f, "window.views", json!({"window_id": k})),
         Ok(json!([v]))
     );
     assert_eq!(
-        call("window.num_groups", json!({"window_id": k})),
+        call(&mut f, "window.num_groups", json!({"window_id": k})),
         Ok(json!(1))
     );
     assert_eq!(
         call(
+            &mut f,
             "settings.has",
             json!({"target": {"file": "Preferences.sublime-settings"}, "key": "tab_size"})
         ),
         Ok(json!(true))
     );
-    // Falls back to the document reads, and stays read-only.
-    assert_eq!(call("view.window", json!({"view_id": v})), Ok(json!(k)));
-    assert!(call("window.folders", json!({"window_id": k + 1})).is_err());
+    // Falls back to the document reads, and other windows stay unreachable.
+    assert_eq!(
+        call(&mut f, "view.window", json!({"view_id": v})),
+        Ok(json!(k))
+    );
     assert!(
+        call(&mut f, "window.folders", json!({"window_id": k + 1})).is_err()
+    );
+    // Writes work, like LSP's inlay-hint command does from is_enabled:
+    // named settings, the window's own settings and output panels.
+    let prefs = json!({"target": {"file": "Preferences.sublime-settings"}});
+    assert_eq!(
+        call(&mut f, "settings.set", {
+            let mut o = prefs.clone();
+            o["key"] = json!("hl_query");
+            o["value"] = json!(1);
+            o
+        }),
+        Ok(Value::Null)
+    );
+    assert_eq!(
+        call(&mut f, "settings.get", {
+            let mut o = prefs.clone();
+            o["key"] = json!("hl_query");
+            o
+        }),
+        Ok(json!(1))
+    );
+    assert_eq!(
         call(
+            &mut f,
             "settings.set",
-            json!({"target": {"file": "Preferences.sublime-settings"}, "key": "x", "value": 1})
-        )
-        .is_err()
+            json!({"target": {"window": k}, "key": "hl_win", "value": true})
+        ),
+        Ok(Value::Null)
+    );
+    assert_eq!(
+        call(
+            &mut f,
+            "settings.get",
+            json!({"target": {"window": k}, "key": "hl_win"})
+        ),
+        Ok(json!(true))
+    );
+    let panel = call(
+        &mut f,
+        "window.create_output_panel",
+        json!({"window_id": k, "name": "LSP: Query Test"}),
+    )
+    .unwrap();
+    assert_ne!(panel, json!(0));
+    assert_eq!(
+        call(
+            &mut f,
+            "window.find_output_panel",
+            json!({"window_id": k, "name": "LSP: Query Test"})
+        ),
+        Ok(panel)
     );
 }
 
@@ -3913,13 +3965,100 @@ fn window_settings_round_trip_and_are_readable_in_queries() {
         f.ok("settings.get", json!({"target": t, "key": "lsp_x"})),
         json!(3)
     );
-    let ses = &f.ws.shells[0].session;
     assert_eq!(
-        api::serve_session(ses, v, "settings.get", json!({"target": t, "key": "lsp_x"})),
+        api::serve_session(
+            &mut f.ws.shells[0].session,
+            &mut f.st,
+            v,
+            "settings.get",
+            json!({"target": t, "key": "lsp_x"})
+        ),
         Ok(json!(3))
     );
     f.ok("settings.erase", json!({"target": t, "key": "lsp_x"}));
     assert_eq!(f.ok("settings.to_dict", json!({"target": t})), json!({}));
+}
+
+#[test]
+fn ui_info_has_the_documented_keys() {
+    let mut f = fx("text\n");
+    let r = f.call("app.ui_info", json!({})).unwrap();
+    assert_eq!(
+        r["system"],
+        json!(std::env::consts::OS.replace("macos", "osx"))
+    );
+    assert!(r.get("theme").is_some());
+    assert!(r.get("color_scheme").is_some());
+}
+
+#[test]
+fn set_project_data_updates_the_project_file_and_folders() {
+    let f = fx("text\n");
+    let project = f.root.join("t.sublime-project");
+    std::fs::write(
+        &project,
+        r#"{"folders": [{"path": "."}], "settings": {"tab_size": 2}}"#,
+    )
+    .unwrap();
+    let mut f = f;
+    f.ws.shells[0]
+        .session
+        .open_project(&project)
+        .unwrap();
+    assert_eq!(f.ws.shells[0].session.window().folders.len(), 1);
+    f.ok(
+        "window.set_project_data",
+        json!({"window_id": f.key(), "data": {"folders": [{"path": "."}], "settings": {"tab_size": 4}, "build_systems": [{"name": "B", "cmd": ["b"]}]}}),
+    );
+    let ses = &f.ws.shells[0].session;
+    let pr = ses.project().unwrap();
+    assert_eq!(pr.raw["settings"]["tab_size"], json!(4));
+    assert_eq!(pr.raw["build_systems"][0]["name"], json!("B"));
+    // The file was written.
+    let on_disk = std::fs::read_to_string(&project).unwrap();
+    assert!(on_disk.contains("\"tab_size\": 4"), "{on_disk}");
+}
+
+#[test]
+fn set_project_data_without_a_project_file_is_kept_in_memory() {
+    let mut f = fx("text\n");
+    let k = f.key();
+    assert_eq!(
+        f.ok("window.project_data", json!({"window_id": k})),
+        json!(null)
+    );
+    f.ok(
+        "window.set_project_data",
+        json!({"window_id": k, "data": {"settings": {"lsp_x": 1}}}),
+    );
+    assert_eq!(
+        f.ok("window.project_data", json!({"window_id": k})),
+        json!({"settings": {"lsp_x": 1}})
+    );
+}
+
+#[test]
+fn packages_changed_loads_new_package_syntaxes() {
+    let mut f = fx("text\n");
+    let pkg = f._t.path().join("data/Packages/NewPkg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("ServerLog.sublime-syntax"),
+        "%YAML 1.2\n---\nname: NewPkg Server Output\nhidden: true\nscope: output.newpkg.log\ncontexts:\n  main:\n    - match: x\n      scope: keyword.x\n",
+    )
+    .unwrap();
+    f.ok("app.packages_changed", json!({}));
+    let found = f.ok("app.find_syntax_by_name", json!({"name": "NewPkg Server Output"}));
+    assert_eq!(found[0]["scope"], json!("output.newpkg.log"));
+    let v = f.view();
+    f.ok(
+        "view.assign_syntax",
+        json!({"view_id": v, "syntax": "Packages/NewPkg/ServerLog.sublime-syntax"}),
+    );
+    assert_eq!(
+        f.ok("view.syntax", json!({"view_id": v}))["scope"],
+        json!("output.newpkg.log")
+    );
 }
 
 #[test]

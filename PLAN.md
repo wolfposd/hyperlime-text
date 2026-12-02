@@ -385,7 +385,7 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
   - CI: `.github/workflows/compat.yml` (Python 3.8, plus 3.14 for A File Icon) on pushes to `main`, weekly and on demand. It uploads `report.json` / `report.md`, writes the table to the job summary and never fails the main CI.
   - Current pass rate: 7 / 7 against the fake editor (6 / 7 when A File Icon runs on 3.8: it needs 3.14 and ST 4206+). Getting there needed: `Lib/python38` on `sys.path`, `Default.paste_from_history`, an importable `sublime_api`, the flag enums (`RegionFlags`, `AutoCompleteFlags`, ...), `Kind`, `Buffer`, `HtmlSheet` classes, `TextChangeListener`, `view_event_listeners`, `Sheet.is_transient` & co, and `event` for `want_event` commands in `is_enabled` / `is_visible` / `description`.
   - Top gaps still open:
-    - editor side: `window.set_project_data`, `sublime.ui_info`;
+    - editor side: ~~`window.set_project_data`, `sublime.ui_info`~~ (served now);
     - the reported build number is 4200 but A File Icon 4.x needs 4206+ (the suite overrides it for that package);
     - other `Default` Python modules (`Default.exec`, `history_list`, ...) are not provided (`Default.sort` and `Default.paste_from_history` are);
     - the suite's smoke actions are generic: no package-specific end-to-end scenario yet.
@@ -400,7 +400,12 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
   - new listeners get `on_init(views)` and `on_activated` for the active views after they load;
   - command queries (`is_enabled` & co.) can read the whole window (folders, project, views, window and file settings); the host only runs the editor's nested requests while it waits (timers and events wait), and host requests not made while serving the editor carry `_hl_top`, which restricted editor calls leave for the next poll;
   - `sublime_api` forwards `window_new_html_sheet` / `html_sheet_set_contents` to the public API; `Window.set_view_index`, `set_sheet_index`, `selected_sheets(_in_group)`, `focus_sheet`; the Sublime 4 enum classes (`SymbolSource`, `CompletionItemFlags`, ...).
-  - Not yet: syntaxes of a package installed during the session need a restart; `is_enabled` cannot create output panels or write settings (LSP's inlay-hint command logs an error on first query); rust-analyzer must be on the editor's `PATH`.
+  - Not yet: rust-analyzer must be on the editor's `PATH`.
+  - Loose ends closed (no restart needed after the exit test):
+    - syntaxes of a package installed during the session load without a restart: `app.packages_changed` rebuilds the syntax registry when the packages' `.sublime-syntax` resources changed (`Session::reload_syntaxes`, only when they changed); open documents swap in the new set, re-resolve their syntax by name (falling back to detection) and re-highlight;
+    - `is_enabled` / `is_visible` can create output panels (`window.create_output_panel` / `find_output_panel` / `destroy_output_panel` / `panels`, panels live in the session) and write settings (`settings.set` / `erase` / `save` for that window's own settings, named settings files — kept alive across calls — and the queried view); the palette / menu query path now carries the whole mutable session, so LSP's inlay-hint command no longer logs an error on first query;
+    - `window.set_project_data` is served: with a project file it replaces the data and folders and writes the file; on a window without one the data is kept in memory (Sublime stores it in the workspace) and served by `project_data`;
+    - `sublime.ui_info()` is served (`app.ui_info`: `system`, `theme`, `color_scheme`), with `sublime_api.ui_info` for the packages that call it directly.
 
 **Wave G1: syntax conformance (done)**
 - `hl-syntect`: syntect 5.3.0 vendored as a workspace crate (library name `syntect`, MIT notice kept) and extended with sublime-syntax version 2:
