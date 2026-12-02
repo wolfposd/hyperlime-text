@@ -433,8 +433,10 @@ impl Worker {
                 }
             };
             self.handle(msg);
-            self.handled.fetch_add(1, Ordering::SeqCst);
+            // Counted once its cache write is done too, so `wait_idle`
+            // means "nothing left to do".
             self.write_cache_if_idle();
+            self.handled.fetch_add(1, Ordering::SeqCst);
         }
     }
 

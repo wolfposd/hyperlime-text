@@ -4105,3 +4105,43 @@ fn packages_changed_rescans_resources() {
         json!("body {}")
     );
 }
+
+/// Resting the mouse on a call shows the `show_definitions` popup (the
+/// window's hover timer, no plugin involved).
+#[test]
+fn hovering_a_call_shows_the_definitions_popup() {
+    let mut f = fx_as("main.rs", "fn main() {\n    helper();\n}\n");
+    std::fs::write(f.root.join("lib.rs"), "fn helper() {}\n").unwrap();
+    gfx(&mut f);
+    f.ws.shells[0].session.sync_settings();
+    let idle = f.ws.shells[0]
+        .session
+        .symbol_index()
+        .unwrap()
+        .wait_idle(std::time::Duration::from_secs(120));
+    assert!(idle);
+    f.ws.shells[0].invalidate();
+    f.ws.shells[0].paint();
+    // Over the `e` of `helper` (row 1, col 5), in the fake metrics' grid:
+    // 40 px gutter, 8 px per column.
+    let embed = f.ws.shells[0].editor_rect().unwrap();
+    let lh = {
+        let (_, frame) = f.ws.shells[0].editor_frame().unwrap();
+        crate::frame::line_height(&frame.font, frame.scale_factor)
+    };
+    f.ws.shells[0].pointer_moved(embed.x + 40.0 + 5.0 * 8.0 + 3.0, embed.y + lh * 1.5);
+    let tick =
+        f.ws.shells[0].tick(std::time::Instant::now() + std::time::Duration::from_millis(400));
+    assert!(tick.redraw, "the popup asks for a redraw");
+    let popup = f.ws.shells[0]
+        .session
+        .doc
+        .plugin_popup()
+        .expect("definitions popup");
+    assert!(popup.content.contains(">lib.rs:1<"), "{}", popup.content);
+    // Past the end of the line is the margin: no popup there.
+    f.ws.shells[0].session.doc.hide_plugin_popup();
+    f.ws.shells[0].pointer_moved(embed.x + 40.0 + 30.0 * 8.0, embed.y + lh * 1.5);
+    f.ws.shells[0].tick(std::time::Instant::now() + std::time::Duration::from_millis(800));
+    assert!(!f.ws.shells[0].session.doc.plugin_popup_visible());
+}

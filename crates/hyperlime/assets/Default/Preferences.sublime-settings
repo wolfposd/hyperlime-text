@@ -94,6 +94,9 @@
 	// Files the index leaves out (name globs, besides the folder, file and
 	// binary patterns above).
 	"index_exclude_patterns": ["*.log"],
+	// Show a popup with the definitions and references of the symbol the
+	// mouse rests on.
+	"show_definitions": true,
 	// Hyperlime: keep the symbol index in the Cache folder between
 	// sessions, so a restart only re-reads the files that changed.
 	"index_cache": true,

@@ -2231,7 +2231,14 @@ impl Shell {
         {
             self.hover_fired = Some((pos, zone));
             self.fire_on_hover(pos, zone);
-            redraw = false;
+            // The definitions popup (show_definitions); a plugin's hover
+            // popup replaces it when it arrives.
+            redraw =
+                zone == crate::plugins::HOVER_TEXT && !self.session.doc.plugin_popup_visible() && {
+                    let (lx, ly) = self.local(pos);
+                    self.point_at(lx, ly)
+                        .is_some_and(|pt| self.session.show_definitions_popup(pt))
+                };
         }
         if let Some((_, _, deadline)) = self.hover_pending {
             next = Some(next.map_or(deadline, |n: Instant| n.min(deadline)));
@@ -2251,15 +2258,23 @@ impl Shell {
         } else {
             match self.point_at(lx, ly) {
                 Some(pt) => {
+                    // Past the end of the hovered row's text is the margin
+                    // (not past the hovered position: the hit test rounds
+                    // to the nearest boundary, often left of the pointer).
                     let buf = self.session.doc.view().buffer();
-                    let line = buf.line_region(buf.line_of(pt));
+                    let number = buf.line_of(pt);
+                    let line = buf.line_region(number);
                     let col = pt - line.a;
                     let x_end = self.metrics.as_ref().map_or(f32::MAX, |m| {
                         self.frame.as_ref().map_or(f32::MAX, |f| {
-                            f.lines
-                                .iter()
-                                .find(|l| l.number == buf.line_of(pt))
-                                .map_or(f32::MAX, |l| m.borrow_mut().x_for_col(f, l, col))
+                            let rows = f.lines.iter().filter(|l| l.number == number);
+                            rows.clone()
+                                .rfind(|l| l.row_start <= col)
+                                .or_else(|| rows.clone().next())
+                                .map_or(f32::MAX, |l| {
+                                    let end = l.row_start + l.text.chars().count();
+                                    m.borrow_mut().x_for_col(f, l, end)
+                                })
                         })
                     });
                     if lx >= x_end {
@@ -2592,6 +2607,10 @@ impl Shell {
             }
             "popup_navigate" => {
                 if let Some(href) = a.args.get("href").and_then(Value::as_str)
+                    && self.session.hover_navigate(href)
+                {
+                    self.drain_session();
+                } else if let Some(href) = a.args.get("href").and_then(Value::as_str)
                     && let Some(tok) = self
                         .session
                         .doc

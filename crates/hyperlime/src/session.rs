@@ -256,6 +256,8 @@ pub struct Session {
     symbol_index: Option<crate::symbol_index::SymbolIndex>,
     /// The folders the index was last configured for.
     index_folders: Option<Vec<PathBuf>>,
+    /// The locations the definitions hover popup links to.
+    hover_locations: Vec<crate::symbol_index::Location>,
     /// The view stack and the jump history (see `session/history.rs`).
     history: history::History,
     /// Texts copied or cut, newest last (`paste_from_history`).
@@ -486,6 +488,7 @@ impl Session {
             closed_files: Vec::new(),
             symbol_index: None,
             index_folders: None,
+            hover_locations: Vec::new(),
             history: history::History::default(),
             clip_history: Vec::new(),
             pw: projects::ProjectState::default(),

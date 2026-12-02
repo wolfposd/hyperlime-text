@@ -145,12 +145,19 @@ impl Document {
 
     /// The identifier under (or just before) the last caret.
     pub fn word_at_caret(&self) -> String {
-        let buf = self.view().buffer();
         let caret = self.view().selection().last().map_or(0, |r| r.begin());
-        let line = buf.line_of(caret);
+        self.word_at(caret).0
+    }
+
+    /// The identifier under (or just before) char offset `point`, with its
+    /// start (empty when there is none).
+    pub fn word_at(&self, point: usize) -> (String, usize) {
+        let buf = self.view().buffer();
+        let point = point.min(buf.len());
+        let line = buf.line_of(point);
         let lr = buf.line_region(line);
         let chars: Vec<char> = buf.substr(lr).chars().collect();
-        let col = caret - lr.a;
+        let col = point - lr.a;
         let mut s = col.min(chars.len());
         while s > 0 && is_word_char(chars[s - 1]) {
             s -= 1;
@@ -159,7 +166,7 @@ impl Document {
         while e < chars.len() && is_word_char(chars[e]) {
             e += 1;
         }
-        chars[s..e].iter().collect()
+        (chars[s..e].iter().collect(), lr.a + s)
     }
 
     /// `(trigger, snippet body)` if the word before the (empty) carets is a

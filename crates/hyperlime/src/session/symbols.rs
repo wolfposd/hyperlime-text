@@ -17,6 +17,15 @@ use super::Session;
 use crate::symbol_index::{self, Config, Location, SymbolIndex, Which};
 use crate::window::DocId;
 
+/// Rows per section of the definitions popup.
+const MAX_HOVER_ROWS: usize = 10;
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// Where lookups look (`sublime.SymbolSource`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -279,6 +288,100 @@ impl Session {
             )
     }
 
+    /// The `show_definitions` hover popup: when the mouse rests on a word
+    /// at `point` that has definitions (other than the hovered spot itself),
+    /// shows a popup listing them and the word's references, as `file:line`
+    /// links (`hl-loc:N`, see [`Self::hover_navigate`]). True if a popup was
+    /// shown. Off with `show_definitions: false`.
+    pub fn show_definitions_popup(&mut self, point: usize) -> bool {
+        let on = self
+            .doc
+            .settings()
+            .is_none_or(|s| s.get_bool("show_definitions", true));
+        if !on {
+            return false;
+        }
+        let (word, start) = self.doc.word_at(point);
+        if word.is_empty() || word.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        let here = self.doc.view().buffer().rowcol(start);
+        let defs = self.symbol_locations(&word, Which::Definitions, Source::Any);
+        let active = self.active_id;
+        let at_itself = move |l: &Location| l.doc == Some(active) && (l.row, l.col) == here;
+        if defs.iter().all(at_itself) {
+            return false;
+        }
+        let mut refs = self.symbol_locations(&word, Which::References, Source::Any);
+        refs.retain(|l| !at_itself(l));
+        let mut locs: Vec<Location> = Vec::new();
+        let mut html = String::from(
+            "<body id=\"show-definitions\"><style>h1 { font-size: 1.0rem; \
+             font-weight: bold; margin: 0 0 0.25em 0; } div.refs { margin-top: 0.5em; }</style>",
+        );
+        for (title, list, class) in [("Definition:", defs, "defs"), ("References:", refs, "refs")] {
+            if list.is_empty() {
+                continue;
+            }
+            html.push_str(&format!("<div class=\"{class}\"><h1>{title}</h1>"));
+            for l in list.iter().take(MAX_HOVER_ROWS) {
+                let label = format!("{}:{}", self.display_path(&l.path, l.doc), l.row + 1);
+                html.push_str(&format!(
+                    "<div><a href=\"hl-loc:{}\">{}</a></div>",
+                    locs.len(),
+                    escape_html(&label)
+                ));
+                locs.push(l.clone());
+            }
+            if list.len() > MAX_HOVER_ROWS {
+                html.push_str(&format!(
+                    "<div>and {} more</div>",
+                    list.len() - MAX_HOVER_ROWS
+                ));
+            }
+            html.push_str("</div>");
+        }
+        html.push_str("</body>");
+        let sel_at_show = self
+            .doc
+            .view()
+            .selection()
+            .iter()
+            .map(|r| (r.a, r.b))
+            .collect();
+        self.doc.set_plugin_popup(crate::document::PluginPopup {
+            content: html,
+            flags: crate::plugins::POPUP_HIDE_ON_MOUSE_MOVE_AWAY,
+            location: start as i64,
+            max_width: 480.0,
+            max_height: 320.0,
+            navigate_token: None,
+            hide_token: None,
+            sel_at_show,
+            version: 0,
+        });
+        self.hover_locations = locs;
+        true
+    }
+
+    /// A link click in the definitions popup: `hl-loc:N` opens the location
+    /// and hides the popup. False for other links (a plugin's popup).
+    pub fn hover_navigate(&mut self, href: &str) -> bool {
+        let Some(i) = href
+            .strip_prefix("hl-loc:")
+            .and_then(|n| n.parse::<usize>().ok())
+        else {
+            return false;
+        };
+        let Some(loc) = self.hover_locations.get(i).cloned() else {
+            return false;
+        };
+        self.doc.hide_plugin_popup();
+        self.hover_locations.clear();
+        self.open_location(&loc);
+        true
+    }
+
     /// Opens `loc` (its tab, or its file) with the caret on the symbol.
     pub fn open_location(&mut self, loc: &Location) {
         let tab = loc.doc.filter(|&d| self.window.contains(d)).or_else(|| {
@@ -474,6 +577,50 @@ mod tests {
         let dir = f.data.join("Cache").join("Symbol Index");
         let files: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(files.len(), 1, "{dir:?}");
+    }
+
+    #[test]
+    fn hovering_a_symbol_shows_its_definitions_and_references() {
+        let mut f = fx(None);
+        let b = f.root.join("b.rs");
+        // On the call `shared();` (row 2): both definitions; its own call
+        // is not listed as a reference.
+        let pt = f.s.doc.view().buffer().line_region(2).a + 6;
+        assert!(f.s.show_definitions_popup(pt));
+        let html = f.s.doc.plugin_popup().unwrap().content.clone();
+        assert!(html.contains("Definition:"), "{html}");
+        assert!(
+            html.contains(">a.rs:1<") && html.contains(">b.rs:1<"),
+            "{html}"
+        );
+        assert!(!html.contains("References:"), "{html}");
+        // A link opens the location and hides the popup.
+        let i =
+            f.s.hover_locations
+                .iter()
+                .position(|l| l.path == b)
+                .unwrap();
+        assert!(f.s.hover_navigate(&format!("hl-loc:{i}")));
+        assert_eq!(f.s.doc.path(), Some(b.as_path()));
+        assert!(!f.s.doc.plugin_popup_visible());
+        assert!(!f.s.hover_navigate("https://example.com"));
+        // On b.rs's own definition of `shared`: a.rs's definition and the
+        // reference in a.rs.
+        assert!(f.s.show_definitions_popup(4));
+        let html = f.s.doc.plugin_popup().unwrap().content.clone();
+        assert!(
+            html.contains("References:") && html.contains(">a.rs:3<"),
+            "{html}"
+        );
+        f.s.doc.hide_plugin_popup();
+        // On `only_b`, whose only definition is right there: nothing.
+        let pt = f.s.doc.view().buffer().line_region(1).a + 4;
+        assert!(!f.s.show_definitions_popup(pt));
+        assert!(!f.s.doc.plugin_popup_visible());
+        // Off with show_definitions: false.
+        let mut f = fx(Some(r#"{"show_definitions": false}"#));
+        let pt = f.s.doc.view().buffer().line_region(2).a + 6;
+        assert!(!f.s.show_definitions_popup(pt));
     }
 
     #[test]
