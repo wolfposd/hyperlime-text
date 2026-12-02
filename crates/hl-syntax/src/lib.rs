@@ -38,6 +38,7 @@ pub mod metadata;
 mod scheme;
 pub mod selector;
 mod symbols;
+pub mod syntax_test;
 mod syntaxes;
 
 pub use color::parse_color;

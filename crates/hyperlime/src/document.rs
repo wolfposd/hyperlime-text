@@ -1084,9 +1084,7 @@ impl Document {
         scroll.1 = if self.scroll_past_end {
             frame::clamp_scroll_y(scroll.1, n, lh, h, &extras)
         } else {
-            scroll
-                .1
-                .clamp(0.0, (extras.total(lh, n) - h).max(0.0))
+            scroll.1.clamp(0.0, (extras.total(lh, n) - h).max(0.0))
         };
         let vp = Viewport {
             size_px,

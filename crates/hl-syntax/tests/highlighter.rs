@@ -59,7 +59,7 @@ fn keyword_gets_keyword_colour_and_spans_tile() {
 
     let storage = e
         .scheme
-        .style_for_scope("source.rust storage.type.function");
+        .style_for_scope("source.rust keyword.declaration.function");
     assert_ne!(storage.foreground, e.scheme.view_colors().foreground);
     let fn_span = spans[0][0];
     assert_eq!((fn_span.start, fn_span.end), (0, 2));
@@ -300,7 +300,7 @@ fn switching_scheme_or_syntax_resets() {
     assert_ne!(a, plain);
     h.set_syntax(&e.syntaxes, e.rust);
     assert_eq!(h.highlight_lines(&buf, 0..1), a);
-    let light = ColorScheme::from_sublime_color_scheme(r##"{"globals":{"background":"#fff"},"rules":[{"scope":"storage","foreground":"#123456"}]}"##).unwrap();
+    let light = ColorScheme::from_sublime_color_scheme(r##"{"globals":{"background":"#fff"},"rules":[{"scope":"keyword.declaration","foreground":"#123456"}]}"##).unwrap();
     h.set_scheme(&light);
     let b = h.highlight_lines(&buf, 0..1);
     assert_eq!(
@@ -369,10 +369,9 @@ fn scope_ranges_tiles_lines_and_matches_per_line() {
         assert_eq!(pos, len, "line {line} not covered");
     }
     // The keyword and the string have their own scopes.
-    assert!(
-        all.iter()
-            .any(|(l, r, s)| *l == 0 && r.start == 0 && s.contains("storage.type.function.rust"))
-    );
+    assert!(all.iter().any(|(l, r, s)| *l == 0
+        && r.start == 0
+        && s.contains("keyword.declaration.function.rust")));
     assert!(
         all.iter()
             .any(|(l, _, s)| *l == 1 && s.contains("string.quoted.double.rust"))

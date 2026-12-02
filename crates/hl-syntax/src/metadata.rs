@@ -335,22 +335,6 @@ impl PrefSet {
         }
         Ok(p)
     }
-
-    pub(crate) fn from_syntect(set: &syntect::parsing::MetadataSet) -> PrefSet {
-        let i = &set.items;
-        let re = |r: &Option<syntect::parsing::Regex>| r.as_ref().map(|r| r.regex_str().to_owned());
-        PrefSet {
-            selector: Some(Selector::parse(&set.selector_string)),
-            vars: i.shell_variables.clone(),
-            increase_indent: re(&i.increase_indent_pattern),
-            decrease_indent: re(&i.decrease_indent_pattern),
-            bracket_indent_next_line: re(&i.bracket_indent_next_line_pattern),
-            disable_indent_next_line: re(&i.disable_indent_next_line_pattern),
-            unindented_line: re(&i.unindented_line_pattern),
-            indent_parens: i.indent_parens,
-            symbol: None,
-        }
-    }
 }
 
 /// Merged metadata for a scope. See the [module docs](self).

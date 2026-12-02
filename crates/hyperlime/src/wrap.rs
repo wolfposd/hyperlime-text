@@ -20,7 +20,9 @@ use hl_render::{FontConfig, FrameLine, TextViewFrame, WrapRows};
 use hl_style::{StyledSpan, ViewColors};
 use hl_view::{DisplayLine, FoldIndex, View, WrapLayout};
 
-use crate::frame::{Metrics, Preedit, apply_fold_buttons, display_spans, line_height, line_height_scale};
+use crate::frame::{
+    Metrics, Preedit, apply_fold_buttons, display_spans, line_height, line_height_scale,
+};
 use crate::phantoms::PhantomExtras;
 
 /// Minimum digits reserved in the gutter (matches the renderer's default).

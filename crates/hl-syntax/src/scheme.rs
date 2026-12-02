@@ -615,8 +615,14 @@ mod tests {
         )
         .unwrap();
         // More specific scope wins; on equal specificity the last rule wins.
-        assert_eq!(cs.style_for_scope("markup.heading.1 markdown").font_scale, 2.0);
-        assert_eq!(cs.style_for_scope("markup.heading.2 markdown").font_scale, 1.4);
+        assert_eq!(
+            cs.style_for_scope("markup.heading.1 markdown").font_scale,
+            2.0
+        );
+        assert_eq!(
+            cs.style_for_scope("markup.heading.2 markdown").font_scale,
+            1.4
+        );
         // No size rule: 1.0; invalid font_size is skipped with a warning.
         assert_eq!(cs.style_for_scope("string").font_scale, 1.0);
         assert!(cs.warnings().iter().any(|w| w.contains("font_size")));
@@ -629,11 +635,31 @@ mod tests {
             let cs = ColorScheme::from_sublime_color_scheme(text)
                 .unwrap_or_else(|e| panic!("{label}: {e}"));
             assert!(cs.warnings().is_empty(), "{label}: {:?}", cs.warnings());
-            assert_eq!(cs.style_for_scope("markup.heading.1 markdown").font_scale, 1.8, "{label}");
-            assert_eq!(cs.style_for_scope("markup.heading.2 markdown").font_scale, 1.6, "{label}");
-            assert_eq!(cs.style_for_scope("markup.heading.3 markdown").font_scale, 1.4, "{label}");
-            assert_eq!(cs.style_for_scope("markup.heading.4 markdown").font_scale, 1.0, "{label}");
-            assert_eq!(cs.style_for_scope("keyword.control source.rust").font_scale, 1.0, "{label}");
+            assert_eq!(
+                cs.style_for_scope("markup.heading.1 markdown").font_scale,
+                1.8,
+                "{label}"
+            );
+            assert_eq!(
+                cs.style_for_scope("markup.heading.2 markdown").font_scale,
+                1.6,
+                "{label}"
+            );
+            assert_eq!(
+                cs.style_for_scope("markup.heading.3 markdown").font_scale,
+                1.4,
+                "{label}"
+            );
+            assert_eq!(
+                cs.style_for_scope("markup.heading.4 markdown").font_scale,
+                1.0,
+                "{label}"
+            );
+            assert_eq!(
+                cs.style_for_scope("keyword.control source.rust").font_scale,
+                1.0,
+                "{label}"
+            );
         }
     }
 

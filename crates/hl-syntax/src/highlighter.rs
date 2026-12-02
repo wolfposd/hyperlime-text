@@ -603,3 +603,92 @@ contexts:
         );
     }
 }
+
+/// The scopes of one line, as computed by [`scope_stacks_for_text`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LineScopes {
+    /// The line text including its `'\n'`.
+    text: String,
+    /// `(byte offset, scope string)` changes, in order; the scope at a byte
+    /// is that of the last change at or before it.
+    changes: Vec<(usize, String)>,
+}
+
+impl LineScopes {
+    /// The scope string at char column `col` (the newline's scope at or
+    /// past the end of the line).
+    /// The line's length in characters, its newline included.
+    pub(crate) fn char_len(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    pub(crate) fn scope_at_char(&self, col: usize) -> String {
+        // past the end of the line: the state after the line
+        let byte = self
+            .text
+            .char_indices()
+            .nth(col)
+            .map_or(usize::MAX, |(b, _)| b);
+        self.changes
+            .iter()
+            .take_while(|(b, _)| *b <= byte)
+            .last()
+            .map(|(_, s)| s.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Parses the whole of `text` with `syntax` from scratch and returns the
+/// scopes of every line (for syntax tests and other batch tools).
+pub(crate) fn scope_stacks_for_text(
+    syntaxes: &Syntaxes,
+    syntax: SyntaxId,
+    text: &str,
+) -> Vec<LineScopes> {
+    let mut parse = ParseState::new(syntaxes.reference(syntax));
+    let mut path = ScopeStack::new();
+    let lines: Vec<String> = text
+        .split_inclusive('\n')
+        .map(|l| {
+            if l.ends_with('\n') {
+                l.to_owned()
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    let mut out: Vec<LineScopes> = Vec::with_capacity(lines.len());
+    let mut finish = |done: Vec<syntect::parsing::LineOps>, out: &mut Vec<LineScopes>| {
+        for ops in done {
+            let line = lines[out.len()].clone();
+            let mut changes = vec![(0, scope_string(&path))];
+            for (idx, op) in ops {
+                let _ = path.apply(&op);
+                let s = scope_string(&path);
+                match changes.last_mut() {
+                    Some(last) if last.0 == idx => last.1 = s,
+                    _ => changes.push((idx, s)),
+                }
+            }
+            out.push(LineScopes {
+                text: line,
+                changes,
+            });
+        }
+    };
+    for line in &lines {
+        match parse.parse_line_deferred(line, syntaxes.set()) {
+            Ok(done) => finish(done, &mut out),
+            Err(_) => break,
+        }
+    }
+    let rest = parse.finish();
+    finish(rest, &mut out);
+    while out.len() < lines.len() {
+        out.push(LineScopes {
+            text: lines[out.len()].clone(),
+            changes: Vec::new(),
+        });
+    }
+    out
+}

@@ -402,6 +402,15 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
   - `sublime_api` forwards `window_new_html_sheet` / `html_sheet_set_contents` to the public API; `Window.set_view_index`, `set_sheet_index`, `selected_sheets(_in_group)`, `focus_sheet`; the Sublime 4 enum classes (`SymbolSource`, `CompletionItemFlags`, ...).
   - Not yet: syntaxes of a package installed during the session need a restart; `is_enabled` cannot create output panels or write settings (LSP's inlay-hint command logs an error on first query); rust-analyzer must be on the editor's `PATH`.
 
+**Wave G1: syntax conformance (done)**
+- `hl-syntect`: syntect 5.3.0 vendored as a workspace crate (library name `syntect`, MIT notice kept) and extended with sublime-syntax version 2:
+  - `branch_point` / `branch` / `fail` with backtracking; whole-file parses rewind up to 128 lines (`parse_line_deferred` + `finish`), `parse_line` keeps branches within the line;
+  - `extends` (multiple parents, `meta_prepend` / `meta_append`, variable overrides) resolved when the set is built; `pop: N` alone and with `push` / `set` / `embed` / `branch`; version 2 `set` scoping (`meta_content_scope` and `clear_scopes`); `embed_scope` replaces the embedded syntax's scope in v2; escape precedence for embeds; `apply_prototype`; prototype exclusion tracked per stack level; scopes up to 12 atoms;
+  - regex behaviour closer to Sublime's engine: an empty match gives way to a longer one at the same position; plain scope matches skip empty matches.
+- Bundled syntaxes: all 211 `.sublime-syntax` and 261 `.tmPreferences` files of sublimehq/Packages (commit `c4256f1`) in `crates/hl-syntax/assets/Packages`, compiled into a dump by `hl-syntax`'s build script (replacing syntect's 2019-era defaults). Plists with CDATA sections now parse.
+- Syntax test runner: `hl_syntax::syntax_test` (header, `^` / `<-` assertions, selector check; columns past a line's end continue on the next line, as in Sublime) and `examples/syntax_tests.rs`. Result: **246 / 247 files, 622119 / 622120 asserted columns**. The one failure is a single column in Markdown (link reference definition followed by a blank line). CI: `.github/workflows/syntax.yml` checks out the pinned Packages commit and fails below 246 files.
+- Not yet: the editor's incremental highlighter still uses `parse_line` (branches resolve within a line); moving it to deferred parsing needs checkpoints that carry pending lines.
+
 ### Working method
 - Sonnet subagents build crates and features; Haiku does config, docs and small fixes; the lead writes interface-heavy code (`hl-ui`, shared types) and reviews every hand-back with tests, snapshots and spot reads.
 - Independent crates share the main checkout; work touching the same files runs in separate git worktrees and is merged by the lead. Worktrees branch from `origin/main`, so push before starting them.

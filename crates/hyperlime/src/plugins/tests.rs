@@ -1982,12 +1982,14 @@ fn find_by_selector_and_syntax_objects() {
             "view.find_by_selector",
             json!({"view_id": v, "selector": "keyword"})
         ),
-        json!([[15, 20]]) // "pass", newline included (last token of the line)
+        // `def` (keyword.declaration.function) and "pass", newline included
+        // (last token of the line)
+        json!([[0, 3], [15, 20]])
     );
     assert_eq!(
         f.ok(
             "view.find_by_selector",
-            json!({"view_id": v, "selector": "storage.type"})
+            json!({"view_id": v, "selector": "keyword.declaration.function"})
         ),
         json!([[0, 3]]) // "def"
     );
@@ -2352,7 +2354,7 @@ class ProbeCommand(sublime_plugin.TextCommand):
     has("('rev', (15, 19))"); // REVERSE from the end finds "pass"
     has("('wrap', (0, 3))"); // WRAP finds "def" again
     has("('all', [(0, 3), (15, 19)])");
-    has("('sel', [(15, 20)])"); // "pass" + newline
+    has("('sel', [(0, 3), (15, 20)])"); // "def", "pass" + newline
     has("('selall', [(0, 20)])"); // the whole buffer merged
     has("('syntax', ('Python', 'source.python', 'Packages/Python/Python.sublime-syntax'))");
     has("('by_name', ['Rust'])");

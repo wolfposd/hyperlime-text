@@ -142,7 +142,9 @@ impl PhantomExtras {
     /// The total height of `nvis` rows (line heights at their font scales
     /// plus reserved extra space).
     pub fn total(&self, lh: f32, nvis: usize) -> f32 {
-        nvis as f32 * lh + self.scale_extra_above(nvis, lh) + self.rows.iter().map(|&(_, e)| e).sum::<f32>()
+        nvis as f32 * lh
+            + self.scale_extra_above(nvis, lh)
+            + self.rows.iter().map(|&(_, e)| e).sum::<f32>()
     }
 
     /// Content y (physical px, scroll not applied) of the top of row `v`.

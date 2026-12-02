@@ -27,7 +27,9 @@ it and ship it.
 - **Native and fast.** Rust and GPU rendering, no Electron. Syntax
   highlighting runs in the background, so typing stays smooth even in
   million-line files.
-- **Sublime-compatible.** Reads `.sublime-syntax`, `.sublime-keymap`,
+- **Sublime-compatible.** Over 200 languages out of the box, highlighted by a
+  sublime-syntax engine that passes 246 of the 247 syntax test files of
+  Sublime's own packages. Reads `.sublime-syntax`, `.sublime-keymap`,
   `.sublime-settings`, `.sublime-theme`, `.sublime-color-scheme`,
   `.sublime-build`, `.sublime-snippet`, `.sublime-project` and more.
 - **Runs real Sublime plugins.** A Python plugin host implements the
@@ -117,6 +119,12 @@ MIT. See [LICENSE](LICENSE).
 
 Bundled third-party files:
 
+- `crates/hl-syntax/assets/Packages/`: syntax definitions and preferences
+  from [sublimehq/Packages](https://github.com/sublimehq/Packages), under
+  that repository's permissive licence (see `LICENSE` there; YAML and Rust
+  are MIT).
+- `crates/hl-syntect/`: a fork of [syntect](https://github.com/trishume/syntect),
+  MIT. See `LICENSE` and `NOTICE.md` in that folder.
 - `crates/hyperlime/assets/Xcode Colors/`: the Xcode Colors colour schemes by
   Koen Lageveen ([braver/XcodeColors](https://github.com/braver/XcodeColors)),
   MIT. See the `LICENSE` file in that folder.

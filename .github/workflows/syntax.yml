@@ -1,0 +1,60 @@
+name: Syntax tests
+
+# Runs the syntax test files of sublimehq/Packages (at the commit the bundled
+# syntaxes in crates/hl-syntax/assets/Packages come from) against the
+# sublime-syntax engine in hl-syntect. Fails when fewer files pass than the
+# recorded baseline.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/hl-syntect/**"
+      - "crates/hl-syntax/**"
+      - ".github/workflows/syntax.yml"
+  pull_request:
+    paths:
+      - "crates/hl-syntect/**"
+      - "crates/hl-syntax/**"
+      - ".github/workflows/syntax.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PACKAGES_COMMIT: c4256f1a39e15b6a236bca101a0c82393cc27e2d
+  # 246 of 247 pass; the one failure (Markdown) is a single column.
+  MIN_PASS: 246
+
+jobs:
+  syntax-tests:
+    name: sublimehq/Packages syntax tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: sublimehq/Packages
+          ref: ${{ env.PACKAGES_COMMIT }}
+          path: upstream-packages
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run
+        run: |
+          cargo run -q -p hl-syntax --release --example syntax_tests -- \
+            upstream-packages --min-pass=$MIN_PASS | tee "$RUNNER_TEMP/syntax.txt"
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo '```'
+            grep -E '^(FAIL|ERR)|files pass' "$RUNNER_TEMP/syntax.txt" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

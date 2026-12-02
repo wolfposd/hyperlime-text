@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-use syntect::parsing::{Scope, SyntaxDefinition, SyntaxReference, SyntaxSet};
+use syntect::parsing::{Scope, SyntaxReference, SyntaxSet, SyntaxSetBuilder};
 
 use crate::error::{Error, Result};
 use crate::metadata::{Metadata, PrefSet, fallbacks, merge};
@@ -46,13 +46,17 @@ fn plain_text_set() -> SyntaxSet {
     b.build()
 }
 
-fn parse_def(yaml: &str, path_hint: &str) -> Result<SyntaxDefinition> {
-    let stem = Path::new(path_hint)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty());
-    SyntaxDefinition::load_from_str(yaml, true, stem).map_err(|e| Error::Syntax(e.to_string()))
+/// The bundled syntaxes (vendored sublimehq/Packages), compiled by the
+/// build script.
+fn defaults_set() -> SyntaxSet {
+    syntect::dumps::from_binary(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/defaults.packdump"
+    )))
 }
+
+/// `(packages path, plist text)` of the bundled `.tmPreferences` files.
+static TM_PREFERENCES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/tm_preferences.rs"));
 
 impl Syntaxes {
     /// Only Plain Text.
@@ -65,17 +69,17 @@ impl Syntaxes {
         }
     }
 
-    /// The bundled default syntaxes (derived from the permissively licensed
-    /// sublimehq/Packages, as packaged by syntect), including Plain Text.
+    /// The bundled default syntaxes (the permissively licensed
+    /// sublimehq/Packages, vendored in `assets/Packages`) and their
+    /// preferences, plus Plain Text.
     pub fn with_defaults() -> Syntaxes {
-        let set = SyntaxSet::load_defaults_newlines();
+        let set = defaults_set();
         let mut prefs = fallbacks();
-        prefs.extend(
-            set.metadata()
-                .scoped_metadata
-                .iter()
-                .map(PrefSet::from_syntect),
-        );
+        for (_, text) in TM_PREFERENCES {
+            if let Ok(p) = PrefSet::from_plist(text, prefs.len()) {
+                prefs.push(p);
+            }
+        }
         Syntaxes {
             set: Arc::new(set),
             defaults: true,
@@ -90,71 +94,62 @@ impl Syntaxes {
     /// in lookups. `path_hint` (e.g. `Packages/Foo/Foo.sublime-syntax`) supplies
     /// the fallback name when the YAML has no `name:`.
     pub fn add_sublime_syntax(&mut self, yaml: &str, path_hint: &str) -> Result<SyntaxId> {
-        let def = parse_def(yaml, path_hint)?;
-        let mut builder = if Arc::strong_count(&self.set) == 1 {
+        let errors = self.add_sublime_syntaxes(&[(yaml.to_owned(), path_hint.to_owned())]);
+        if let Some((_, e)) = errors.into_iter().next() {
+            return Err(Error::Syntax(e));
+        }
+        Ok(SyntaxId(self.set.syntaxes().len() - 1))
+    }
+
+    /// A builder holding the current syntaxes, reusing the set when nothing
+    /// else shares it.
+    fn take_builder(&mut self) -> SyntaxSetBuilder {
+        if Arc::strong_count(&self.set) == 1 {
             let old = std::mem::replace(&mut self.set, Arc::new(SyntaxSet::new()));
             match Arc::try_unwrap(old) {
-                Ok(set) => set.into_builder(),
+                Ok(set) => return set.into_builder(),
                 Err(_) => unreachable!("strong count was checked"),
             }
+        }
+        // Highlighters still share the old set: rebuild a private one.
+        let mut b = if self.defaults {
+            defaults_set().into_builder()
         } else {
-            // Highlighters still share the old set: rebuild a private one.
-            let mut b = if self.defaults {
-                SyntaxSet::load_defaults_newlines().into_builder()
-            } else {
-                plain_text_set().into_builder()
-            };
-            for (y, h) in &self.extras {
-                b.add(parse_def(y, h)?);
-            }
-            b
+            plain_text_set().into_builder()
         };
-        builder.add(def);
-        let id = SyntaxId(builder.syntaxes().len() - 1);
-        self.set = Arc::new(builder.build());
-        self.extras.push((yaml.to_owned(), path_hint.to_owned()));
-        Ok(id)
+        for (y, h) in &self.extras {
+            b.add_source(y.clone(), h.clone(), true);
+        }
+        let _ = b.compile_sources();
+        b
     }
 
     /// Adds many `.sublime-syntax` definitions (`(yaml, path_hint)`) at once,
     /// building the set a single time. Definitions that fail to parse are
     /// skipped and returned with their error (path hint, message).
     pub fn add_sublime_syntaxes(&mut self, items: &[(String, String)]) -> Vec<(String, String)> {
-        let mut errors = Vec::new();
-        let mut defs = Vec::new();
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let mut builder = self.take_builder();
+        let before = builder.len();
         for (yaml, hint) in items {
-            match parse_def(yaml, hint) {
-                Ok(d) => defs.push((d, yaml, hint)),
-                Err(e) => errors.push((hint.clone(), e.to_string())),
+            builder.add_source(yaml.clone(), hint.clone(), true);
+        }
+        let (set, errors) = builder.build_with_errors();
+        // Keep the sources that compiled, in the order they were added
+        // (`extras` must line up with the end of the set).
+        let failed: std::collections::HashSet<&str> =
+            errors.iter().map(|(h, _)| h.as_str()).collect();
+        let mut added = 0;
+        for (yaml, hint) in items {
+            if !failed.contains(hint.as_str()) {
+                self.extras.push((yaml.clone(), hint.clone()));
+                added += 1;
             }
         }
-        if defs.is_empty() {
-            return errors;
-        }
-        let mut builder = if Arc::strong_count(&self.set) == 1 {
-            let old = std::mem::replace(&mut self.set, Arc::new(SyntaxSet::new()));
-            match Arc::try_unwrap(old) {
-                Ok(set) => set.into_builder(),
-                Err(_) => unreachable!("strong count was checked"),
-            }
-        } else {
-            let mut b = if self.defaults {
-                SyntaxSet::load_defaults_newlines().into_builder()
-            } else {
-                plain_text_set().into_builder()
-            };
-            for (y, h) in &self.extras {
-                if let Ok(d) = parse_def(y, h) {
-                    b.add(d);
-                }
-            }
-            b
-        };
-        for (d, yaml, hint) in defs {
-            builder.add(d);
-            self.extras.push((yaml.clone(), hint.clone()));
-        }
-        self.set = Arc::new(builder.build());
+        debug_assert_eq!(set.syntaxes().len(), before + added);
+        self.set = Arc::new(set);
         errors
     }
 
@@ -274,17 +269,7 @@ impl Syntaxes {
     /// report their `path_hint`; the bundled defaults carry the
     /// `Packages/<Name>/<Name>.sublime-syntax` path of the original dump.
     pub fn path(&self, id: SyntaxId) -> String {
-        let n = self.set.syntaxes().len();
-        let base = n - self.extras.len();
-        if id.0 >= base && id.0 < n {
-            return self.extras[id.0 - base].1.clone();
-        }
-        let name = self.name(id);
-        let cand = format!("Packages/{name}/{name}.sublime-syntax");
-        match self.set.find_syntax_by_path(&cand) {
-            Some(r) if std::ptr::eq(r, self.reference(id)) => cand,
-            _ => String::new(),
-        }
+        self.reference(id).path.clone().unwrap_or_default()
     }
 
     /// Looks a syntax up by its packages path, e.g.
@@ -292,24 +277,19 @@ impl Syntaxes {
     /// end of a path). Later-added syntaxes win.
     pub fn by_path(&self, path: &str) -> Option<SyntaxId> {
         let path = path.replace('\\', "/");
-        self.set
-            .find_syntax_by_path(&path)
-            .and_then(|r| self.id_of(r))
+        let syntaxes = self.set.syntaxes();
+        syntaxes
+            .iter()
+            .rposition(|s| s.path.as_deref().map(|p| p.replace('\\', "/")) == Some(path.clone()))
             .or_else(|| {
-                // Syntaxes added through add_sublime_syntax are not in the
-                // set's path index: match their hint (also by file name).
-                let n = self.set.syntaxes().len();
-                let base = n - self.extras.len();
-                self.extras
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, (_, hint))| {
-                        hint.replace('\\', "/") == path
-                            || hint.replace('\\', "/").rsplit('/').next() == Some(path.as_str())
+                // a bare file name matches the end of a path
+                syntaxes.iter().rposition(|s| {
+                    s.path.as_deref().is_some_and(|p| {
+                        p.replace('\\', "/").rsplit('/').next() == Some(path.as_str())
                     })
-                    .map(|(i, _)| SyntaxId(base + i))
+                })
             })
+            .map(SyntaxId)
     }
 
     /// All syntax ids, in registration order (hidden ones included).

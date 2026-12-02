@@ -41,7 +41,8 @@ in [CONTRIBUTING.md](../CONTRIBUTING.md).
 | `hl-keymap` | `.sublime-keymap` files, chords, `context` evaluation |
 | `hl-commands` | Command registry, macros, command palette and menu models |
 | `hl-style` | Shared colour and text-style types |
-| `hl-syntax` | Syntax highlighting and colour schemes (built on syntect) |
+| `hl-syntect` | Sublime-syntax engine: a fork of syntect with the version 2 features |
+| `hl-syntax` | Syntax highlighting, colour schemes, metadata, syntax tests; bundles sublimehq/Packages' syntaxes |
 | `hl-theme` | `.sublime-theme` engine and Hyperlime's UI themes |
 | `hl-view` | Headless editor model: commands, multi-cursor, folding |
 | `hl-search` | In-buffer find, find in files, replacement expansion |
@@ -95,9 +96,30 @@ python3 -m compat --out /tmp/hl-compat      # report.json + report.md
 CI runs it on pushes to `main`, weekly and on demand
 (`.github/workflows/compat.yml`).
 
+## Syntax tests
+
+The syntaxes Hyperlime bundles come from
+[sublimehq/Packages](https://github.com/sublimehq/Packages) (commit in
+`crates/hl-syntax/assets/Packages/README.md`). Their `syntax_test_*` files
+make a conformance suite for the engine in `hl-syntect`:
+
+```sh
+git clone https://github.com/sublimehq/Packages /tmp/Packages
+git -C /tmp/Packages checkout c4256f1a39e15b6a236bca101a0c82393cc27e2d
+cargo run -p hl-syntax --release --example syntax_tests -- /tmp/Packages [FILTER] [-v]
+```
+
+It prints PASS or FAIL per file and the share of asserted columns that match
+(`-v` lists the failing assertions). Currently 246 of 247 files pass
+(622119 of 622120 columns). CI runs it on changes to `hl-syntect` and
+`hl-syntax` (`.github/workflows/syntax.yml`) and fails below 246 files.
+
 ## Known gaps
 
 - Syntax definitions from a newly installed package load after a restart.
+- While editing, `branch_point`s are resolved within a line; a branch that
+  only fails on a later line (some Java, Haskell, Markdown constructs) needs
+  the whole-file parse the syntax tests use.
 - A command's `is_enabled` check cannot open panels or write settings.
 - Language servers (for example rust-analyzer) must be on `PATH`.
 - No native menu bar on Windows and Linux yet.

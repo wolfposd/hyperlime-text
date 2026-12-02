@@ -32,3 +32,7 @@ all = { level = "warn", priority = -1 }
 lto = "thin"
 codegen-units = 1
 debug = "line-tables-only"
+
+# Build scripts run optimised: hl-syntax compiles its bundled syntaxes in one.
+[profile.dev.build-override]
+opt-level = 3
