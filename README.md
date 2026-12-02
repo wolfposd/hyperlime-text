@@ -1,40 +1,115 @@
-# Hyperlime
+<p align="center">
+  <img src="assets/icons/hyperlime-256.png" width="160" alt="Hyperlime icon">
+</p>
 
-Hyperlime is an open-source, MIT-licensed text editor written in Rust. It aims to be
-compatible with Sublime Text packages. The compatibility layer is built clean-room
-from public documentation; see [CONTRIBUTING.md](CONTRIBUTING.md).
+<h1 align="center">Hyperlime</h1>
 
-Not affiliated with or endorsed by Sublime HQ.
+<p align="center">
+  <strong>A fast, native, open-source text editor that speaks Sublime Text.</strong><br>
+  Your packages, your keymaps, your themes, your colour schemes. MIT-licensed and written in Rust.
+</p>
 
-## Status
+<p align="center">
+  <a href="https://github.com/wolfposd/hyperlime-text/actions/workflows/ci.yml"><img src="https://github.com/wolfposd/hyperlime-text/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-orange.svg" alt="MIT licence"></a>
+  <img src="https://img.shields.io/badge/status-pre--alpha-lightgrey.svg" alt="pre-alpha">
+</p>
 
-Pre-alpha. Phase 1: a minimal single-file editor window with syntax highlighting, multi-cursor editing and Sublime-style key bindings.
+---
 
-## Workspace layout
+## Why Hyperlime?
 
-| Crate | Purpose |
-|---|---|
-| `hl-text` | Shared `Point`, `Region` and `Change` types |
-| `hl-buffer` | Rope text buffer, encodings, line endings |
-| `hl-selection` | Multi-cursor selections |
-| `hl-undo` | Undo/redo history |
-| `hl-resources` | Resource formats and package overlay |
-| `hl-style` | Shared colour and text-style types |
-| `hl-syntax` | Syntax highlighting and colour schemes (built on syntect) |
-| `hl-view` | Headless editor model: commands, multi-cursor, undo |
-| `hl-render` | GPU text-view renderer (wgpu + glyphon) |
-| `hyperlime` | The editor application |
+You love the speed and feel of Sublime Text, and you have years of packages,
+key bindings and settings built around it. Hyperlime gives you that workflow
+in an editor that is **open source from top to bottom**. You can read it, fork
+it and ship it.
 
-## Building
+- **Native and fast.** Rust and GPU rendering, no Electron. Syntax
+  highlighting runs in the background, so typing stays smooth even in
+  million-line files.
+- **Sublime-compatible.** Reads `.sublime-syntax`, `.sublime-keymap`,
+  `.sublime-settings`, `.sublime-theme`, `.sublime-color-scheme`,
+  `.sublime-build`, `.sublime-snippet`, `.sublime-project` and more.
+- **Runs real Sublime plugins.** A Python plugin host implements the
+  `sublime` / `sublime_plugin` API. **Package Control** installs packages,
+  and **LSP** works with pyright and rust-analyzer.
+- **Free forever.** MIT licence, no nag screens.
+
+## Features
+
+### Editing
+- Multiple cursors, the way your fingers expect: add the next match, split into lines, add carets above and below
+- Sublime's default key bindings, including chords
+- Snippets with tab stops, and an auto-complete popup
+- Comment toggling, auto-indent, bracket matching and navigation
+- Indentation-based code folding with gutter arrows
+- Word wrap, rulers, indentation detection and conversion
+- Marks, kill ring, bookmarks, clipboard history and macros
+- Inline IME composition for every caret
+
+### Navigation
+- **Goto Anything** with fuzzy matching
+- **Command Palette** for every command
+- Goto Symbol (⌘R) and Goto Definition (F12)
+- Find and replace with regex, Find in Files, Find All Under
+- Jump back and forward through your edit history
+- Minimap
+
+### Workspace
+- Tabs with drag-and-drop reordering, split layouts and multiple windows
+- Sidebar with project folders, `.gitignore`-aware
+- `.sublime-project` files, workspaces and **hot exit**: unsaved work survives
+  a restart
+- Build systems (⌘B) with an output panel and error navigation (F4)
+- Native macOS menu bar, plus context menus for editor, tabs and sidebar
+
+### Look and feel
+- Hyperlime's Adaptive UI theme, or any `.sublime-theme`
+- Colour schemes in `.sublime-color-scheme` and `.tmTheme` format, with the
+  Xcode Colors schemes bundled
+- Distraction-free mode
+- Settings hot-reload: save a `.sublime-settings` file and see the change
+  immediately
+
+### Plugins
+- Out-of-process Python 3.8+ host: a crashing plugin can't take your editor
+  down
+- Commands, event listeners, view listeners, text change listeners and
+  input handlers
+- Popups, phantoms (including inline ones), annotations, output panels,
+  quick panels and HTML sheets with images
+- Packages install and load without a restart
+- A compatibility suite runs popular packages (Package Control, LSP,
+  GitGutter, SublimeLinter, Emmet, A File Icon, Terminus) in CI
+
+## Getting started
+
+Hyperlime is **pre-alpha**: great for trying out and contributing, not yet for
+your daily work. You need stable Rust, and Python 3.8+ for plugins.
 
 ```sh
-cargo build
-cargo test --workspace
-cargo run -p hyperlime --release -- path/to/file   # open the editor
-scripts/bundle-macos.sh                           # build target/release/Hyperlime.app
+git clone https://github.com/wolfposd/hyperlime-text.git
+cd hyperlime-text
+cargo run -p hyperlime --release -- path/to/file
 ```
 
-See [PLAN.md](PLAN.md) for the architecture and roadmap.
+On macOS, `scripts/bundle-macos.sh` builds `target/release/Hyperlime.app`.
+
+## Learn more
+
+- [Technical overview](docs/technical.md): architecture, crates, building,
+  tests, known gaps
+- [Plugin protocol](docs/plugin-protocol.md): how the editor and the plugin
+  host talk
+- [Roadmap and progress](PLAN.md)
+- [Contributing](CONTRIBUTING.md), including the clean-room policy
+
+## Clean-room and trademarks
+
+Hyperlime's compatibility layer is written clean-room from public
+documentation. It contains no code from Sublime Text. Hyperlime is not
+affiliated with or endorsed by Sublime HQ. "Sublime Text" is a trademark of
+its owner.
 
 ## Licence
 
@@ -42,4 +117,6 @@ MIT. See [LICENSE](LICENSE).
 
 Bundled third-party files:
 
-- `crates/hyperlime/assets/Xcode Colors/`: the Xcode Colors colour schemes by Koen Lageveen ([braver/XcodeColors](https://github.com/braver/XcodeColors)), MIT. See the `LICENSE` file in that folder.
+- `crates/hyperlime/assets/Xcode Colors/`: the Xcode Colors colour schemes by
+  Koen Lageveen ([braver/XcodeColors](https://github.com/braver/XcodeColors)),
+  MIT. See the `LICENSE` file in that folder.
