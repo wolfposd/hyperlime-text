@@ -1329,6 +1329,7 @@ dependencies = [
  "hl-style",
  "hl-syntax",
  "hl-ui",
+ "png 0.18.1",
 ]
 
 [[package]]

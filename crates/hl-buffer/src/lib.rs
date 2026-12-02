@@ -11,6 +11,7 @@
 pub mod io;
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use hl_text::{Bias, Change, Point, Region, map_point_through, map_region_through};
 use ropey::Rope;
@@ -98,6 +99,41 @@ impl BufferSnapshot {
         self.rope.to_string()
     }
 
+    /// Applies `change` (inserting `text`) to the snapshot, as the buffer
+    /// did; the version goes up by one. Used to replay a buffer's log.
+    pub fn apply(&mut self, change: Change, text: &str) {
+        let len = self.rope.len_chars();
+        let a = change.pos.min(len);
+        let b = (change.pos + change.removed).min(len);
+        if b > a {
+            self.rope.remove(a..b);
+        }
+        if !text.is_empty() {
+            self.rope.insert(a, text);
+        }
+        self.version += 1;
+    }
+
+    /// The text of `a..b` (clamped).
+    pub fn substr_range(&self, a: Point, b: Point) -> String {
+        rope_substr(&self.rope, Region::new(a, b))
+    }
+
+    /// `(row, column in chars, column in UTF-16 units, column in UTF-8
+    /// bytes)` of `pt` (clamped).
+    pub fn position(&self, pt: Point) -> (usize, usize, usize, usize) {
+        let pt = pt.min(self.rope.len_chars());
+        let row = self.rope.char_to_line(pt);
+        let start = self.rope.line_to_char(row);
+        let head = self.rope.slice(start..pt);
+        (
+            row,
+            pt - start,
+            head.chars().map(char::len_utf16).sum(),
+            head.len_bytes(),
+        )
+    }
+
     /// Line `line` (clamped) without its trailing newline.
     pub fn line_region(&self, line: usize) -> Region {
         let full = rope_full_line_region(&self.rope, line);
@@ -144,6 +180,8 @@ impl LineSource for Buffer {
 pub struct Buffer {
     rope: Rope,
     log: Vec<Change>,
+    /// The text each logged change inserted (parallel to `log`).
+    inserted: Vec<Arc<str>>,
 }
 
 impl Buffer {
@@ -160,6 +198,7 @@ impl Buffer {
         Self {
             rope: Rope::from_str(&text),
             log: Vec::new(),
+            inserted: Vec::new(),
         }
     }
 
@@ -243,6 +282,7 @@ impl Buffer {
             self.rope.insert(a, &text);
         }
         self.log.push(change);
+        self.inserted.push(Arc::from(text.as_ref()));
         change
     }
 
@@ -260,6 +300,15 @@ impl Buffer {
             .unwrap_or(usize::MAX)
             .min(self.log.len());
         &self.log[start..]
+    }
+
+    /// The texts inserted by [`changes_since(count)`](Self::changes_since),
+    /// one per change.
+    pub fn inserted_since(&self, count: u64) -> &[Arc<str>] {
+        let start = usize::try_from(count)
+            .unwrap_or(usize::MAX)
+            .min(self.inserted.len());
+        &self.inserted[start..]
     }
 
     /// Map a point recorded at `from_count` to the current text.
@@ -487,5 +536,29 @@ mod tests {
         assert_eq!(b.text_point(1, 4), 2);
         assert_eq!(b.text_point(0, 1), 1);
         assert_eq!(b.text_point(0, 5), 1);
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_replays_the_log_with_inserted_texts() {
+        let mut b = Buffer::from_str("ab\ncd");
+        let mut snap = b.snapshot();
+        let from = b.change_count();
+        b.replace(Region::new(1, 1), "X\u{1F600}");
+        b.replace(Region::new(4, 6), "");
+        let changes = b.changes_since(from).to_vec();
+        let texts = b.inserted_since(from).to_vec();
+        assert_eq!(texts.len(), 2);
+        assert_eq!(&*texts[0], "X\u{1F600}");
+        assert_eq!(snap.position(3), (1, 0, 0, 0));
+        for (c, t) in changes.iter().zip(&texts) {
+            snap.apply(*c, t);
+        }
+        assert_eq!(snap.text(), b.text());
+        assert_eq!(snap.position(3), (0, 3, 4, 6));
     }
 }

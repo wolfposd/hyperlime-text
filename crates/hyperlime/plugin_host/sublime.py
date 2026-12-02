@@ -8,12 +8,15 @@ selections, argument handling, ``find_all`` formatting, ...) is pure Python.
 Handles are plain ints on the wire; ``0`` means "none" and becomes ``None``.
 """
 
+import enum
+import collections
 import itertools
 import json
 import os
 import re
 import sys
 import threading
+import typing
 
 import _hl_ipc
 
@@ -128,15 +131,186 @@ KIND_ID_COLOR_PINKISH = 16
 KIND_ID_COLOR_DARK = 17
 KIND_ID_COLOR_LIGHT = 18
 
-KIND_AMBIGUOUS = (KIND_ID_AMBIGUOUS, "", "")
-KIND_KEYWORD = (KIND_ID_KEYWORD, "k", "Keyword")
-KIND_TYPE = (KIND_ID_TYPE, "t", "Type")
-KIND_FUNCTION = (KIND_ID_FUNCTION, "f", "Function")
-KIND_NAMESPACE = (KIND_ID_NAMESPACE, "a", "Namespace")
-KIND_NAVIGATION = (KIND_ID_NAVIGATION, "n", "Navigation")
-KIND_MARKUP = (KIND_ID_MARKUP, "m", "Markup")
-KIND_VARIABLE = (KIND_ID_VARIABLE, "v", "Variable")
-KIND_SNIPPET = (KIND_ID_SNIPPET, "s", "Snippet")
+Kind = collections.namedtuple("Kind", ["id", "letter", "name"])
+
+KIND_AMBIGUOUS = Kind(KIND_ID_AMBIGUOUS, "", "")
+KIND_KEYWORD = Kind(KIND_ID_KEYWORD, "k", "Keyword")
+KIND_TYPE = Kind(KIND_ID_TYPE, "t", "Type")
+KIND_FUNCTION = Kind(KIND_ID_FUNCTION, "f", "Function")
+KIND_NAMESPACE = Kind(KIND_ID_NAMESPACE, "a", "Namespace")
+KIND_NAVIGATION = Kind(KIND_ID_NAVIGATION, "n", "Navigation")
+KIND_MARKUP = Kind(KIND_ID_MARKUP, "m", "Markup")
+KIND_VARIABLE = Kind(KIND_ID_VARIABLE, "v", "Variable")
+KIND_SNIPPET = Kind(KIND_ID_SNIPPET, "s", "Snippet")
+
+# Enum forms of the flag constants (``sublime.RegionFlags`` etc. in the public
+# docs). They are ints, so they combine with the module-level constants and
+# serialise as plain numbers.
+
+
+class FindFlags(enum.IntFlag):
+    NONE = 0
+    LITERAL = LITERAL
+    IGNORECASE = IGNORECASE
+    WHOLEWORD = WHOLEWORD
+    REVERSE = REVERSE
+    WRAP = WRAP
+
+
+class RegionFlags(enum.IntFlag):
+    NONE = 0
+    DRAW_EMPTY = DRAW_EMPTY
+    HIDE_ON_MINIMAP = HIDE_ON_MINIMAP
+    DRAW_EMPTY_AS_OVERWRITE = DRAW_EMPTY_AS_OVERWRITE
+    PERSISTENT = PERSISTENT
+    DRAW_NO_FILL = DRAW_NO_FILL
+    HIDDEN = HIDDEN
+    DRAW_NO_OUTLINE = DRAW_NO_OUTLINE
+    DRAW_SOLID_UNDERLINE = DRAW_SOLID_UNDERLINE
+    DRAW_STIPPLED_UNDERLINE = DRAW_STIPPLED_UNDERLINE
+    DRAW_SQUIGGLY_UNDERLINE = DRAW_SQUIGGLY_UNDERLINE
+    NO_UNDO = NO_UNDO
+
+
+class NewFileFlags(enum.IntFlag):
+    NONE = 0
+    ENCODED_POSITION = ENCODED_POSITION
+    TRANSIENT = TRANSIENT
+    FORCE_GROUP = FORCE_GROUP
+    ADD_TO_SELECTION = ADD_TO_SELECTION
+    SEMI_TRANSIENT = SEMI_TRANSIENT
+    REPLACE_MRU = REPLACE_MRU
+    CLEAR_TO_RIGHT = CLEAR_TO_RIGHT
+    FORCE_CLONE = FORCE_CLONE
+
+
+class QuickPanelFlags(enum.IntFlag):
+    NONE = 0
+    MONOSPACE_FONT = MONOSPACE_FONT
+    KEEP_OPEN_ON_FOCUS_LOST = KEEP_OPEN_ON_FOCUS_LOST
+    WANT_EVENT = WANT_EVENT
+
+
+class PopupFlags(enum.IntFlag):
+    NONE = 0
+    COOPERATE_WITH_AUTO_COMPLETE = COOPERATE_WITH_AUTO_COMPLETE
+    HIDE_ON_MOUSE_MOVE = HIDE_ON_MOUSE_MOVE
+    HIDE_ON_MOUSE_MOVE_AWAY = HIDE_ON_MOUSE_MOVE_AWAY
+    KEEP_ON_SELECTION_MODIFIED = KEEP_ON_SELECTION_MODIFIED
+    HIDE_ON_CHARACTER_EVENT = HIDE_ON_CHARACTER_EVENT
+
+
+class AutoCompleteFlags(enum.IntFlag):
+    NONE = 0
+    INHIBIT_WORD_COMPLETIONS = INHIBIT_WORD_COMPLETIONS
+    INHIBIT_EXPLICIT_COMPLETIONS = INHIBIT_EXPLICIT_COMPLETIONS
+    DYNAMIC_COMPLETIONS = DYNAMIC_COMPLETIONS
+    INHIBIT_REORDER = INHIBIT_REORDER
+
+
+class CompletionFlags(enum.IntFlag):
+    NONE = 0
+    KEEP_PREFIX = COMPLETION_FLAG_KEEP_PREFIX
+
+
+class PointClassification(enum.IntFlag):
+    WORD_START = CLASS_WORD_START
+    WORD_END = CLASS_WORD_END
+    PUNCTUATION_START = CLASS_PUNCTUATION_START
+    PUNCTUATION_END = CLASS_PUNCTUATION_END
+    SUB_WORD_START = CLASS_SUB_WORD_START
+    SUB_WORD_END = CLASS_SUB_WORD_END
+    LINE_START = CLASS_LINE_START
+    LINE_END = CLASS_LINE_END
+    EMPTY_LINE = CLASS_EMPTY_LINE
+
+
+class QueryOperator(enum.IntEnum):
+    EQUAL = OP_EQUAL
+    NOT_EQUAL = OP_NOT_EQUAL
+    REGEX_MATCH = OP_REGEX_MATCH
+    NOT_REGEX_MATCH = OP_NOT_REGEX_MATCH
+    REGEX_CONTAINS = OP_REGEX_CONTAINS
+    NOT_REGEX_CONTAINS = OP_NOT_REGEX_CONTAINS
+
+
+ViewId = typing.NewType("ViewId", int)
+BufferId = typing.NewType("BufferId", int)
+WindowId = typing.NewType("WindowId", int)
+Value = typing.Union[bool, int, float, str, list, dict, None]
+ContextStackFrame = collections.namedtuple(
+    "ContextStackFrame", ["context_name", "source_file", "source_location"])
+
+
+class HoverZone(enum.IntEnum):
+    TEXT = HOVER_TEXT
+    GUTTER = HOVER_GUTTER
+    MARGIN = HOVER_MARGIN
+
+
+class PhantomLayout(enum.IntEnum):
+    INLINE = LAYOUT_INLINE
+    BELOW = LAYOUT_BELOW
+    BLOCK = LAYOUT_BLOCK
+
+
+class DialogResult(enum.IntEnum):
+    CANCEL = DIALOG_CANCEL
+    YES = DIALOG_YES
+    NO = DIALOG_NO
+
+
+class CompletionFormat(enum.IntEnum):
+    TEXT = COMPLETION_FORMAT_TEXT
+    SNIPPET = COMPLETION_FORMAT_SNIPPET
+    COMMAND = COMPLETION_FORMAT_COMMAND
+
+
+class KindId(enum.IntEnum):
+    AMBIGUOUS = KIND_ID_AMBIGUOUS
+    KEYWORD = KIND_ID_KEYWORD
+    TYPE = KIND_ID_TYPE
+    FUNCTION = KIND_ID_FUNCTION
+    NAMESPACE = KIND_ID_NAMESPACE
+    NAVIGATION = KIND_ID_NAVIGATION
+    MARKUP = KIND_ID_MARKUP
+    VARIABLE = KIND_ID_VARIABLE
+    SNIPPET = KIND_ID_SNIPPET
+    COLOR_REDISH = KIND_ID_COLOR_REDISH
+    COLOR_ORANGISH = KIND_ID_COLOR_ORANGISH
+    COLOR_YELLOWISH = KIND_ID_COLOR_YELLOWISH
+    COLOR_GREENISH = KIND_ID_COLOR_GREENISH
+    COLOR_CYANISH = KIND_ID_COLOR_CYANISH
+    COLOR_BLUISH = KIND_ID_COLOR_BLUISH
+    COLOR_PURPLISH = KIND_ID_COLOR_PURPLISH
+    COLOR_PINKISH = KIND_ID_COLOR_PINKISH
+    COLOR_DARK = KIND_ID_COLOR_DARK
+    COLOR_LIGHT = KIND_ID_COLOR_LIGHT
+
+
+class CompletionItemFlags(enum.IntFlag):
+    NONE = 0
+    KEEP_PREFIX = COMPLETION_FLAG_KEEP_PREFIX
+
+
+SYMBOL_SOURCE_ANY = 0
+SYMBOL_SOURCE_INDEX = 1
+SYMBOL_SOURCE_OPEN_FILES = 2
+SYMBOL_TYPE_ANY = 0
+SYMBOL_TYPE_DEFINITION = 1
+SYMBOL_TYPE_REFERENCE = 2
+
+
+class SymbolSource(enum.IntEnum):
+    ANY = SYMBOL_SOURCE_ANY
+    INDEX = SYMBOL_SOURCE_INDEX
+    OPEN_FILES = SYMBOL_SOURCE_OPEN_FILES
+
+
+class SymbolType(enum.IntEnum):
+    ANY = SYMBOL_TYPE_ANY
+    DEFINITION = SYMBOL_TYPE_DEFINITION
+    REFERENCE = SYMBOL_TYPE_REFERENCE
 
 # ---------------------------------------------------------------------------
 # Environment (filled by host.init)
@@ -483,30 +657,55 @@ class Sheet(object):
     """A content container (a tab) within a window.
 
     Text sheets are identified by their view handle, so ``id()`` equals the
-    view's id and ``view()`` is that view.
+    view's id and ``view()`` is that view. HTML sheets (:class:`HtmlSheet`)
+    have their own handle in the same number space and no view.
     """
 
     def __init__(self, sheet_id):
         self._id = sheet_id
 
+    def _c(self, method, **params):
+        return _hl_ipc.call("sheet." + method, sheet_id=self._id, **params)
+
     def id(self):
         return self._id
 
     def window(self):
-        wid = View(self._id).window()
-        return Window(wid.id()) if wid else None
+        wid = self._c("window")
+        return Window(wid) if wid else None
 
     def view(self):
         v = View(self._id)
         return v if v.is_valid() else None
 
     def name(self):
-        v = self.view()
-        return v.name() if v else None
+        return self._c("name")
+
+    def set_name(self, name):
+        """Set the tab's display name."""
+        self._c("set_name", name=name)
 
     def file_name(self):
         v = self.view()
         return v.file_name() if v else None
+
+    def is_semi_transient(self):
+        return False
+
+    def is_transient(self):
+        return bool(self._c("is_transient"))
+
+    def is_selected(self):
+        return bool(self._c("is_selected"))
+
+    def group(self):
+        return self._c("group")
+
+    def close(self, on_close=None):
+        """Close the sheet; ``on_close(was_closed)`` is called when done."""
+        ok = bool(self._c("close"))
+        if on_close is not None:
+            on_close(ok)
 
     def __eq__(self, other):
         return isinstance(other, Sheet) and other._id == self._id
@@ -515,7 +714,105 @@ class Sheet(object):
         return hash(("sheet", self._id))
 
     def __repr__(self):
-        return "Sheet(%d)" % self._id
+        return "%s(%d)" % (type(self).__name__, self._id)
+
+
+class TextSheet(Sheet):
+    """A sheet showing a text view."""
+
+
+class ImageSheet(Sheet):
+    """A sheet showing an image (not produced by Hyperlime yet)."""
+
+
+class HtmlSheet(Sheet):
+    """A sheet whose content is a minihtml document."""
+
+    def set_contents(self, contents):
+        """Set the sheet's HTML content."""
+        self._c("set_contents", contents=contents)
+
+
+HistoricPosition = collections.namedtuple(
+    "HistoricPosition", ["pt", "row", "col", "col_utf16", "col_utf8"])
+TextChange = collections.namedtuple("TextChange", ["a", "b", "len_utf16", "len_utf8", "str"])
+
+
+def _utf16_len(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+class Buffer(object):
+    """The text storage behind one or more views."""
+
+    def __init__(self, buffer_id):
+        self._id = buffer_id
+        self.buffer_id = buffer_id
+
+    def id(self):
+        return self._id
+
+    def file_name(self):
+        v = self.primary_view()
+        return v.file_name() if v else None
+
+    def views(self):
+        """The views of this buffer (each buffer has exactly one for now)."""
+        v = View(self._id)
+        return [v] if v.is_valid() else []
+
+    def primary_view(self):
+        views = self.views()
+        return views[0] if views else None
+
+    def __eq__(self, other):
+        return isinstance(other, Buffer) and other._id == self._id
+
+    def __hash__(self):
+        return hash(("buffer", self._id))
+
+    def __repr__(self):
+        return "Buffer(%d)" % self._id
+
+
+class TextSheet(Sheet):
+    """A sheet holding a text view."""
+
+
+class ImageSheet(Sheet):
+    """A sheet displaying an image file."""
+
+
+class HtmlSheet(Sheet):
+    """A sheet displaying minihtml. Creating and updating it needs editor
+    support (``window.new_html_sheet`` / ``sheet.set_contents``)."""
+
+    def set_name(self, name):
+        _hl_ipc.call("sheet.set_name", sheet_id=self._id, name=str(name))
+
+    def set_contents(self, contents):
+        _hl_ipc.call("sheet.set_contents", sheet_id=self._id, contents=str(contents))
+
+    def __repr__(self):
+        return "HtmlSheet(%d)" % self._id
+
+
+def format_command(cmd, args=None):
+    """``"cmd {json args}"``, the text form of a command with arguments."""
+    if args is None:
+        return cmd
+    return "%s %s" % (cmd, json.dumps(args))
+
+
+def command_url(cmd, args=None):
+    """A ``subl:`` URL that runs the command when followed in a popup."""
+    import urllib.parse
+    return "subl:" + urllib.parse.quote(format_command(cmd, args), safe="")
+
+
+def _buffers():
+    """Every open buffer (private, used by some packages)."""
+    return [v.buffer() for w in windows() for v in w.views()]
 
 
 def list_color_schemes():
@@ -855,8 +1152,12 @@ def _target_key(target):
     return json.dumps(target, sort_keys=True)
 
 
-# target key -> {setting key: [callback, last value]}
+# target key -> {"target", "snapshot": values when last checked,
+#                "tags": {tag: [callbacks]}}
 _settings_listeners = {}
+
+
+_settings_ids = {}
 
 
 class Settings(object):
@@ -864,9 +1165,21 @@ class Settings(object):
 
     def __init__(self, target):
         self._target = target
+        # Nonzero id, the same for every object on one target (Package
+        # Control compares it against 0 to detect a dead settings object).
+        key = _target_key(target)
+        if key not in _settings_ids:
+            _settings_ids[key] = len(_settings_ids) + 1
+        self.settings_id = _settings_ids[key]
 
     def _c(self, method, **params):
         return _hl_ipc.call(method, target=self._target, **params)
+
+    def __eq__(self, other):
+        return isinstance(other, Settings) and other.settings_id == self.settings_id
+
+    def __hash__(self):
+        return self.settings_id
 
     def get(self, key, default=None):
         value = self._c("settings.get", key=key)
@@ -879,9 +1192,11 @@ class Settings(object):
 
     def set(self, key, value):
         self._c("settings.set", key=key, value=value)
+        _settings_changed(self._target)
 
     def erase(self, key):
         self._c("settings.erase", key=key)
+        _settings_changed(self._target)
 
     def setdefault(self, key, value):
         if not self.has(key):
@@ -892,36 +1207,51 @@ class Settings(object):
     def to_dict(self):
         return self._c("settings.to_dict") or {}
 
-    def add_on_change(self, key, callback):
-        """Call ``callback()`` when ``key`` changes (host-side comparison driven
-        by the editor's ``settings_changed`` event)."""
-        entries = _settings_listeners.setdefault(_target_key(self._target), {})
-        try:
-            last = self.get(key)
-        except RuntimeError:
-            last = None
-        entries.setdefault(key, []).append([callback, last])
+    def add_on_change(self, tag, callback):
+        """Call ``callback()`` whenever any value of these settings changes;
+        ``tag`` names the callback for ``clear_on_change``. Changes are
+        detected host-side: on our own ``set`` / ``erase`` and on the
+        editor's ``settings_changed`` event."""
+        entry = _settings_listeners.get(_target_key(self._target))
+        if entry is None:
+            try:
+                snapshot = self.to_dict()
+            except RuntimeError:
+                snapshot = {}
+            entry = _settings_listeners[_target_key(self._target)] = {
+                "target": self._target, "snapshot": snapshot, "tags": {}}
+        entry["tags"].setdefault(tag, []).append(callback)
 
-    def clear_on_change(self, key):
-        _settings_listeners.get(_target_key(self._target), {}).pop(key, None)
+    def clear_on_change(self, tag):
+        entry = _settings_listeners.get(_target_key(self._target))
+        if entry is not None:
+            entry["tags"].pop(tag, None)
 
     def __repr__(self):
         return "Settings(%r)" % (self._target,)
 
 
 def _settings_changed(target):
-    """Handle the editor's ``settings_changed`` event."""
-    entries = _settings_listeners.get(_target_key(target))
-    if not entries:
-        return
-    current = Settings(target).to_dict()
-    for key, listeners in list(entries.items()):
-        value = current.get(key)
-        for entry in list(listeners):
-            if entry[1] != value:
-                entry[1] = value
+    """Run the ``add_on_change`` callbacks of ``target`` if its values
+    changed; ``target`` None checks every target (a settings file changed on
+    disk)."""
+    if target is None:
+        entries = list(_settings_listeners.values())
+    else:
+        entry = _settings_listeners.get(_target_key(target))
+        entries = [entry] if entry else []
+    for entry in entries:
+        try:
+            current = Settings(entry["target"]).to_dict()
+        except RuntimeError:
+            continue
+        if current == entry["snapshot"]:
+            continue
+        entry["snapshot"] = current
+        for callbacks in list(entry["tags"].values()):
+            for cb in list(callbacks):
                 try:
-                    entry[0]()
+                    cb()
                 except Exception:
                     _hl_ipc.log_exception("on_change callback failed:")
 
@@ -1142,6 +1472,9 @@ class View(object):
     def id(self):
         return self.view_id
 
+    def buffer(self):
+        return Buffer(self.buffer_id())
+
     def buffer_id(self):
         return self._c("view.buffer_id")
 
@@ -1162,7 +1495,7 @@ class View(object):
         """The Sheet for this view, if displayed in one (text sheets are
         identified by the view handle)."""
         sid = self._c("view.sheet")
-        return Sheet(sid) if sid else None
+        return TextSheet(sid) if sid else None
 
     def element(self):
         return self._c("view.element")
@@ -1325,6 +1658,39 @@ class View(object):
     def rowcol(self, point):
         row, col = self._c("view.rowcol", point=point)
         return (row, col)
+
+    def rowcol_utf16(self, point):
+        """``(row, col)`` with the column in UTF-16 code units."""
+        row, col = self.rowcol(point)
+        start = self.text_point(row, 0)
+        return (row, _utf16_len(self.substr(Region(start, start + col))))
+
+    def rowcol_utf8(self, point):
+        """``(row, col)`` with the column in UTF-8 bytes."""
+        row, col = self.rowcol(point)
+        start = self.text_point(row, 0)
+        return (row, len(self.substr(Region(start, start + col)).encode("utf-8")))
+
+    def text_point_utf16(self, row, col, clamp_column=False):
+        """The point at ``row`` and UTF-16 column ``col``."""
+        return self._text_point_units(row, col, clamp_column, _utf16_len)
+
+    def text_point_utf8(self, row, col, clamp_column=False):
+        """The point at ``row`` and UTF-8 byte column ``col``."""
+        return self._text_point_units(row, col, clamp_column,
+                                      lambda t: len(t.encode("utf-8")))
+
+    def _text_point_units(self, row, col, clamp_column, units):
+        start = self.text_point(row, 0)
+        text = self.substr(self.line(start))
+        used = 0
+        for i, ch in enumerate(text):
+            if used >= col:
+                return start + i
+            used += units(ch)
+        if clamp_column or used >= col:
+            return start + len(text)
+        return start + len(text) + (col - used)
 
     def text_point(self, row, col, clamp_column=False):
         pt = self._c("view.text_point", row=row, col=col)
@@ -1628,6 +1994,12 @@ class Window(object):
         group, index = self._c("window.get_view_index", view_id=view.id())
         return (group, index)
 
+    def set_view_index(self, view, group, index):
+        self._c("window.set_view_index", view_id=view.id(), group=group, index=index)
+
+    def set_sheet_index(self, sheet, group, index):
+        self._c("window.set_sheet_index", sheet_id=sheet.id(), group=group, index=index)
+
     def focus_view(self, view):
         self._c("window.focus_view", view_id=view.id())
 
@@ -1642,6 +2014,12 @@ class Window(object):
 
     def open_file(self, fname, flags=0, group=-1):
         return View(self._c("window.open_file", path=fname, flags=flags))
+
+    def new_html_sheet(self, name, contents, flags=0, group=-1):
+        """Open an HTML sheet (needs editor support)."""
+        sid = self._c("window.new_html_sheet", name=str(name), contents=str(contents),
+                      flags=int(flags), group=group)
+        return HtmlSheet(sid)
 
     def find_open_file(self, fname, group=-1):
         return _view_or_none(self._c("window.find_open_file", path=fname))
@@ -1740,15 +2118,54 @@ class Window(object):
 
     def sheets(self):
         """All open sheets of the window, in order."""
-        return [Sheet(v) for v in self._c("window.sheets") or []]
+        return self._sheets(self._c("window.sheets") or [])
+
+    def _sheets(self, ids):
+        html = set(self._c("window.html_sheets") or []) if ids else ()
+        return [HtmlSheet(i) if i in html else TextSheet(i) for i in ids]
+
+    def sheets_in_group(self, group):
+        """All sheets of ``group``."""
+        return self._sheets(self._c("window.sheets_in_group", group=group) or [])
+
+    def active_sheet_in_group(self, group):
+        sid = self._c("window.active_sheet_in_group", group=group)
+        return self._sheets([sid])[0] if sid else None
+
+    def get_sheet_index(self, sheet):
+        group, index = self._c("window.get_view_index", view_id=sheet.id())
+        return (group, index)
+
+    def new_html_sheet(self, name, contents, flags=0, group=-1):
+        """Open a tab rendering the minihtml ``contents``."""
+        sid = self._c("window.new_html_sheet", name=name, contents=contents,
+                      flags=flags, group=group)
+        return HtmlSheet(sid)
 
     def select_sheets(self, sheets):
         """Change the selected sheets of the entire window."""
         self._c("window.select_sheets", sheet_ids=[s.id() for s in sheets])
 
     def active_sheet(self):
-        v = self.active_view()
-        return v.sheet() if v else None
+        sid = self._c("window.active_sheet_in_group", group=self.active_group())
+        return self._sheets([sid])[0] if sid else None
+
+    def selected_sheets_in_group(self, group):
+        """The selected sheets of ``group`` (one: no multi-selection yet)."""
+        sheet = self.active_sheet_in_group(group)
+        return [sheet] if sheet is not None else []
+
+    def selected_sheets(self):
+        """The selected sheets of every group."""
+        out = []
+        for group in range(self.num_groups()):
+            out.extend(self.selected_sheets_in_group(group))
+        return out
+
+    def focus_sheet(self, sheet):
+        """Switch to ``sheet``'s tab (and its group)."""
+        if sheet is not None:
+            self._c("window.focus_view", view_id=sheet.id())
 
     def is_sidebar_visible(self):
         return False

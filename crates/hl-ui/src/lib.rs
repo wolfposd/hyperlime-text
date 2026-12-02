@@ -38,7 +38,7 @@ pub mod widgets;
 
 pub use event::{Button as MouseButton, Event, Handled, KeyCode, KeyInput, Mods};
 pub use geom::{Axis, Insets, Point, Rect, Size};
-pub use paint::{DisplayList, DrawCmd, MonoMeasure, TextMeasure, TextStyle};
+pub use paint::{DisplayList, DrawCmd, Image, MonoMeasure, TextMeasure, TextStyle};
 pub use style::{Attrs, ElementRef, ElementStyle, Layer, PlainStyle, StyleResolver};
 pub use tree::{
     Action, EventCx, LayoutEnv, LayoutStyle, Length, MeasureCx, NodeId, PaintCx, Position, Ui,

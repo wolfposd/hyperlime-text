@@ -116,6 +116,48 @@ impl Syntaxes {
         Ok(id)
     }
 
+    /// Adds many `.sublime-syntax` definitions (`(yaml, path_hint)`) at once,
+    /// building the set a single time. Definitions that fail to parse are
+    /// skipped and returned with their error (path hint, message).
+    pub fn add_sublime_syntaxes(&mut self, items: &[(String, String)]) -> Vec<(String, String)> {
+        let mut errors = Vec::new();
+        let mut defs = Vec::new();
+        for (yaml, hint) in items {
+            match parse_def(yaml, hint) {
+                Ok(d) => defs.push((d, yaml, hint)),
+                Err(e) => errors.push((hint.clone(), e.to_string())),
+            }
+        }
+        if defs.is_empty() {
+            return errors;
+        }
+        let mut builder = if Arc::strong_count(&self.set) == 1 {
+            let old = std::mem::replace(&mut self.set, Arc::new(SyntaxSet::new()));
+            match Arc::try_unwrap(old) {
+                Ok(set) => set.into_builder(),
+                Err(_) => unreachable!("strong count was checked"),
+            }
+        } else {
+            let mut b = if self.defaults {
+                SyntaxSet::load_defaults_newlines().into_builder()
+            } else {
+                plain_text_set().into_builder()
+            };
+            for (y, h) in &self.extras {
+                if let Ok(d) = parse_def(y, h) {
+                    b.add(d);
+                }
+            }
+            b
+        };
+        for (d, yaml, hint) in defs {
+            builder.add(d);
+            self.extras.push((yaml.clone(), hint.clone()));
+        }
+        self.set = Arc::new(builder.build());
+        errors
+    }
+
     /// Adds a `.tmPreferences` file (XML plist text): comment tokens,
     /// indentation rules, symbol-list settings. It takes precedence over
     /// everything added before (and over the bundled metadata) when selector

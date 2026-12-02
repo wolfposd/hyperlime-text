@@ -49,6 +49,23 @@ mod menus;
 mod panels;
 mod projects;
 
+/// Points minihtml's `res://Packages/...` image sources at the package
+/// files under `dirs` (a lazily scanned, private package set, so rendering
+/// needs no session). Re-run after a rescan to drop stale pictures.
+fn install_image_loader(dirs: &DataDirs) {
+    let roots = dirs.roots();
+    let cell: RefCell<Option<PackageSet>> = RefCell::new(None);
+    hl_minihtml::set_resource_loader(Some(Rc::new(move |path: &str| {
+        let mut cell = cell.borrow_mut();
+        let set = cell.get_or_insert_with(|| {
+            let mut p = PackageSet::scan(&roots).unwrap_or_default();
+            default_package::register(&mut p);
+            p
+        });
+        set.load_binary_resource(path).ok()
+    })));
+}
+
 /// Clipboard: the system one, or an in-memory stand-in for tests.
 enum Clip {
     System(Option<arboard::Clipboard>),
@@ -241,6 +258,8 @@ pub struct Session {
     /// Commands no native handler knew, with the document they ran on (taken
     /// by the app, which offers them to plugins).
     unknown: Vec<(String, Value, DocId)>,
+    /// `window.settings()` of plugins: per-window values, not persisted.
+    window_settings: serde_json::Map<String, Value>,
     /// Answers keymap context keys nothing built in knows (plugins).
     context_hook: Option<ContextHook>,
     /// The running plugin host (command hooks, `on_pre_save`, palette/menu
@@ -385,6 +404,7 @@ impl Session {
         for e in packages.scan_errors() {
             app_event::log(&format!("package problem: {e}"));
         }
+        install_image_loader(&dirs);
         let platform = current_platform();
         let (store, keymap, library, syntaxes, shared_clip) = match shared {
             Some(sh) => (sh.store, sh.keymap, sh.library, sh.syntaxes, sh.clip),
@@ -397,7 +417,7 @@ impl Session {
                     store,
                     load_keymap(&packages, platform),
                     load_library(&packages),
-                    Arc::new(Syntaxes::with_defaults()),
+                    Arc::new(load_syntaxes(&packages)),
                     None,
                 )
             }
@@ -410,6 +430,7 @@ impl Session {
         let mut s = Session {
             key: NEXT_WINDOW_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             unknown: Vec::new(),
+            window_settings: serde_json::Map::new(),
             context_hook: None,
             plugins: None,
             doc,
@@ -716,6 +737,7 @@ impl Session {
         if let Err(e) = self.packages.rescan() {
             app_event::log(&format!("package rescan failed: {e}"));
         }
+        install_image_loader(&self.dirs);
         self.store.reload(&self.packages);
         self.reload_build_systems();
         if let Ok(mut lib) = self.library.write() {
@@ -1477,7 +1499,7 @@ impl Session {
             let kind = h.commands().kind_of(name)?.to_owned();
             let view = crate::plugins::view_id(self.key, self.active_id);
             let what = json!(["is_enabled", "is_visible", "is_checked", "description"]);
-            let r = h.query_command_doc(&self.doc, view, &kind, self.key, name, args, &what)?;
+            let r = h.query_command_session(self, view, &kind, name, args, &what)?;
             let get = |w: &str| r.get(w).cloned();
             Some(CommandState {
                 scope: match kind.as_str() {
@@ -1532,6 +1554,21 @@ impl Session {
     /// document they were run on.
     pub fn take_unknown_commands(&mut self) -> Vec<(String, Value, DocId)> {
         std::mem::take(&mut self.unknown)
+    }
+
+    /// The window's own settings (`sublime.Window.settings()`).
+    pub fn window_settings(&self) -> &serde_json::Map<String, Value> {
+        &self.window_settings
+    }
+
+    /// Mutable [`window_settings`](Self::window_settings).
+    pub fn window_settings_mut(&mut self) -> &mut serde_json::Map<String, Value> {
+        &mut self.window_settings
+    }
+
+    /// Whether commands without a native handler are waiting for plugins.
+    pub fn has_unknown_commands(&self) -> bool {
+        !self.unknown.is_empty()
     }
 
     /// Ids of every open document, in tab order.
@@ -1878,6 +1915,34 @@ impl Session {
     /// and colour scheme (plugins' output panels).
     pub fn new_scratch_doc(&self, name: &str, text: &str) -> Document {
         Document::scratch(self.syntaxes.clone(), self.doc.scheme().clone(), name, text)
+    }
+
+    /// `window.new_html_sheet`: a new tab in `group` (`None` = the active
+    /// group) showing the minihtml `contents`. Returns its id. The tab is
+    /// selected unless `transient` replaces nothing; HTML sheets are never
+    /// restored by hot exit.
+    pub fn new_html_sheet(
+        &mut self,
+        name: &str,
+        contents: &str,
+        group: Option<usize>,
+        transient: bool,
+    ) -> DocId {
+        let doc = Document::html_sheet(
+            self.syntaxes.clone(),
+            self.doc.scheme().clone(),
+            name,
+            contents,
+        );
+        if let Some(g) = group.filter(|&g| g < self.window.groups.len()) {
+            self.window.active_group = g;
+        }
+        self.install_with(doc, transient, false)
+    }
+
+    /// Whether `id` is an HTML sheet rather than a text document.
+    pub fn is_html_sheet(&self, id: DocId) -> bool {
+        self.doc_ref(id).is_some_and(Document::is_html_sheet)
     }
 
     /// Adds `doc` as a *hidden* document: reachable by view id (plugins' output
@@ -2566,6 +2631,21 @@ fn hl_library(packages: &PackageSet) -> hl_snippets::Library {
         app_event::log(&format!("snippets problem: {path}: {e}"));
     }
     lib
+}
+
+/// The bundled syntaxes plus every package's `.sublime-syntax` files (a
+/// package syntax wins over a bundled one of the same name or scope).
+fn load_syntaxes(packages: &PackageSet) -> Syntaxes {
+    let mut syn = Syntaxes::with_defaults();
+    let items: Vec<(String, String)> = packages
+        .find_resources("*.sublime-syntax")
+        .into_iter()
+        .filter_map(|p| packages.load_resource(&p).ok().map(|text| (text, p)))
+        .collect();
+    for (path, e) in syn.add_sublime_syntaxes(&items) {
+        app_event::log(&format!("syntax problem: {path}: {e}"));
+    }
+    syn
 }
 
 fn load_library(packages: &PackageSet) -> LibraryHandle {

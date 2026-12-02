@@ -22,6 +22,9 @@ pub struct RenderOpts {
     pub max_width: f32,
     /// The root font size in px (`1rem`; also the default `font-size`).
     pub font_size: f32,
+    /// Device pixels per DIP: scales the intrinsic size of `<img>` and its
+    /// `width` / `height` attributes (CSS lengths are not scaled).
+    pub scale: f32,
     /// Initial CSS variables (keys include the leading `--`, values are raw
     /// CSS), merged over the built-in defaults. A colour scheme passes its
     /// `--foreground`, `--background`, `--accent`, `--*ish` here.
@@ -33,6 +36,7 @@ impl Default for RenderOpts {
         RenderOpts {
             max_width: 320.0,
             font_size: 14.0,
+            scale: 1.0,
             variables: HashMap::new(),
         }
     }
@@ -67,7 +71,8 @@ pub fn render(src: &str, opts: &RenderOpts, m: &mut dyn TextMeasure) -> Layout {
     let dom = html::parse(src);
     let mut rules: Vec<Rule> = Vec::new();
     collect_style_rules(&dom, &mut rules);
-    let root = build_tree(&dom, &rules, &opts.variables, opts.font_size);
+    let mut root = build_tree(&dom, &rules, &opts.variables, opts.font_size);
+    size_images(&mut root, opts);
     let avail = intrinsic(&root, m).clamp(0.0, opts.max_width);
     let mut cmds = Vec::new();
     let mut links = Vec::new();
@@ -76,6 +81,49 @@ pub fn render(src: &str, opts: &RenderOpts, m: &mut dyn TextMeasure) -> Layout {
         size: Size::new(w.min(opts.max_width), h),
         cmds,
         links,
+    }
+}
+
+/// Gives every loaded `<img>` its used size (CSS, then the attributes, then
+/// the intrinsic size; one given dimension keeps the aspect ratio) and makes
+/// it a sized box: inline images become inline-blocks so they wrap and
+/// align like boxes.
+fn size_images(node: &mut SNode, opts: &RenderOpts) {
+    if let Some(img) = &node.img {
+        let attr = |a: &Option<String>| -> Option<f32> {
+            let a = a.as_deref()?.trim();
+            if let Some(p) = a.strip_suffix('%') {
+                return Some(p.trim().parse::<f32>().ok()? / 100.0 * opts.max_width);
+            }
+            let n = a
+                .strip_suffix("px")
+                .unwrap_or(a)
+                .trim()
+                .parse::<f32>()
+                .ok()?;
+            Some(n * opts.scale)
+        };
+        let s = &mut node.style;
+        let w = s.width.or_else(|| attr(&img.attr_width));
+        let h = s.height.or_else(|| attr(&img.attr_height));
+        let k = opts.scale * img.density;
+        let (iw, ih) = (img.image.width as f32 * k, img.image.height as f32 * k);
+        let (w, h) = match (w, h) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, w * ih / iw),
+            (None, Some(h)) => (h * iw / ih, h),
+            (None, None) => (iw, ih),
+        };
+        s.width = Some(w.max(0.0));
+        s.height = Some(h.max(0.0));
+        if s.display == Display::Inline {
+            s.display = Display::InlineBlock;
+        }
+    }
+    for c in &mut node.children {
+        if let SChild::Node(b) = c {
+            size_images(b, opts);
+        }
     }
 }
 
@@ -252,6 +300,13 @@ fn layout_node(
         });
     }
     push_borders(s, box_x, box_y, box_w, box_h, out);
+    if let Some(img) = &node.img {
+        out.push(DrawCmd::Image {
+            rect: Rect::new(cx, cy, cw, content_h),
+            image: img.image.clone(),
+            opacity: 1.0,
+        });
+    }
     out.extend(tmp);
     links.extend(tmp_links);
 
@@ -329,7 +384,7 @@ fn layout_flow(
                     y += bh;
                 }
                 Display::Inline | Display::InlineBlock => {
-                    collect_node(b, &mut inline);
+                    collect_node(b, None, &mut inline);
                 }
             },
         }
@@ -362,8 +417,8 @@ enum InlineItem<'a> {
     },
     /// A hard line break (`<br>`, or `\n` in `pre`).
     Newline,
-    /// An inline-block box.
-    Box(&'a SNode),
+    /// An inline-block box (with the link it sits in, if any).
+    Box(&'a SNode, Option<&'a str>),
 }
 
 /// Splits text into words/newlines according to the white-space mode.
@@ -437,16 +492,16 @@ fn collect_text<'a>(
 
 /// Adds an inline element's content to the run (recursing into inline
 /// children, keeping the nearest `href`).
-fn collect_node<'a>(node: &'a SNode, out: &mut Vec<InlineItem<'a>>) {
+fn collect_node<'a>(node: &'a SNode, parent_href: Option<&'a str>, out: &mut Vec<InlineItem<'a>>) {
+    let href = node.href.as_deref().or(parent_href);
     if node.tag == "br" {
         out.push(InlineItem::Newline);
         return;
     }
     if node.style.display == Display::InlineBlock {
-        out.push(InlineItem::Box(node));
+        out.push(InlineItem::Box(node, href));
         return;
     }
-    let href = node.href.as_deref();
     for c in &node.children {
         match c {
             SChild::Text(t) => collect_text(t, &node.style, href, out),
@@ -454,7 +509,7 @@ fn collect_node<'a>(node: &'a SNode, out: &mut Vec<InlineItem<'a>>) {
                 if b.tag == "br" {
                     out.push(InlineItem::Newline);
                 } else {
-                    collect_node(b, out);
+                    collect_node(b, href, out);
                 }
             }
         }
@@ -597,7 +652,7 @@ fn flush_inline(
                     links,
                 );
             }
-            InlineItem::Box(node) => {
+            InlineItem::Box(node, href) => {
                 // Lay the inline-block out at the current position; wrap
                 // first if it does not fit the rest of the line.
                 let avail = (right - line_x).max(0.0);
@@ -622,7 +677,7 @@ fn flush_inline(
                     );
                     tmp.clear();
                     tmp_links.clear();
-                    let (_, bh) = layout_node(
+                    let (bw, bh) = layout_node(
                         node,
                         line_x,
                         line_y,
@@ -631,12 +686,18 @@ fn flush_inline(
                         &mut tmp,
                         &mut tmp_links,
                     );
+                    if let Some(h) = href {
+                        tmp_links.push((Rect::new(line_x, line_y, bw, bh), h.to_owned()));
+                    }
                     placed.push(Placed::Box {
                         cmds: std::mem::take(&mut tmp),
                         links: std::mem::take(&mut tmp_links),
                     });
                     line_h = line_h.max(bh);
                 } else {
+                    if let Some(h) = href {
+                        tmp_links.push((Rect::new(line_x, line_y, bw, bh), h.to_owned()));
+                    }
                     placed.push(Placed::Box {
                         cmds: std::mem::take(&mut tmp),
                         links: std::mem::take(&mut tmp_links),
@@ -984,6 +1045,7 @@ mod tests {
         let opts = RenderOpts {
             max_width: 320.0,
             font_size: 14.0,
+            scale: 1.0,
             variables: vars,
         };
         let l = render(
@@ -1048,11 +1110,105 @@ mod tests {
         assert_eq!(texts(&l), ["cell"]);
     }
 
+    use crate::images::tests::data_uri;
+
+    fn images(l: &Layout) -> Vec<(Rect, u32)> {
+        l.cmds
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Image { rect, image, .. } => Some((*rect, image.width)),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
-    fn img_is_parsed_but_not_drawn() {
-        // hl-render has no image textures yet, so <img> renders nothing.
+    fn unloadable_img_renders_nothing() {
         let l = render_str("<p>a<img src=\"res://Packages/x.png\">b</p>", 320.0);
         assert_eq!(texts(&l), ["a", "b"]);
+        assert!(images(&l).is_empty());
+    }
+
+    #[test]
+    fn img_uses_intrinsic_size_and_sits_inline() {
+        let uri = data_uri(20, 10, [255, 0, 0, 255]);
+        let l = render_str(&format!("<p>a<img src=\"{uri}\">b</p>"), 320.0);
+        let im = images(&l);
+        assert_eq!(im.len(), 1);
+        let (r, w) = im[0];
+        assert_eq!((r.w, r.h, w), (20.0, 10.0, 20));
+        // "a" (8.4) comes first, the image starts right after it.
+        assert!((r.x - 8.4).abs() < 0.01, "{r:?}");
+        assert_eq!(texts(&l), ["a", "b"]);
+        // The line is as wide as a + image + b.
+        assert!((l.size.w - (8.4 + 20.0 + 8.4)).abs() < 0.01, "{}", l.size.w);
+    }
+
+    #[test]
+    fn img_width_height_attributes_and_css() {
+        let uri = data_uri(20, 10, [0, 255, 0, 255]);
+        let r = |html: String| images(&render_str(&html, 320.0))[0].0;
+        let a = r(format!("<img src=\"{uri}\" width=\"40\">"));
+        assert_eq!((a.w, a.h), (40.0, 20.0), "one dimension keeps the aspect");
+        let b = r(format!("<img src=\"{uri}\" height=\"30\">"));
+        assert_eq!((b.w, b.h), (60.0, 30.0));
+        let c = r(format!("<img src=\"{uri}\" width=\"5\" height=\"7px\">"));
+        assert_eq!((c.w, c.h), (5.0, 7.0));
+        let d = r(format!(
+            "<img src=\"{uri}\" width=\"5\" style=\"width: 30px; height: 12px\">"
+        ));
+        assert_eq!((d.w, d.h), (30.0, 12.0), "CSS wins over attributes");
+    }
+
+    #[test]
+    fn img_scale_applies_to_intrinsic_and_attributes() {
+        let uri = data_uri(20, 10, [0, 0, 255, 255]);
+        let opts = RenderOpts {
+            scale: 2.0,
+            ..RenderOpts::default()
+        };
+        let l = render(&format!("<img src=\"{uri}\">"), &opts, &mut MonoMeasure);
+        assert_eq!(images(&l)[0].0.w, 40.0);
+        let l = render(
+            &format!("<img src=\"{uri}\" width=\"10\">"),
+            &opts,
+            &mut MonoMeasure,
+        );
+        assert_eq!(images(&l)[0].0.w, 20.0);
+    }
+
+    #[test]
+    fn img_wraps_and_block_img_takes_a_line() {
+        let uri = data_uri(60, 10, [1, 2, 3, 255]);
+        // 60 + 60 does not fit in 100: the second image wraps below.
+        let l = render_str(
+            &format!("<div><img src=\"{uri}\"><img src=\"{uri}\"></div>"),
+            100.0,
+        );
+        let im = images(&l);
+        assert_eq!(im.len(), 2);
+        assert_eq!(im[0].0.y, 0.0);
+        assert_eq!(im[1].0.y, 10.0);
+        assert_eq!(im[1].0.x, 0.0);
+        assert_eq!(l.size.h, 20.0);
+        let l = render_str(
+            &format!("x<img style=\"display:block\" src=\"{uri}\">y"),
+            200.0,
+        );
+        let (r, _) = images(&l)[0];
+        assert!(r.y >= 17.0, "block image starts below the text line: {r:?}");
+        assert!(l.size.h >= 17.5 + 10.0 + 17.5 - 0.01, "{}", l.size.h);
+    }
+
+    #[test]
+    fn img_inside_a_link_is_clickable() {
+        let uri = data_uri(16, 16, [9, 9, 9, 255]);
+        let l = render_str(
+            &format!("<a href=\"subl:go\"><img src=\"{uri}\"></a>"),
+            320.0,
+        );
+        assert_eq!(l.link_at(Point::new(8.0, 8.0)), Some("subl:go"));
+        assert_eq!(l.link_at(Point::new(40.0, 8.0)), None);
     }
 
     #[test]

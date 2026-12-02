@@ -1,0 +1,67 @@
+name: Package compatibility
+
+# Runs real third-party Sublime packages (Package Control, LSP, GitGutter,
+# SublimeLinter, Emmet, A File Icon, Terminus) through the plugin host and
+# reports a pass rate. Report only: this workflow is separate from CI and a
+# failing package never fails anything (`python -m compat` always exits 0 and
+# the job is continue-on-error).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/hyperlime/plugin_host/**"
+      - "crates/hyperlime/src/plugins/api.rs"
+      - ".github/workflows/compat.yml"
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  compat:
+    name: package compatibility
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    timeout-minutes: 30
+    env:
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+
+      # 3.8 is Sublime's plugin host version (most packages pin it in
+      # .python-version); A File Icon 4.x needs 3.14. The first version is the
+      # default `python`, the harness finds `python3.14` on PATH.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: |
+            3.8
+            3.14
+
+      - name: Run the suite
+        working-directory: crates/hyperlime/plugin_host
+        run: |
+          python --version
+          python3.14 --version
+          python -m compat --out "$RUNNER_TEMP/compat" --cache "$RUNNER_TEMP/compat-cache"
+
+      - name: Job summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/compat/report.md" ]; then
+            cat "$RUNNER_TEMP/compat/report.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The compatibility suite produced no report." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compat-report
+          path: |
+            ${{ runner.temp }}/compat/report.json
+            ${{ runner.temp }}/compat/report.md
+          if-no-files-found: warn

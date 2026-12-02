@@ -51,8 +51,15 @@
 //!
 //! # Textures
 //!
-//! `DrawCmd::Texture` is not supported yet: its tint (times opacity) is drawn
-//! as a plain rect and a one-time message is printed to stderr.
+//! `DrawCmd::Image` draws a decoded RGBA [`hl_ui::Image`] scaled to its rect
+//! (bilinear, straight alpha times `opacity`, clipped like everything else).
+//! Textures are uploaded once and cached by `Image::key`; the cache is aged
+//! out when images stop being drawn (see
+//! [`cached_images`](UiRenderer::cached_images)).
+//!
+//! `DrawCmd::Texture` (theme nine-patches) is not supported yet: its tint
+//! (times opacity) is drawn as a plain rect and a one-time message is printed
+//! to stderr.
 //!
 //! # Fonts and measurement
 //!
@@ -74,6 +81,7 @@ use glyphon::{
 use hl_style::Rgba;
 use hl_ui::{DisplayList, DrawCmd, NodeId, Rect, Size, TextMeasure, TextStyle};
 
+use crate::ui_images::{ImageInstance, UiImagePipeline};
 use crate::ui_rects::{UiRectInstance, UiRectPipeline};
 
 /// Fonts preferred (in order) for UI text when a style names no family.
@@ -109,8 +117,17 @@ struct TextItem {
 type Scissor = [u32; 4];
 
 enum Op {
-    Quads { range: Range<u32>, scissor: Scissor },
+    Quads {
+        range: Range<u32>,
+        scissor: Scissor,
+    },
     Text(usize),
+    /// One `DrawCmd::Image`: the cache key of its texture and its quad index.
+    Image {
+        key: u64,
+        index: u32,
+        scissor: Scissor,
+    },
     Embed(usize),
 }
 
@@ -122,6 +139,7 @@ pub struct UiRenderer {
     atlas: TextAtlas,
     pool: Vec<TextRenderer>,
     rects: UiRectPipeline,
+    images: UiImagePipeline,
     srgb: bool,
     default_family: Option<String>,
     shaped: HashMap<u64, Shaped>,
@@ -169,6 +187,7 @@ impl UiRenderer {
             atlas,
             pool: Vec::new(),
             rects: UiRectPipeline::new(device, format),
+            images: UiImagePipeline::new(device, format),
             srgb,
             default_family,
             shaped: HashMap::new(),
@@ -183,6 +202,11 @@ impl UiRenderer {
     /// The embed regions of the last [`prepare`](Self::prepare), in list order.
     pub fn embeds(&self) -> &[(NodeId, Rect)] {
         &self.embeds
+    }
+
+    /// Number of image textures currently cached on the GPU.
+    pub fn cached_images(&self) -> usize {
+        self.images.cached()
     }
 
     /// Number of shaped strings currently cached.
@@ -212,10 +236,12 @@ impl UiRenderer {
         );
         self.ops.clear();
         self.embeds.clear();
+        self.images.begin();
 
         let full = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
         let mut clips: Vec<Option<Rect>> = Vec::new();
         let mut instances: Vec<UiRectInstance> = Vec::new();
+        let mut quads: Vec<ImageInstance> = Vec::new();
         let mut batches: Vec<Vec<TextItem>> = Vec::new();
 
         for cmd in &list.cmds {
@@ -247,6 +273,33 @@ impl UiRenderer {
                         let a = (t.a as f32 * opacity.clamp(0.0, 1.0)).round() as u8;
                         self.add_rect(&mut instances, clip, *rect, t.with_alpha(a), 0.0);
                     }
+                }
+                DrawCmd::Image {
+                    rect,
+                    image,
+                    opacity,
+                } => {
+                    let Some(clip) = clip else { continue };
+                    if rect.w <= 0.0 || rect.h <= 0.0 || rect.intersect(&clip).is_none() {
+                        continue;
+                    }
+                    let Some(scissor) = scissor(clip, self.size) else {
+                        continue;
+                    };
+                    if !self.images.ensure(device, queue, image) {
+                        continue;
+                    }
+                    let index = quads.len() as u32;
+                    quads.push(ImageInstance {
+                        pos: [rect.x, rect.y],
+                        size: [rect.w, rect.h],
+                        opacity: opacity.clamp(0.0, 1.0),
+                    });
+                    self.ops.push(Op::Image {
+                        key: image.key,
+                        index,
+                        scissor,
+                    });
                 }
                 DrawCmd::Text {
                     origin,
@@ -294,6 +347,7 @@ impl UiRenderer {
             }
         }
         self.rects.upload(device, queue, size, &instances);
+        self.images.upload(device, queue, size, &quads);
 
         while self.pool.len() < batches.len() {
             self.pool.push(TextRenderer::new(
@@ -361,6 +415,14 @@ impl UiRenderer {
                 Op::Quads { range, scissor } => {
                     pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
                     self.rects.draw(pass, range.clone());
+                }
+                Op::Image {
+                    key,
+                    index,
+                    scissor,
+                } => {
+                    pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
+                    self.images.draw(pass, *key, *index);
                 }
                 Op::Text(i) => {
                     pass.set_scissor_rect(0, 0, w, h);

@@ -95,32 +95,7 @@ impl Widget for HtmlPopup {
         let oy = r.y + POPUP_PAD;
         cx.list.push(DrawCmd::PushClip(r));
         for cmd in &l.cmds {
-            let cmd = match cmd {
-                DrawCmd::Rect {
-                    rect,
-                    color,
-                    radius,
-                } => DrawCmd::Rect {
-                    rect: Rect::new(rect.x + ox, rect.y + oy, rect.w, rect.h),
-                    color: *color,
-                    radius: *radius,
-                },
-                DrawCmd::Text {
-                    origin,
-                    text,
-                    style,
-                } => DrawCmd::Text {
-                    origin: Point::new(origin.x + ox, origin.y + oy),
-                    text: text.clone(),
-                    style: style.clone(),
-                },
-                DrawCmd::PushClip(rect) => {
-                    DrawCmd::PushClip(Rect::new(rect.x + ox, rect.y + oy, rect.w, rect.h))
-                }
-                DrawCmd::PopClip => DrawCmd::PopClip,
-                other => other.clone(),
-            };
-            cx.list.push(cmd);
+            cx.list.push(cmd.translated(ox, oy));
         }
         cx.list.push(DrawCmd::PopClip);
     }
@@ -164,6 +139,7 @@ pub fn render_popup(
     let opts = hl_minihtml::RenderOpts {
         max_width: max_width_dip * scale,
         font_size: font_size_dip * scale,
+        scale,
         variables,
     };
     hl_minihtml::render(content, &opts, m)

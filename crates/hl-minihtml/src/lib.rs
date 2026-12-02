@@ -17,8 +17,14 @@
 //! render their children. Supported entities: `&amp;` `&lt; &gt; &quot;`
 //! `&apos;` `&nbsp;` `&#NN;` `&#xNN;`.
 //!
-//! `<img>` is parsed but not drawn: `hl-render` cannot draw image textures
-//! yet (`DrawCmd::Texture` falls back to its tint), so images are skipped.
+//! `<img src="...">` draws a PNG as a [`hl_ui::DrawCmd::Image`]: `src` is
+//! `res://Packages/...` (bytes from the embedder's
+//! [`set_resource_loader`]) or a `data:image/png;base64,...` URI. The `width`
+//! / `height` attributes (px or `%`) or the CSS `width` / `height` size it,
+//! a single dimension keeps the aspect ratio, and with neither the intrinsic
+//! size is used (times [`RenderOpts::scale`]; `name@2x.png` counts half).
+//! Images flow inline like an inline-block (they wrap, and `display: block`
+//! works). Unloadable images, and formats other than PNG, render nothing.
 //!
 //! Default styles are Hyperlime's own (the docs do not fix values): blocks
 //! have no margin except `p`, headings, `pre` and lists (`0.5em 0`), lists
@@ -30,8 +36,10 @@
 
 mod css;
 mod html;
+pub mod images;
 mod layout;
 
+pub use images::{ResourceLoader, set_resource_loader};
 pub use layout::{Layout, RenderOpts, render};
 
 // Re-exported for callers that build styles or inspect the parsed DOM in

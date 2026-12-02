@@ -11,6 +11,7 @@ package (a synthetic module with ``__path__`` set), and each top-level
 found in a module's namespace are registered, including imported ones.
 """
 
+import collections.abc
 import importlib
 import inspect
 import itertools
@@ -115,6 +116,25 @@ class ViewEventListener(object):
         self.view = view
 
 
+class TextChangeListener(object):
+    """Listener for the text changes of a buffer. The host creates one per
+    applicable buffer (``is_applicable``) and attaches it; ``on_text_changed``
+    / ``on_text_changed_async`` get the editor's ``on_text_changed`` events."""
+
+    @classmethod
+    def is_applicable(cls, buffer):
+        return True
+
+    def attach(self, buffer):
+        self.buffer = buffer
+
+    def detach(self):
+        self.buffer = None
+
+    def is_attached(self):
+        return getattr(self, "buffer", None) is not None
+
+
 class CommandInputHandler(object):
     """Base of input handlers. Minimal: enough for packages to import."""
 
@@ -189,6 +209,8 @@ _commands = dict((k, {}) for k in _KINDS)   # kind -> name -> (cls, module)
 _event_listeners = []                       # (module, cls, instance)
 _view_listener_classes = []                 # (module, cls)
 _view_listeners = {}                        # view id -> {cls: instance}
+_text_change_classes = []                   # (module, TextChangeListener subclass)
+_text_listeners = {}                        # buffer id -> {cls: attached instance}
 _instances = {}                             # (cls, handle) -> command instance
 _modules = {}                               # module name -> module (loaded plugins)
 
@@ -216,6 +238,10 @@ def _register_module(modname, mod):
             if issubclass(obj, EventListener):
                 if not any(c is obj for _, c, _ in _event_listeners):
                     _event_listeners.append((modname, obj, obj()))
+            elif issubclass(obj, TextChangeListener):
+                if obj is not TextChangeListener and \
+                        not any(c is obj for _, c in _text_change_classes):
+                    _text_change_classes.append((modname, obj))
             elif issubclass(obj, ViewEventListener):
                 if not any(c is obj for _, c in _view_listener_classes):
                     _view_listener_classes.append((modname, obj))
@@ -242,6 +268,11 @@ def _unregister_module(modname):
     _event_listeners[:] = [e for e in _event_listeners if e[0] != modname or dead.add(e[1])]
     _view_listener_classes[:] = [e for e in _view_listener_classes
                                  if e[0] != modname or dead.add(e[1])]
+    gone = set(c for m, c in _text_change_classes if m == modname)
+    _text_change_classes[:] = [e for e in _text_change_classes if e[0] != modname]
+    for current in _text_listeners.values():
+        for cls in [c for c in current if c in gone]:
+            _detach(current.pop(cls))
     for key in [k for k in _instances if k[0] in dead]:
         del _instances[key]
     _refresh_lists()
@@ -300,9 +331,15 @@ def _zipped_packages(installed_dir):
     return [(n[:-len(".sublime-package")], os.path.join(installed_dir, n)) for n in names]
 
 
+# The host's own ``Default`` package (``Default.sort`` etc.), the last root
+# of ``Default`` so user overrides win.
+_BUILTIN_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Default")
+
+
 def _package_roots(pkg, packages_dir, zips):
     """Import roots of package ``pkg``: the loose ``Packages/pkg`` dir first
-    (its files override the zip's), then the ``pkg.sublime-package`` zip."""
+    (its files override the zip's), then the ``pkg.sublime-package`` zip,
+    then (for ``Default``) the host's built-in modules."""
     roots = []
     pkg_dir = os.path.join(packages_dir, pkg)
     if os.path.isdir(pkg_dir):
@@ -310,6 +347,8 @@ def _package_roots(pkg, packages_dir, zips):
     for name, zpath in zips:
         if name == pkg:
             roots.append(zpath)
+    if pkg == "Default" and os.path.isdir(_BUILTIN_DEFAULT):
+        roots.append(_BUILTIN_DEFAULT)
     return roots
 
 
@@ -339,6 +378,8 @@ def _plugin_files(roots):
     out = []
     seen = set()
     for root in roots:
+        if root == _BUILTIN_DEFAULT:  # support modules, not plugins
+            continue
         for f in _root_files(root):
             if f not in seen:
                 seen.add(f)
@@ -439,8 +480,117 @@ def _finish_load(new_modules, errors):
     _refresh_view_listeners()
     if command_names() != before:  # plugin_loaded may have registered more
         _push_commands()
+    if new_modules:
+        names = set(m.__name__ for m in new_modules)
+        # After this request returns, so the listeners get the full API.
+        sublime.set_timeout(lambda: _greet_new_listeners(names), 0)
     return {"loaded": [m.__name__ for m in new_modules], "errors": errors,
             "hooks": listener_hooks()}
+
+
+def _greet_new_listeners(modnames):
+    """Tell listeners of freshly loaded modules about the views that already
+    exist: ``EventListener.on_init(views)``, then ``on_activated`` (and
+    ``on_activated_async``) for each window's active view."""
+    try:
+        wins = sublime.windows()
+        views = [v for w in wins for v in w.views()]
+        actives = [v for v in (w.active_view() for w in wins) if v is not None]
+    except Exception:
+        _hl_ipc.log_exception("Could not list views for new listeners:")
+        return
+    sync, later = [], []
+    new_event = [inst for mod, _, inst in _event_listeners if mod in modnames]
+    for inst in new_event:
+        if hasattr(inst, "on_init"):
+            sync.append((inst.on_init, (views,)))
+    new_classes = set(c for mod, c in _view_listener_classes if mod in modnames)
+    for view in actives:
+        for inst in new_event:
+            for name, out in (("on_activated", sync), ("on_activated_async", later)):
+                fn = getattr(inst, name, None)
+                if fn is not None:
+                    out.append((fn, (view,)))
+        for cls, inst in _view_listeners.get(view.id(), {}).items():
+            if cls in new_classes:
+                for name, out in (("on_activated", sync), ("on_activated_async", later)):
+                    fn = getattr(inst, name, None)
+                    if fn is not None:
+                        out.append((fn, ()))
+    _run_targets(sync)
+    if later:
+        sublime.set_timeout_async(lambda: _run_targets(later), 0)
+
+
+def _ignored_packages():
+    try:
+        value = sublime.load_settings("Preferences.sublime-settings").get("ignored_packages")
+    except Exception:
+        return set()
+    return set(value) if isinstance(value, list) else set()
+
+
+# Packages whose plugins are loaded (or that had no plugins but were
+# considered), so reconcile_packages knows what changed.
+_loaded_packages = set()
+
+
+def _available_packages(packages_dir, zips):
+    names = _ordered_packages(packages_dir)
+    for name, _ in zips:
+        if name not in names:
+            names.append(name)
+    return names
+
+
+def _load_package(pkg, packages_dir, zips, errors):
+    """Import ``pkg``'s top-level plugin files; returns the new modules."""
+    roots = _package_roots(pkg, packages_dir, zips)
+    if not roots:
+        return []
+    _log_python_version(pkg, roots)
+    if not _ensure_package(pkg, roots, errors):
+        return []
+    _loaded_packages.add(pkg)
+    out = []
+    for fname in _plugin_files(roots):
+        mod = _import_plugin("%s.%s" % (pkg, fname[:-3]), errors)
+        if mod is not None:
+            out.append(mod)
+    return out
+
+
+def _unload_package(pkg):
+    prefix = pkg + "."
+    for name in [m for m in list(_modules) if m.startswith(prefix)]:
+        _unload_module(name)
+    for name in [m for m in list(sys.modules) if m.startswith(prefix)]:
+        sys.modules.pop(name, None)
+    if getattr(sys.modules.get(pkg), "_hl_package", False):
+        sys.modules.pop(pkg, None)
+    _loaded_packages.discard(pkg)
+
+
+# ``Data/Lib/<dir>`` folders that hold libraries packages depend on (Package
+# Control installs them there for our reported version, 4200: python38);
+# all go on sys.path, newest first.
+LIBRARY_DIRS = ("python38", "python33")
+
+
+def add_library_paths(packages_dir):
+    """Create ``Data/Lib/python3x`` next to ``packages_dir`` and put them on
+    ``sys.path``."""
+    if not packages_dir:
+        return
+    lib = os.path.join(os.path.dirname(packages_dir), "Lib")
+    for name in LIBRARY_DIRS:
+        d = os.path.join(lib, name)
+        try:
+            os.makedirs(d, exist_ok=True)
+        except OSError:
+            continue
+        if d not in sys.path:
+            sys.path.append(d)
 
 
 def load_all():
@@ -449,34 +599,77 @@ def load_all():
     Packages come from ``Packages/`` (loose dirs) and from
     ``Installed Packages/*.sublime-package`` zips; a loose ``Packages/NAME``
     dir overrides the files of ``Installed Packages/NAME.sublime-package``.
+    Packages listed in the ``ignored_packages`` setting are skipped.
     """
     errors = []
     unload_all()
+    _loaded_packages.clear()
     packages_dir = sublime.packages_path()
     if not packages_dir or not os.path.isdir(packages_dir):
         return {"loaded": [], "errors": ["packages path not found: %r" % packages_dir],
                 "hooks": listener_hooks()}
     if packages_dir not in sys.path:
         sys.path.append(packages_dir)
+    add_library_paths(packages_dir)
     importlib.invalidate_caches()
     zips = _zipped_packages(sublime.installed_packages_path())
-    names = _ordered_packages(packages_dir)
-    for name, _ in zips:
-        if name not in names:
-            names.append(name)
+    names = _available_packages(packages_dir, zips)
+    if "Default" not in names:  # importable, but has no plugins of its own
+        _ensure_package("Default", _package_roots("Default", packages_dir, zips), errors)
+    ignored = _ignored_packages()
+    _watch_preferences()
     loaded = []
     for pkg in names:
-        roots = _package_roots(pkg, packages_dir, zips)
-        if not roots:
-            continue
-        _log_python_version(pkg, roots)
-        if not _ensure_package(pkg, roots, errors):
-            continue
-        for fname in _plugin_files(roots):
-            mod = _import_plugin("%s.%s" % (pkg, fname[:-3]), errors)
-            if mod is not None:
-                loaded.append(mod)
+        if pkg not in ignored:
+            loaded.extend(_load_package(pkg, packages_dir, zips, errors))
     return _finish_load(loaded, errors)
+
+
+def reconcile_packages():
+    """Load packages that appeared or left ``ignored_packages`` and unload
+    ones that vanished or got ignored (Package Control ignores a package
+    while it installs or removes it)."""
+    packages_dir = sublime.packages_path()
+    if not packages_dir or not os.path.isdir(packages_dir):
+        return {"loaded": [], "errors": [], "hooks": listener_hooks()}
+    importlib.invalidate_caches()
+    zips = _zipped_packages(sublime.installed_packages_path())
+    ignored = _ignored_packages()
+    wanted = [p for p in _available_packages(packages_dir, zips) if p not in ignored]
+    gone = [p for p in _loaded_packages if p not in wanted]
+    new = [p for p in wanted if p not in _loaded_packages]
+    if not gone and not new:
+        return {"loaded": [], "errors": [], "hooks": listener_hooks()}
+    if new:
+        try:  # let the editor see the new packages' resources first
+            _hl_ipc.call("app.packages_changed")
+        except Exception:
+            _hl_ipc.log_exception("app.packages_changed failed:")
+    for pkg in gone:
+        _unload_package(pkg)
+    if gone:
+        _push_commands()
+    errors = []
+    loaded = []
+    for pkg in new:
+        loaded.extend(_load_package(pkg, packages_dir, zips, errors))
+    for e in errors:
+        _hl_ipc.log("package load error: %s" % e)
+    return _finish_load(loaded, errors)
+
+
+def _watch_preferences():
+    try:
+        prefs = sublime.load_settings("Preferences.sublime-settings")
+        prefs.clear_on_change("_hl_packages")
+        prefs.add_on_change("_hl_packages", _on_preferences_changed)
+    except Exception:
+        _hl_ipc.log_exception("cannot watch Preferences:")
+
+
+def _on_preferences_changed():
+    # May fire on a plugin's worker thread; load on the main thread.
+    sublime.set_timeout(reconcile_packages, 0)
 
 
 def reload_path(path):
@@ -505,7 +698,9 @@ def reload_path(path):
         for name in [m for m in list(sys.modules) if m.startswith(prefix)]:
             _unload_module(name)
         names = ["%s.%s" % (pkg, f[:-3]) for f in _plugin_files([pkg_dir])]
-    if not _ensure_package(pkg, [pkg_dir], errors):
+    roots = _package_roots(pkg, sublime.packages_path(),
+                           _zipped_packages(sublime.installed_packages_path()))
+    if not _ensure_package(pkg, roots or [pkg_dir], errors):
         return {"loaded": [], "errors": errors, "hooks": listener_hooks()}
     loaded = []
     for name in names:
@@ -610,6 +805,8 @@ def query_command(kind, name, args, window_id, view_id, what):
         if inst is None:
             return None
         kwargs = dict(args) if isinstance(args, dict) else {}
+        if inst.want_event():
+            kwargs.setdefault("event", {})
         result = _call_filtered(getattr(inst, what), kwargs)
     except Exception:
         _hl_ipc.log_exception("Error in %s.%s:" % (name, what))
@@ -807,8 +1004,41 @@ _VIEW_EVENTS = ("on_new", "on_load", "on_pre_save", "on_post_save", "on_modified
 _WINDOW_EVENTS = ("on_new_window", "on_pre_close_window")
 
 
+def _detach(inst):
+    try:
+        inst.detach()
+    except Exception:
+        _hl_ipc.log_exception("Could not detach %r:" % (inst,))
+
+
+def _ensure_text_listeners(view):
+    """Create and attach the TextChangeListener instances that apply to the
+    buffer of ``view``."""
+    if not _text_change_classes:
+        return {}
+    try:
+        buf = view.buffer()
+    except Exception:
+        return {}
+    current = _text_listeners.setdefault(buf.buffer_id, {})
+    for _, cls in list(_text_change_classes):
+        if cls in current:
+            continue
+        try:
+            if not cls.is_applicable(buf):
+                continue
+            inst = cls()
+            inst.attach(buf)
+            current[cls] = inst
+        except Exception:
+            _hl_ipc.log_exception("Could not attach %r to %r:" % (cls, buf))
+    return current
+
+
 def _ensure_view_listeners(view):
-    """Create the ViewEventListener instances that apply to ``view``."""
+    """Create the ViewEventListener instances that apply to ``view`` (and
+    the buffer's TextChangeListeners)."""
+    _ensure_text_listeners(view)
     if not _view_listener_classes:
         return {}
     current = _view_listeners.setdefault(view.id(), {})
@@ -824,12 +1054,53 @@ def _ensure_view_listeners(view):
     return current
 
 
+class _ViewEventListeners(collections.abc.Mapping):
+    """``sublime_plugin.view_event_listeners``: view id -> list of the live
+    ``ViewEventListener`` instances (read-only view of the host's table)."""
+
+    def __getitem__(self, vid):
+        return list(_view_listeners[vid].values())
+
+    def __iter__(self):
+        return iter(list(_view_listeners))
+
+    def __len__(self):
+        return len(_view_listeners)
+
+
+view_event_listeners = _ViewEventListeners()
+
+
+def check_view_event_listeners(view):
+    """Create the view event listeners that apply to ``view`` now."""
+    _ensure_view_listeners(view)
+
+
+def unload_module(module):
+    """Unload a plugin module: ``plugin_unloaded`` runs, its commands and
+    listeners are unregistered."""
+    _unload_module(module.__name__)
+    _push_commands()
+
+
+def reload_plugin(modulename):
+    """Reload one plugin module (``Package.module``) and re-register it."""
+    errors = []
+    _unload_module(modulename)
+    importlib.invalidate_caches()
+    _import_plugin(modulename, errors)
+    _refresh_view_listeners()
+    _push_commands()
+    if errors:
+        raise ImportError(errors[0])
+
+
 def _refresh_view_listeners():
     live = set(c for _, c in _view_listener_classes)
     for vid, current in list(_view_listeners.items()):
         for cls in [c for c in current if c not in live]:
             del current[cls]
-    if not _view_listener_classes:
+    if not _view_listener_classes and not _text_change_classes:
         return
     try:
         for window in sublime.windows():
@@ -866,6 +1137,9 @@ def dispatch_event(params):
     name = params.get("name")
     if name == "settings_changed":
         sublime._settings_changed(params.get("target"))
+        return
+    if name == "on_text_changed":
+        _text_changed(params)
         return
     vid = params.get("view_id")
     wid = params.get("window_id")
@@ -912,6 +1186,39 @@ def dispatch_event(params):
         _hl_ipc.dispatcher.post_async(lambda: _run_targets(asyn))
     if name == "on_close" and vid:
         _view_listeners.pop(vid, None)
+        for inst in _text_listeners.pop(vid, {}).values():
+            _detach(inst)
+
+
+def _position(p):
+    return sublime.HistoricPosition(p.get("pt", 0), p.get("row", 0), p.get("col", 0),
+                                    p.get("col_utf16", 0), p.get("col_utf8", 0))
+
+
+def _text_changed(params):
+    """``event`` ``on_text_changed``: ``changes`` of the buffer of
+    ``view_id``, oldest first, each ``{a, b, str, len_utf16, len_utf8}`` with
+    ``a`` / ``b`` positions ``{pt, row, col, col_utf16, col_utf8}`` in the
+    text before that change."""
+    vid = params.get("view_id")
+    if not vid:
+        return
+    view = sublime.View(vid)
+    current = _ensure_text_listeners(view)
+    if not current:
+        return
+    changes = [sublime.TextChange(_position(c.get("a", {})), _position(c.get("b", {})),
+                                  c.get("len_utf16", 0), c.get("len_utf8", 0), c.get("str", ""))
+               for c in params.get("changes") or []]
+    sync, asyn = [], []
+    for inst in list(current.values()):
+        for attr, bucket in (("on_text_changed", sync), ("on_text_changed_async", asyn)):
+            fn = getattr(inst, attr, None)
+            if callable(fn):
+                bucket.append((fn, (changes,)))
+    _run_targets(sync)
+    if asyn:
+        _hl_ipc.dispatcher.post_async(lambda: _run_targets(asyn))
 
 
 def query_context(view_id, key, operator, operand, match_all):

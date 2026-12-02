@@ -16,6 +16,7 @@ mod headless;
 mod highlight_worker;
 mod hot_exit;
 mod html_popup;
+mod html_sheet;
 mod input_panel;
 mod keymap;
 mod language;

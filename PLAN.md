@@ -313,7 +313,7 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
   - the new `hl-minihtml` crate: a forgiving HTML parser, a CSS subset with cascade, `var()` and `color()`, block and inline layout with wrapping, and link hit testing; the colour scheme supplies `--foreground`, `--background`, `--accent` and `--*ish` variables;
   - `show_popup`, `update_popup`, `hide_popup` and `is_popup_visible`, with every documented hide flag and `on_navigate` / `on_hide`;
   - `on_hover` after the pointer rests for 300 ms;
-  - not yet: `<img>`, because the renderer has no texture draw.
+  - `<img>` landed in F4 (see below).
 - Phantoms (F3-B):
   - `add_phantom`, `erase_phantoms`, `query_phantom(s)` and a diffing `PhantomSet`;
   - BELOW and BLOCK layouts reserve extra line height, which frame, wrap, scrolling and geometry account for;
@@ -350,7 +350,7 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
 - `show_input_panel` still returns 0: the input field is an `hl-ui`
   `TextLine`, not a Document, so there is no view id for it yet.
 
-**Wave F4: in progress (finish Phase 3)**
+**Wave F4: done (Phase 3 finished)**
 - Completions (done):
   - `event.query_completions` (200 ms, read-only view access) when the popup opens or refreshes; every listener's list, `(items, flags)` pair or `CompletionList` is merged, plugin items first among equal triggers;
   - `CompletionItem` text, snippet and command formats, `COMPLETION_FLAG_KEEP_PREFIX`, kinds (by name) and annotations; legacy `[trigger\tannotation, snippet]` pairs and plain strings;
@@ -374,10 +374,33 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
   - done: every command the default keymap names is now registered (a test enforces it): `find_under`, `find_under_prev`, `find_all_under`, `jump_back` / `jump_forward` (jumps: tab switches and caret moves of 10+ lines without an edit), `next_view_in_stack` / `prev_view_in_stack` (MRU walk), `paste_and_indent`, `paste_from_history`, `reopen_last_file`, `show_scope_name` (status message for now), `toggle_distraction_free` (full screen without sidebar, minimap, status bar), `wrap_lines` (width from `rulers`, then `wrap_width`, then 78);
   - done: `detect_indentation` (command, and on open while the `detect_indentation` setting is on, the default): tabs vs spaces and the space width from the first 1000 lines;
   - not yet: `reindent`; the tab bar stays visible in distraction free mode; `show_scope_name` as a popup.
-- `HtmlSheet`; `<img>` in minihtml (texture draw).
+- `HtmlSheet` and `<img>` (done):
+  - `hl_ui::DrawCmd::Image` (decoded RGBA, `Arc<Image>`) drawn by `hl-render` with its own textured-quad pipeline, textures cached by pixel hash; `DrawCmd::translated` replaces the per-kind offset copies;
+  - minihtml `<img>`: `res://Packages/...` (through a per-thread resource loader the session installs over the package set) and `data:image/png;base64,...`; width/height attributes or CSS, aspect ratio, intrinsic size times the render scale, `@2x`; an inline-block that wraps and can be a link;
+  - `Window.new_html_sheet`, `sublime.HtmlSheet` (`set_contents`), `Sheet.set_name/group/close/...`, `TextSheet`, `window.sheets_in_group` & co.: an HTML sheet is a read-only scratch `Document` (so tabs, groups, close and drag need no new model) with the markup attached; the group overlays a scrollable `HtmlSheetView` page; `subl:cmd {args}` links run commands;
+  - not yet: JPEG/GIF/SVG images (PNG only); `DrawCmd::Texture` (theme nine-patches) is still not drawn; keyboard scrolling and text selection in an HTML sheet; `Window.selected_sheets` / multi-select; `promote_sheet`; images are not scaled by CSS px lengths (only intrinsic size and the `width`/`height` attributes follow the DPI scale); `ImageSheet` is not produced.
 - INLINE phantoms (done): `hl_view::Gap`s, blank columns spliced into the displayed line as a `Piece::Gap` beside fold markers, so frames, wrapping, carets, selections, clicks and `text_to_layout` all shift past them; the document sizes each gap from the rendered content in no-break-space cells and the box is drawn over it, centred on the row; a caret at the phantom's point is drawn before it. Not yet: content taller than a line is not given extra line height.
-- A compatibility suite in CI: Package Control, LSP, GitGutter, SublimeLinter, Emmet, A File Icon and Terminus against the host, with a pass rate.
-- Phase 3 exit test: Package Control installs a package in the real app, and LSP works with rust-analyzer and pyright.
+- Package compatibility suite (done): `plugin_host/compat`, run with `cd crates/hyperlime/plugin_host && python3 -m compat --out DIR` (needs the network; the module docstring and CONTRIBUTING.md describe it).
+  - Package Control 4.2.8, LSP 4070-2.16.0, GitGutter 1.11.15, SublimeLinter 4.30.0, Emmet 2.4.5, A File Icon 4.0.1 and Terminus 0.3.37 are pinned by commit in `compat/manifest.json` (libraries by SHA-256) and downloaded at run time, never vendored. Each runs in its own interpreter against the fake editor: load errors, commands, listeners, every host -> editor API call, smoke actions (command queries, view/window events, completions, command hooks, a few commands, unload). The called methods are compared with the `"ns.method"` literals of `plugins/api.rs`, so the report names the real-editor gaps per package.
+  - CI: `.github/workflows/compat.yml` (Python 3.8, plus 3.14 for A File Icon) on pushes to `main`, weekly and on demand. It uploads `report.json` / `report.md`, writes the table to the job summary and never fails the main CI.
+  - Current pass rate: 7 / 7 against the fake editor (6 / 7 when A File Icon runs on 3.8: it needs 3.14 and ST 4206+). Getting there needed: `Lib/python38` on `sys.path`, `Default.paste_from_history`, an importable `sublime_api`, the flag enums (`RegionFlags`, `AutoCompleteFlags`, ...), `Kind`, `Buffer`, `HtmlSheet` classes, `TextChangeListener`, `view_event_listeners`, `Sheet.is_transient` & co, and `event` for `want_event` commands in `is_enabled` / `is_visible` / `description`.
+  - Top gaps still open:
+    - editor side: `window.set_project_data`, `sublime.ui_info`;
+    - the reported build number is 4200 but A File Icon 4.x needs 4206+ (the suite overrides it for that package);
+    - other `Default` Python modules (`Default.exec`, `history_list`, ...) are not provided (`Default.sort` and `Default.paste_from_history` are);
+    - the suite's smoke actions are generic: no package-specific end-to-end scenario yet.
+- Phase 3 exit test (passed, in the real app with a temp data dir): Package Control 4.2.8 installs LSP 2.16.0 and its libraries (`Lib/python38`); the host loads it without a restart; pyright and rust-analyzer start, their diagnostics are drawn as regions, and edits reach pyright as incremental changes. What it took:
+  - `Default` is importable: the host ships `Default/sort.py` (Package Control finds the default packages through it) and `Default/paste_from_history.py`; a loose `Packages/Default` overrides them;
+  - `Data/Lib/python38` and `python33` exist and are on `sys.path`;
+  - `ignored_packages` is honoured; when Preferences change the host loads packages that appeared or left the list and unloads the others (Package Control's install dance), after `app.packages_changed` makes the editor rescan resources;
+  - `Settings.add_on_change(tag, cb)` fires on any change (it compared one key before); the editor sends `settings_changed` when a settings file changes on disk; `Settings.settings_id`; window settings (`window.settings()`) are served;
+  - plugin commands a plugin runs from a timer or thread (`sublime.run_command("install_packages")`) run without waiting for a key press;
+  - package `.sublime-syntax` files are loaded at start (only the bundled ones were before) and `assign_syntax` accepts their packages path; an unknown syntax is logged, not raised;
+  - `TextChangeListener`s are created per buffer and attached; the watcher replays each buffer's change log (which now keeps the inserted text) on a snapshot and sends `on_text_changed` with Sublime's `TextChange` / `HistoricPosition` values; `View.rowcol_utf16/utf8`, `text_point_utf16/utf8`;
+  - new listeners get `on_init(views)` and `on_activated` for the active views after they load;
+  - command queries (`is_enabled` & co.) can read the whole window (folders, project, views, window and file settings); the host only runs the editor's nested requests while it waits (timers and events wait), and host requests not made while serving the editor carry `_hl_top`, which restricted editor calls leave for the next poll;
+  - `sublime_api` forwards `window_new_html_sheet` / `html_sheet_set_contents` to the public API; `Window.set_view_index`, `set_sheet_index`, `selected_sheets(_in_group)`, `focus_sheet`; the Sublime 4 enum classes (`SymbolSource`, `CompletionItemFlags`, ...).
+  - Not yet: syntaxes of a package installed during the session need a restart; `is_enabled` cannot create output panels or write settings (LSP's inlay-hint command logs an error on first query); rust-analyzer must be on the editor's `PATH`.
 
 ### Working method
 - Sonnet subagents build crates and features; Haiku does config, docs and small fixes; the lead writes interface-heavy code (`hl-ui`, shared types) and reviews every hand-back with tests, snapshots and spot reads.

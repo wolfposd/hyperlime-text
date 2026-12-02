@@ -178,12 +178,17 @@ impl Session {
 
     /// The syntax an argument names: a base scope (`scope:...` or a bare
     /// scope), a syntax name, or a path whose file stem is a syntax name
-    /// (case-insensitive) — as `set_file_type` and `view.assign_syntax`
-    /// accept.
+    /// (case-insensitive), or the syntax file's packages path — as
+    /// `set_file_type` and `view.assign_syntax` accept.
     pub fn resolve_syntax(&self, s: &str) -> Option<SyntaxId> {
         let s = s.strip_prefix("scope:").unwrap_or(s);
         let syn = &self.syntaxes;
         if let Some(id) = syn.by_scope(s).or_else(|| syn.by_name(s)) {
+            return Some(id);
+        }
+        if (s.ends_with(".sublime-syntax") || s.ends_with(".tmLanguage"))
+            && let Some(id) = syn.by_path(s)
+        {
             return Some(id);
         }
         let stem = Path::new(s).file_stem()?.to_string_lossy().to_lowercase();

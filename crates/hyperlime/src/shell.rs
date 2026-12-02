@@ -104,6 +104,10 @@ struct GroupNodes {
     embed: NodeId,
 }
 
+/// What an HTML sheet page was rendered from: the document, its content
+/// version, the page size (physical px) and the scale (bits).
+type SheetSig = (DocId, u64, (u32, u32), u32);
+
 /// The visible 1px line of one interior splitter.
 #[derive(Clone, Copy, Debug)]
 struct DividerNode {
@@ -470,6 +474,11 @@ pub struct Shell {
     /// The plugin HTML popup node, and `(doc, content version, rect)` it was
     /// last laid out for.
     html_popup_node: Option<NodeId>,
+    /// Per group: the HTML sheet page laid over the editor view (created on
+    /// first use, hidden unless the group's active tab is an HTML sheet) and
+    /// what it was rendered from.
+    sheet_nodes: Vec<Option<NodeId>>,
+    sheet_sigs: Vec<Option<SheetSig>>,
     html_popup_state: Option<(DocId, u64, hl_ui::Rect)>,
     /// The phantom / annotation box nodes by anchor, with the document,
     /// content version and rect they were last synced to.
@@ -754,6 +763,8 @@ impl Shell {
             popup_node: None,
             popup_state: None,
             html_popup_node: None,
+            sheet_nodes: vec![None],
+            sheet_sigs: vec![None],
             html_popup_state: None,
             phantom_nodes: std::collections::BTreeMap::new(),
             html_popup_over: false,
@@ -1258,8 +1269,107 @@ impl Shell {
         self.ensure_frame();
         self.sync_popup();
         self.sync_html_popup();
+        self.sync_html_sheets();
         self.sync_phantoms();
         self.ui.paint()
+    }
+
+    /// Shows, hides and (re)renders the HTML sheet page of every group whose
+    /// active tab is an HTML sheet. The page is a node laid over the group's
+    /// editor view, which keeps showing the sheet's empty read-only buffer
+    /// underneath.
+    fn sync_html_sheets(&mut self) {
+        use crate::html_sheet::{HtmlSheetView, SHEET_PAD, render_sheet};
+        let n = self.groups.len();
+        self.sheet_nodes.resize(n, None);
+        self.sheet_sigs.resize(n, None);
+        for g in 0..n {
+            let nodes = self.groups[g];
+            let node = self.sheet_nodes[g].filter(|n| self.ui.contains(*n));
+            let want = self.session.group_active(g).and_then(|d| {
+                let doc = self.session.document(d)?;
+                let (c, v) = doc.html_contents()?;
+                Some((
+                    d,
+                    c.to_owned(),
+                    v,
+                    doc.colors().background,
+                    doc.scheme().minihtml_vars(),
+                ))
+            });
+            let Some((d, content, version, bg, vars)) = want else {
+                if let Some(node) = node {
+                    self.ui.set_hidden(node, true);
+                }
+                self.sheet_sigs[g] = None;
+                continue;
+            };
+            let (Some(er), Some(cr)) = (self.ui.rect(nodes.embed), self.ui.rect(nodes.container))
+            else {
+                continue;
+            };
+            if er.w < 1.0 || er.h < 1.0 {
+                continue;
+            }
+            let s = self.scale;
+            let rect = Rect::new((er.x - cr.x) / s, (er.y - cr.y) / s, er.w / s, er.h / s);
+            let mut relayout = node.is_none();
+            let node = match node {
+                Some(node) => node,
+                None => {
+                    let node = self
+                        .ui
+                        .add(
+                            nodes.container,
+                            "html_sheet",
+                            LayoutStyle {
+                                position: hl_ui::Position::Absolute(rect),
+                                clip: true,
+                                ..LayoutStyle::default()
+                            },
+                            HtmlSheetView::new(bg),
+                        )
+                        .expect("group");
+                    self.sheet_nodes[g] = Some(node);
+                    node
+                }
+            };
+            if self.ui.is_hidden(node) {
+                self.ui.set_hidden(node, false);
+                relayout = true;
+            }
+            if let Some(l) = self.ui.layout_mut(node)
+                && l.position != hl_ui::Position::Absolute(rect)
+            {
+                l.position = hl_ui::Position::Absolute(rect);
+                relayout = true;
+            }
+            let sig: SheetSig = (
+                d,
+                version,
+                (er.w.round() as u32, er.h.round() as u32),
+                s.to_bits(),
+            );
+            if self.sheet_sigs[g] != Some(sig) {
+                let pad = SHEET_PAD * s;
+                let mut measurer;
+                let m: &mut dyn TextMeasure = match &self.text {
+                    Some(t) => {
+                        measurer = t.borrow_mut();
+                        &mut *measurer
+                    }
+                    None => &mut MonoMeasure,
+                };
+                let layout = render_sheet(&content, er.w - 2.0 * pad, UI_FONT_SIZE * s, s, vars, m);
+                if let Some(w) = self.ui.widget_mut::<HtmlSheetView>(node) {
+                    w.set_layout(layout, bg, pad);
+                }
+                self.sheet_sigs[g] = Some(sig);
+            }
+            if relayout {
+                self.ensure_layout();
+            }
+        }
     }
 
     /// Where the caret's word starts, in window pixels: `(x, y, line
@@ -2474,6 +2584,16 @@ impl Shell {
                         .and_then(|p| p.navigate_token)
                 {
                     self.queue_plugin_callback(tok, json!([href]));
+                }
+            }
+            // A link click on an HTML sheet page: `subl:` runs a command,
+            // http(s) opens the browser.
+            "html_sheet_navigate" => {
+                let href = a.args.get("href").and_then(Value::as_str).unwrap_or("");
+                if let Some((name, args)) = crate::html_sheet::parse_subl_href(href) {
+                    self.run_command(&name, &args);
+                } else if href.starts_with("http://") || href.starts_with("https://") {
+                    self.run_command("open_url", &json!({ "url": href }));
                 }
             }
             // A link click in a phantom or region annotation box.

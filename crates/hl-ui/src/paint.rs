@@ -4,6 +4,9 @@
 //! (hl-render) or, in tests, inspects it directly. Text is measured through
 //! the [`TextMeasure`] trait so layout uses the same shaping as drawing.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
+
 use hl_style::Rgba;
 
 use crate::geom::{Insets, Point, Rect, Size};
@@ -23,6 +26,48 @@ pub struct TextStyle {
     pub bold: bool,
     /// Italic.
     pub italic: bool,
+}
+
+/// A decoded raster image: straight-alpha RGBA, 8 bits per channel.
+///
+/// Renderers upload it once and cache the texture by [`Image::key`], so
+/// building the same image twice (same pixels) costs one upload.
+#[derive(Clone, Debug)]
+pub struct Image {
+    /// A hash of the size and the pixels; the renderer's cache key.
+    pub key: u64,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// `width * height * 4` bytes, row-major, straight (non-premultiplied)
+    /// alpha.
+    pub rgba: Arc<[u8]>,
+}
+
+impl Image {
+    /// An image from RGBA pixels, or `None` when `rgba` is not exactly
+    /// `width * height * 4` bytes or an edge is zero.
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Option<Image> {
+        if width == 0 || height == 0 || rgba.len() != width as usize * height as usize * 4 {
+            return None;
+        }
+        let mut h = DefaultHasher::new();
+        (width, height).hash(&mut h);
+        rgba.hash(&mut h);
+        Some(Image {
+            key: h.finish(),
+            width,
+            height,
+            rgba: rgba.into(),
+        })
+    }
+}
+
+impl PartialEq for Image {
+    fn eq(&self, other: &Image) -> bool {
+        self.key == other.key && self.width == other.width && self.height == other.height
+    }
 }
 
 /// One drawing command. Coordinates are physical pixels.
@@ -50,6 +95,16 @@ pub enum DrawCmd {
         /// Opacity in `[0, 1]`.
         opacity: f32,
     },
+    /// A raster image scaled to fill `rect` (bilinear), e.g. a minihtml
+    /// `<img>`.
+    Image {
+        /// Where.
+        rect: Rect,
+        /// The pixels.
+        image: Arc<Image>,
+        /// Opacity in `[0, 1]`.
+        opacity: f32,
+    },
     /// A single line of text with its top-left at `origin`.
     Text {
         /// Top-left of the text box.
@@ -71,6 +126,62 @@ pub enum DrawCmd {
         /// Where.
         rect: Rect,
     },
+}
+
+impl DrawCmd {
+    /// This command moved by `(dx, dy)`: every drawn kind, clips and embed
+    /// rectangles move; [`DrawCmd::PopClip`] is unchanged.
+    pub fn translated(&self, dx: f32, dy: f32) -> DrawCmd {
+        let mv = |r: &Rect| Rect::new(r.x + dx, r.y + dy, r.w, r.h);
+        match self {
+            DrawCmd::Rect {
+                rect,
+                color,
+                radius,
+            } => DrawCmd::Rect {
+                rect: mv(rect),
+                color: *color,
+                radius: *radius,
+            },
+            DrawCmd::Texture {
+                rect,
+                path,
+                inner_margin,
+                tint,
+                opacity,
+            } => DrawCmd::Texture {
+                rect: mv(rect),
+                path: path.clone(),
+                inner_margin: *inner_margin,
+                tint: *tint,
+                opacity: *opacity,
+            },
+            DrawCmd::Image {
+                rect,
+                image,
+                opacity,
+            } => DrawCmd::Image {
+                rect: mv(rect),
+                image: image.clone(),
+                opacity: *opacity,
+            },
+            DrawCmd::Text {
+                origin,
+                text,
+                style,
+            } => DrawCmd::Text {
+                origin: Point::new(origin.x + dx, origin.y + dy),
+                text: text.clone(),
+                style: style.clone(),
+            },
+            DrawCmd::PushClip(r) => DrawCmd::PushClip(mv(r)),
+            DrawCmd::PopClip => DrawCmd::PopClip,
+            DrawCmd::Embed { node, rect } => DrawCmd::Embed {
+                node: *node,
+                rect: mv(rect),
+            },
+        }
+    }
 }
 
 /// An ordered list of [`DrawCmd`]s.
@@ -156,5 +267,40 @@ impl TextMeasure for MonoMeasure {
             text.chars().count() as f32 * style.size_px * 0.6,
             style.size_px * 1.25,
         )
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn image_checks_its_buffer_and_keys_by_pixels() {
+        assert!(Image::new(0, 1, vec![]).is_none());
+        assert!(Image::new(2, 1, vec![0; 7]).is_none());
+        let a = Image::new(1, 1, vec![1, 2, 3, 4]).unwrap();
+        let b = Image::new(1, 1, vec![1, 2, 3, 4]).unwrap();
+        let c = Image::new(1, 1, vec![9, 2, 3, 4]).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.key, b.key);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn translated_moves_every_drawn_kind() {
+        let img = Arc::new(Image::new(1, 1, vec![0; 4]).unwrap());
+        let cmd = DrawCmd::Image {
+            rect: Rect::new(1.0, 2.0, 3.0, 4.0),
+            image: img,
+            opacity: 0.5,
+        };
+        match cmd.translated(10.0, 20.0) {
+            DrawCmd::Image { rect, opacity, .. } => {
+                assert_eq!(rect, Rect::new(11.0, 22.0, 3.0, 4.0));
+                assert_eq!(opacity, 0.5);
+            }
+            c => panic!("{c:?}"),
+        }
+        assert_eq!(DrawCmd::PopClip.translated(1.0, 1.0), DrawCmd::PopClip);
     }
 }

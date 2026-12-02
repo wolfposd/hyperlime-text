@@ -295,32 +295,7 @@ impl Widget for HtmlBox {
         let oy = r.y + BOX_PAD;
         cx.list.push(DrawCmd::PushClip(clip));
         for cmd in &l.cmds {
-            let cmd = match cmd {
-                DrawCmd::Rect {
-                    rect,
-                    color,
-                    radius,
-                } => DrawCmd::Rect {
-                    rect: Rect::new(rect.x + ox, rect.y + oy, rect.w, rect.h),
-                    color: *color,
-                    radius: *radius,
-                },
-                DrawCmd::Text {
-                    origin,
-                    text,
-                    style,
-                } => DrawCmd::Text {
-                    origin: Point::new(origin.x + ox, origin.y + oy),
-                    text: text.clone(),
-                    style: style.clone(),
-                },
-                DrawCmd::PushClip(rect) => {
-                    DrawCmd::PushClip(Rect::new(rect.x + ox, rect.y + oy, rect.w, rect.h))
-                }
-                DrawCmd::PopClip => DrawCmd::PopClip,
-                other => other.clone(),
-            };
-            cx.list.push(cmd);
+            cx.list.push(cmd.translated(ox, oy));
         }
         cx.list.push(DrawCmd::PopClip);
     }
@@ -364,12 +339,14 @@ pub fn render_html(
     content: &str,
     max_width_px: f32,
     font_size_px: f32,
+    scale: f32,
     variables: std::collections::HashMap<String, String>,
     m: &mut dyn TextMeasure,
 ) -> hl_minihtml::Layout {
     let opts = hl_minihtml::RenderOpts {
         max_width: max_width_px,
         font_size: font_size_px,
+        scale,
         variables,
     };
     hl_minihtml::render(content, &opts, m)
@@ -444,7 +421,7 @@ mod tests {
     /// layout plus its padded box height.
     fn render(content: &str, max_w: f32) -> (hl_minihtml::Layout, f32) {
         let mut m = MonoMeasure;
-        let l = render_html(content, max_w, 12.0, Default::default(), &mut m);
+        let l = render_html(content, max_w, 12.0, 1.0, Default::default(), &mut m);
         let h = l.size.h + 2.0 * BOX_PAD;
         (l, h)
     }
@@ -519,6 +496,7 @@ mod tests {
             "<p>go <a href=\"subl:x\">link</a></p>",
             400.0,
             12.0,
+            1.0,
             Default::default(),
             &mut m,
         );

@@ -1,4 +1,5 @@
 import os
+import sys
 import threading
 import time
 import unittest
@@ -353,6 +354,45 @@ class CompletionTests(HostTestCase):
 
 
 class LoadingTests(HostTestCase):
+    def test_ignored_packages_and_reconcile(self):
+        self.write("Pkg/plugin.py", """
+            import sublime_plugin
+            class PkgThingCommand(sublime_plugin.ApplicationCommand):
+                def run(self):
+                    pass
+        """)
+        prefs = sublime.load_settings("Preferences.sublime-settings")
+        prefs.set("ignored_packages", ["Pkg"])
+        res = self.load()
+        self.assertEqual(res["loaded"], [])
+        self.assertNotIn("pkg_thing", sublime_plugin.command_names()["application"])
+        # Package Control un-ignores a package after installing it.
+        prefs.set("ignored_packages", [])
+        deadline = time.time() + 5
+        while "pkg_thing" not in sublime_plugin.command_names()["application"]:
+            self.assertLess(time.time(), deadline, "package was not loaded")
+            time.sleep(0.02)
+        self.assertGreaterEqual(getattr(self.editor, "packages_rescans", 0), 1)
+        prefs.set("ignored_packages", ["Pkg"])
+        deadline = time.time() + 5
+        while "pkg_thing" in sublime_plugin.command_names()["application"]:
+            self.assertLess(time.time(), deadline, "package was not unloaded")
+            time.sleep(0.02)
+        self.assertNotIn("Pkg.plugin", sys.modules)
+
+    def test_builtin_default_sort_is_importable(self):
+        # Package Control locates the default packages via Default.sort.
+        self.write("Pkg/plugin.py", """
+            import os
+            import Default.sort as m
+            ORIGIN = m.__spec__.origin
+        """)
+        res = self.load()
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(res["loaded"], ["Pkg.plugin"])
+        origin = sys.modules["Pkg.plugin"].ORIGIN
+        self.assertTrue(os.path.isdir(os.path.dirname(os.path.dirname(origin))))
+
     def test_relative_import_and_hooks_order(self):
         self.write("Pkg/helpers.py", "VALUE = 41\n")
         self.write("Pkg/plugin.py", '''
@@ -1071,3 +1111,20 @@ class CancelListInputHandler(sublime_plugin.ListInputHandler):
             pass
         self.assertEqual(MyWidgetInputHandler().name(), "my_widget")
         self.assertEqual(sublime_plugin.BackInputHandler().type(), "back")
+
+
+class DispatcherTests(unittest.TestCase):
+    def test_pump_runs_only_nested_tasks_and_defers_the_rest(self):
+        import _hl_ipc
+        d = _hl_ipc.Dispatcher()
+        order = []
+        done = threading.Event()
+        d.post_main(lambda: order.append("timer"))
+        d.post_main(lambda: order.append("request"), nested=True)
+        d.post_main(done.set, nested=True)
+        d.pump_until(done)
+        self.assertEqual(order, ["request"])
+        d.post_main(lambda: order.append("later"))
+        d.post_main(_hl_ipc._STOP)
+        d.run_main_loop()
+        self.assertEqual(order, ["request", "timer", "later"])

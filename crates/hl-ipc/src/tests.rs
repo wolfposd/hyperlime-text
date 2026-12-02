@@ -385,3 +385,58 @@ for line in sys.stdin:
         Some("host up")
     );
 }
+
+/// While waiting in `call_nested_only`, a request the host marks as
+/// independent (`_hl_top`) is left for `poll`; nested ones are served.
+#[test]
+fn independent_requests_wait_for_poll_in_a_restricted_call() {
+    let (mut peer, _) = fake_host({
+        let mut pending = None;
+        move |m, w| match m {
+            Message::Request { id, .. } => {
+                pending = Some(id);
+                send(
+                    w,
+                    Message::Request {
+                        id: 1,
+                        method: "window.find_output_panel".into(),
+                        params: json!({"_hl_top": true}),
+                    },
+                );
+                send(
+                    w,
+                    Message::Request {
+                        id: 2,
+                        method: "view.size".into(),
+                        params: json!({}),
+                    },
+                );
+            }
+            Message::Response { id: 2, .. } => send(
+                w,
+                Message::Response {
+                    id: pending.unwrap(),
+                    result: Ok(json!(true)),
+                },
+            ),
+            _ => {}
+        }
+    });
+    let mut served = Vec::new();
+    let r = peer.call_nested_only(
+        "command.query",
+        json!({}),
+        Duration::from_secs(5),
+        &mut |m, _| {
+            served.push(m.to_owned());
+            Ok(json!(1))
+        },
+    );
+    assert_eq!(r, Ok(json!(true)));
+    assert_eq!(served, vec!["view.size".to_owned()]);
+    let later = peer.poll();
+    assert!(matches!(
+        later.as_slice(),
+        [Incoming::Request { id: 1, method, .. }] if method == "window.find_output_panel"
+    ));
+}

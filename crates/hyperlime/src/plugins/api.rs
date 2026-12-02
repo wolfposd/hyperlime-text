@@ -16,7 +16,7 @@ use super::{ApiState, Workspace, split_view_id, view_id, view_ids};
 use crate::document::Document;
 use crate::session::Session;
 
-type R = Result<Value, String>;
+pub type R = Result<Value, String>;
 
 /// Answers one API request.
 pub fn serve(ws: &mut dyn Workspace, st: &mut ApiState, method: &str, p: Value) -> R {
@@ -25,6 +25,7 @@ pub fn serve(ws: &mut dyn Workspace, st: &mut ApiState, method: &str, p: Value) 
         "app" => app(ws, st, method, &p),
         "settings" => settings(ws, st, method, &p),
         "window" => window(ws, st, method, &p),
+        "sheet" => sheet(ws, st, method, &p),
         "view" => view(ws, st, method, &p),
         _ => Err(format!("unknown method {method}")),
     }
@@ -137,6 +138,17 @@ fn app(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
     match m {
         "app.windows" => Ok(json!(ws.window_keys())),
         "app.active_window" => Ok(json!(ws.window_keys().first().copied().unwrap_or(0))),
+        // The host installed or removed packages: rescan them (resources,
+        // settings, snippets, build systems) before it loads their plugins.
+        "app.packages_changed" => {
+            for k in ws.window_keys() {
+                if let Some(ses) = ws.session(k) {
+                    ses.reload_settings();
+                    st.touched.insert(k);
+                }
+            }
+            Ok(Value::Null)
+        }
         "app.run_command" => {
             let name = s(p, "name")?.to_owned();
             let args = p.get("args").cloned().unwrap_or(Value::Null);
@@ -336,6 +348,25 @@ fn settings(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R 
         n.save(&user).map_err(|e| e.to_string())?;
         return Ok(Value::Null);
     }
+    if let Some(k) = p["target"].get("window").and_then(Value::as_u64) {
+        let ses = ws.session(k).ok_or("no such window")?;
+        let map = ses.window_settings_mut();
+        return match m {
+            "settings.get" => Ok(map.get(s(p, "key")?).cloned().unwrap_or(Value::Null)),
+            "settings.has" => Ok(json!(map.contains_key(s(p, "key")?))),
+            "settings.set" => {
+                let v = p.get("value").cloned().unwrap_or(Value::Null);
+                map.insert(s(p, "key")?.to_owned(), v);
+                Ok(Value::Null)
+            }
+            "settings.erase" => {
+                map.remove(s(p, "key")?);
+                Ok(Value::Null)
+            }
+            "settings.to_dict" => Ok(Value::Object(map.clone())),
+            _ => Err(format!("not implemented: {m}")),
+        };
+    }
     let t = target(ws, st, p)?;
     match m {
         "settings.get" => Ok(t.get(s(p, "key")?).unwrap_or(Value::Null)),
@@ -382,26 +413,134 @@ fn or_zero(v: Option<u64>) -> Value {
     json!(v.unwrap_or(0))
 }
 
+/// `sheet.*`: calls on a sheet handle (`sheet_id`, the same encoding as a
+/// view id). Text sheets are served by `view.*`; these cover what both
+/// kinds share and what only HTML sheets do.
+fn sheet(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
+    let (key, d) = split_view_id(u(p, "sheet_id")?);
+    // A closed (or unknown) sheet answers `null` / `false` / `0`.
+    let open = ws
+        .session_ref(key)
+        .is_some_and(|ses| ses.window().contains(d));
+    if !open {
+        return Ok(match m {
+            "sheet.is_transient" | "sheet.is_selected" => json!(false),
+            "sheet.window" => json!(0),
+            "sheet.set_name" | "sheet.set_contents" => {
+                return Err(format!("no sheet {}", u(p, "sheet_id")?));
+            }
+            "sheet.close" => json!(false),
+            _ => Value::Null,
+        });
+    }
+    let ses = ses_of(ws, key)?;
+    match m {
+        "sheet.kind" => Ok(json!(if ses.is_html_sheet(d) { "html" } else { "text" })),
+        "sheet.window" => Ok(json!(key)),
+        "sheet.group" => Ok(json!(ses.window().group_of(d))),
+        "sheet.name" => Ok(ses.document(d).map_or(Value::Null, |x| json!(x.name()))),
+        "sheet.is_transient" => Ok(json!(ses.window().transient == Some(d))),
+        "sheet.is_selected" => Ok(json!(
+            ses.window().groups.iter().any(|g| g.active == Some(d))
+        )),
+        "sheet.set_name" => {
+            let name = s(p, "name")?.to_owned();
+            if let Some(x) = ses.document_mut(d) {
+                x.set_view_name(Some(name));
+            }
+            st.touched.insert(key);
+            Ok(Value::Null)
+        }
+        "sheet.set_contents" => {
+            let ok = ses
+                .document_mut(d)
+                .is_some_and(|x| x.set_html_contents(s(p, "contents").unwrap_or("")));
+            if !ok {
+                return Err("not an HTML sheet".into());
+            }
+            st.touched.insert(key);
+            Ok(Value::Null)
+        }
+        "sheet.close" => {
+            let ok = ses.close_tab(d);
+            st.touched.insert(key);
+            Ok(json!(ok))
+        }
+        _ => Err(format!("unknown method {m}")),
+    }
+}
+
 fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
     let key = window_key(ws, p)?;
     let vid = |d| view_id(key, d);
     match m {
-        "window.active_view" => Ok(json!(vid(ses_of(ws, key)?.active_id()))),
+        // An HTML sheet is not a view: `active_view()` is `None` while one
+        // has focus.
+        "window.active_view" => {
+            let ses = ses_of(ws, key)?;
+            let d = ses.active_id();
+            Ok(json!(if ses.is_html_sheet(d) { 0 } else { vid(d) }))
+        }
         "window.views" => Ok(json!(view_ids(ses_of(ws, key)?))),
         "window.num_groups" => Ok(json!(ses_of(ws, key)?.window().groups.len())),
         "window.active_group" => Ok(json!(ses_of(ws, key)?.window().active_group)),
         "window.active_view_in_group" => {
             let g = u(p, "group")? as usize;
+            let ses = ses_of(ws, key)?;
+            Ok(or_zero(
+                ses.group_active(g)
+                    .filter(|&d| !ses.is_html_sheet(d))
+                    .map(vid),
+            ))
+        }
+        "window.active_sheet_in_group" => {
+            let g = u(p, "group")? as usize;
             Ok(or_zero(ses_of(ws, key)?.group_active(g).map(vid)))
         }
-        "window.views_in_group" => {
+        "window.views_in_group" | "window.sheets_in_group" => {
             let g = u(p, "group")? as usize;
-            let ids: Vec<u64> = ses_of(ws, key)?
+            let all = m == "window.sheets_in_group";
+            let ses = ses_of(ws, key)?;
+            let ids: Vec<u64> = ses
                 .window()
                 .groups
                 .get(g)
-                .map(|gr| gr.sheets.iter().map(|&d| vid(d)).collect())
+                .map(|gr| {
+                    gr.sheets
+                        .iter()
+                        .filter(|&&d| all || !ses.is_html_sheet(d))
+                        .map(|&d| vid(d))
+                        .collect()
+                })
                 .unwrap_or_default();
+            Ok(json!(ids))
+        }
+        "window.new_html_sheet" => {
+            let flags = p.get("flags").and_then(Value::as_u64).unwrap_or(0);
+            let group = p
+                .get("group")
+                .and_then(Value::as_i64)
+                .filter(|&g| g >= 0)
+                .map(|g| g as usize);
+            let d = ses_of(ws, key)?.new_html_sheet(
+                s(p, "name")?,
+                s(p, "contents")?,
+                group,
+                flags & TRANSIENT != 0,
+            );
+            st.touched.insert(key);
+            Ok(json!(vid(d)))
+        }
+        // The sheets that are not text views (HTML sheets), by handle.
+        "window.html_sheets" => {
+            let ses = ses_of(ws, key)?;
+            let ids: Vec<u64> = ses
+                .window()
+                .all_docs()
+                .into_iter()
+                .filter(|&d| ses.is_html_sheet(d))
+                .map(vid)
+                .collect();
             Ok(json!(ids))
         }
         "window.get_view_index" => {
@@ -416,6 +555,17 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
                 Some((g, i)) => json!([g, i]),
                 None => json!([-1, -1]),
             })
+        }
+        "window.set_view_index" | "window.set_sheet_index" => {
+            let id = p.get("view_id").or_else(|| p.get("sheet_id"));
+            let (_, d) = split_view_id(id.and_then(Value::as_u64).ok_or("missing view_id")?);
+            let group = u(p, "group")? as usize;
+            let index = u(p, "index")? as usize;
+            ses_of(ws, key)?
+                .window_mut()
+                .move_sheet_to_group(d, group, Some(index));
+            st.touched.insert(key);
+            Ok(Value::Null)
         }
         "window.focus_view" => {
             let (_, d) = split_view_id(u(p, "view_id")?);
@@ -956,9 +1106,11 @@ fn view(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
         }
         "view.assign_syntax" => {
             let what = s(p, "syntax")?;
-            let syntax = ses_of(ws, key)?
-                .resolve_syntax(what)
-                .ok_or_else(|| format!("unknown syntax {what}"))?;
+            // Like Sublime, an unknown syntax is not an error for the plugin.
+            let Some(syntax) = ses_of(ws, key)?.resolve_syntax(what) else {
+                crate::app_event::log(&format!("assign_syntax: unknown syntax {what}"));
+                return Ok(Value::Null);
+            };
             let doc = doc_ref(ws, id)?;
             doc.set_syntax_id(syntax);
             st.touched.insert(key);
@@ -1405,6 +1557,51 @@ pub fn serve_doc_mut(doc: &mut Document, id: u64, st: &mut ApiState, m: &str, p:
     }
 }
 
+/// Answers API calls made while the editor waits for a command query
+/// (palette, menus) with the session `ses` in hand: reads of that window
+/// (folders, project, views, groups) and of settings files, plus everything
+/// [`serve_doc`] allows for its active document `id`.
+pub fn serve_session(ses: &crate::session::Session, id: u64, m: &str, p: Value) -> R {
+    let key = ses.key();
+    let this_window = p.get("window_id").and_then(Value::as_u64) == Some(key);
+    match m {
+        "window.folders" if this_window => Ok(json!(ses.window().folders)),
+        "window.project_file_name" if this_window => {
+            Ok(ses.project().map_or(Value::Null, |pr| json!(pr.file)))
+        }
+        "window.project_data" if this_window => Ok(ses
+            .project()
+            .map_or(Value::Null, |pr| Value::Object(pr.raw.clone()))),
+        "window.extract_variables" if this_window => Ok(extract_variables(key, ses)),
+        "window.views" if this_window => Ok(json!(view_ids(ses))),
+        "window.num_groups" if this_window => Ok(json!(ses.window().groups.len())),
+        "window.active_group" if this_window => Ok(json!(ses.window().active_group)),
+        "settings.get" | "settings.has" | "settings.to_dict"
+            if p["target"].get("window").and_then(Value::as_u64) == Some(key) =>
+        {
+            let map = ses.window_settings();
+            Ok(match m {
+                "settings.get" => map.get(s(&p, "key")?).cloned().unwrap_or(Value::Null),
+                "settings.has" => json!(map.contains_key(s(&p, "key")?)),
+                _ => Value::Object(map.clone()),
+            })
+        }
+        "settings.get" | "settings.has" | "settings.to_dict"
+            if p["target"].get("file").is_some() =>
+        {
+            let file = p["target"]["file"].as_str().unwrap_or_default();
+            let base = file.strip_suffix(".sublime-settings").unwrap_or(file);
+            let t = Target::Named(ses.settings_store().load_settings(base));
+            Ok(match m {
+                "settings.get" => t.get(s(&p, "key")?).unwrap_or(Value::Null),
+                "settings.has" => json!(t.has(s(&p, "key")?)),
+                _ => Value::Object(t.to_map()),
+            })
+        }
+        _ => serve_doc(&ses.doc, id, m, p),
+    }
+}
+
 /// Answers API calls made while the editor waits inside a key lookup
 /// (`on_query_context`): only reads of the view `id` (`doc`) and its
 /// settings, plus pure functions. Anything else is an error.
@@ -1427,6 +1624,17 @@ pub fn serve_doc(doc: &Document, id: u64, m: &str, p: Value) -> R {
             })
         }
         "view.is_valid" if same_view(&p) => Ok(json!(true)),
+        // The queried view's window is the active one; other windows are
+        // not reachable while the editor waits (is_enabled checks only need
+        // "which window am I in").
+        "view.window" if same_view(&p) => Ok(json!(split_view_id(id).0)),
+        "app.active_window" => Ok(json!(split_view_id(id).0)),
+        "app.windows" => Ok(json!([split_view_id(id).0])),
+        "window.active_view"
+            if p.get("window_id").and_then(Value::as_u64) == Some(split_view_id(id).0) =>
+        {
+            Ok(json!(id))
+        }
         // Asked while the popup is being (re)computed.
         "view.is_auto_complete_visible" if same_view(&p) => Ok(json!(false)),
         _ if m.starts_with("view.") && same_view(&p) => view_read(doc, id, m, &p)

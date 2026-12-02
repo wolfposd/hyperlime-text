@@ -13,3 +13,4 @@ workspace = true
 hl-style.workspace = true
 hl-ui = { path = "../hl-ui" }
 hl-syntax = { path = "../hl-syntax" }
+png = "0.18"

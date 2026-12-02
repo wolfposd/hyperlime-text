@@ -91,10 +91,11 @@ pub fn split_view_id(id: u64) -> (u64, DocId) {
     (id >> 32, id & 0xffff_ffff)
 }
 
-/// Every view handle of `s`, in tab order.
+/// Every view handle of `s`, in tab order (HTML sheets are not views).
 pub fn view_ids(s: &Session) -> Vec<u64> {
     s.doc_ids()
         .into_iter()
+        .filter(|&d| !s.is_html_sheet(d))
         .map(|d| view_id(s.key(), d))
         .collect()
 }
@@ -625,6 +626,40 @@ impl PluginHost {
         args: &Value,
         what: &Value,
     ) -> Option<Value> {
+        self.query_command_with(view, kind, key, name, args, what, &mut |m, p| {
+            api::serve_doc(doc, view, m, p)
+        })
+    }
+
+    /// Like [`query_command_doc`](Self::query_command_doc), from a place
+    /// that has the whole (read-only) session: the host's API calls may also
+    /// read that window (folders, project, views) and settings files.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_command_session(
+        &mut self,
+        ses: &crate::session::Session,
+        view: u64,
+        kind: &str,
+        name: &str,
+        args: &Value,
+        what: &Value,
+    ) -> Option<Value> {
+        self.query_command_with(view, kind, ses.key(), name, args, what, &mut |m, p| {
+            api::serve_session(ses, view, m, p)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn query_command_with(
+        &mut self,
+        view: u64,
+        kind: &str,
+        key: u64,
+        name: &str,
+        args: &Value,
+        what: &Value,
+        serve: &mut dyn FnMut(&str, Value) -> api::R,
+    ) -> Option<Value> {
         let proc = self.proc.as_mut()?;
         let params = json!({
             "kind": kind,
@@ -636,9 +671,8 @@ impl PluginHost {
         });
         match proc
             .peer
-            .call("command.query", params, FAST_TIMEOUT, &mut |m, p| {
-                api::serve_doc(doc, view, m, p)
-            }) {
+            .call_nested_only("command.query", params, FAST_TIMEOUT, serve)
+        {
             Ok(v) => Some(v),
             Err(e) => {
                 app_event::log(&format!("command.query {name}: {e}"));
@@ -683,9 +717,11 @@ impl PluginHost {
         let proc = self.proc.as_mut()?;
         let params = json!({"id": id, "method": method, "arg": arg});
         let timeout = if fast { FAST_TIMEOUT } else { RUN_TIMEOUT };
-        match proc.peer.call("input.call", params, timeout, &mut |m, p| {
-            api::serve_doc(doc, view, m, p)
-        }) {
+        match proc
+            .peer
+            .call_nested_only("input.call", params, timeout, &mut |m, p| {
+                api::serve_doc(doc, view, m, p)
+            }) {
             Ok(v) => Some(v),
             Err(e) => {
                 app_event::log(&format!("input.call {method}: {e}"));
@@ -716,7 +752,7 @@ impl PluginHost {
             Some(proc) => {
                 let api = &mut self.api;
                 proc.peer
-                    .call("event.on_pre_save", params, RUN_TIMEOUT, &mut |m, p| {
+                    .call_nested_only("event.on_pre_save", params, RUN_TIMEOUT, &mut |m, p| {
                         api::serve_doc_mut(doc, view, api, m, p)
                     })
             }
@@ -759,11 +795,11 @@ impl PluginHost {
             "operand": operand,
             "match_all": match_all,
         });
-        let r = proc
-            .peer
-            .call("event.query_context", params, FAST_TIMEOUT, &mut |m, p| {
-                api::serve_doc(doc, view, m, p)
-            });
+        let r =
+            proc.peer
+                .call_nested_only("event.query_context", params, FAST_TIMEOUT, &mut |m, p| {
+                    api::serve_doc(doc, view, m, p)
+                });
         match r {
             Ok(Value::Bool(b)) => Some(b),
             Ok(_) => None,
@@ -798,7 +834,7 @@ impl PluginHost {
             "locations": locations,
             "query_id": query_id,
         });
-        let r = proc.peer.call(
+        let r = proc.peer.call_nested_only(
             "event.query_completions",
             params,
             FAST_TIMEOUT,

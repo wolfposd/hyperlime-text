@@ -206,3 +206,32 @@ fn text_cache_is_reused() {
     );
     assert_eq!(h.ui().cached_strings(), n, "colour is not part of the key");
 }
+
+#[test]
+fn image_is_scaled_clipped_and_cached() {
+    let Some(mut h) = head() else { return };
+    // 2x1 image: opaque red | opaque blue.
+    let image =
+        std::sync::Arc::new(hl_ui::Image::new(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]).unwrap());
+    let mut list = DisplayList::default();
+    list.push(DrawCmd::Image {
+        rect: Rect::new(10.0, 10.0, 40.0, 20.0),
+        image: image.clone(),
+        opacity: 1.0,
+    });
+    // Clipped copy: only the left part of this one is visible.
+    list.push(DrawCmd::PushClip(Rect::new(0.0, 40.0, 20.0, 20.0)));
+    list.push(DrawCmd::Image {
+        rect: Rect::new(0.0, 40.0, 40.0, 20.0),
+        image,
+        opacity: 1.0,
+    });
+    list.push(DrawCmd::PopClip);
+    let img = h.render(&list, (60, 60), Rgba::BLACK);
+    assert_eq!(img.pixel(15, 20), [255, 0, 0, 255], "left half red");
+    assert_eq!(img.pixel(45, 20), [0, 0, 255, 255], "right half blue");
+    assert_eq!(img.pixel(5, 20), [0, 0, 0, 255], "outside is clear");
+    assert_eq!(img.pixel(5, 50), [255, 0, 0, 255]);
+    assert_eq!(img.pixel(30, 50), [0, 0, 0, 255], "clipped away");
+    assert_eq!(h.ui().cached_images(), 1, "same image uploads once");
+}

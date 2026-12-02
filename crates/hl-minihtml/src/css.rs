@@ -897,8 +897,24 @@ pub struct SNode {
     pub href: Option<String>,
     /// The list marker of an `<li>` (`"• "`, `"1. "`, ...).
     pub marker: Option<String>,
+    /// The loaded picture of an `<img>` (see [`crate::images`]); `None` when
+    /// the tag is not an image or its `src` could not be loaded.
+    pub img: Option<ImgInfo>,
     /// Children.
     pub children: Vec<SChild>,
+}
+
+/// A loaded `<img>`: the pixels and the `width` / `height` attributes.
+#[derive(Clone, Debug)]
+pub struct ImgInfo {
+    /// The decoded pixels.
+    pub image: std::sync::Arc<hl_ui::Image>,
+    /// Image pixels per CSS px (`0.5` for `name@2x.png`, else `1`).
+    pub density: f32,
+    /// The `width` attribute, unparsed.
+    pub attr_width: Option<String>,
+    /// The `height` attribute, unparsed.
+    pub attr_height: Option<String>,
 }
 
 /// A styled child: an element or character data.
@@ -1082,11 +1098,25 @@ fn compute_with_ancestors(
         }
     }
 
+    let img = if el.tag == "img" {
+        el.attr("src")
+            .and_then(crate::images::load)
+            .map(|(image, density)| ImgInfo {
+                image,
+                density,
+                attr_width: el.attr("width").map(str::to_owned),
+                attr_height: el.attr("height").map(str::to_owned),
+            })
+    } else {
+        None
+    };
+
     SNode {
         tag: el.tag.clone(),
         style,
         href: el.attr("href").map(str::to_owned),
         marker,
+        img,
         children,
     }
 }

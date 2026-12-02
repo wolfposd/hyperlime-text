@@ -219,8 +219,29 @@ Every method answers a JSON value. `view.*` take `view_id`, `window.*` take
 | `settings.to_dict` | `target` | object |
 | `settings.save` | `file` | `null` (writes the user layer of that file) |
 
-`add_on_change` / `clear_on_change` are host-side: the editor sends `event`
-`{"name": "settings_changed", "target": ...}` and the host compares values.
+**Independent requests.** A host request that is not part of answering an
+editor request (made from a timer, an event handler, the async thread or a
+plugin thread) carries `"_hl_top": true` in its params. While the editor
+waits in a restricted call (`command.query`, `event.query_context`,
+`event.query_completions`, `input.call`, `event.on_pre_save`) it answers
+only untagged requests and leaves tagged ones for its next poll, so they
+never see the restricted API. Likewise the host, while it waits for an
+editor response on its main thread, runs only the editor's requests and
+defers its own timers and events.
+
+`add_on_change(tag, callback)` / `clear_on_change(tag)` are host-side: the
+callback runs when any value of that settings object changed. The host checks
+after its own `set` / `erase`, and when the editor sends `event`
+`{"name": "settings_changed", "target": ...}` (`target` `null`: a settings
+file changed on disk, check every object).
+
+Packages in the `ignored_packages` preference are not loaded. When
+Preferences change, the host loads packages that appeared or left
+`ignored_packages` and unloads ones that vanished or got ignored (Package
+Control ignores a package while it installs it). Before loading new
+packages the host calls `app.packages_changed` (no params), and the editor
+rescans the packages (resources, settings, snippets, build systems).
+Syntaxes of a newly installed package are only picked up on the next start.
 
 **Window**
 
@@ -244,8 +265,17 @@ Every method answers a JSON value. `view.*` take `view_id`, `window.*` take
 | `window.extract_variables` | — | object (`file`, `file_path`, `file_name`, `file_base_name`, `file_extension`, `folder`, `packages`, `platform`, `project*`) |
 | `window.layout` / `window.get_layout` | — | `{"cols": [..], "rows": [..], "cells": [[x1,y1,x2,y2], ..]}` (the group layout) |
 | `window.set_layout` | `layout` | `null` (validated like the native `set_layout`; tabs of removed groups move to the last group) |
-| `window.sheets` | — | `[view_id]` (every tab, group by group; a text sheet is identified by its view handle) |
-| `window.select_sheets` | `sheet_ids` | `null` (each sheet's group selects it; the last one becomes the active view) |
+| `window.sheets` | — | `[sheet_id]` (every tab, group by group, HTML sheets included; a text sheet is identified by its view handle) |
+| `window.html_sheets` | — | `[sheet_id]` (the sheets that are HTML sheets; the host builds `HtmlSheet` objects from it) |
+| `window.sheets_in_group` / `window.active_sheet_in_group` | `group` | `[sheet_id]` / `sheet_id` or `0` |
+| `window.new_html_sheet` | `name`, `contents`, `flags`?, `group`? (`-1` = active group) | `sheet_id` (a new tab, selected; only `TRANSIENT` is honoured) |
+| `sheet.kind` | `sheet_id` | `"text"`, `"html"` or `null` (closed/unknown sheet) |
+| `sheet.window` / `sheet.group` | `sheet_id` | window id or `0` / group index or `null` |
+| `sheet.name` / `sheet.set_name` | `sheet_id` / + `name` | str or `null` / `null` |
+| `sheet.set_contents` | `sheet_id`, `contents` | `null` (HTML sheets only, else an error) |
+| `sheet.is_transient` / `sheet.is_selected` | `sheet_id` | bool |
+| `sheet.close` | `sheet_id` | bool |
+| `window.select_sheets` | `sheet_ids` | `null` (each sheet's group selects it; the last one becomes the active sheet) |
 | `window.lookup_symbol_in_index` | `symbol` | `[{path, display_name, row, col, syntax}]` — the project index is not built yet, so this scans the open files |
 | `window.lookup_symbol_in_open_files` | `symbol` | same, over the open files |
 | `window.show_quick_panel` | `items` (str, `[str,..]` rows or `{trigger, details, annotation, kind}`), `flags` (`MONOSPACE_FONT`/`KEEP_OPEN_ON_FOCUS_LOST` accepted, not rendered yet), `selected_index`, `placeholder`, `token` | `null`; later `callback` notifications with `[index]` (`-1` = cancelled) on the select token and, if `highlight_token` is set, `[index]` per highlight. Opening a new panel cancels the open one (its token fires `-1`) |
@@ -449,6 +479,31 @@ the auto-complete menu is up instead of hiding it. Showing a new popup hides
 the old one (its `on_hide` fires). Flag values are the `sublime` popup flags;
 `HTML` (1) is accepted and implicit (content is always minihtml).
 
+### HTML sheets and `<img>`
+
+`window.new_html_sheet` opens a tab (in the tab bar, closable, movable,
+listed in `window.sheets()`) whose content area renders a minihtml document
+with vertical scrolling. The sheet's id is a handle in the view-id number
+space, but an HTML sheet is **not** a view: it is absent from
+`window.views()` / `views_in_group`, `window.active_view()` is `null` while
+one has focus, it fires no view events and it is never restored by hot exit.
+In the editor it is a read-only scratch document (so a tab, close and drag
+all work unchanged) with the markup attached; the group lays the rendered
+page over the empty editor view. Python: `sublime.HtmlSheet` (a `Sheet`;
+`set_contents`), `Window.new_html_sheet`, `Window.sheets()` returning
+`TextSheet` / `HtmlSheet` objects, `sheets_in_group`, `active_sheet_in_group`,
+`get_sheet_index`, `Sheet.set_name/group/close/is_selected/...`. Link clicks
+on the page: `subl:command_name {json args}` runs the command in the window,
+`http(s)` links open the browser; there is no `on_navigate` for sheets.
+
+`<img src>` in any minihtml (popups, phantoms, annotations, sheets): `src` is
+`res://Packages/...` (read through the package set) or
+`data:image/png;base64,...`. Only **PNG** is decoded. `width` / `height`
+attributes (px or `%`) or CSS `width` / `height` size it (one dimension keeps
+the aspect ratio); otherwise the intrinsic size in DIPs (`name@2x.png` counts
+half). Images are inline-blocks (they wrap and can sit in `<a>`). The renderer
+draws a new `DrawCmd::Image` (RGBA, bilinear), caching textures by pixel hash.
+
 ## Edit tokens
 
 A text command's `run(edit, ...)` gets an `Edit` whose token the editor
@@ -505,6 +560,16 @@ comes first in `__path__`, the zip supplies the rest). A package's
 `.python-version` file (loose or in the zip) is only logged — the host runs
 a single interpreter. Saving a loose `.py` under the packages path sends
 `plugins.reload` (zips are not reloaded).
+
+Libraries (what Package Control installs for `dependencies.json`) live in
+`Lib/python38` next to `Packages` (the data directory); the host puts that
+directory on `sys.path` when loading. The Python modules of Sublime's
+`Default` package that plugins import are provided by the host
+(`_hl_default.py`, currently `Default.paste_from_history`) unless the data
+directory has its own `Packages/Default/<module>.py`. The private
+`sublime_api` module can be imported, but its functions are not implemented.
+The package compatibility suite (`plugin_host/compat`) exercises all of this
+with real packages.
 
 ## Lifecycle
 

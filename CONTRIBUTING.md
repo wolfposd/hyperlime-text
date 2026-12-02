@@ -19,3 +19,23 @@ packages. That compatibility has to be built **clean-room**.
   `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
 - Dependencies must be MIT-compatible (MIT, Apache-2.0, BSD, ISC, Zlib,
   Unicode, MPL-2.0 unmodified). `cargo deny check` enforces this in CI.
+
+## Package compatibility suite
+
+`crates/hyperlime/plugin_host/compat` runs real third-party Sublime packages
+(Package Control, LSP, GitGutter, SublimeLinter, Emmet, A File Icon, Terminus)
+through the plugin host against the fake editor and reports a pass rate plus
+the API gaps each package hits. Packages are downloaded at run time from the
+sources pinned in `compat/manifest.json` and only executed: never copy their
+files into the repository, and check a package's licence before relying on its
+contents in an assertion. Run it (needs the network):
+
+```sh
+cd crates/hyperlime/plugin_host
+python3 -m compat --out /tmp/hl-compat      # report.json + report.md
+```
+
+To add a package, pin it in the manifest (commit, libraries) and re-run. CI
+runs it in `.github/workflows/compat.yml` on pushes to `main`, weekly and on
+demand; it only reports and never fails the main CI. See the docstring of
+`compat/__init__.py` for details.

@@ -186,6 +186,33 @@ impl Peer {
         timeout: Duration,
         serve: &mut dyn FnMut(&str, Value) -> Result<Value, String>,
     ) -> Result<Value, CallError> {
+        self.call_inner(method, params, timeout, serve, false)
+    }
+
+    /// Like [`call`](Self::call), but only the peer's requests made while
+    /// handling this one go to `serve`. Requests the peer marks as
+    /// independent (`"_hl_top": true` in their params: sent from a timer or
+    /// another thread) wait for the next [`poll`](Self::poll), so a
+    /// restricted `serve` (a query that only sees one view) never answers
+    /// them.
+    pub fn call_nested_only(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        serve: &mut dyn FnMut(&str, Value) -> Result<Value, String>,
+    ) -> Result<Value, CallError> {
+        self.call_inner(method, params, timeout, serve, true)
+    }
+
+    fn call_inner(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        serve: &mut dyn FnMut(&str, Value) -> Result<Value, String>,
+        defer_independent: bool,
+    ) -> Result<Value, CallError> {
         if self.closed {
             return Err(CallError::Closed);
         }
@@ -220,6 +247,19 @@ impl Peer {
                 }
                 Event::Msg(Message::Response { id: rid, .. }) => {
                     self.abandoned.remove(&rid);
+                }
+                Event::Msg(Message::Request {
+                    id: rid,
+                    method,
+                    params,
+                }) if defer_independent
+                    && params.get("_hl_top").and_then(Value::as_bool) == Some(true) =>
+                {
+                    self.backlog.push_back(Incoming::Request {
+                        id: rid,
+                        method,
+                        params,
+                    });
                 }
                 Event::Msg(Message::Request {
                     id: rid,

@@ -17,6 +17,7 @@ pub mod headless;
 mod rects;
 mod renderer;
 pub mod ui;
+mod ui_images;
 mod ui_rects;
 pub mod wrap;
 

@@ -406,12 +406,21 @@ fn watcher_reports_changes_in_order() {
     w.reset(&f.ws);
     assert!(w.diff(&f.ws).is_empty());
     f.ws.shells[0].run_command("insert", &json!({"characters": "x"}));
-    let names: Vec<String> = w
-        .diff(&f.ws)
-        .iter()
-        .map(|e| e["name"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(names, ["on_modified", "on_selection_modified"]);
+    let evs = w.diff(&f.ws);
+    let names: Vec<&str> = evs.iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        ["on_text_changed", "on_modified", "on_selection_modified"]
+    );
+    // The change, with positions in the text before it.
+    assert_eq!(
+        evs[0]["changes"],
+        json!([{
+            "a": {"pt": 0, "row": 0, "col": 0, "col_utf16": 0, "col_utf8": 0},
+            "b": {"pt": 0, "row": 0, "col": 0, "col_utf16": 0, "col_utf8": 0},
+            "str": "x", "len_utf16": 0, "len_utf8": 0,
+        }])
+    );
     f.ws.shells[0].run_command("new_file", &Value::Null);
     let evs = w.diff(&f.ws);
     let names: Vec<&str> = evs.iter().map(|e| e["name"].as_str().unwrap()).collect();
@@ -467,7 +476,10 @@ fn watcher_reports_panel_view_events() {
     f.st.edit = None;
     let evs = w.diff(&f.ws);
     let names: Vec<&str> = evs.iter().map(|e| e["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["on_modified", "on_selection_modified"]);
+    assert_eq!(
+        names,
+        ["on_text_changed", "on_modified", "on_selection_modified"]
+    );
     assert!(evs.iter().all(|e| e["view_id"] == json!(pid)));
     // Destroying the panel closes its view.
     f.ok(
@@ -563,12 +575,10 @@ fn panel_read_only_and_assign_syntax_via_api() {
         f.ok("view.syntax", json!({"view_id": pid}))["name"],
         json!("Python")
     );
-    assert!(
-        f.call(
-            "view.assign_syntax",
-            json!({"view_id": pid, "syntax": "No Such Syntax"})
-        )
-        .is_err()
+    // An unknown syntax is ignored, not an error.
+    f.ok(
+        "view.assign_syntax",
+        json!({"view_id": pid, "syntax": "No Such Syntax"}),
     );
     // The panel view's element.
     assert_eq!(
@@ -1618,7 +1628,12 @@ fn watcher_reports_post_save_even_when_the_save_edited_the_buffer() {
     let names: Vec<&str> = evs.iter().map(|e| e["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        ["on_modified", "on_selection_modified", "on_post_save"]
+        [
+            "on_text_changed",
+            "on_modified",
+            "on_selection_modified",
+            "on_post_save"
+        ]
     );
 }
 
@@ -1999,13 +2014,14 @@ fn find_by_selector_and_syntax_objects() {
         f.ok("view.syntax", json!({"view_id": v}))["name"],
         json!("Python")
     );
-    assert!(
-        f.call(
-            "view.assign_syntax",
-            json!({"view_id": v, "syntax": "Packages/Nope/Nope.sublime-syntax"})
-        )
-        .unwrap_err()
-        .contains("unknown syntax")
+    // An unknown syntax leaves the view's syntax alone (no error).
+    f.ok(
+        "view.assign_syntax",
+        json!({"view_id": v, "syntax": "Packages/Nope/Nope.sublime-syntax"}),
+    );
+    assert_eq!(
+        f.ok("view.syntax", json!({"view_id": v}))["name"],
+        json!("Python")
     );
 
     // The application-level syntax queries.
@@ -3495,4 +3511,434 @@ fn inline_phantoms_shift_the_text() {
     f.ws.shells[0].paint();
     let (_, frame) = f.ws.shells[0].editor_frame().unwrap();
     assert_eq!(frame.lines[0].text, "abQ cd");
+}
+
+/// A `w` x `h` opaque red PNG as a `data:` URI.
+fn red_png_uri(w: u32, h: u32) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::new();
+    let mut enc = png::Encoder::new(&mut bytes, w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut wr = enc.write_header().unwrap();
+    let px: Vec<u8> = [255u8, 0, 0, 255]
+        .iter()
+        .copied()
+        .cycle()
+        .take((w * h * 4) as usize)
+        .collect();
+    wr.write_image_data(&px).unwrap();
+    wr.finish().unwrap();
+    let mut b64 = String::new();
+    for c in bytes.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                b64.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                b64.push('=');
+            }
+        }
+    }
+    format!("data:image/png;base64,{b64}")
+}
+
+fn drawn_texts(list: &hl_ui::DisplayList) -> Vec<String> {
+    list.cmds
+        .iter()
+        .filter_map(|c| match c {
+            hl_ui::DrawCmd::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn html_sheets_are_tabs_but_not_views() {
+    let mut f = fx("abc");
+    let k = f.key();
+    let v = f.view();
+    let sid = f
+        .ok(
+            "window.new_html_sheet",
+            json!({"window_id": k, "name": "Docs", "contents": "<p>hello</p>"}),
+        )
+        .as_u64()
+        .unwrap();
+    // A tab in the window model, selected, with its own name.
+    assert_ne!(sid, v);
+    assert_eq!(
+        f.ok("window.sheets", json!({"window_id": k})),
+        json!([v, sid])
+    );
+    assert_eq!(
+        f.ok("window.html_sheets", json!({"window_id": k})),
+        json!([sid])
+    );
+    assert_eq!(f.ok("sheet.kind", json!({"sheet_id": sid})), json!("html"));
+    assert_eq!(f.ok("sheet.kind", json!({"sheet_id": v})), json!("text"));
+    assert_eq!(f.ok("sheet.name", json!({"sheet_id": sid})), json!("Docs"));
+    assert_eq!(f.ok("sheet.window", json!({"sheet_id": sid})), json!(k));
+    assert_eq!(f.ok("sheet.group", json!({"sheet_id": sid})), json!(0));
+    assert_eq!(
+        f.ok("sheet.is_selected", json!({"sheet_id": sid})),
+        json!(true)
+    );
+    assert_eq!(
+        f.ok(
+            "window.active_sheet_in_group",
+            json!({"window_id": k, "group": 0})
+        ),
+        json!(sid)
+    );
+    // ...but not a view: not listed, no active view.
+    assert_eq!(f.ok("window.views", json!({"window_id": k})), json!([v]));
+    assert_eq!(
+        f.ok("window.views_in_group", json!({"window_id": k, "group": 0})),
+        json!([v])
+    );
+    assert_eq!(
+        f.ok(
+            "window.sheets_in_group",
+            json!({"window_id": k, "group": 0})
+        ),
+        json!([v, sid])
+    );
+    assert_eq!(
+        f.ok("window.active_view", json!({"window_id": k})),
+        json!(0)
+    );
+    // The tab bar shows its title.
+    let titles: Vec<String> = f.ws.shells[0]
+        .session
+        .sheet_infos()
+        .into_iter()
+        .map(|i| i.title)
+        .collect();
+    assert_eq!(titles, ["a.txt", "Docs"]);
+    // Rename and re-content; contents of a text sheet are refused.
+    f.ok("sheet.set_name", json!({"sheet_id": sid, "name": "Manual"}));
+    f.ok(
+        "sheet.set_contents",
+        json!({"sheet_id": sid, "contents": "<p>again</p>"}),
+    );
+    let doc = f.ws.shells[0]
+        .session
+        .document(split_view_id(sid).1)
+        .unwrap();
+    assert_eq!(doc.html_contents(), Some(("<p>again</p>", 1)));
+    assert_eq!(doc.name(), "Manual");
+    assert!(
+        f.call(
+            "sheet.set_contents",
+            json!({"sheet_id": v, "contents": "x"})
+        )
+        .is_err()
+    );
+    // Selecting sheets moves focus between tabs; closing removes the tab.
+    f.ok(
+        "window.select_sheets",
+        json!({"window_id": k, "sheet_ids": [v]}),
+    );
+    assert_eq!(
+        f.ok("window.active_view", json!({"window_id": k})),
+        json!(v)
+    );
+    assert_eq!(f.ok("sheet.close", json!({"sheet_id": sid})), json!(true));
+    assert_eq!(f.ok("window.sheets", json!({"window_id": k})), json!([v]));
+    assert_eq!(f.ok("sheet.window", json!({"sheet_id": sid})), json!(0));
+    assert_eq!(f.ok("sheet.kind", json!({"sheet_id": sid})), Value::Null);
+}
+
+#[test]
+fn html_sheet_page_scrolls_and_links_run_commands() {
+    let mut f = fx("abc");
+    gfx(&mut f);
+    let k = f.key();
+    let lines: String = (0..60).map(|i| format!("<p>line{i}</p>")).collect();
+    let html = format!(
+        "<p>top <a href=\"subl:new_file\">newf</a> <img src=\"{}\"></p>{lines}",
+        red_png_uri(24, 12)
+    );
+    let sid = f
+        .ok(
+            "window.new_html_sheet",
+            json!({"window_id": k, "name": "Page", "contents": html}),
+        )
+        .as_u64()
+        .unwrap();
+    let list = f.ws.shells[0].paint();
+    let texts = drawn_texts(&list);
+    assert!(texts.contains(&"top".to_string()), "{texts:?}");
+    assert!(texts.contains(&"newf".to_string()));
+    assert!(
+        list.cmds.iter().any(|c| matches!(c,
+            hl_ui::DrawCmd::Image { rect, image, .. }
+                if image.width == 24 && rect.w == 24.0 && rect.h == 12.0)),
+        "the <img> is drawn as an image command"
+    );
+
+    // Scrolling moves the page up.
+    let first_y = |list: &hl_ui::DisplayList| {
+        list.cmds.iter().find_map(|c| match c {
+            hl_ui::DrawCmd::Text { text, origin, .. } if text == "top" => Some(origin.y),
+            _ => None,
+        })
+    };
+    let y0 = first_y(&list).unwrap();
+    let editor = f.ws.shells[0].editor_rect().unwrap();
+    f.ws.shells[0].scroll(editor.x + 50.0, editor.y + 50.0, 0.0, -40.0);
+    let y1 = first_y(&f.ws.shells[0].paint()).unwrap();
+    assert!((y0 - y1 - 40.0).abs() < 0.5, "{y0} {y1}");
+    f.ws.shells[0].scroll(editor.x + 50.0, editor.y + 50.0, 0.0, 400.0);
+    let list = f.ws.shells[0].paint();
+    assert_eq!(first_y(&list), Some(y0), "clamped at the top");
+
+    // Clicking the link runs the command: `new_file` adds a tab.
+    let (lx, ly) = list
+        .cmds
+        .iter()
+        .find_map(|c| match c {
+            hl_ui::DrawCmd::Text { text, origin, .. } if text == "newf" => {
+                Some((origin.x + 2.0, origin.y + 2.0))
+            }
+            _ => None,
+        })
+        .unwrap();
+    let before = f.ws.shells[0].session.doc_ids().len();
+    f.ws.shells[0].pointer_down(lx, ly, hl_ui::MouseButton::Left, hl_keymap::Modifiers::NONE);
+    f.ws.shells[0].pointer_up(lx, ly, hl_ui::MouseButton::Left, hl_keymap::Modifiers::NONE);
+    assert_eq!(f.ws.shells[0].session.doc_ids().len(), before + 1);
+
+    // Back on the HTML sheet, new contents replace the page.
+    f.ok(
+        "window.select_sheets",
+        json!({"window_id": k, "sheet_ids": [sid]}),
+    );
+    f.ok(
+        "sheet.set_contents",
+        json!({"sheet_id": sid, "contents": "<p>second</p>"}),
+    );
+    let texts = drawn_texts(&f.ws.shells[0].paint());
+    assert!(texts.contains(&"second".to_string()), "{texts:?}");
+    assert!(!texts.contains(&"top".to_string()));
+    // A text tab hides the page again.
+    let text_view = f.view_of_first_text_tab();
+    f.ok(
+        "window.select_sheets",
+        json!({"window_id": k, "sheet_ids": [text_view]}),
+    );
+    let texts = drawn_texts(&f.ws.shells[0].paint());
+    assert!(!texts.contains(&"second".to_string()), "{texts:?}");
+}
+
+impl Fx {
+    /// The view id of the first tab that is a text document.
+    fn view_of_first_text_tab(&self) -> u64 {
+        let s = &self.ws.shells[0].session;
+        let d = s
+            .doc_ids()
+            .into_iter()
+            .find(|&d| !s.is_html_sheet(d))
+            .unwrap();
+        view_id(s.key(), d)
+    }
+}
+
+/// The real Python host: a plugin opens an `HtmlSheet` and changes its
+/// contents, renames it, lists sheets and closes it.
+#[test]
+fn real_host_html_sheet() {
+    let has_python = std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_python {
+        eprintln!("python3 not found; skipping");
+        return;
+    }
+    let mut f = fx("abc");
+    let dirs = f.ws.shells[0].session.dirs().clone();
+    let pkg = dirs.packages().join("Sheets");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("sheets.py"),
+        r#"
+import sublime, sublime_plugin
+
+class OpenSheetCommand(sublime_plugin.WindowCommand):
+    def run(self):
+        sh = self.window.new_html_sheet("Report", "<p>first</p>")
+        sh.set_contents("<p>second</p>")
+        sh.set_name("Report 2")
+        kinds = ",".join(type(s).__name__ for s in self.window.sheets())
+        sublime.set_clipboard("%s:%s:%s:%s:%d" % (
+            type(sh).__name__, sh.name(), kinds,
+            self.window.active_sheet() == sh, len(self.window.views())))
+
+class CloseSheetCommand(sublime_plugin.WindowCommand):
+    def run(self):
+        for s in self.window.sheets():
+            if isinstance(s, sublime.HtmlSheet):
+                s.close()
+        sublime.set_clipboard("closed:%d" % len(self.window.sheets()))
+"#,
+    )
+    .unwrap();
+    gfx(&mut f);
+    let mut host = PluginHost::new(dirs, "python3".into(), std::sync::Arc::new(|| {}));
+    host.start(&mut f.ws);
+    assert!(host.is_running(), "host failed to start");
+    let key = f.key();
+    assert!(host.run_command(&mut f.ws, key, None, "open_sheet", &Value::Null));
+    wait_clipboard(
+        &mut host,
+        &mut f,
+        "HtmlSheet:Report 2:TextSheet,HtmlSheet:True:1",
+    );
+    let texts = drawn_texts(&f.ws.shells[0].paint());
+    assert!(texts.contains(&"second".to_string()), "{texts:?}");
+    let titles: Vec<String> = f.ws.shells[0]
+        .session
+        .sheet_infos()
+        .into_iter()
+        .map(|i| i.title)
+        .collect();
+    assert_eq!(titles, ["a.txt", "Report 2"]);
+    assert!(host.run_command(&mut f.ws, key, None, "close_sheet", &Value::Null));
+    wait_clipboard(&mut host, &mut f, "closed:1");
+    assert_eq!(f.ws.shells[0].session.sheet_infos().len(), 1);
+}
+
+#[test]
+fn restricted_context_answers_window_reads() {
+    let f = fx("text\n");
+    let (k, v) = (f.key(), f.view());
+    let doc = &f.ws.shells[0].session.doc;
+    let call = |m: &str, p: Value| api::serve_doc(doc, v, m, p);
+    assert_eq!(call("view.window", json!({"view_id": v})), Ok(json!(k)));
+    assert_eq!(call("app.active_window", json!({})), Ok(json!(k)));
+    assert_eq!(call("app.windows", json!({})), Ok(json!([k])));
+    assert_eq!(
+        call("window.active_view", json!({"window_id": k})),
+        Ok(json!(v))
+    );
+    assert!(call("window.active_view", json!({"window_id": k + 1})).is_err());
+    assert!(call("window.run_command", json!({"window_id": k, "name": "x"})).is_err());
+}
+
+#[test]
+fn session_query_context_reads_window_and_settings_files() {
+    let f = fx("text\n");
+    let (k, v) = (f.key(), f.view());
+    let ses = &f.ws.shells[0].session;
+    let call = |m: &str, p: Value| api::serve_session(ses, v, m, p);
+    assert_eq!(
+        call("window.folders", json!({"window_id": k})),
+        Ok(json!(ses.window().folders))
+    );
+    assert_eq!(
+        call("window.views", json!({"window_id": k})),
+        Ok(json!([v]))
+    );
+    assert_eq!(
+        call("window.num_groups", json!({"window_id": k})),
+        Ok(json!(1))
+    );
+    assert_eq!(
+        call(
+            "settings.has",
+            json!({"target": {"file": "Preferences.sublime-settings"}, "key": "tab_size"})
+        ),
+        Ok(json!(true))
+    );
+    // Falls back to the document reads, and stays read-only.
+    assert_eq!(call("view.window", json!({"view_id": v})), Ok(json!(k)));
+    assert!(call("window.folders", json!({"window_id": k + 1})).is_err());
+    assert!(
+        call(
+            "settings.set",
+            json!({"target": {"file": "Preferences.sublime-settings"}, "key": "x", "value": 1})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn assign_syntax_by_package_path_when_name_differs() {
+    let t = tempfile::tempdir().unwrap();
+    let syn_dir = t.path().join("data/Packages/Pkg/Syntaxes");
+    std::fs::create_dir_all(&syn_dir).unwrap();
+    std::fs::write(
+        syn_dir.join("ServerLog.sublime-syntax"),
+        "%YAML 1.2\n---\nname: Pkg Server Output\nhidden: true\nscope: output.pkg.log\ncontexts:\n  main:\n    - match: x\n      scope: keyword.x\n",
+    )
+    .unwrap();
+    let session = Session::with_args(DataDirs::at(t.path().join("data")), &[], &[], false).unwrap();
+    let mut ws = Ws {
+        shells: vec![Shell::new(session)],
+    };
+    let mut st = ApiState::default();
+    let k = ws.shells[0].session.key();
+    let v = view_id(k, ws.shells[0].session.active_id());
+    api::serve(
+        &mut ws,
+        &mut st,
+        "view.assign_syntax",
+        json!({"view_id": v, "syntax": "Packages/Pkg/Syntaxes/ServerLog.sublime-syntax"}),
+    )
+    .unwrap();
+    let syn = api::serve(&mut ws, &mut st, "view.syntax", json!({"view_id": v})).unwrap();
+    assert_eq!(syn["scope"], json!("output.pkg.log"));
+}
+
+#[test]
+fn window_settings_round_trip_and_are_readable_in_queries() {
+    let mut f = fx("text\n");
+    let (k, v) = (f.key(), f.view());
+    let t = json!({"window": k});
+    assert_eq!(
+        f.ok("settings.has", json!({"target": t, "key": "lsp_x"})),
+        json!(false)
+    );
+    f.ok(
+        "settings.set",
+        json!({"target": t, "key": "lsp_x", "value": 3}),
+    );
+    assert_eq!(
+        f.ok("settings.get", json!({"target": t, "key": "lsp_x"})),
+        json!(3)
+    );
+    let ses = &f.ws.shells[0].session;
+    assert_eq!(
+        api::serve_session(ses, v, "settings.get", json!({"target": t, "key": "lsp_x"})),
+        Ok(json!(3))
+    );
+    f.ok("settings.erase", json!({"target": t, "key": "lsp_x"}));
+    assert_eq!(f.ok("settings.to_dict", json!({"target": t})), json!({}));
+}
+
+#[test]
+fn packages_changed_rescans_resources() {
+    let mut f = fx("text\n");
+    let pkg = f._t.path().join("data/Packages/NewPkg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(pkg.join("popups.css"), "body {}").unwrap();
+    assert!(
+        f.call(
+            "app.load_resource",
+            json!({"name": "Packages/NewPkg/popups.css"})
+        )
+        .is_err()
+    );
+    f.ok("app.packages_changed", json!({}));
+    assert_eq!(
+        f.ok(
+            "app.load_resource",
+            json!({"name": "Packages/NewPkg/popups.css"})
+        ),
+        json!("body {}")
+    );
 }

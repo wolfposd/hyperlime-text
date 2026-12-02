@@ -909,10 +909,20 @@ impl App {
         let Some(host) = self.plugins.clone() else {
             return;
         };
-        let mut host = host.borrow_mut();
-        let mut ws = AppWorkspace::new(&mut self.windows, &self.focus_order);
-        host.poll(&mut ws);
-        host.after_input(&mut ws);
+        {
+            let mut host = host.borrow_mut();
+            let mut ws = AppWorkspace::new(&mut self.windows, &self.focus_order);
+            host.poll(&mut ws);
+            host.after_input(&mut ws);
+        }
+        // Plugin commands a plugin ran from a timer or thread (e.g.
+        // `sublime.run_command("install_packages")`) wait in the unknown
+        // queue; without user input nothing else would hand them over.
+        for i in 0..self.windows.len() {
+            if self.windows[i].shell.session.has_unknown_commands() {
+                self.run_plugins(i);
+            }
+        }
         for w in self.windows.iter_mut() {
             if w.shell.take_plugin_redraw() {
                 w.request_redraw();
@@ -987,6 +997,14 @@ impl ApplicationHandler<AppEvent> for App {
                         w.shell.invalidate();
                         w.request_redraw();
                     }
+                }
+                // A settings file changed on disk: plugins' on_change
+                // callbacks (and package loading) recheck every object.
+                if let Some(host) = &self.plugins {
+                    host.borrow_mut().notify(
+                        "event",
+                        serde_json::json!({"name": "settings_changed", "target": null}),
+                    );
                 }
             }
         }

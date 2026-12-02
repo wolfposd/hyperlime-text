@@ -45,6 +45,15 @@ class ViewApiTests(HostTestCase):
         self.vid = self.editor.add_view("hello world\nsecond line\n")
         self.view = sublime.View(self.vid)
 
+    def test_utf16_positions(self):
+        vid = self.editor.add_view("a\U0001F600b\nx\n")
+        v = sublime.View(vid)
+        self.assertEqual(v.rowcol_utf16(2), (0, 3))   # after the emoji: 1 + 2 units
+        self.assertEqual(v.rowcol_utf8(2), (0, 5))
+        self.assertEqual(v.text_point_utf16(0, 3), 2)
+        self.assertEqual(v.text_point_utf16(1, 1), 5)
+        self.assertEqual(v.text_point_utf16(0, 99, clamp_column=True), 3)
+
     def test_selection_ops(self):
         sel = self.view.sel()
         self.assertEqual(list(sel), [Region(0, 0)])
@@ -195,6 +204,12 @@ class ViewApiTests(HostTestCase):
         self.assertTrue(s.has("tab_size"))
         s.erase("tab_size")
         self.assertFalse(s.has("tab_size"))
+        # One nonzero id per target.
+        self.assertNotEqual(s.settings_id, 0)
+        self.assertEqual(self.view.settings().settings_id, s.settings_id)
+        self.assertEqual(self.view.settings(), s)
+        other = sublime.load_settings("Other.sublime-settings")
+        self.assertNotEqual(other.settings_id, s.settings_id)
 
     def test_settings_on_change(self):
         s = sublime.load_settings("Foo.sublime-settings")
@@ -206,6 +221,17 @@ class ViewApiTests(HostTestCase):
         sublime_plugin.dispatch_event({"name": "settings_changed",
                                        "target": {"file": "Foo.sublime-settings"}})
         self.assertEqual(hits, [1])  # only fires when the value changed
+
+    def test_on_change_tag_fires_for_any_key(self):
+        s = sublime.load_settings("Bar.sublime-settings")
+        hits = []
+        s.add_on_change("my_tag", lambda: hits.append(1))
+        s.set("anything", True)
+        s.erase("anything")
+        self.assertEqual(hits, [1, 1])
+        s.clear_on_change("my_tag")
+        s.set("anything", 2)
+        self.assertEqual(hits, [1, 1])
 
     def test_module_functions(self):
         sublime.set_clipboard("clip")
@@ -384,6 +410,47 @@ class F3ApiTests(HostTestCase):
         self.assertEqual(self.view.sheet().id(), self.vid)
         self.assertEqual(self.view.sheet().view().id(), self.vid)
         self.assertEqual(v2.sheet().window().id(), self.win.id())
+
+    def test_html_sheets(self):
+        w = self.win
+        sh = w.new_html_sheet("Docs", "<p>hi</p>")
+        self.assertIsInstance(sh, sublime.HtmlSheet)
+        self.assertIsInstance(sh, sublime.Sheet)
+        self.assertEqual(sh.name(), "Docs")
+        self.assertIsNone(sh.view())
+        self.assertEqual(sh.window().id(), w.id())
+        self.assertEqual(sh.group(), 0)
+        sh.set_contents("<p>changed</p>")
+        self.assertEqual(self.editor.html_sheets[sh.id()]["contents"], "<p>changed</p>")
+        sh.set_name("Renamed")
+        self.assertEqual(sh.name(), "Renamed")
+        kinds = [type(s).__name__ for s in w.sheets()]
+        self.assertEqual(kinds, ["TextSheet", "HtmlSheet"])
+        self.assertEqual(w.sheets()[1], sh)
+        self.assertEqual(w.active_sheet(), sh)
+        self.assertEqual(w.get_sheet_index(sh), (0, 1))
+        self.assertEqual(len(w.sheets_in_group(0)), 2)
+        # An HTML sheet is not a view.
+        self.assertEqual([v.id() for v in w.views()], [self.vid])
+        closed = []
+        sh.close(closed.append)
+        self.assertEqual(closed, [True])
+        self.assertIsNone(sh.window())
+
+    def test_selected_sheets_and_focus_sheet(self):
+        w = self.win
+        sh = w.new_html_sheet("Docs", "<p>hi</p>")
+        self.assertEqual(w.selected_sheets_in_group(0), [sh])
+        self.assertEqual(w.selected_sheets(), [sh])
+        w.focus_sheet(w.sheets()[0])
+        self.assertEqual(w.active_sheet().id(), w.sheets()[0].id())
+
+    def test_sublime_api_shim(self):
+        import sublime_api
+        sid = sublime_api.window_new_html_sheet(self.win.id(), "Tree", "", 0, -1)
+        sublime_api.html_sheet_set_contents(sid, "<p>x</p>")
+        self.assertEqual(self.editor.html_sheets[sid]["contents"], "<p>x</p>")
+        self.assertEqual(sublime.HtmlSheet(sid).name(), "Tree")
 
     def test_view_flags(self):
         v = self.view

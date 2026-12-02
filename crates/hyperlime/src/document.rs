@@ -194,6 +194,10 @@ pub struct Document {
     show_gutter: bool,
     /// Display name of a scratch document (Find Results); no save prompts.
     scratch_name: Option<String>,
+    /// The minihtml source and a change counter when this document is an
+    /// HTML sheet (`window.new_html_sheet`): a read-only tab whose content
+    /// area renders the markup instead of text.
+    html_sheet: Option<(String, u64)>,
     /// Snippets and completions (see [`crate::language`]).
     pub(crate) library: Option<crate::language::LibraryHandle>,
     /// `match_brackets`: outline the bracket pair around the caret.
@@ -304,6 +308,7 @@ impl Document {
             read_only: false,
             show_gutter: true,
             scratch_name: None,
+            html_sheet: None,
             fold_buttons: true,
             fold_hover: false,
             minimap_setting: true,
@@ -334,6 +339,42 @@ impl Document {
         let mut d = Self::from_parts(syntaxes, scheme, None, text, FileFormat::default());
         d.scratch_name = Some(name.to_string());
         d
+    }
+
+    /// An HTML sheet named `name` showing the minihtml `contents`: a
+    /// read-only scratch document with an empty buffer.
+    pub fn html_sheet(
+        syntaxes: Arc<Syntaxes>,
+        scheme: ColorScheme,
+        name: &str,
+        contents: &str,
+    ) -> Self {
+        let mut d = Self::scratch(syntaxes, scheme, name, "");
+        d.read_only = true;
+        d.html_sheet = Some((contents.to_owned(), 0));
+        d
+    }
+
+    /// Whether this document is an HTML sheet.
+    pub fn is_html_sheet(&self) -> bool {
+        self.html_sheet.is_some()
+    }
+
+    /// The minihtml source and its change counter, for an HTML sheet.
+    pub fn html_contents(&self) -> Option<(&str, u64)> {
+        self.html_sheet.as_ref().map(|(c, v)| (c.as_str(), *v))
+    }
+
+    /// `HtmlSheet.set_contents`. False for a text document.
+    pub fn set_html_contents(&mut self, contents: &str) -> bool {
+        match &mut self.html_sheet {
+            Some((c, v)) => {
+                *c = contents.to_owned();
+                *v += 1;
+                true
+            }
+            None => false,
+        }
     }
 
     /// True for scratch documents.
@@ -1300,7 +1341,7 @@ impl Document {
         }
         let vars = self.scheme.minihtml_vars();
         let layout = std::rc::Rc::new(crate::phantoms::render_html(
-            content, width_px, font_px, vars, m,
+            content, width_px, font_px, scale, vars, m,
         ));
         self.phantom_cache.borrow_mut().insert(
             cache_key,
@@ -1541,7 +1582,7 @@ impl Document {
                         drop(cache);
                         let vars = self.scheme.minihtml_vars();
                         let layout = std::rc::Rc::new(crate::phantoms::render_html(
-                            html, area_w, font_px, vars, m,
+                            html, area_w, font_px, scale, vars, m,
                         ));
                         self.annotation_cache.borrow_mut().insert(
                             cache_key.clone(),

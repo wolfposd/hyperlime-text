@@ -20,6 +20,9 @@ class FakeEditor(object):
         self.quick_panels = []
         self.input_panels = []
         self.popups = []
+        self.html_sheets = {}
+        self.output_panels = {}
+        self.resources = {}     # "Packages/Name/file" -> text
         self.host = None
         self._ids = itertools.count(100)
         self._tokens = itertools.count(1)
@@ -79,11 +82,20 @@ class FakeEditor(object):
 
     # -- app ----------------------------------------------------------------------
 
+    def api_app_packages_changed(self):
+        self.packages_rescans = getattr(self, "packages_rescans", 0) + 1
+
     def api_app_windows(self):
         return sorted(self.windows)
 
     def api_app_active_window(self):
         return sorted(self.windows)[0] if self.windows else 0
+
+    def api_app_message_dialog(self, message):
+        self.status.append(message)
+
+    def api_app_error_message(self, message):
+        self.status.append(message)
 
     def api_app_status_message(self, message):
         self.status.append(message)
@@ -96,6 +108,16 @@ class FakeEditor(object):
 
     def api_app_run_command(self, name, args=None):
         pass
+
+    def api_app_find_resources(self, pattern):
+        import fnmatch
+        return sorted(p for p in self.resources
+                      if fnmatch.fnmatch(p.rsplit("/", 1)[-1], pattern))
+
+    def api_app_load_resource(self, name):
+        if name not in self.resources:
+            raise RuntimeError("no such resource %s" % name)
+        return self.resources[name]
 
     def api_app_score_selector(self, scope, selector):
         return 1 if selector in scope else 0
@@ -178,7 +200,26 @@ class FakeEditor(object):
         return 0
 
     def api_window_panels(self, window_id):
-        return []
+        return ["output." + n for n in self.output_panels]
+
+    def api_window_create_output_panel(self, window_id, name, unlisted=False):
+        if name not in self.output_panels:
+            vid = next(self._ids)
+            self.views[vid] = {"text": "", "sel": [[0, 0]], "settings": {}, "window": window_id,
+                               "regions": {}, "phantoms": {}, "status": {}, "name": None,
+                               "scroll": [0.0, 0.0], "folds": [], "scratch": True,
+                               "read_only": False, "encoding": "UTF-8",
+                               "line_endings": "Unix", "path": None,
+                               "syntax": dict(self.FAKE_SYNTAXES[0])}
+            self.output_panels[name] = vid
+        return self.output_panels[name]
+
+    def api_window_find_output_panel(self, window_id, name):
+        return self.output_panels.get(name, 0)
+
+    def api_window_destroy_output_panel(self, window_id, name):
+        vid = self.output_panels.pop(name, None)
+        self.views.pop(vid, None)
 
     def api_window_active_panel(self, window_id):
         return None
@@ -199,7 +240,72 @@ class FakeEditor(object):
         self.windows[window_id]["layout"] = dict(layout)
 
     def api_window_sheets(self, window_id):
-        return list(self.windows[window_id]["views"])
+        html = [i for i, h in self.html_sheets.items() if h["window"] == window_id]
+        return list(self.windows[window_id]["views"]) + html
+
+    def api_window_sheets_in_group(self, window_id, group):
+        return self.api_window_sheets(window_id) if group == 0 else []
+
+    def api_window_get_view_index(self, window_id, view_id):
+        ids = self.api_window_sheets(window_id)
+        return [0, ids.index(view_id)] if view_id in ids else [-1, -1]
+
+    def api_window_active_group(self, window_id):
+        return 0
+
+    def api_window_focus_view(self, window_id, view_id):
+        self.windows[window_id]["active"] = view_id
+
+    def api_window_active_sheet_in_group(self, window_id, group):
+        return self.windows[window_id]["active"]
+
+    def api_window_html_sheets(self, window_id):
+        return [i for i, h in self.html_sheets.items() if h["window"] == window_id]
+
+    def api_window_new_html_sheet(self, window_id, name, contents, flags=0, group=-1):
+        sid = next(self._ids)
+        self.html_sheets[sid] = {"window": window_id, "name": name, "contents": contents,
+                                 "open": True}
+        self.windows[window_id]["active"] = sid
+        return sid
+
+    def api_sheet_kind(self, sheet_id):
+        return "html" if sheet_id in self.html_sheets else "text"
+
+    def api_sheet_window(self, sheet_id):
+        if sheet_id in self.html_sheets:
+            h = self.html_sheets[sheet_id]
+            return h["window"] if h["open"] else 0
+        return self.views[sheet_id]["window"] if sheet_id in self.views else 0
+
+    def api_sheet_name(self, sheet_id):
+        if sheet_id in self.html_sheets:
+            return self.html_sheets[sheet_id]["name"]
+        return self.views[sheet_id]["name"]
+
+    def api_sheet_set_name(self, sheet_id, name):
+        if sheet_id in self.html_sheets:
+            self.html_sheets[sheet_id]["name"] = name
+        else:
+            self.views[sheet_id]["name"] = name
+
+    def api_sheet_set_contents(self, sheet_id, contents):
+        self.html_sheets[sheet_id]["contents"] = contents
+
+    def api_sheet_group(self, sheet_id):
+        return 0
+
+    def api_sheet_is_transient(self, sheet_id):
+        return False
+
+    def api_sheet_is_selected(self, sheet_id):
+        return any(w["active"] == sheet_id for w in self.windows.values())
+
+    def api_sheet_close(self, sheet_id):
+        if sheet_id in self.html_sheets:
+            self.html_sheets[sheet_id]["open"] = False
+            return True
+        return False
 
     def api_window_select_sheets(self, window_id, sheet_ids):
         for vid in sheet_ids:
@@ -375,6 +481,14 @@ class FakeEditor(object):
                 scope += " entity.name.function"
             out.append(scope)
         return out
+
+    def api_view_match_selector(self, view_id, point, selector):
+        return selector in self._v(view_id)["syntax"]["scope"]
+
+    def api_window_new_file(self, window_id, syntax=None):
+        vid = self.add_view("", window=window_id)
+        self.windows[window_id]["views"].append(vid)
+        return vid
 
     def api_view_find_by_selector(self, view_id, selector):
         # Regions of the lines whose fake scope contains the selector,
@@ -590,6 +704,51 @@ class FakeEditor(object):
 
     def api_view_set_status(self, view_id, key, value):
         self._v(view_id)["status"][key] = value
+
+    def api_view_change_count(self, view_id):
+        return self._v(view_id).get("change_count", 0)
+
+    def api_view_scope_name(self, view_id, point):
+        return self._v(view_id)["syntax"]["scope"] + " "
+
+    def api_window_active_view_in_group(self, window_id, group):
+        w = self.windows[window_id]
+        return w["active"] if group == 0 else 0
+
+    def api_window_folders(self, window_id):
+        return []
+
+    def api_window_project_data(self, window_id):
+        return None
+
+    def api_window_project_file_name(self, window_id):
+        return None
+
+    def api_window_extract_variables(self, window_id):
+        return {"packages": "", "platform": "Linux"}
+
+    def api_view_element(self, view_id):
+        return None
+
+    def api_view_is_loading(self, view_id):
+        return False
+
+    def api_window_num_groups(self, window_id):
+        return len(self.windows[window_id]["layout"]["cells"])
+
+    def api_view_erase_status(self, view_id, key):
+        self._v(view_id)["status"].pop(key, None)
+
+    def api_view_buffer_id(self, view_id):
+        return view_id
+
+    def api_view_text_point(self, view_id, row, col):
+        lines = self._v(view_id)["text"].split("\n")
+        if row < 0:
+            return 0
+        if row >= len(lines):
+            return len(self._v(view_id)["text"])
+        return sum(len(l) + 1 for l in lines[:row]) + min(max(col, 0), len(lines[row]))
 
     def api_view_get_status(self, view_id, key):
         return self._v(view_id)["status"].get(key, "")

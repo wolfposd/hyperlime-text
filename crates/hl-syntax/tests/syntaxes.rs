@@ -123,3 +123,26 @@ fn path_hidden_and_by_path() {
         Some(id)
     );
 }
+
+#[test]
+fn batch_add_skips_broken_definitions() {
+    let mut s = Syntaxes::empty();
+    let ok = "%YAML 1.2\n---\nname: Log Out\nscope: output.log\ncontexts:\n  main:\n    - match: x\n      scope: keyword.x\n";
+    let errors = s.add_sublime_syntaxes(&[
+        (
+            ok.to_owned(),
+            "Packages/P/Syntaxes/ServerLog.sublime-syntax".to_owned(),
+        ),
+        (
+            "not: [valid".to_owned(),
+            "Packages/P/Broken.sublime-syntax".to_owned(),
+        ),
+    ]);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].0, "Packages/P/Broken.sublime-syntax");
+    let id = s
+        .by_path("Packages/P/Syntaxes/ServerLog.sublime-syntax")
+        .expect("by path");
+    assert_eq!(s.scope(id), "output.log");
+    assert_eq!(s.by_scope("output.log"), Some(id));
+}

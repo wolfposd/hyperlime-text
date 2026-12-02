@@ -20,6 +20,7 @@ served by the very thread that is waiting. Other threads (the async worker,
 plugin threads) just block on their future; the main thread stays free.
 """
 
+import collections
 import heapq
 import itertools
 import json
@@ -48,11 +49,23 @@ def log_exception(context=""):
     log(traceback.format_exc().rstrip())
 
 
+class _Nested(object):
+    """A main-queue task allowed to run while the main thread waits."""
+
+    __slots__ = ("fn",)
+
+    def __init__(self, fn):
+        self.fn = fn
+
+
 class Dispatcher(object):
     """Main loop, async worker loop and timer scheduler."""
 
     def __init__(self):
         self.main_q = queue.Queue()
+        # Main-queue tasks that came up while the main thread waited for the
+        # editor (timers, events): they run after that wait, in order.
+        self._deferred = collections.deque()
         self.async_q = queue.Queue()
         self.main_ident = None
         self.async_ident = None
@@ -64,9 +77,11 @@ class Dispatcher(object):
 
     # -- posting -----------------------------------------------------------
 
-    def post_main(self, fn):
-        """Queue ``fn`` to run on the main thread."""
-        self.main_q.put(fn)
+    def post_main(self, fn, nested=False):
+        """Queue ``fn`` to run on the main thread. Only ``nested`` tasks (the
+        editor's requests) may run while the main thread waits for an editor
+        response; the rest wait until that call returned."""
+        self.main_q.put(_Nested(fn) if nested else fn)
 
     def post_async(self, fn):
         """Queue ``fn`` to run on the async worker thread."""
@@ -76,6 +91,8 @@ class Dispatcher(object):
 
     @staticmethod
     def _run(fn):
+        if isinstance(fn, _Nested):
+            fn = fn.fn
         if fn is None:  # wake-up token
             return
         try:
@@ -87,19 +104,26 @@ class Dispatcher(object):
         """Serve the main queue on the calling thread until :meth:`stop`."""
         self.main_ident = threading.get_ident()
         while True:
-            item = self.main_q.get()
+            item = self._deferred.popleft() if self._deferred else self.main_q.get()
             if item is _STOP:
                 break
             self._run(item)
 
     def pump_until(self, event):
-        """Serve the main queue (nested) until ``event`` is set."""
+        """Serve the editor's requests (nested) until ``event`` is set.
+
+        Other tasks are deferred: a timer firing inside, say, a command query
+        would otherwise see the query's restricted API and nest unexpectedly.
+        """
         while not event.is_set():
             item = self.main_q.get()
             if item is _STOP:
                 self.main_q.put(_STOP)  # let the outer loop see it too
                 return
-            self._run(item)
+            if item is None or isinstance(item, _Nested):
+                self._run(item)
+            else:
+                self._deferred.append(item)
 
     def run_async_loop(self):
         """Serve the async queue on the calling thread until :meth:`stop`."""
@@ -202,6 +226,7 @@ class Channel(object):
         self._pending = {}
         self._ids = itertools.count(1)
         self._closed = False
+        self._serving = 0  # editor requests being answered on the main thread
 
     # -- sending -----------------------------------------------------------
 
@@ -220,6 +245,12 @@ class Channel(object):
         On the main thread this keeps serving incoming editor requests.
         """
         is_main = threading.get_ident() == self.dispatcher.main_ident
+        if not (is_main and self._serving > 0):
+            # Not part of answering an editor request (a timer, an event, a
+            # plugin thread): the editor may postpone it while it waits in a
+            # restricted query. See docs/plugin-protocol.md.
+            params = dict(params or {})
+            params["_hl_top"] = True
         fut = _Future(is_main)
         with self._plock:
             if self._closed:
@@ -281,7 +312,7 @@ class Channel(object):
                 params = {}
             if "id" in msg:
                 rid = msg["id"]
-                self.dispatcher.post_main(lambda: self._serve(rid, method, params))
+                self.dispatcher.post_main(lambda: self._serve(rid, method, params), nested=True)
             else:
                 self.dispatcher.post_main(lambda: self._serve_notification(method, params))
         elif "id" in msg:
@@ -299,12 +330,15 @@ class Channel(object):
                 self.dispatcher.post_main(None)
 
     def _serve(self, rid, method, params):
+        self._serving += 1
         try:
             result = self.handler.handle_request(method, params)
             reply = {"id": rid, "result": result}
         except Exception as exc:
             log_exception("hl: request %s failed:" % method)
             reply = {"id": rid, "error": "%s: %s" % (type(exc).__name__, exc)}
+        finally:
+            self._serving -= 1
         try:
             self.send(reply)
         except Exception:
