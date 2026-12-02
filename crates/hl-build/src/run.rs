@@ -31,8 +31,9 @@ pub enum BuildEvent {
     /// One line of stdout or stderr (without the trailing newline).
     Output(String),
     /// The process exited and all output has been delivered. `exit_code` is
-    /// `None` when the process was killed by a signal (e.g. after
-    /// [`BuildHandle::cancel`]).
+    /// `None` when the process was killed by a signal, and always after
+    /// [`BuildHandle::cancel`] (whatever the killed shell reported: it may
+    /// see its child die first and exit with 128 + signal, or 1 on Windows).
     Finished {
         /// The exit code, if the process exited normally.
         exit_code: Option<i32>,
@@ -97,9 +98,11 @@ impl BuildRunner {
         drop(tx);
 
         let finished = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
         let monitor = {
             let child = Arc::clone(&child);
             let finished = Arc::clone(&finished);
+            let cancelled = Arc::clone(&cancelled);
             std::thread::spawn(move || {
                 // Poll try_wait so the child mutex is never held across a
                 // blocking wait; that would stop cancel() from locking it.
@@ -117,8 +120,15 @@ impl BuildRunner {
                 finished.store(true, Ordering::SeqCst);
                 match result {
                     Ok(status) => {
+                        // A cancelled build has no exit code, also when the
+                        // shell outlived its killed child and exited itself.
+                        let exit_code = if cancelled.load(Ordering::SeqCst) {
+                            None
+                        } else {
+                            status.code()
+                        };
                         let _ = monitor_tx.send(BuildEvent::Finished {
-                            exit_code: status.code(),
+                            exit_code,
                             elapsed: started.elapsed(),
                         });
                     }
@@ -140,6 +150,7 @@ impl BuildRunner {
             rx,
             started,
             finished,
+            cancelled,
             monitor: Some(monitor),
         })
     }
@@ -152,6 +163,8 @@ pub struct BuildHandle {
     rx: Receiver<BuildEvent>,
     started: Instant,
     finished: Arc<AtomicBool>,
+    /// Set by [`BuildHandle::cancel`] before killing.
+    cancelled: Arc<AtomicBool>,
     monitor: Option<JoinHandle<()>>,
 }
 
@@ -187,6 +200,7 @@ impl BuildHandle {
     /// Windows). Best effort: failures are ignored. A killed process still
     /// produces a [`BuildEvent::Finished`] with `exit_code: None`.
     pub fn cancel(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
         kill_tree_best_effort(self.id());
         if let Ok(mut c) = self.child.lock() {
             let _ = c.kill();
@@ -508,10 +522,9 @@ mod tests {
         handle.cancel();
         let events = collect(&handle);
         let (code, elapsed) = last_finished(&events);
-        // A killed process has no exit code on Unix; on Windows the
-        // terminated shell reports exit code 1.
-        let want_code = if cfg!(windows) { Some(1) } else { None };
-        assert_eq!(code, want_code, "killed process exit code");
+        // A cancelled build has no exit code on every platform, however the
+        // shell ended (killed, or exiting 137 / 1 after its child died).
+        assert_eq!(code, None, "cancelled build exit code");
         assert!(
             elapsed < Duration::from_secs(5),
             "cancel took too long: {elapsed:?}"
