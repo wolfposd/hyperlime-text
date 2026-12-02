@@ -2666,10 +2666,21 @@ impl Session {
             line_endings: line_endings.to_string(),
             encoding,
             syntax: d.syntax_name().to_string(),
-            statuses: d.plugin_statuses().clone(),
+            statuses: {
+                let mut st = d.plugin_statuses().clone();
+                // Leads the list ('!' sorts before plugin keys).
+                if let Some((done, total)) = self.symbol_index.as_ref().and_then(|ix| ix.progress())
+                {
+                    st.insert(INDEX_STATUS_KEY.into(), format!("Indexing {done}/{total}"));
+                }
+                st
+            },
         }
     }
 }
+
+/// The status bar key of the indexing progress.
+pub const INDEX_STATUS_KEY: &str = "!hl-index";
 
 fn hl_library(packages: &PackageSet) -> hl_snippets::Library {
     let lib = hl_snippets::Library::load(packages);

@@ -155,7 +155,7 @@ fn the_worker_indexes_updates_and_forgets_files() {
     std::fs::write(root.join(".gitignore"), "target/\n").unwrap();
     let mut filter = FileFilter::default();
     filter.binary.push("*.log".into());
-    let mut ix = SymbolIndex::new(Syntaxes::with_defaults());
+    let mut ix = SymbolIndex::new(Syntaxes::with_defaults(), None);
     ix.configure(Config {
         filter,
         ..config(&root, None)
@@ -213,7 +213,7 @@ fn the_cache_survives_a_restart_and_is_reused() {
     let (t, root) = project(&[("lib.rs", LIB_RS)]);
     let cache = cache_file_for(&t.path().join("Cache"), std::slice::from_ref(&root));
     {
-        let mut ix = SymbolIndex::new(Syntaxes::with_defaults());
+        let mut ix = SymbolIndex::new(Syntaxes::with_defaults(), None);
         ix.configure(config(&root, Some(cache.clone())));
         assert!(ix.wait_idle(WAIT));
         assert!(!ix.lookup("origin", Which::Definitions).is_empty());
@@ -225,7 +225,7 @@ fn the_cache_survives_a_restart_and_is_reused() {
     assert_eq!(c.files.len(), 1);
     c.files[0].1.symbols.push(entry("only_in_cache", 9, 9));
     std::fs::write(&cache, serde_json::to_vec(&c).unwrap()).unwrap();
-    let mut ix = SymbolIndex::new(Syntaxes::with_defaults());
+    let mut ix = SymbolIndex::new(Syntaxes::with_defaults(), None);
     ix.configure(config(&root, Some(cache.clone())));
     assert!(ix.wait_idle(WAIT));
     assert_eq!(ix.lookup("only_in_cache", Which::Definitions).len(), 1);
@@ -238,10 +238,51 @@ fn the_cache_survives_a_restart_and_is_reused() {
     // Without index_cache nothing is written.
     let (t2, root2) = project(&[("a.rs", "fn a() {}\n")]);
     let cache2 = cache_file_for(&t2.path().join("Cache"), std::slice::from_ref(&root2));
-    let mut ix = SymbolIndex::new(Syntaxes::with_defaults());
+    let mut ix = SymbolIndex::new(Syntaxes::with_defaults(), None);
     ix.configure(config(&root2, None));
     assert!(ix.wait_idle(WAIT));
     drop(ix);
     std::thread::sleep(Duration::from_millis(50));
     assert!(!cache2.exists());
+}
+
+#[test]
+fn indexing_reports_progress_and_wakes_the_window() {
+    let files: Vec<(String, String)> = (0..200)
+        .map(|i| (format!("f{i}.rs"), format!("fn f{i}() {{}}\n")))
+        .collect();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let (_t, root) = project(&refs);
+    let wakes = Arc::new(AtomicU64::new(0));
+    let w = wakes.clone();
+    let mut ix = SymbolIndex::new(
+        Syntaxes::with_defaults(),
+        Some(Arc::new(move || {
+            w.fetch_add(1, Ordering::SeqCst);
+        })),
+    );
+    ix.configure(config(&root, None));
+    assert!(ix.wait_idle(WAIT));
+    assert_eq!(ix.file_count(), 200);
+    // Woken when indexing started and when it ended (and maybe between).
+    assert!(wakes.load(Ordering::SeqCst) >= 2);
+    assert_eq!(ix.progress(), None, "nothing left to index");
+    // A rescan that finds nothing changed reports nothing.
+    let before = wakes.load(Ordering::SeqCst);
+    ix.rebuild();
+    assert!(ix.wait_idle(WAIT));
+    let after_rebuild = wakes.load(Ordering::SeqCst);
+    assert!(after_rebuild > before, "a rebuild re-indexes everything");
+    let mut cfg = config(&root, None);
+    cfg.filter.files.push("never-matches-*".into());
+    ix.configure(cfg);
+    assert!(ix.wait_idle(WAIT));
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        after_rebuild,
+        "unchanged files: no progress"
+    );
 }

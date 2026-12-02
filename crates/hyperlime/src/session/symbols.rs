@@ -70,8 +70,9 @@ impl Session {
             cache_file,
         };
         let syntaxes = (*self.syntaxes).clone();
+        let wake = self.wake.clone();
         self.symbol_index
-            .get_or_insert_with(|| SymbolIndex::new(syntaxes))
+            .get_or_insert_with(|| SymbolIndex::new(syntaxes, wake))
             .configure(config);
     }
 
@@ -621,6 +622,29 @@ mod tests {
         let mut f = fx(Some(r#"{"show_definitions": false}"#));
         let pt = f.s.doc.view().buffer().line_region(2).a + 6;
         assert!(!f.s.show_definitions_popup(pt));
+    }
+
+    #[test]
+    fn indexing_progress_is_shown_in_the_status_bar() {
+        let f = fx(None);
+        let ix = f.s.symbol_index().unwrap();
+        assert!(
+            !f.s.status_info()
+                .statuses
+                .contains_key(crate::session::INDEX_STATUS_KEY)
+        );
+        ix.set_progress(Some((3, 40)));
+        let st = f.s.status_info().statuses;
+        assert_eq!(
+            st.get(crate::session::INDEX_STATUS_KEY).map(String::as_str),
+            Some("Indexing 3/40")
+        );
+        // It leads the plugin statuses.
+        assert_eq!(
+            st.keys().next().map(String::as_str),
+            Some(crate::session::INDEX_STATUS_KEY)
+        );
+        ix.set_progress(None);
     }
 
     #[test]

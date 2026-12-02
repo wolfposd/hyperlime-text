@@ -47,6 +47,11 @@ pub const RESCAN_EVERY: Duration = Duration::from_secs(60);
 const CACHE_VERSION: u32 = 1;
 /// Messages are looked at every this many indexed files during a scan.
 const POLL_EVERY: usize = 32;
+/// The window is woken at most this often for progress during a scan.
+const WAKE_EVERY: Duration = Duration::from_millis(250);
+
+/// Wakes the window's event loop (the session's wake callback).
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// One indexed symbol or reference.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,6 +290,7 @@ pub struct SymbolIndex {
     tx: Sender<Msg>,
     data: Arc<RwLock<IndexData>>,
     signature: Option<String>,
+    progress: Arc<std::sync::Mutex<Option<(usize, usize)>>>,
     /// Messages sent / handled, for [`wait_idle`](Self::wait_idle).
     sent: u64,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -300,13 +306,19 @@ impl std::fmt::Debug for SymbolIndex {
 }
 
 impl SymbolIndex {
-    /// Starts the worker; nothing is indexed until [`configure`](Self::configure).
-    pub fn new(syntaxes: Syntaxes) -> SymbolIndex {
+    /// Starts the worker; nothing is indexed until
+    /// [`configure`](Self::configure). `wake` is called when indexing
+    /// progress changes (to redraw the status bar).
+    pub fn new(syntaxes: Syntaxes, wake: Option<Wake>) -> SymbolIndex {
         let (tx, rx) = mpsc::channel();
         let data = Arc::new(RwLock::new(IndexData::default()));
         let handled = Arc::new(AtomicU64::new(0));
+        let progress = Arc::new(std::sync::Mutex::new(None));
         let worker = Worker {
             rx,
+            progress: progress.clone(),
+            wake,
+            last_wake: Instant::now(),
             data: data.clone(),
             handled: handled.clone(),
             syntaxes,
@@ -323,6 +335,7 @@ impl SymbolIndex {
         SymbolIndex {
             tx,
             data,
+            progress,
             signature: None,
             sent: 0,
             handled,
@@ -372,6 +385,20 @@ impl SymbolIndex {
             .unwrap_or_default()
     }
 
+    /// `(indexed, to index)` while files are being (re-)indexed; `None`
+    /// when nothing is (a rescan that finds no changes shows nothing).
+    pub fn progress(&self) -> Option<(usize, usize)> {
+        self.progress.lock().ok().and_then(|p| *p)
+    }
+
+    /// Sets the progress (tests of the status bar).
+    #[cfg(test)]
+    pub fn set_progress(&self, p: Option<(usize, usize)>) {
+        if let Ok(mut g) = self.progress.lock() {
+            *g = p;
+        }
+    }
+
     /// Number of indexed files.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn file_count(&self) -> usize {
@@ -401,6 +428,10 @@ impl SymbolIndex {
 
 struct Worker {
     rx: Receiver<Msg>,
+    /// `(indexed, to index)` while a scan indexes changed files.
+    progress: Arc<std::sync::Mutex<Option<(usize, usize)>>>,
+    wake: Option<Wake>,
+    last_wake: Instant,
     data: Arc<RwLock<IndexData>>,
     handled: Arc<AtomicU64>,
     syntaxes: Syntaxes,
@@ -493,12 +524,32 @@ impl Worker {
         };
         let files = list_files(&cfg.roots, MAX_FILES, &cfg.filter);
         let mut seen: HashSet<PathBuf> = HashSet::with_capacity(files.len());
+        // First the cheap part: which files changed.
+        let mut todo: Vec<(PathBuf, (u128, u64))> = Vec::new();
         for (i, path) in files.into_iter().enumerate() {
-            if i % POLL_EVERY == 0 && self.poll_messages() {
+            if i % (POLL_EVERY * 16) == 0 && self.poll_messages() {
                 return;
             }
-            seen.insert(path.clone());
-            self.update(&path);
+            if let Some(stamp) = self.stale_stamp(&path) {
+                todo.push((path.clone(), stamp));
+            }
+            seen.insert(path);
+        }
+        // Then index those, with progress for the status bar.
+        let total = todo.len();
+        if total > 0 {
+            self.report(Some((0, total)), true);
+        }
+        for (i, (path, stamp)) in todo.into_iter().enumerate() {
+            if i % POLL_EVERY == 0 && self.poll_messages() {
+                self.report(None, true);
+                return;
+            }
+            self.index(&path, stamp);
+            self.report(Some((i + 1, total)), false);
+        }
+        if total > 0 {
+            self.report(None, true);
         }
         let gone: Vec<PathBuf> = self
             .data
@@ -523,7 +574,9 @@ impl Worker {
 
     /// Indexes `path` if its stamp changed (or forgets it if it is gone or
     /// too big).
-    fn update(&mut self, path: &Path) {
+    /// `(mtime, size)` of `path` if it needs (re-)indexing; `None` if it is
+    /// up to date, or gone / too big (then it is forgotten).
+    fn stale_stamp(&mut self, path: &Path) -> Option<(u128, u64)> {
         let meta = std::fs::metadata(path).ok().filter(|m| m.is_file());
         let Some(meta) = meta.filter(|m| m.len() <= MAX_FILE_BYTES) else {
             if let Ok(mut d) = self.data.write()
@@ -532,7 +585,7 @@ impl Worker {
                 d.remove_file(path);
                 self.dirty = true;
             }
-            return;
+            return None;
         };
         let mtime = meta
             .modified()
@@ -543,14 +596,37 @@ impl Worker {
             d.file(path)
                 .is_some_and(|f| f.mtime == mtime && f.size == meta.len())
         });
-        if unchanged {
-            return;
-        }
-        let fi = index_file(&self.syntaxes, path, mtime, meta.len());
+        (!unchanged).then_some((mtime, meta.len()))
+    }
+
+    fn index(&mut self, path: &Path, (mtime, size): (u128, u64)) {
+        let fi = index_file(&self.syntaxes, path, mtime, size);
         if let Ok(mut d) = self.data.write() {
             d.set_file(path.to_path_buf(), fi);
         }
         self.dirty = true;
+    }
+
+    /// Indexes `path` if its stamp changed (or forgets it if it is gone or
+    /// too big).
+    fn update(&mut self, path: &Path) {
+        if let Some(stamp) = self.stale_stamp(path) {
+            self.index(path, stamp);
+        }
+    }
+
+    /// Publishes scan progress and wakes the window (at most every
+    /// [`WAKE_EVERY`] unless `force`).
+    fn report(&mut self, progress: Option<(usize, usize)>, force: bool) {
+        if let Ok(mut p) = self.progress.lock() {
+            *p = progress;
+        }
+        if force || self.last_wake.elapsed() >= WAKE_EVERY {
+            self.last_wake = Instant::now();
+            if let Some(w) = &self.wake {
+                w();
+            }
+        }
     }
 
     fn load_cache(&mut self, file: &Path, roots: &[PathBuf]) {
