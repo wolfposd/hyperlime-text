@@ -25,5 +25,8 @@ Changes from upstream:
   position (Sublime prefers the longer match), and plain scope matches skip
   empty matches.
 - Scopes hold up to 12 atoms (8 upstream).
+- Dependencies: `yaml-rust2` (maintained fork) instead of `yaml-rust`, and
+  `postcard` instead of `bincode` 1 for dumps (both upstream crates are
+  unmaintained).
 - Removed the bundled syntaxes and themes, `easy`, `html` and `escape`, and
   the unused `unsafe fn FontStyle::from_bits_unchecked`.
