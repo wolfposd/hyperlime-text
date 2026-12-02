@@ -687,14 +687,20 @@ pub(crate) fn quick_item(v: &Value) -> Result<QuickPanelItem, String> {
             if let Some(a) = m.get("annotation").and_then(Value::as_str) {
                 item = item.with_annotation(a);
             }
-            // kind: [id, letter, name]
+            // kind: [id, letter, name]; the id picks the badge colour.
             if let Some(k) = m.get("kind").and_then(Value::as_array)
                 && let (Some(letter), Some(name)) = (
                     k.get(1).and_then(Value::as_str),
                     k.get(2).and_then(Value::as_str),
                 )
+                && !(letter.is_empty() && name.is_empty())
             {
                 item = item.with_kind(letter, name);
+                let id = k.first().and_then(Value::as_u64).unwrap_or(0) as usize;
+                let cat = hl_snippets::KIND_CATEGORIES.get(id).copied().unwrap_or("");
+                if let Some(c) = crate::completion_popup::kind_color(cat) {
+                    item = item.with_kind_color(c);
+                }
             }
             Ok(item)
         }

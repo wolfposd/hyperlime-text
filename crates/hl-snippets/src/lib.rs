@@ -22,8 +22,8 @@ pub mod syntax;
 pub mod transform;
 
 pub use completions::{
-    BufferWords, Completion, CompletionItem, CompletionSource, Insert, LibrarySource, compute,
-    prefix_at,
+    BufferWords, Completion, CompletionItem, CompletionSource, Insert, KIND_CATEGORIES, Kind,
+    LibrarySource, compute, prefix_at,
 };
 pub use files::{
     CompletionEntry, CompletionsFile, Library, SnippetFile, parse_completions, parse_snippet_xml,

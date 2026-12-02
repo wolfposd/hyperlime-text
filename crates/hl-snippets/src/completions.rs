@@ -24,6 +24,88 @@ pub enum Insert {
     Command(String),
 }
 
+/// The kind of a completion: a category (`function`, `keyword`, ... the
+/// names of Sublime's `KIND_ID_*`, which pick the badge colour) plus the
+/// badge letter and a name shown on hover / in details.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kind {
+    /// `ambiguous`, `keyword`, `type`, `function`, `namespace`,
+    /// `navigation`, `markup`, `variable`, `snippet`, or a colour
+    /// (`redish`, ..., `dark`, `light`).
+    pub category: String,
+    /// The badge letter (may be empty).
+    pub letter: String,
+    /// The long name (may be empty).
+    pub name: String,
+}
+
+/// The categories in `KIND_ID_*` order (index = id).
+pub const KIND_CATEGORIES: [&str; 19] = [
+    "ambiguous",
+    "keyword",
+    "type",
+    "function",
+    "namespace",
+    "navigation",
+    "markup",
+    "variable",
+    "snippet",
+    "redish",
+    "orangish",
+    "yellowish",
+    "greenish",
+    "cyanish",
+    "bluish",
+    "purplish",
+    "pinkish",
+    "dark",
+    "light",
+];
+
+impl Kind {
+    /// A kind of `category` with its default letter and name (`function`
+    /// → `f` / `Function`); unknown categories get neither.
+    pub fn named(category: &str) -> Kind {
+        let (letter, name) = match category {
+            "keyword" => ("k", "Keyword"),
+            "type" => ("t", "Type"),
+            "function" => ("f", "Function"),
+            "namespace" => ("a", "Namespace"),
+            "navigation" => ("n", "Navigation"),
+            "markup" => ("m", "Markup"),
+            "variable" => ("v", "Variable"),
+            "snippet" => ("s", "Snippet"),
+            _ => ("", ""),
+        };
+        Kind {
+            category: category.to_owned(),
+            letter: letter.to_owned(),
+            name: name.to_owned(),
+        }
+    }
+
+    /// A kind from its `KIND_ID_*` number and explicit letter and name
+    /// (empty ones fall back to the category's defaults).
+    pub fn from_id(id: usize, letter: &str, name: &str) -> Kind {
+        let mut k = Kind::named(KIND_CATEGORIES.get(id).copied().unwrap_or("ambiguous"));
+        if !letter.is_empty() {
+            k.letter = letter.to_owned();
+        }
+        if !name.is_empty() {
+            k.name = name.to_owned();
+        }
+        k
+    }
+
+    /// The `KIND_ID_*` number of the category (0 if unknown).
+    pub fn id(&self) -> usize {
+        KIND_CATEGORIES
+            .iter()
+            .position(|c| *c == self.category)
+            .unwrap_or(0)
+    }
+}
+
 /// One candidate for the completion popup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletionItem {
@@ -31,8 +113,8 @@ pub struct CompletionItem {
     pub trigger: String,
     /// Short text shown to the right of the trigger.
     pub annotation: String,
-    /// Kind name for the icon (`function`, `snippet`, ...).
-    pub kind: Option<String>,
+    /// The kind badge, if any.
+    pub kind: Option<Kind>,
     /// Longer description (HTML in Sublime).
     pub details: String,
     /// What to insert.
@@ -306,7 +388,7 @@ mod tests {
         let r = compute("d", &[&src], 10);
         assert_eq!(r[0].item.trigger, "def");
         assert!(matches!(r[0].item.insert, Insert::Snippet(_)));
-        assert_eq!(r[0].item.kind.as_deref(), Some("snippet"));
+        assert_eq!(r[0].item.kind, Some(Kind::named("snippet")));
         // Nothing matches no scope but the unscoped entry.
         let none = |_: &str| false;
         let src = LibrarySource::new(&lib, &none);

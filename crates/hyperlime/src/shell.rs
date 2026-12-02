@@ -267,18 +267,20 @@ fn parse_goto(q: &str) -> GotoQuery {
 }
 
 /// Letter and name shown for a symbol kind.
-fn symbol_kind(k: Option<hl_syntax::SymbolKind>) -> Option<(&'static str, &'static str)> {
+fn symbol_kind(
+    k: Option<hl_syntax::SymbolKind>,
+) -> Option<(&'static str, &'static str, &'static str)> {
     use hl_syntax::SymbolKind as K;
     Some(match k? {
-        K::Function => ("f", "function"),
-        K::Class => ("c", "class"),
-        K::Struct => ("s", "struct"),
-        K::Enum => ("e", "enum"),
-        K::Trait => ("t", "trait"),
-        K::Module => ("m", "module"),
-        K::Type => ("T", "type"),
-        K::Constant => ("k", "constant"),
-        K::Section => ("h", "section"),
+        K::Function => ("f", "function", "function"),
+        K::Class => ("c", "class", "type"),
+        K::Struct => ("s", "struct", "type"),
+        K::Enum => ("e", "enum", "type"),
+        K::Trait => ("t", "trait", "type"),
+        K::Module => ("m", "module", "namespace"),
+        K::Type => ("T", "type", "type"),
+        K::Constant => ("k", "constant", "variable"),
+        K::Section => ("h", "section", "navigation"),
     })
 }
 
@@ -3216,7 +3218,13 @@ impl Shell {
                         let item = QuickPanelItem::new(format!("@{}", s.name))
                             .with_annotation(format!(":{line}"));
                         let item = match symbol_kind(s.kind) {
-                            Some((letter, name)) => item.with_kind(letter, name),
+                            Some((letter, name, cat)) => {
+                                let item = item.with_kind(letter, name);
+                                match crate::completion_popup::kind_color(cat) {
+                                    Some(c) => item.with_kind_color(c),
+                                    None => item,
+                                }
+                            }
                             None => item,
                         };
                         (item, Target::Symbol(s.region.clone()))

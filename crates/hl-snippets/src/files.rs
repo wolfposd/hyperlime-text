@@ -5,7 +5,7 @@ use hl_resources::PackageSet;
 use hl_resources::format::parse_json;
 use serde_json::Value;
 
-use crate::completions::{CompletionItem, Insert};
+use crate::completions::{CompletionItem, Insert, Kind};
 
 /// A parsed `.sublime-snippet` file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,8 +29,8 @@ pub struct CompletionEntry {
     pub trigger: String,
     /// Text shown next to the trigger.
     pub annotation: String,
-    /// Kind name (`function`, `keyword`, ...), if any.
-    pub kind: Option<String>,
+    /// The kind badge, if any.
+    pub kind: Option<Kind>,
     /// Longer description.
     pub details: String,
     /// What to insert: a snippet body (`$` and `\` escapes apply).
@@ -160,10 +160,22 @@ fn split_annotation(s: &str) -> (String, String) {
     }
 }
 
-fn kind_of(v: &Value) -> Option<String> {
+/// A `kind`: a category name or `[category, letter, name]`.
+fn kind_of(v: &Value) -> Option<Kind> {
     match v {
-        Value::String(s) => Some(s.clone()),
-        Value::Array(a) => a.first().and_then(|x| x.as_str()).map(str::to_string),
+        Value::String(s) => Some(Kind::named(s)),
+        Value::Array(a) => {
+            let cat = a.first().and_then(|x| x.as_str())?;
+            let at = |i: usize| a.get(i).and_then(|x| x.as_str()).unwrap_or("");
+            let mut k = Kind::named(cat);
+            if !at(1).is_empty() {
+                k.letter = at(1).to_owned();
+            }
+            if !at(2).is_empty() {
+                k.name = at(2).to_owned();
+            }
+            Some(k)
+        }
         _ => None,
     }
 }
@@ -250,7 +262,7 @@ impl SnippetFile {
         Some(CompletionItem {
             trigger,
             annotation: self.description.clone().unwrap_or_else(|| name.to_string()),
-            kind: Some("snippet".to_string()),
+            kind: Some(Kind::named("snippet")),
             details: String::new(),
             insert: Insert::Snippet(self.content.clone()),
             keep_prefix: false,
@@ -356,9 +368,10 @@ for ${1:i} in ${2:xs} { $0 }
         assert_eq!(c.completions[0].trigger, "print");
         assert_eq!(c.completions[1].trigger, "len");
         assert_eq!(c.completions[1].annotation, "builtin");
-        assert_eq!(c.completions[2].kind.as_deref(), Some("keyword"));
+        assert_eq!(c.completions[2].kind, Some(Kind::named("keyword")));
         assert_eq!(c.completions[3].annotation, "note");
-        assert_eq!(c.completions[4].kind.as_deref(), Some("variable"));
+        assert_eq!(c.completions[4].kind, Some(Kind::named("variable")));
+        assert_eq!(c.completions[4].kind.as_ref().unwrap().letter, "v");
         assert_eq!(
             c.completions[0].to_item().insert,
             Insert::Text("print".into())

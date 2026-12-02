@@ -6,6 +6,9 @@
 //! highlighted index in, and places the absolute node below (or above) the
 //! caret. Matched characters of each trigger are drawn in the panel's
 //! `match_fg`; the annotation (snippet description, kind) is right aligned.
+//! Items with a kind get a coloured badge (see [`kind_color`]); when any
+//! item has `details`, a footer line shows the highlighted item's (as plain
+//! text: minihtml tags are dropped).
 
 use std::collections::HashMap;
 
@@ -28,6 +31,60 @@ struct Row {
     trigger: String,
     annotation: String,
     indices: Vec<usize>,
+    /// Badge letter and colour.
+    kind: Option<(String, Option<Rgba>)>,
+    /// Plain-text details.
+    details: String,
+}
+
+/// The badge colour of a kind category (`function`, `keyword`, ... or one
+/// of the `*ish` colours); `None` for `ambiguous` and unknown ones.
+pub fn kind_color(category: &str) -> Option<Rgba> {
+    Some(match category {
+        "keyword" | "pinkish" => Rgba::rgb(0xe0, 0x6c, 0xa6),
+        "type" | "purplish" => Rgba::rgb(0xb4, 0x8e, 0xf0),
+        "function" | "redish" => Rgba::rgb(0xec, 0x6a, 0x5e),
+        "namespace" | "bluish" => Rgba::rgb(0x5c, 0x9c, 0xf5),
+        "navigation" | "yellowish" => Rgba::rgb(0xe5, 0xc0, 0x5c),
+        "markup" | "orangish" => Rgba::rgb(0xf0, 0x9a, 0x4a),
+        "variable" | "cyanish" => Rgba::rgb(0x4f, 0xc1, 0xc9),
+        "snippet" | "greenish" => Rgba::rgb(0x8c, 0xc2, 0x65),
+        "dark" => Rgba::rgb(0x50, 0x50, 0x58),
+        "light" => Rgba::rgb(0xd8, 0xd8, 0xdc),
+        _ => return None,
+    })
+}
+
+/// `html` as one line of plain text: tags dropped, the common entities
+/// decoded, whitespace collapsed.
+pub fn html_to_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    let out = out
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&");
+    let words: Vec<&str> = out.split_whitespace().collect();
+    // Tags inside words ("<b>x</b>:") leave a space before punctuation.
+    let mut s = words.join(" ");
+    for p in [" ,", " .", " :", " ;", " )"] {
+        s = s.replace(p, &p[1..]);
+    }
+    s.replace("( ", "(")
 }
 
 /// The popup list widget. See the [module docs](self).
@@ -39,6 +96,10 @@ pub struct CompletionList {
     /// Measured x offset of each run start per row (from `measure`).
     run_x: HashMap<usize, Vec<f32>>,
     annotation_w: HashMap<usize, f32>,
+    /// Some row has a kind (draws the badge column).
+    has_kinds: bool,
+    /// Some row has details (draws the footer).
+    has_details: bool,
 }
 
 /// `(start, end, matched)` runs of `text` for the matched char `indices`.
@@ -67,8 +128,17 @@ impl CompletionList {
                 trigger: c.item.trigger.clone(),
                 annotation: c.item.annotation.clone(),
                 indices: c.indices.clone(),
+                kind: c
+                    .item
+                    .kind
+                    .as_ref()
+                    .filter(|k| !k.letter.is_empty())
+                    .map(|k| (k.letter.clone(), kind_color(&k.category))),
+                details: html_to_text(&c.item.details),
             })
             .collect();
+        self.has_kinds = rows.iter().any(|r| r.kind.is_some());
+        self.has_details = rows.iter().any(|r| !r.details.is_empty());
         let selected = selected.min(rows.len().saturating_sub(1));
         let changed = rows != self.rows || selected != self.selected;
         if rows != self.rows {
@@ -89,6 +159,17 @@ impl CompletionList {
         self.rows.len().min(MAX_ROWS)
     }
 
+    /// Logical height of the rows plus the details footer.
+    fn content_height(&self) -> f32 {
+        let footer = if self.has_details { ROW_HEIGHT } else { 0.0 };
+        self.visible_rows() as f32 * ROW_HEIGHT + footer
+    }
+
+    /// Logical width of the badge column.
+    fn gutter(&self, size: f32) -> f32 {
+        if self.has_kinds { size * 1.8 } else { 0.0 }
+    }
+
     /// Logical size `(width, height)` the popup wants, estimated from the
     /// text lengths (the tree cannot size absolute nodes from content).
     pub fn wanted_size(&self, ui_font_size: f32) -> (f32, f32) {
@@ -98,8 +179,9 @@ impl CompletionList {
             .map(|r| r.trigger.chars().count() + r.annotation.chars().count() + 3)
             .max()
             .unwrap_or(10);
-        let w = (chars as f32 * ui_font_size * 0.62 + CHROME + 16.0).clamp(160.0, 460.0);
-        (w, self.visible_rows() as f32 * ROW_HEIGHT + CHROME)
+        let w = (chars as f32 * ui_font_size * 0.62 + self.gutter(ui_font_size) + CHROME + 16.0)
+            .clamp(160.0, 460.0);
+        (w, self.content_height() + CHROME)
     }
 }
 
@@ -123,7 +205,7 @@ impl Widget for CompletionList {
             self.annotation_w
                 .insert(i, cx.text.measure(&r.annotation, &style).w);
         }
-        Size::new(0.0, self.visible_rows() as f32 * ROW_HEIGHT * cx.scale)
+        Size::new(0.0, self.content_height() * cx.scale)
     }
 
     fn paint(&self, cx: &mut PaintCx<'_>) {
@@ -143,6 +225,7 @@ impl Widget for CompletionList {
         let rh = ROW_HEIGHT * s;
         let line_h = ts.size_px * 1.25;
         let pad = 8.0 * s;
+        let gutter = self.gutter(ts.size_px);
         let end = (self.scroll + MAX_ROWS).min(self.rows.len());
         for (vis, i) in (self.scroll..end).enumerate() {
             let r = &self.rows[i];
@@ -151,6 +234,19 @@ impl Widget for CompletionList {
                 cx.list.rect(rect, sel_bg);
             }
             let y = rect.y + (rh - line_h) / 2.0;
+            if let Some((letter, color)) = &r.kind {
+                hl_ui::widgets::quick_panel::paint_kind_badge(
+                    cx.list,
+                    rect.x + pad,
+                    y,
+                    line_h,
+                    letter,
+                    *color,
+                    annot_fg,
+                    &ts,
+                );
+            }
+            let x0 = rect.x + pad + gutter;
             let rs = runs(&r.trigger, &r.indices);
             for (k, &(a, b, matched)) in rs.iter().enumerate() {
                 let x = match self.run_x.get(&i).filter(|m| m.len() == rs.len()) {
@@ -161,11 +257,8 @@ impl Widget for CompletionList {
                     color: if matched { match_fg } else { ts.color },
                     ..ts.clone()
                 };
-                cx.list.text(
-                    Point::new(rect.x + pad + x, y),
-                    slice(&r.trigger, a, b),
-                    style,
-                );
+                cx.list
+                    .text(Point::new(x0 + x, y), slice(&r.trigger, a, b), style);
             }
             if !r.annotation.is_empty() {
                 let w = self
@@ -183,7 +276,101 @@ impl Widget for CompletionList {
                 );
             }
         }
+        if self.has_details {
+            let details = self
+                .rows
+                .get(self.selected)
+                .map_or("", |r| r.details.as_str());
+            let fy = c.y + (end - self.scroll) as f32 * rh;
+            cx.list.rect(
+                Rect::new(c.x, fy, c.w, 1.0_f32.max(s)),
+                annot_fg.with_alpha(40),
+            );
+            if !details.is_empty() {
+                let size = ts.size_px * 0.85;
+                cx.list.text(
+                    Point::new(c.x + pad, fy + (rh - size * 1.25) / 2.0),
+                    details.to_owned(),
+                    TextStyle {
+                        color: annot_fg,
+                        size_px: size,
+                        ..ts.clone()
+                    },
+                );
+            }
+        }
     }
 
     widget_any!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hl_snippets::{CompletionItem, Insert, Kind};
+
+    fn item(trigger: &str, kind: Option<Kind>, details: &str) -> Completion {
+        Completion {
+            item: CompletionItem {
+                trigger: trigger.into(),
+                annotation: String::new(),
+                kind,
+                details: details.into(),
+                insert: Insert::Text(trigger.into()),
+                keep_prefix: false,
+            },
+            score: 0,
+            indices: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn html_details_become_plain_text() {
+        assert_eq!(
+            html_to_text("<b>fn</b> foo(<i>x</i>: i32) &amp;&lt;T&gt;"),
+            "fn foo(x: i32) &<T>"
+        );
+        assert_eq!(html_to_text("  a\n  b "), "a b");
+        assert_eq!(html_to_text(""), "");
+    }
+
+    #[test]
+    fn kinds_and_details_size_the_popup() {
+        let mut plain = CompletionList::default();
+        plain.set(&[item("alphabetical_ordering", None, "")], 0);
+        let (w0, h0) = plain.wanted_size(13.0);
+
+        let mut rich = CompletionList::default();
+        rich.set(
+            &[
+                item(
+                    "alphabetical_ordering",
+                    Some(Kind::named("function")),
+                    "<b>doc</b>",
+                ),
+                item("beta", Some(Kind::named("ambiguous")), ""),
+            ],
+            0,
+        );
+        assert!(rich.has_kinds && rich.has_details);
+        assert_eq!(
+            rich.rows[0].kind,
+            Some(("f".into(), kind_color("function")))
+        );
+        // An ambiguous kind has no letter: no badge.
+        assert_eq!(rich.rows[1].kind, None);
+        assert_eq!(rich.rows[0].details, "doc");
+        let (w1, h1) = rich.wanted_size(13.0);
+        assert!(w1 > w0, "badge column widens the popup");
+        // Two rows plus the footer.
+        assert_eq!(h1 - h0, 2.0 * ROW_HEIGHT);
+    }
+
+    #[test]
+    fn every_named_kind_has_a_colour() {
+        for c in &hl_snippets::KIND_CATEGORIES[1..] {
+            assert!(kind_color(c).is_some(), "{c}");
+        }
+        assert_eq!(kind_color("ambiguous"), None);
+    }
 }

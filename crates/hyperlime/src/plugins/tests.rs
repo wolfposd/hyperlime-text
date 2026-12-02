@@ -636,6 +636,7 @@ fn quick_panel_item_parsing() {
         ["row", "detail a", "detail b"],
         {"trigger": "obj", "details": ["d1", "d2"], "annotation": "ann", "kind": [3, "f", "function"]},
         {"trigger": "str details", "details": "one"},
+        {"trigger": "ambiguous", "kind": [0, "", ""]},
     ]))
     .unwrap();
     assert_eq!(items[0].trigger, "plain");
@@ -649,7 +650,14 @@ fn quick_panel_item_parsing() {
         items[2].kind,
         Some(("f".to_string(), "function".to_string()))
     );
+    assert_eq!(
+        items[2].kind_color,
+        crate::completion_popup::kind_color("function")
+    );
+    assert!(items[2].kind_color.is_some());
     assert_eq!(items[3].details, ["one"]);
+    // KIND_AMBIGUOUS has no letter or name: no badge column.
+    assert_eq!(items[4].kind, None);
     assert!(api::quick_items(&json!([42])).is_err());
     assert!(api::quick_items(&json!("x")).is_err());
 }
@@ -3376,7 +3384,10 @@ class Comp(sublime_plugin.EventListener):
         .popup()
         .expect("late completions shown");
     assert_eq!(p.items[0].item.trigger, "qqlate");
-    assert_eq!(p.items[0].item.kind.as_deref(), Some("function"));
+    assert_eq!(
+        p.items[0].item.kind,
+        Some(hl_snippets::Kind::named("function"))
+    );
     let v = f.view();
     assert_eq!(
         api::serve(

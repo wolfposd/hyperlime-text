@@ -358,9 +358,15 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
   - a `CompletionList` filled later arrives as `completions.update` and is merged while the caret and prefix stay put;
   - the `auto_complete_triggers` setting (`characters` + `selector`) opens the popup; explicit `auto_complete` works with an empty prefix;
   - `view.is_auto_complete_visible`;
-  - not yet: kind letters and `details` drawn in the popup; `auto_complete_selector`.
+  - not yet: `auto_complete_selector`.
+- Kinds and details (done):
+  - `hl_snippets::Kind` (category, letter, name) for `.sublime-completions` kinds (string or `[category, letter, name]`), snippets and plugin items;
+  - `sublime.KIND_*` carry their documented letters and names;
+  - kind badges tinted by category in the completion popup, plugin quick panels and Goto Symbol (`paint_kind_badge` in `hl-ui`);
+  - the completion popup has a footer with the highlighted item's `details` as plain text;
+  - not checked visually: the container has no GPU adapter for `--snapshot`.
 - Our own versions of the Default package's Python commands: `side_bar`, `transform`, `kill_ring`, `indentation` and others.
-- `HtmlSheet` and the quick-panel kinds and annotations not drawn yet; `<img>` in minihtml (texture draw).
+- `HtmlSheet`; `<img>` in minihtml (texture draw).
 - INLINE phantoms, which shift the text on their line.
 - A compatibility suite in CI: Package Control, LSP, GitGutter, SublimeLinter, Emmet, A File Icon and Terminus against the host, with a pass rate.
 - Phase 3 exit test: Package Control installs a package in the real app, and LSP works with rust-analyzer and pyright.

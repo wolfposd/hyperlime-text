@@ -81,6 +81,8 @@ pub struct QuickPanelItem {
     pub annotation: String,
     /// Optional `(letter, name)` kind badge.
     pub kind: Option<(String, String)>,
+    /// The badge colour (`None`: the detail colour, no fill).
+    pub kind_color: Option<Rgba>,
 }
 
 impl QuickPanelItem {
@@ -113,6 +115,43 @@ impl QuickPanelItem {
         self.kind = Some((letter.into(), name.into()));
         self
     }
+
+    /// Set the kind badge's colour.
+    pub fn with_kind_color(mut self, color: Rgba) -> Self {
+        self.kind_color = Some(color);
+        self
+    }
+}
+
+/// Paints a kind badge: a tinted square of side `side` at `(x, y)` with
+/// `letter` centred in `color` (with no colour, only the letter in
+/// `fallback`). Shared by the quick panel and the completion popup.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_kind_badge(
+    list: &mut crate::DisplayList,
+    x: f32,
+    y: f32,
+    side: f32,
+    letter: &str,
+    color: Option<Rgba>,
+    fallback: Rgba,
+    style: &TextStyle,
+) {
+    if let Some(c) = color {
+        list.rect(Rect::new(x, y, side, side), c.with_alpha(56));
+    }
+    let n = letter.chars().count().max(1) as f32;
+    let size = style.size_px * 0.85;
+    let w = n * size * 0.6;
+    list.text(
+        Point::new(x + (side - w) / 2.0, y + (side - size * 1.25) / 2.0),
+        letter.to_owned(),
+        TextStyle {
+            color: color.unwrap_or(fallback),
+            size_px: size,
+            ..style.clone()
+        },
+    );
 }
 
 #[derive(Debug)]
@@ -720,13 +759,15 @@ impl Widget for QuickPanel {
             let mut x0 = rect.x + pad;
             if let Some((letter, _)) = &item.kind {
                 let y = rect.y + (first_h - line_h) / 2.0;
-                cx.list.text(
-                    Point::new(x0, y),
-                    letter.clone(),
-                    TextStyle {
-                        color: detail_fg,
-                        ..ts.clone()
-                    },
+                paint_kind_badge(
+                    cx.list,
+                    x0,
+                    y,
+                    line_h,
+                    letter,
+                    item.kind_color,
+                    detail_fg,
+                    &ts,
                 );
                 x0 += gutter;
             }

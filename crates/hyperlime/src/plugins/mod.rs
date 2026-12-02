@@ -948,31 +948,6 @@ impl PluginCompletions {
     }
 }
 
-/// The name of a `sublime.KIND_ID_*` (the popup's kind label).
-fn kind_name(id: u64) -> Option<&'static str> {
-    Some(match id {
-        1 => "keyword",
-        2 => "type",
-        3 => "function",
-        4 => "namespace",
-        5 => "navigation",
-        6 => "markup",
-        7 => "variable",
-        8 => "snippet",
-        9 => "redish",
-        10 => "orangish",
-        11 => "yellowish",
-        12 => "greenish",
-        13 => "cyanish",
-        14 => "bluish",
-        15 => "purplish",
-        16 => "pinkish",
-        17 => "dark",
-        18 => "light",
-        _ => return None,
-    })
-}
-
 /// One `{trigger, annotation, completion, format, kind, details, flags}`
 /// item (see `docs/plugin-protocol.md`).
 fn completion_item(v: &Value) -> Option<hl_snippets::CompletionItem> {
@@ -989,13 +964,11 @@ fn completion_item(v: &Value) -> Option<hl_snippets::CompletionItem> {
         2 => Insert::Command(completion),
         _ => Insert::Text(completion),
     };
-    let kind = v
-        .get("kind")
-        .and_then(Value::as_array)
-        .and_then(|k| k.first())
-        .and_then(Value::as_u64)
-        .and_then(kind_name)
-        .map(str::to_owned);
+    let kind = v.get("kind").and_then(Value::as_array).and_then(|k| {
+        let id = k.first()?.as_u64()? as usize;
+        let at = |i: usize| k.get(i).and_then(Value::as_str).unwrap_or("");
+        (id != 0 || !at(1).is_empty()).then(|| hl_snippets::Kind::from_id(id, at(1), at(2)))
+    });
     let flags = v.get("flags").and_then(Value::as_u64).unwrap_or(0) as u32;
     Some(hl_snippets::CompletionItem {
         trigger,

@@ -129,13 +129,13 @@ KIND_ID_COLOR_DARK = 17
 KIND_ID_COLOR_LIGHT = 18
 
 KIND_AMBIGUOUS = (KIND_ID_AMBIGUOUS, "", "")
-KIND_KEYWORD = (KIND_ID_KEYWORD, "", "")
-KIND_TYPE = (KIND_ID_TYPE, "", "")
-KIND_FUNCTION = (KIND_ID_FUNCTION, "", "")
-KIND_NAMESPACE = (KIND_ID_NAMESPACE, "", "")
-KIND_NAVIGATION = (KIND_ID_NAVIGATION, "", "")
-KIND_MARKUP = (KIND_ID_MARKUP, "", "")
-KIND_VARIABLE = (KIND_ID_VARIABLE, "", "")
+KIND_KEYWORD = (KIND_ID_KEYWORD, "k", "Keyword")
+KIND_TYPE = (KIND_ID_TYPE, "t", "Type")
+KIND_FUNCTION = (KIND_ID_FUNCTION, "f", "Function")
+KIND_NAMESPACE = (KIND_ID_NAMESPACE, "a", "Namespace")
+KIND_NAVIGATION = (KIND_ID_NAVIGATION, "n", "Navigation")
+KIND_MARKUP = (KIND_ID_MARKUP, "m", "Markup")
+KIND_VARIABLE = (KIND_ID_VARIABLE, "v", "Variable")
 KIND_SNIPPET = (KIND_ID_SNIPPET, "s", "Snippet")
 
 # ---------------------------------------------------------------------------

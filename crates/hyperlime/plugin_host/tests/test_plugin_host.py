@@ -330,7 +330,7 @@ class CompletionTests(HostTestCase):
         self.assertEqual(items[1]["format"], sublime.COMPLETION_FORMAT_SNIPPET)
         self.assertEqual(items[2]["format"], sublime.COMPLETION_FORMAT_COMMAND)
         self.assertEqual(items[2]["completion"], 'insert {"characters": "x"}')
-        self.assertEqual(items[3]["kind"], [sublime.KIND_ID_FUNCTION, "", ""])
+        self.assertEqual(items[3]["kind"], [sublime.KIND_ID_FUNCTION, "f", "Function"])
         self.assertEqual(items[3]["flags"], sublime.COMPLETION_FLAG_KEEP_PREFIX)
 
     def test_nobody_answers(self):
@@ -974,7 +974,7 @@ class InputHandlerTests(HostTestCase):
         self.assertEqual(items[1]["details"], ["the second"])
         self.assertEqual(items[1]["annotation"], "b")
         self.assertEqual(items[2]["value"], "Three")
-        self.assertEqual(items[2]["kind"][1:], ["", ""])  # KIND_TYPE letter/name
+        self.assertEqual(items[2]["kind"][1:], ["t", "Type"])  # KIND_TYPE letter/name
         self.assertEqual(items[3]["details"], ["second line"])
         self.assertEqual(items[3]["value"], "row")
         self.assertEqual(items[4]["value"], "plain")
