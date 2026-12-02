@@ -12,11 +12,38 @@
 //! [`dump_to_uncompressed_file`]: fn.dump_to_uncompressed_file.html
 //! [`ThemeSet`]: ../highlighting/struct.ThemeSet.html
 //! [`dump_to_file`]: fn.dump_to_file.html
-#[cfg(feature = "dump-load")]
-use bincode::deserialize_from;
+// Hyperlime: encoded with `postcard` instead of the unmaintained `bincode`.
+// Dumps are only ever read by the build that wrote them (`hl-syntax`
+// embeds its dump), so the format change needs no compatibility layer.
+
+/// Errors of dumping and loading.
+#[derive(Debug, thiserror::Error)]
+pub enum DumpError {
+    /// Reading or writing failed.
+    #[error("dump I/O: {0}")]
+    Io(#[from] std::io::Error),
+    /// The data could not be encoded or decoded.
+    #[error("dump encoding: {0}")]
+    Encoding(#[from] postcard::Error),
+}
+
+/// The result of dumping and loading.
+pub type Result<T> = std::result::Result<T, DumpError>;
+
 #[cfg(feature = "dump-create")]
-use bincode::serialize_into;
-use bincode::Result;
+fn serialize_into<W: Write, T: Serialize + ?Sized>(mut w: W, value: &T) -> Result<()> {
+    let bytes = postcard::to_allocvec(value)?;
+    w.write_all(&bytes)?;
+    w.flush()?;
+    Ok(())
+}
+
+#[cfg(feature = "dump-load")]
+fn deserialize_from<R: std::io::Read, T: DeserializeOwned>(mut r: R) -> Result<T> {
+    let mut bytes = Vec::new();
+    r.read_to_end(&mut bytes)?;
+    Ok(postcard::from_bytes(&bytes)?)
+}
 #[cfg(feature = "dump-load")]
 use flate2::bufread::ZlibDecoder;
 #[cfg(feature = "dump-create")]
@@ -36,7 +63,7 @@ use std::path::Path;
 
 /// Dumps an object to the given writer in a compressed binary format
 ///
-/// The writer is encoded with the `bincode` crate and compressed with `flate2`.
+/// The writer is encoded with the `postcard` crate and compressed with `flate2`.
 #[cfg(feature = "dump-create")]
 pub fn dump_to_writer<T: Serialize, W: Write>(to_dump: &T, output: W) -> Result<()> {
     serialize_to_writer_impl(to_dump, output, true)
@@ -55,7 +82,7 @@ pub fn dump_binary<T: Serialize>(o: &T) -> Vec<u8> {
 /// Dumps an encodable object to a file at a given path, in the same format as [`dump_to_writer`]
 ///
 /// If a file already exists at that path it will be overwritten. The files created are encoded with
-/// the `bincode` crate and then compressed with the `flate2` crate.
+/// the `postcard` crate and then compressed with the `flate2` crate.
 ///
 /// [`dump_to_writer`]: fn.dump_to_writer.html
 #[cfg(feature = "dump-create")]
