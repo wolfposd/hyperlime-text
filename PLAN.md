@@ -409,7 +409,14 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
   - regex behaviour closer to Sublime's engine: an empty match gives way to a longer one at the same position; plain scope matches skip empty matches.
 - Bundled syntaxes: all 211 `.sublime-syntax` and 261 `.tmPreferences` files of sublimehq/Packages (commit `c4256f1`) in `crates/hl-syntax/assets/Packages`, compiled into a dump by `hl-syntax`'s build script (replacing syntect's 2019-era defaults). Plists with CDATA sections now parse.
 - Syntax test runner: `hl_syntax::syntax_test` (header, `^` / `<-` assertions, selector check; columns past a line's end continue on the next line, as in Sublime) and `examples/syntax_tests.rs`. Result: **246 / 247 files, 622119 / 622120 asserted columns**. The one failure is a single column in Markdown (link reference definition followed by a blank line). CI: `.github/workflows/syntax.yml` checks out the pinned Packages commit and fails below 246 files.
-- Not yet: the editor's incremental highlighter still uses `parse_line` (branches resolve within a line); moving it to deferred parsing needs checkpoints that carry pending lines.
+- The editor's incremental highlighter used `parse_line` (branches resolved within a line) until Wave G2.
+
+**Wave G2: branch points across lines in the editor (done)**
+- `hl_syntax::Highlighter` parses with `parse_line_deferred`: a checkpoint at line `N` pairs the parse state after lines `< N` (held-back lines included) with the highlight state at the first line not yet returned, so resuming emits from there; the end of the buffer flushes with `finish`. `highlight_lines`, `revalidate`, `scope_at`, `scope_ranges` and the symbol scan share this path (`replay` for the read-only ones), so the editor, `scope_at` and the syntax test runner agree.
+- Example: `const f = (a,` / `b) => a + b;` in JavaScript now highlights `a` and `b` as parameters (they were a parenthesised group before).
+- An edit can recolour up to 128 lines before it (a `fail` rewinding to an earlier branch point): `Highlighter::first_affected_line`; the UI span cache marks those lines stale (they keep their spans until the worker confirms them).
+- Tests: cross-line branches, an edit recolouring the line above it (highlighter and worker cache), and 200 random edits on a branch-heavy JavaScript file compared with a fresh highlighter.
+- Performance (release, ignored benchmarks): Rust 50k lines unchanged (≈16 lines/ms full parse, 1.8 ms edit + revalidate); JavaScript 35k lines with many branch points 5× faster than before (3.4 s vs 17.9 s full parse, 9.7 ms vs 18 ms edit + revalidate, 10.8 ms vs 47 ms for 60 visible lines).
 
 ### Working method
 - Sonnet subagents build crates and features; Haiku does config, docs and small fixes; the lead writes interface-heavy code (`hl-ui`, shared types) and reviews every hand-back with tests, snapshots and spot reads.

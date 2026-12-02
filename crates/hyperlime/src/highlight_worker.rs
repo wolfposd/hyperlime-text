@@ -30,9 +30,11 @@
 //!   late answer for an older text.
 //! * Edits send a fresh snapshot plus the line invalidation. Replies for any
 //!   other epoch/version are dropped. Meanwhile the cache is *mapped*
-//!   through the edit: lines before it stay valid, an edit inside one line
-//!   adjusts that line's span offsets, later lines shift; everything from the
-//!   edit on is marked not fresh until the worker confirms it.
+//!   through the edit: lines before it keep their spans, an edit inside one
+//!   line adjusts that line's span offsets, later lines shift; everything
+//!   from the edit on, and the lines a branch point rewind could reach before
+//!   it ([`Highlighter::first_affected_line`]), is marked not fresh until the
+//!   worker confirms it.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -442,6 +444,15 @@ impl Highlights {
     }
 
     fn map_cache(&mut self, line: usize, delta: isize, simple: Option<LineEdit>) {
+        // A `fail` on the edited line may rewind to a branch point on an
+        // earlier line: those lines keep their spans until the worker
+        // confirms them.
+        for (_, c) in self
+            .lines
+            .range_mut(Highlighter::first_affected_line(line)..line)
+        {
+            c.fresh = false;
+        }
         let mut tail = self.lines.split_off(&line);
         let first = tail.remove(&line);
         if let (Some(c), Some(e)) = (first, simple) {
@@ -661,6 +672,31 @@ mod tests {
             s.push_str(&format!("def f{i}(x):\n    return x + {i}  # c\n"));
         }
         s
+    }
+
+    #[test]
+    fn an_edit_refreshes_lines_a_branch_point_reaches_back_to() {
+        let syn = Syntaxes::with_defaults();
+        let scheme = ColorScheme::default_dark();
+        let id = syn.by_name("JavaScript").expect("js");
+        let mut buf = Buffer::from_str("const g = (a,\n  b);\nlet z = 1;\n");
+        let mut hs = Highlights::new(&syn, id, &scheme, buf.snapshot());
+        let n = buf.line_count();
+        hs.spans(0..n, n);
+        assert!(hs.wait_visible(WAIT));
+        let before = hs.cached_line(0).to_vec();
+        // ` => a` on line 1 makes line 0's group the arrow function's
+        // parameters: line 0 is refreshed although the edit is below it.
+        let at = buf.line_region(1).a + "  b)".len();
+        edit(&mut buf, &mut hs, Region::point(at), " => a");
+        // Only line 0 is visible: it must still be asked for again.
+        let n = buf.line_count();
+        hs.spans(0..1, n);
+        assert!(!hs.visible_is_fresh(), "line 0 is stale after the edit");
+        assert!(hs.wait_visible(WAIT));
+        let after = hs.spans(0..1, n);
+        assert_ne!(after[0], before);
+        assert_eq!(after, fresh_spans(&syn, id, &scheme, &buf, 0..1));
     }
 
     #[test]

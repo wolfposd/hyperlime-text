@@ -394,3 +394,154 @@ fn scope_ranges_tiles_lines_and_matches_per_line() {
     // Clamped range.
     assert!(h.scope_ranges(&buf, 100..200).is_empty());
 }
+
+fn js(e: &Env) -> hl_syntax::SyntaxId {
+    e.syntaxes.by_name("JavaScript").unwrap()
+}
+
+/// The scope of the first `word` on `line`.
+fn scope_of(h: &Highlighter, buf: &Buffer, line: usize, word: &str) -> String {
+    let col = line_text(buf, line).find(word).expect("word on line");
+    h.scope_at(buf, buf.line_region(line).a + col).unwrap()
+}
+
+#[test]
+fn branch_points_resolve_across_lines() {
+    let e = env();
+    // `(a,` is a parenthesised group or arrow function parameters: the
+    // JavaScript syntax decides at `=>`, a line later.
+    let buf = Buffer::from_str("const f = (a,\n  b) => a + b;\nconst g = (a,\n  b);\n");
+    let mut h = Highlighter::new(&e.syntaxes, js(&e), &e.scheme);
+    assert!(scope_of(&h, &buf, 0, "a").contains("variable.parameter"));
+    assert!(scope_of(&h, &buf, 1, "b").contains("variable.parameter"));
+    assert!(scope_of(&h, &buf, 2, "a").contains("meta.group"));
+    // Spans agree with the scopes: the parameters share a colour that the
+    // group's `a` does not have.
+    let spans = h.highlight_lines(&buf, 0..buf.line_count());
+    let style_at = |line: usize, word: &str| {
+        let col = line_text(&buf, line).find(word).unwrap();
+        spans[line]
+            .iter()
+            .find(|s| s.start <= col && col < s.end)
+            .unwrap()
+            .style
+    };
+    assert_eq!(style_at(0, "a"), style_at(1, "b"));
+    assert_ne!(style_at(0, "a"), style_at(2, "a"));
+    // Asked line by line from a fresh highlighter, the first line already
+    // knows (the parser reads ahead to settle the branch).
+    let first = fresh_js(&e, &buf, 0..1);
+    assert_eq!(first[0], spans[0]);
+}
+
+fn fresh_js(e: &Env, buf: &Buffer, range: std::ops::Range<usize>) -> Vec<Vec<StyledSpan>> {
+    Highlighter::new(&e.syntaxes, js(e), &e.scheme).highlight_lines(buf, range)
+}
+
+#[test]
+fn an_edit_can_rehighlight_lines_before_it() {
+    let e = env();
+    let mut buf = Buffer::from_str("const g = (a,\n  b);\nlet z = 1;\n");
+    let mut h = Highlighter::new(&e.syntaxes, js(&e), &e.scheme);
+    let before = h.highlight_lines(&buf, 0..buf.line_count());
+    assert!(scope_of(&h, &buf, 0, "a").contains("meta.group"));
+    // Typing ` => a` on line 1 turns line 0's group into parameters.
+    let at = buf.line_region(1).a + "  b)".len();
+    let change = buf.insert(at, " => a");
+    h.edit(&change, &buf);
+    assert!(Highlighter::first_affected_line(1) == 0);
+    let n = buf.line_count();
+    let after = h.highlight_lines(&buf, 0..n);
+    assert_ne!(
+        after[0], before[0],
+        "line 0 changes with the edit on line 1"
+    );
+    assert_eq!(after, fresh_js(&e, &buf, 0..n));
+    assert!(scope_of(&h, &buf, 0, "a").contains("variable.parameter"));
+}
+
+#[test]
+fn random_edits_with_branch_points_match_fresh_highlighting() {
+    let e = env();
+    let mut text = String::new();
+    for i in 0..40 {
+        text.push_str(&format!(
+            "const f{i} = (a,\n  b{i}) => a + b{i};\nconst g{i} = (x,\n  y{i});\nfunction h{i}(p) {{ return p; }}\n"
+        ));
+    }
+    let mut buf = Buffer::from_str(&text);
+    let mut h = Highlighter::new(&e.syntaxes, js(&e), &e.scheme);
+    let mut rng = Rng(11);
+    let snippets = [
+        "=>", " => x", "(", ")", "\n", ",\n", "/*", "*/", "`", "{", "}",
+    ];
+    h.highlight_lines(&buf, 0..buf.line_count());
+    for step in 0..200 {
+        let len = buf.len();
+        let change = if rng.next(3) == 0 && len > 10 {
+            let a = rng.next(len);
+            let b = (a + rng.next(20)).min(len);
+            buf.erase(hl_text::Region::new(a, b))
+        } else {
+            let pos = rng.next(len + 1);
+            buf.insert(pos, snippets[rng.next(snippets.len())])
+        };
+        h.edit(&change, &buf);
+        let n = buf.line_count();
+        match rng.next(3) {
+            0 => {
+                h.revalidate(&buf);
+            }
+            1 => {
+                let a = rng.next(n);
+                let b = (a + 1 + rng.next(30)).min(n);
+                assert_eq!(
+                    h.highlight_lines(&buf, a..b),
+                    fresh_js(&e, &buf, a..b),
+                    "step {step} range {a}..{b}"
+                );
+            }
+            _ => {}
+        }
+        if step % 20 == 0 {
+            assert_eq!(
+                h.highlight_lines(&buf, 0..n),
+                fresh_js(&e, &buf, 0..n),
+                "step {step} full"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "perf; run with --release -- --ignored --nocapture"]
+fn perf_javascript_branch_points() {
+    let e = env();
+    let mut text = String::new();
+    for i in 0..5000 {
+        text.push_str(&format!(
+            "const f{i} = (a,\n  b) => a + b * {i};\nconst g{i} = (x, y) => ({{ x, y }});\nlet v{i} = (f{i}(1,\n  2), g{i});\nfunction h{i}(p = () => 1) {{ return p() + `t${{{i}}}`; }}\n\n"
+        ));
+    }
+    let mut buf = Buffer::from_str(&text);
+    let n = buf.line_count();
+    let mut h = Highlighter::new(&e.syntaxes, js(&e), &e.scheme);
+    let t = std::time::Instant::now();
+    let spans = h.highlight_lines(&buf, 0..n);
+    let full = t.elapsed();
+    assert_eq!(spans.len(), n);
+    let at = buf.line_region(n / 2).a;
+    let change = buf.insert(at, "x");
+    h.edit(&change, &buf);
+    let t = std::time::Instant::now();
+    let r = h.revalidate(&buf);
+    let revalidate = t.elapsed();
+    let t = std::time::Instant::now();
+    let visible = h.highlight_lines(&buf, n / 2..n / 2 + 60);
+    let visible_t = t.elapsed();
+    assert_eq!(visible.len(), 60);
+    eprintln!(
+        "PERF-JS lines={n} full={full:?} ({} lines/ms) edit-revalidate={revalidate:?} ({r:?}) visible-60-lines={visible_t:?}",
+        n as u128 / full.as_millis().max(1)
+    );
+}

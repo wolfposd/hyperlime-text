@@ -17,6 +17,21 @@
 //! valid and parsing can stop. That is the convergence rule: editing inside
 //! a function re-parses a few lines, opening a block comment re-parses to
 //! the end of the file.
+//!
+//! # Branch points
+//!
+//! Lines are parsed with [`ParseState::parse_line_deferred`], so a `fail`
+//! can rewind to a `branch_point` on an earlier line, as in Sublime. While a
+//! branch point could still rewind, the parser holds lines back (at most
+//! [`MAX_BACKTRACK_LINES`]) and returns their scope operations once they are
+//! final. A checkpoint at line `N` therefore pairs the parse state after
+//! feeding lines `< N` (held-back lines included) with the highlight state
+//! at the first line *not yet returned*; resuming from it returns lines from
+//! there on. At the end of the buffer the held-back lines are flushed with
+//! [`ParseState::finish`]. Because of rewinds, an edit can change the
+//! highlighting of up to [`MAX_BACKTRACK_LINES`] lines *before* it (callers
+//! caching spans should treat those as stale, see
+//! [`Highlighter::first_affected_line`]).
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -26,7 +41,7 @@ use hl_buffer::LineSource;
 use hl_style::{Rgba, StyledSpan};
 use hl_text::Change;
 use syntect::highlighting as sh;
-use syntect::parsing::{ParseState, ScopeStack};
+use syntect::parsing::{LineOps, MAX_BACKTRACK_LINES, ParseState, ScopeStack};
 
 use crate::scheme::{ColorScheme, convert_style};
 use crate::selector::Selector;
@@ -223,9 +238,10 @@ impl Highlighter {
         self.drive(buffer, start..end, end, false).0
     }
 
-    /// Core loop: parse from the nearest trusted checkpoint up to `end`
-    /// (exclusive), collecting spans for lines in `collect`. Returns the
-    /// spans and whether it stopped on convergence.
+    /// Core loop: feed lines from the nearest trusted checkpoint up to `end`
+    /// (exclusive) and on until every line of `collect` was returned, and
+    /// collect the spans of the lines in `collect`. Returns the spans and
+    /// whether it stopped on convergence.
     fn drive(
         &mut self,
         buf: &dyn LineSource,
@@ -236,28 +252,41 @@ impl Highlighter {
         let theme = self.theme.clone();
         let syntaxes = self.syntaxes.clone();
         let hl = sh::Highlighter::new(&theme);
+        let n = buf.line_count();
         let mut out = Vec::with_capacity(collect.len());
 
         let (mut last_key, cp) = self.nearest(collect.start.min(self.clean_until));
         let (mut parse, mut hs) = (cp.parse.clone(), cp.hl.clone());
+        // `line`: the next line to feed; `next_out`: the next line the
+        // parser will return (`line` minus the lines held back).
         let mut line = last_key;
+        let mut next_out = line - parse.pending_lines();
         let mut converged = false;
 
-        while line < end {
-            // Parse this line.
-            let region = buf.full_line_region(line);
-            let mut text = buf.substr(region);
-            let had_newline = text.ends_with('\n');
-            if !had_newline {
-                text.push('\n');
+        // Hands the returned lines' ops to the highlight state, keeping the
+        // spans of the lines in `collect`.
+        let emit = |this: &Self,
+                    ready: Vec<LineOps>,
+                    next_out: &mut usize,
+                    hs: &mut sh::HighlightState,
+                    out: &mut Vec<Vec<StyledSpan>>| {
+            for ops in ready {
+                let l = *next_out;
+                let text = line_text(buf, l);
+                if collect.contains(&l) {
+                    out.push(this.spans_for(&text, &ops, hs, &hl));
+                } else {
+                    for _ in sh::RangedHighlightIterator::new(hs, &ops, &text, &hl) {}
+                }
+                *next_out += 1;
             }
-            let ops = parse.parse_line(&text, syntaxes.set()).unwrap_or_default();
+        };
+
+        while line < n && (line < end || next_out < collect.end) {
+            let text = line_text(buf, line);
+            let ready = feed(&mut parse, &text, syntaxes.set(), line + 1 - next_out);
             self.lines_parsed += 1;
-            if line >= collect.start && line < collect.end {
-                out.push(self.spans_for(&text, &ops, &mut hs, &hl));
-            } else {
-                for _ in sh::RangedHighlightIterator::new(&mut hs, &ops, &text, &hl) {}
-            }
+            emit(self, ready, &mut next_out, &mut hs, &mut out);
             line += 1;
 
             // `line` now has a known start state; update checkpoints.
@@ -279,6 +308,7 @@ impl Highlighter {
                                 hs = cp.hl.clone();
                                 line = k;
                                 last_key = k;
+                                next_out = k - parse.pending_lines();
                             }
                             continue;
                         }
@@ -323,25 +353,64 @@ impl Highlighter {
                 }
             }
         }
+        // End of the buffer: the held-back lines are final as they are.
+        if line >= n && next_out < collect.end && !converged {
+            let held = parse.clone().finish();
+            emit(self, held, &mut next_out, &mut hs, &mut out);
+        }
         (out, converged)
     }
 
-    /// Parse state and scope path at the start of `line`, from the nearest
-    /// trusted checkpoint (nothing is cached).
-    fn state_at(&self, buf: &dyn LineSource, line: usize) -> (ParseState, ScopeStack) {
-        let (key, cp) = self.nearest(line.min(self.clean_until));
+    /// The first line whose highlighting an edit of `line` may change: a
+    /// `fail` on the edited line can rewind to a branch point up to
+    /// [`MAX_BACKTRACK_LINES`] lines earlier. Callers that cache spans
+    /// should refresh from here (the highlighter's own checkpoints need
+    /// nothing).
+    pub fn first_affected_line(line: usize) -> usize {
+        line.saturating_sub(MAX_BACKTRACK_LINES)
+    }
+
+    /// Feeds lines from the trusted checkpoint before `lines.start` and calls
+    /// `f(line, text, ops, path)` for each line of `lines` (clamped to the
+    /// buffer) once its ops are final, in order; `path` is the scope stack
+    /// at the line's start. Nothing is cached.
+    fn replay(
+        &self,
+        buf: &dyn LineSource,
+        lines: Range<usize>,
+        mut f: impl FnMut(usize, &str, &LineOps, &ScopeStack),
+    ) {
+        let n = buf.line_count();
+        let end = lines.end.min(n);
+        if lines.start >= end {
+            return;
+        }
+        let (key, cp) = self.nearest(lines.start.min(self.clean_until));
         let mut parse = cp.parse.clone();
         let mut path = cp.hl.path.clone();
-        for l in key..line {
-            let text = line_text(buf, l);
-            for (_, op) in parse
-                .parse_line(&text, self.syntaxes.set())
-                .unwrap_or_default()
-            {
-                let _ = path.apply(&op);
+        let mut line = key;
+        let mut next_out = line - parse.pending_lines();
+        let mut give = |ready: Vec<LineOps>, next_out: &mut usize, path: &mut ScopeStack| {
+            for ops in ready {
+                let l = *next_out;
+                if l >= lines.start && l < end {
+                    f(l, &line_text(buf, l), &ops, path);
+                }
+                for (_, op) in &ops {
+                    let _ = path.apply(op);
+                }
+                *next_out += 1;
             }
+        };
+        while next_out < end && line < n {
+            let text = line_text(buf, line);
+            let ready = feed(&mut parse, &text, self.syntaxes.set(), line + 1 - next_out);
+            give(ready, &mut next_out, &mut path);
+            line += 1;
         }
-        (parse, path)
+        if next_out < end {
+            give(parse.finish(), &mut next_out, &mut path);
+        }
     }
 
     /// Streams the scope segments of `lines` (clamped to the buffer):
@@ -353,28 +422,20 @@ impl Highlighter {
         lines: Range<usize>,
         mut f: impl FnMut(usize, &str, Range<usize>, &ScopeStack),
     ) {
-        let end = lines.end.min(buf.line_count());
-        if lines.start >= end {
-            return;
-        }
-        let (mut parse, mut path) = self.state_at(buf, lines.start);
-        for line in lines.start..end {
-            let text = line_text(buf, line);
-            let ops = parse
-                .parse_line(&text, self.syntaxes.set())
-                .unwrap_or_default();
+        self.replay(buf, lines, |line, text, ops, start| {
+            let mut path = start.clone();
             let mut prev = 0;
-            for (idx, op) in &ops {
+            for (idx, op) in ops {
                 if *idx > prev {
-                    f(line, &text, prev..*idx, &path);
+                    f(line, text, prev..*idx, &path);
                     prev = *idx;
                 }
                 let _ = path.apply(op);
             }
             if prev < text.len() {
-                f(line, &text, prev..text.len(), &path);
+                f(line, text, prev..text.len(), &path);
             }
-        }
+        });
     }
 
     /// The scope of the character at `point`, as Sublime's space-separated
@@ -394,17 +455,18 @@ impl Highlighter {
             return None;
         }
         let byte = text.char_indices().nth(col).map_or(text.len(), |(b, _)| b);
-        let (mut parse, mut path) = self.state_at(buf, line);
-        for (idx, op) in parse
-            .parse_line(&text, self.syntaxes.set())
-            .unwrap_or_default()
-        {
-            if idx > byte {
-                break;
+        let mut scope = None;
+        self.replay(buf, line..line + 1, |_, _, ops, start| {
+            let mut path = start.clone();
+            for (idx, op) in ops {
+                if *idx > byte {
+                    break;
+                }
+                let _ = path.apply(op);
             }
-            let _ = path.apply(&op);
-        }
-        Some(scope_string(&path))
+            scope = Some(scope_string(&path));
+        });
+        scope
     }
 
     /// The scopes of `line` as `(char range relative to the line start, scope
@@ -498,6 +560,26 @@ impl Highlighter {
 }
 
 /// Line `line` with a trailing `\n` (added if the buffer's last line has none).
+/// Feeds `text` to `parse` and returns the lines that became final. On a
+/// parse error (a broken syntax) every held-back line is given up as it is,
+/// padded with empty ops to the `unreturned` lines fed so far (this one
+/// included), so line numbering stays in step.
+fn feed(
+    parse: &mut ParseState,
+    text: &str,
+    set: &syntect::parsing::SyntaxSet,
+    unreturned: usize,
+) -> Vec<LineOps> {
+    match parse.parse_line_deferred(text, set) {
+        Ok(ready) => ready,
+        Err(_) => {
+            let mut held = parse.finish();
+            held.resize(unreturned, Vec::new());
+            held
+        }
+    }
+}
+
 pub(crate) fn line_text(buf: &dyn LineSource, line: usize) -> String {
     let mut t = buf.substr(buf.full_line_region(line));
     if !t.ends_with('\n') {
