@@ -77,3 +77,93 @@ mod tests {
         shuffle(&mut empty);
     }
 }
+
+/// What [`detect_indentation`] found: spaces (with the indent width) or
+/// tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Indentation {
+    /// Indented with tabs.
+    Tabs,
+    /// Indented with this many spaces per level.
+    Spaces(usize),
+}
+
+/// Guesses the indentation of `text` from its first `max_lines` lines:
+/// tabs if more lines start with a tab than with spaces, else the most
+/// common positive step (2, 3, 4 or 8) between the space indents of
+/// consecutive non-blank lines. Lines starting with spaces and then `*`
+/// (block comment bodies) are ignored. `None` if nothing is indented.
+pub fn detect_indentation<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    max_lines: usize,
+) -> Option<Indentation> {
+    let (mut tabs, mut spaces) = (0usize, 0usize);
+    let mut steps = [0usize; 9];
+    let mut prev = 0usize;
+    for line in lines.into_iter().take(max_lines) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with('\t') {
+            tabs += 1;
+            continue;
+        }
+        let n = line.len() - line.trim_start_matches(' ').len();
+        if n > 0 && line[n..].starts_with('*') {
+            continue;
+        }
+        if n > 0 {
+            spaces += 1;
+        }
+        if n > prev
+            && let Some(s) = steps.get_mut(n - prev)
+        {
+            *s += 1;
+        }
+        prev = n;
+    }
+    if tabs == 0 && spaces == 0 {
+        return None;
+    }
+    if tabs > spaces {
+        return Some(Indentation::Tabs);
+    }
+    // The most common step, preferring the larger on ties (4 over 2 when a
+    // file uses both equally means nested 2s are rarer than plain 4s).
+    let best = [2usize, 3, 4, 8]
+        .into_iter()
+        .max_by_key(|&w| (steps[w], w))
+        .filter(|&w| steps[w] > 0)?;
+    Some(Indentation::Spaces(best))
+}
+
+#[cfg(test)]
+mod detect_tests {
+    use super::*;
+
+    #[test]
+    fn detects_tabs_and_space_widths() {
+        let two = "fn a() {\n  if x {\n    y();\n  }\n}\n";
+        assert_eq!(
+            detect_indentation(two.lines(), 100),
+            Some(Indentation::Spaces(2))
+        );
+        let four = "a:\n    b\n    c\n        d\n";
+        assert_eq!(
+            detect_indentation(four.lines(), 100),
+            Some(Indentation::Spaces(4))
+        );
+        let tabs = "a\n\tb\n\t\tc\n  odd\n";
+        assert_eq!(
+            detect_indentation(tabs.lines(), 100),
+            Some(Indentation::Tabs)
+        );
+        assert_eq!(detect_indentation("flat\ntext\n".lines(), 100), None);
+        // Block comment bodies (" * ...") don't count as a 1-space indent.
+        let doc = "/**\n * hi\n */\nfn f() {\n    x\n}\n";
+        assert_eq!(
+            detect_indentation(doc.lines(), 100),
+            Some(Indentation::Spaces(4))
+        );
+    }
+}

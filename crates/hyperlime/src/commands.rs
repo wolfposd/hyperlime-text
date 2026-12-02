@@ -275,6 +275,7 @@ pub const EXT_COMMANDS: &[&str] = &[
     "set_file_type",
     "expand_tabs",
     "unexpand_tabs",
+    "detect_indentation",
     "toggle_full_screen",
     "toggle_distraction_free",
     "about",

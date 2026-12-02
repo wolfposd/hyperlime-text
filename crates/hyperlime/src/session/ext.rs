@@ -35,6 +35,16 @@ impl Session {
             "expand_tabs" => self.convert_indentation(args, true),
             "unexpand_tabs" => self.convert_indentation(args, false),
             "toggle_full_screen" => self.app_requests.push(AppRequest::ToggleFullScreen),
+            "detect_indentation" => {
+                use hl_view::transform::Indentation;
+                let msg = match self.doc.detect_indentation() {
+                    Some(Indentation::Tabs) => "Indentation: tabs".to_owned(),
+                    Some(Indentation::Spaces(n)) => format!("Indentation: {n} spaces"),
+                    None => "No indentation found".to_owned(),
+                };
+                self.sync_settings();
+                self.messages.push(msg);
+            }
             "toggle_distraction_free" => {
                 // Full screen without the sidebar, minimap and status bar;
                 // toggling again restores what was shown.

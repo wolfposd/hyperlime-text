@@ -372,7 +372,8 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
   - done: `trim_trailing_white_space_on_save` and `ensure_newline_at_eof_on_save`;
   - fixed: gutter icons of empty or undrawn regions were never shown;
   - done: every command the default keymap names is now registered (a test enforces it): `find_under`, `find_under_prev`, `find_all_under`, `jump_back` / `jump_forward` (jumps: tab switches and caret moves of 10+ lines without an edit), `next_view_in_stack` / `prev_view_in_stack` (MRU walk), `paste_and_indent`, `paste_from_history`, `reopen_last_file`, `show_scope_name` (status message for now), `toggle_distraction_free` (full screen without sidebar, minimap, status bar), `wrap_lines` (width from `rulers`, then `wrap_width`, then 78);
-  - not yet: `detect_indentation`, `convert_indentation`, `reindent`; the tab bar stays visible in distraction free mode.
+  - done: `detect_indentation` (command, and on open while the `detect_indentation` setting is on, the default): tabs vs spaces and the space width from the first 1000 lines;
+  - not yet: `reindent`; the tab bar stays visible in distraction free mode; `show_scope_name` as a popup.
 - `HtmlSheet`; `<img>` in minihtml (texture draw).
 - INLINE phantoms, which shift the text on their line.
 - A compatibility suite in CI: Package Control, LSP, GitGutter, SublimeLinter, Emmet, A File Icon and Terminus against the host, with a pass rate.

@@ -2929,6 +2929,28 @@ mod tests {
     }
 
     #[test]
+    fn indentation_is_detected_on_open_and_on_request() {
+        let f = fx_with(Some("a {\n  b {\n    c\n  }\n}\n"));
+        let st = f.s.doc.settings().unwrap();
+        assert_eq!(st.get_u64("tab_size", 0), 2);
+        assert!(st.get_bool("translate_tabs_to_spaces", false));
+        // Off when the setting says so; the command still works.
+        let mut f = fx();
+        f.s.run_command("insert", &json!({"characters": "x\n\ty\n"}));
+        f.s.run_command("detect_indentation", &Value::Null);
+        assert!(
+            !f.s.doc
+                .settings()
+                .unwrap()
+                .get_bool("translate_tabs_to_spaces", true)
+        );
+        assert_eq!(
+            f.s.take_messages().last().map(String::as_str),
+            Some("Indentation: tabs")
+        );
+    }
+
+    #[test]
     fn bookmarks_toggle_navigate_and_clear() {
         let mut f = fx();
         f.s.run_command("insert", &json!({"characters": "a\nb\nc\nd"}));

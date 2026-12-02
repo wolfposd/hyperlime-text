@@ -239,6 +239,8 @@ impl std::fmt::Debug for Document {
     }
 }
 
+/// Lines `detect_indentation` looks at.
+const DETECT_INDENT_LINES: usize = 1000;
 impl Document {
     /// An empty untitled document.
     pub fn untitled(syntaxes: Arc<Syntaxes>, scheme: ColorScheme) -> Self {
@@ -432,8 +434,41 @@ impl Document {
     /// document's syntax name) and applies it to the view.
     pub fn attach_settings(&mut self, settings: hl_settings::ViewSettings) {
         settings.set_syntax(Some(self.syntax_name()));
+        let first = self.settings.is_none();
         self.settings = Some(settings);
+        if first
+            && self
+                .settings
+                .as_ref()
+                .is_some_and(|s| s.get_bool("detect_indentation", true))
+        {
+            self.detect_indentation();
+        }
         self.apply_settings();
+    }
+
+    /// `detect_indentation`: sets `translate_tabs_to_spaces` and `tab_size`
+    /// (view level) from the text's indentation. Returns what was found;
+    /// `None` (nothing indented) changes nothing.
+    pub fn detect_indentation(&mut self) -> Option<hl_view::transform::Indentation> {
+        use hl_view::transform::Indentation;
+        let text = {
+            let buf = self.view.buffer();
+            let lines = buf.line_count().min(DETECT_INDENT_LINES);
+            let end = buf.line_region(lines.saturating_sub(1)).b;
+            buf.substr(Region::new(0, end))
+        };
+        let found = hl_view::transform::detect_indentation(text.lines(), DETECT_INDENT_LINES)?;
+        let st = self.settings.as_ref()?;
+        match found {
+            Indentation::Tabs => st.set("translate_tabs_to_spaces", Value::Bool(false)),
+            Indentation::Spaces(n) => {
+                st.set("translate_tabs_to_spaces", Value::Bool(true));
+                st.set("tab_size", Value::from(n as u64));
+            }
+        }
+        self.apply_settings();
+        Some(found)
     }
 
     /// Copies the resolved settings into the editing model and the
