@@ -272,6 +272,86 @@ class EventTests(HostTestCase):
             "window_id": 1, "name": "else", "args": None}))
 
 
+COMPLETIONS = '''
+import sublime, sublime_plugin
+
+LISTS = []
+
+class First(sublime_plugin.EventListener):
+    def on_query_completions(self, view, prefix, locations):
+        if prefix == "none":
+            return None
+        if prefix == "boom":
+            raise ValueError("boom")
+        if prefix == "late":
+            c = sublime.CompletionList()
+            LISTS.append(c)
+            return c
+        return (["plain", ["pair\\tAnno", "pair($1)"],
+                 sublime.CompletionItem.command_completion("cmd", "insert", {"characters": "x"}),
+                 sublime.CompletionItem("kp", completion="!", kind=sublime.KIND_FUNCTION,
+                                        flags=sublime.COMPLETION_FLAG_KEEP_PREFIX),
+                 42],
+                sublime.INHIBIT_WORD_COMPLETIONS)
+
+class Second(sublime_plugin.ViewEventListener):
+    def on_query_completions(self, prefix, locations):
+        if prefix in ("none", "boom", "late"):
+            return None
+        return sublime.CompletionList(["v%d" % locations[0]], sublime.INHIBIT_REORDER)
+'''
+
+
+class CompletionTests(HostTestCase):
+    def setUp(self):
+        super().setUp()
+        self.write("Comp/comp.py", COMPLETIONS)
+        self.v = self.editor.add_view("text")
+        self.load()
+        self.mod = __import__("Comp.comp", fromlist=["LISTS"])
+
+    def q(self, prefix, qid=7):
+        return self.host.handle_request("event.query_completions", {
+            "view_id": self.v, "prefix": prefix, "locations": [3], "query_id": qid})
+
+    def test_hook_is_reported(self):
+        self.assertIn("on_query_completions", sublime_plugin.listener_hooks())
+
+    def test_items_and_flags(self):
+        r = self.q("p")
+        self.assertEqual(r["pending"], 0)
+        self.assertEqual(r["flags"], sublime.INHIBIT_WORD_COMPLETIONS | sublime.INHIBIT_REORDER)
+        items = r["items"]
+        self.assertEqual([i["trigger"] for i in items], ["plain", "pair", "cmd", "kp", "v3"])
+        self.assertEqual(items[0]["format"], sublime.COMPLETION_FORMAT_TEXT)
+        self.assertEqual(items[0]["completion"], "plain")
+        self.assertEqual(items[1]["annotation"], "Anno")
+        self.assertEqual(items[1]["completion"], "pair($1)")
+        self.assertEqual(items[1]["format"], sublime.COMPLETION_FORMAT_SNIPPET)
+        self.assertEqual(items[2]["format"], sublime.COMPLETION_FORMAT_COMMAND)
+        self.assertEqual(items[2]["completion"], 'insert {"characters": "x"}')
+        self.assertEqual(items[3]["kind"], [sublime.KIND_ID_FUNCTION, "", ""])
+        self.assertEqual(items[3]["flags"], sublime.COMPLETION_FLAG_KEEP_PREFIX)
+
+    def test_nobody_answers(self):
+        self.assertIsNone(self.q("none"))
+        self.assertIsNone(self.q("boom"))  # the error is logged, not raised
+
+    def test_late_list_sends_an_update(self):
+        r = self.q("late", qid=11)
+        self.assertEqual(r, {"items": [], "flags": 0, "pending": 1})
+        self.mod.LISTS[-1].set_completions(["later"], sublime.INHIBIT_EXPLICIT_COMPLETIONS)
+        ups = [p for m, p in self.editor.notifications if m == "completions.update"]
+        self.assertEqual(len(ups), 1)
+        self.assertEqual(ups[0]["query_id"], 11)
+        self.assertEqual(ups[0]["flags"], sublime.INHIBIT_EXPLICIT_COMPLETIONS)
+        self.assertEqual([i["trigger"] for i in ups[0]["items"]], ["later"])
+        # A second set_completions is not sent again.
+        self.mod.LISTS[-1].set_completions(["again"])
+        ups = [p for m, p in self.editor.notifications if m == "completions.update"]
+        self.assertEqual(len(ups), 1)
+
+
 class LoadingTests(HostTestCase):
     def test_relative_import_and_hooks_order(self):
         self.write("Pkg/helpers.py", "VALUE = 41\n")

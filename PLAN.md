@@ -350,8 +350,15 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
 - `show_input_panel` still returns 0: the input field is an `hl-ui`
   `TextLine`, not a Document, so there is no view id for it yet.
 
-**Wave F4: next (finish Phase 3)**
-- Completions: `on_query_completions`, `CompletionItem` (kinds, details, annotations) and `CompletionList`, merged into the completion popup.
+**Wave F4: in progress (finish Phase 3)**
+- Completions (done):
+  - `event.query_completions` (200 ms, read-only view access) when the popup opens or refreshes; every listener's list, `(items, flags)` pair or `CompletionList` is merged, plugin items first among equal triggers;
+  - `CompletionItem` text, snippet and command formats, `COMPLETION_FLAG_KEEP_PREFIX`, kinds (by name) and annotations; legacy `[trigger\tannotation, snippet]` pairs and plain strings;
+  - list flags `INHIBIT_WORD_COMPLETIONS`, `INHIBIT_EXPLICIT_COMPLETIONS`, `INHIBIT_REORDER`;
+  - a `CompletionList` filled later arrives as `completions.update` and is merged while the caret and prefix stay put;
+  - the `auto_complete_triggers` setting (`characters` + `selector`) opens the popup; explicit `auto_complete` works with an empty prefix;
+  - `view.is_auto_complete_visible`;
+  - not yet: kind letters and `details` drawn in the popup; `auto_complete_selector`.
 - Our own versions of the Default package's Python commands: `side_bar`, `transform`, `kill_ring`, `indentation` and others.
 - `HtmlSheet` and the quick-panel kinds and annotations not drawn yet; `<img>` in minihtml (texture draw).
 - INLINE phantoms, which shift the text on their line.

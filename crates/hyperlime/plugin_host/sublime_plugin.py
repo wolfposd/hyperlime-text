@@ -941,6 +941,109 @@ def query_context(view_id, key, operator, operand, match_all):
     return None
 
 
+def _kind_json(kind):
+    try:
+        k = list(kind)
+        return [int(k[0]), str(k[1]), str(k[2])]
+    except Exception:
+        return [sublime.KIND_ID_AMBIGUOUS, "", ""]
+
+
+def _completion_json(item):
+    """One completion as the editor's ``{trigger, annotation, completion,
+    format, kind, details, flags}``, or None if it is not one.
+
+    Accepts a ``CompletionItem``, a plain string (inserted as text) and the
+    legacy ``[trigger, contents]`` pair (contents is a snippet; a tab in the
+    trigger separates the annotation)."""
+    if isinstance(item, sublime.CompletionItem):
+        return {"trigger": str(item.trigger), "annotation": str(item.annotation or ""),
+                "completion": str(item.completion or item.trigger),
+                "format": int(item.completion_format or 0),
+                "kind": _kind_json(item.kind), "details": str(item.details or ""),
+                "flags": int(item.flags or 0)}
+    if isinstance(item, str):
+        trigger, contents, fmt = item, item, sublime.COMPLETION_FORMAT_TEXT
+    elif isinstance(item, (list, tuple)) and len(item) == 2:
+        trigger, contents = str(item[0]), str(item[1])
+        fmt = sublime.COMPLETION_FORMAT_SNIPPET
+    else:
+        return None
+    annotation = ""
+    if "\t" in trigger:
+        trigger, annotation = trigger.split("\t", 1)
+    if isinstance(item, str):
+        contents = trigger
+    return {"trigger": trigger, "annotation": annotation, "completion": contents,
+            "format": fmt, "kind": _kind_json(sublime.KIND_AMBIGUOUS), "details": "",
+            "flags": 0}
+
+
+def _completions_json(items):
+    out = []
+    for it in items or ():
+        j = _completion_json(it)
+        if j is not None:
+            out.append(j)
+    return out
+
+
+def query_completions(view_id, prefix, locations, query_id):
+    """Run ``on_query_completions`` on every listener of the view.
+
+    Answers ``{"items": [...], "flags": int, "pending": int}``: the items and
+    OR-ed flags of the lists that are ready, and how many ``CompletionList``s
+    are still empty. Each of those sends ``completions.update``
+    ``{"query_id", "items", "flags"}`` when its ``set_completions`` is called.
+    None if no listener offered anything."""
+    view = sublime.View(view_id)
+    locations = list(locations or [])
+    results = []
+    for _, _, inst in _event_listeners:
+        fn = getattr(inst, "on_query_completions", None)
+        if callable(fn):
+            results.append((fn, (view, prefix, locations)))
+    for inst in list(_ensure_view_listeners(view).values()):
+        fn = getattr(inst, "on_query_completions", None)
+        if callable(fn):
+            results.append((fn, (prefix, locations)))
+    items, flags, pending, answered = [], 0, 0, False
+
+    def on_set(clist):
+        try:
+            _hl_ipc.notify("completions.update", query_id=query_id,
+                           items=_completions_json(clist.completions),
+                           flags=int(clist.flags or 0))
+        except Exception:
+            _hl_ipc.log_exception("Could not send completions.update:")
+
+    for fn, args in results:
+        try:
+            res = fn(*args)
+        except Exception:
+            _hl_ipc.log_exception("Error in on_query_completions:")
+            continue
+        if res is None:
+            continue
+        answered = True
+        if isinstance(res, sublime.CompletionList):
+            if res.completions is None:
+                res._on_set = on_set
+                pending += 1
+                continue
+            items.extend(_completions_json(res.completions))
+            flags |= int(res.flags or 0)
+        elif (isinstance(res, tuple) and len(res) == 2
+              and isinstance(res[1], int) and not isinstance(res[1], bool)):
+            items.extend(_completions_json(res[0]))
+            flags |= res[1]
+        elif isinstance(res, (list, tuple)):
+            items.extend(_completions_json(res))
+    if not answered:
+        return None
+    return {"items": items, "flags": flags, "pending": pending}
+
+
 def _rewrite(res):
     if res is None:
         return None

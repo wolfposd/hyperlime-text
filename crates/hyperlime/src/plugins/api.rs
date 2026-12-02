@@ -1165,6 +1165,11 @@ fn view(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             st.touched.insert(key);
             return Ok(Value::Null);
         }
+        "view.is_auto_complete_visible" => {
+            let (k, d) = split_view_id(id);
+            let s = ses_of(ws, k)?;
+            return Ok(json!(s.active_id() == d && s.popup().is_some()));
+        }
         "view.is_popup_visible" => {
             let doc = doc_ref(ws, id)?;
             return Ok(json!(doc.plugin_popup_visible()));
@@ -1416,6 +1421,8 @@ pub fn serve_doc(doc: &Document, id: u64, m: &str, p: Value) -> R {
             })
         }
         "view.is_valid" if same_view(&p) => Ok(json!(true)),
+        // Asked while the popup is being (re)computed.
+        "view.is_auto_complete_visible" if same_view(&p) => Ok(json!(false)),
         _ if m.starts_with("view.") && same_view(&p) => view_read(doc, id, m, &p)
             .unwrap_or_else(|| Err(format!("{m} is not available in on_query_context"))),
         _ => Err(format!("{m} is not available in on_query_context")),

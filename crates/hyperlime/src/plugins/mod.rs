@@ -774,6 +774,46 @@ impl PluginHost {
         }
     }
 
+    /// `on_query_completions`: asks plugins for completions at `locations`
+    /// (the carets) of view `view` (`doc`), with the [`FAST_TIMEOUT`].
+    /// `query_id` tags the `CompletionList`s a plugin fills later (they
+    /// arrive as `completions.update`, see [`Session::plugin_completions_arrived`]).
+    /// `None` if no listener implements it, none answered, or the host is
+    /// down or slow. Plugins may only read the view meanwhile.
+    pub fn query_completions(
+        &mut self,
+        view: u64,
+        doc: &crate::document::Document,
+        prefix: &str,
+        locations: &[usize],
+        query_id: u64,
+    ) -> Option<PluginCompletions> {
+        if !self.has_hook("on_query_completions") {
+            return None;
+        }
+        let proc = self.proc.as_mut()?;
+        let params = json!({
+            "view_id": view,
+            "prefix": prefix,
+            "locations": locations,
+            "query_id": query_id,
+        });
+        let r = proc.peer.call(
+            "event.query_completions",
+            params,
+            FAST_TIMEOUT,
+            &mut |m, p| api::serve_doc(doc, view, m, p),
+        );
+        match r {
+            Ok(v) if v.is_object() => Some(PluginCompletions::from_value(&v)),
+            Ok(_) => None,
+            Err(e) => {
+                app_event::log(&format!("on_query_completions: {e}"));
+                None
+            }
+        }
+    }
+
     /// Sends the windows' queued panel callbacks (quick panel / input panel
     /// results) to the host as `callback` notifications. Called from the
     /// event loop, never while serving a request.
@@ -857,6 +897,116 @@ pub fn context_hook(
     })
 }
 
+/// The editor's completion source for plugins: asks the host (see
+/// [`PluginHost::query_completions`]). Answers `None` while the host is busy
+/// or gone.
+pub fn completion_hook(
+    host: &std::rc::Rc<std::cell::RefCell<PluginHost>>,
+) -> crate::session::CompletionHook {
+    let weak = std::rc::Rc::downgrade(host);
+    std::rc::Rc::new(move |view, doc, prefix, locations, query_id| {
+        let h = weak.upgrade()?;
+        let mut h = h.try_borrow_mut().ok()?;
+        h.query_completions(view, doc, prefix, locations, query_id)
+    })
+}
+
+/// `sublime` auto-complete list flags (`CompletionList.flags`, the second
+/// item of an `(items, flags)` answer), per the public docs.
+pub const INHIBIT_WORD_COMPLETIONS: u32 = 8;
+pub const INHIBIT_EXPLICIT_COMPLETIONS: u32 = 16;
+pub const INHIBIT_REORDER: u32 = 128;
+/// `sublime.COMPLETION_FLAG_KEEP_PREFIX` (per item).
+pub const COMPLETION_FLAG_KEEP_PREFIX: u32 = 1;
+
+/// What plugins answered to `on_query_completions` (or sent later as
+/// `completions.update`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginCompletions {
+    /// The items, in the plugins' order.
+    pub items: Vec<hl_snippets::CompletionItem>,
+    /// The lists' flags, OR-ed (`INHIBIT_*`).
+    pub flags: u32,
+    /// `CompletionList`s still being filled (each sends one update).
+    pub pending: usize,
+}
+
+impl PluginCompletions {
+    /// Parses an `event.query_completions` result or a `completions.update`
+    /// payload: `{"items": [...], "flags": n, "pending"?: n}`.
+    pub fn from_value(v: &Value) -> Self {
+        let items = v
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(completion_item).collect())
+            .unwrap_or_default();
+        PluginCompletions {
+            items,
+            flags: v.get("flags").and_then(Value::as_u64).unwrap_or(0) as u32,
+            pending: v.get("pending").and_then(Value::as_u64).unwrap_or(0) as usize,
+        }
+    }
+}
+
+/// The name of a `sublime.KIND_ID_*` (the popup's kind label).
+fn kind_name(id: u64) -> Option<&'static str> {
+    Some(match id {
+        1 => "keyword",
+        2 => "type",
+        3 => "function",
+        4 => "namespace",
+        5 => "navigation",
+        6 => "markup",
+        7 => "variable",
+        8 => "snippet",
+        9 => "redish",
+        10 => "orangish",
+        11 => "yellowish",
+        12 => "greenish",
+        13 => "cyanish",
+        14 => "bluish",
+        15 => "purplish",
+        16 => "pinkish",
+        17 => "dark",
+        18 => "light",
+        _ => return None,
+    })
+}
+
+/// One `{trigger, annotation, completion, format, kind, details, flags}`
+/// item (see `docs/plugin-protocol.md`).
+fn completion_item(v: &Value) -> Option<hl_snippets::CompletionItem> {
+    use hl_snippets::Insert;
+    let trigger = v.get("trigger")?.as_str()?.to_owned();
+    let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+    let completion = v
+        .get("completion")
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty())
+        .map_or_else(|| trigger.clone(), str::to_owned);
+    let insert = match v.get("format").and_then(Value::as_u64).unwrap_or(0) {
+        1 => Insert::Snippet(completion),
+        2 => Insert::Command(completion),
+        _ => Insert::Text(completion),
+    };
+    let kind = v
+        .get("kind")
+        .and_then(Value::as_array)
+        .and_then(|k| k.first())
+        .and_then(Value::as_u64)
+        .and_then(kind_name)
+        .map(str::to_owned);
+    let flags = v.get("flags").and_then(Value::as_u64).unwrap_or(0) as u32;
+    Some(hl_snippets::CompletionItem {
+        trigger,
+        annotation: text("annotation"),
+        kind,
+        details: text("details"),
+        insert,
+        keep_prefix: flags & COMPLETION_FLAG_KEEP_PREFIX != 0,
+    })
+}
+
 fn handle_incoming(
     ws: &mut dyn Workspace,
     api: &mut ApiState,
@@ -874,6 +1024,17 @@ fn handle_incoming(
             "commands.changed" => {
                 *commands = PluginCommands::from_params(&params);
                 *hooks = hooks_of(&params);
+            }
+            "completions.update" => {
+                let id = params.get("query_id").and_then(Value::as_u64).unwrap_or(0);
+                let c = PluginCompletions::from_value(&params);
+                for key in ws.window_keys() {
+                    if let Some(s) = ws.session(key)
+                        && s.plugin_completions_arrived(id, c.items.clone(), c.flags)
+                    {
+                        api.touched.insert(key);
+                    }
+                }
             }
             "log" => {
                 let m = params.get("message").and_then(Value::as_str).unwrap_or("");

@@ -34,6 +34,7 @@ class Host(object):
             "command.query": self._command_query,
             "input.call": self._input_call,
             "event.query_context": self._query_context,
+            "event.query_completions": self._query_completions,
             "event.on_text_command": self._on_text_command,
             "event.on_window_command": self._on_window_command,
             "event.on_pre_save": self._on_pre_save,
@@ -97,6 +98,12 @@ class Host(object):
         return sublime_plugin.query_context(
             p.get("view_id"), p.get("key"), p.get("operator"), p.get("operand"),
             bool(p.get("match_all")))
+
+    def _query_completions(self, p):
+        import sublime_plugin
+        return sublime_plugin.query_completions(
+            p.get("view_id"), p.get("prefix") or "", p.get("locations") or [],
+            p.get("query_id") or 0)
 
     def _on_text_command(self, p):
         import sublime_plugin

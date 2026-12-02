@@ -95,11 +95,12 @@ LAYOUT_BLOCK = 2
 # Completions
 INHIBIT_WORD_COMPLETIONS = 8
 INHIBIT_EXPLICIT_COMPLETIONS = 16
-INHIBIT_REORDER = 32
-DYNAMIC_COMPLETIONS = 64
+DYNAMIC_COMPLETIONS = 32
+INHIBIT_REORDER = 128
 COMPLETION_FLAG_KEEP_PREFIX = 1
-COMPLETION_FLAG_INHIBIT_WORD_COMPLETIONS = 2
-COMPLETION_FLAG_INHIBIT_EXPLICIT_COMPLETIONS = 4
+COMPLETION_FORMAT_TEXT = 0
+COMPLETION_FORMAT_SNIPPET = 1
+COMPLETION_FORMAT_COMMAND = 2
 
 # Dialogs
 DIALOG_CANCEL = 0
@@ -969,34 +970,59 @@ class Html(object):
 
 class CompletionItem(object):
     def __init__(self, trigger, annotation="", completion="", completion_format=0,
-                 kind=KIND_AMBIGUOUS, details=""):
+                 kind=KIND_AMBIGUOUS, details="", flags=0):
         self.trigger = trigger
         self.annotation = annotation
         self.completion = completion
         self.completion_format = completion_format
         self.kind = kind
         self.details = details
+        self.flags = flags
+
+    def __eq__(self, other):
+        return (isinstance(other, CompletionItem)
+                and self.trigger == other.trigger
+                and self.annotation == other.annotation
+                and self.completion == other.completion
+                and self.completion_format == other.completion_format
+                and tuple(self.kind) == tuple(other.kind)
+                and self.details == other.details
+                and self.flags == other.flags)
+
+    def __repr__(self):
+        return "CompletionItem(%r)" % (self.trigger,)
 
     @classmethod
-    def snippet_completion(cls, trigger, snippet, annotation="", kind=KIND_SNIPPET, details=""):
-        return cls(trigger, annotation, snippet, 1, kind, details)
+    def snippet_completion(cls, trigger, snippet, annotation="", kind=KIND_SNIPPET,
+                           details="", flags=0):
+        return cls(trigger, annotation, snippet, COMPLETION_FORMAT_SNIPPET, kind,
+                   details, flags)
 
     @classmethod
     def command_completion(cls, trigger, command, args=None, annotation="",
-                           kind=KIND_AMBIGUOUS, details=""):
-        return cls(trigger, annotation, "%s %s" % (command, json.dumps(args or {})), 2,
-                   kind, details)
+                           kind=KIND_AMBIGUOUS, details="", flags=0):
+        return cls(trigger, annotation, "%s %s" % (command, json.dumps(args or {})),
+                   COMPLETION_FORMAT_COMMAND, kind, details, flags)
 
 
 class CompletionList(object):
+    """Completions an ``on_query_completions`` listener may fill later.
+
+    Constructed without ``completions`` the list is pending: the editor shows
+    what the other listeners offered and merges these in when
+    ``set_completions`` is called (from any thread)."""
+
     def __init__(self, completions=None, flags=0):
-        self.completions = list(completions or [])
+        self.completions = None if completions is None else list(completions)
         self.flags = flags
+        self._on_set = None
 
     def set_completions(self, completions, flags=0):
         self.completions = list(completions)
         self.flags = flags
-
+        cb, self._on_set = self._on_set, None
+        if cb is not None:
+            cb(self)
 
 def _quick_item(item):
     if isinstance(item, QuickPanelItem):
@@ -1531,7 +1557,7 @@ class View(object):
         return bool(self._c("view.is_popup_visible"))
 
     def is_auto_complete_visible(self):
-        return False
+        return bool(self._c("view.is_auto_complete_visible"))
 
     def style(self):
         return {}

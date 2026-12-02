@@ -3234,3 +3234,165 @@ class PhantClearCommand(sublime_plugin.TextCommand):
     host.borrow_mut().shutdown();
     assert!(!host.borrow_mut().is_running());
 }
+
+/// The triggers in the completion popup, in order.
+fn popup_triggers(f: &Fx) -> Vec<String> {
+    f.ws.shells[0]
+        .session
+        .popup()
+        .map(|p| p.items.iter().map(|c| c.item.trigger.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// Highlights the popup row with `trigger` and commits it.
+fn commit_trigger(f: &mut Fx, trigger: &str) {
+    let i = popup_triggers(f)
+        .iter()
+        .position(|t| t == trigger)
+        .unwrap_or_else(|| panic!("{trigger} not in {:?}", popup_triggers(f)));
+    let s = &mut f.ws.shells[0].session;
+    let cur = s.popup().unwrap().selected as isize;
+    s.popup_move(i as isize - cur);
+    s.run_command("commit_completion", &json!({}));
+}
+
+/// The real Python host: `on_query_completions` answers (legacy pairs with
+/// annotations, `CompletionItem` snippet / command completions, flags) are
+/// merged into the popup; a `CompletionList` filled later arrives as
+/// `completions.update`; `is_auto_complete_visible` reports the popup.
+#[test]
+fn real_host_query_completions() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping");
+        return;
+    }
+    let mut f = fx_pkg(
+        "zzword alpha\n",
+        "Comp",
+        &[(
+            "comp.py",
+            r#"
+import sublime, sublime_plugin
+
+class Comp(sublime_plugin.EventListener):
+    def on_query_completions(self, view, prefix, locations):
+        if prefix == "zz":
+            return ([
+                ["zzfoo\tFoo", "zzfoo(${1:x})"],
+                sublime.CompletionItem.command_completion(
+                    "zzcmd", "insert", {"characters": "CMD"}),
+                sublime.CompletionItem("zzkeep", completion="!",
+                                       flags=sublime.COMPLETION_FLAG_KEEP_PREFIX),
+                "zzsize%d" % view.size(),
+            ], sublime.INHIBIT_WORD_COMPLETIONS)
+        if prefix == "qq":
+            clist = sublime.CompletionList()
+            sublime.set_timeout(lambda: clist.set_completions(
+                [sublime.CompletionItem("qqlate", kind=sublime.KIND_FUNCTION)]), 50)
+            return clist
+        return None
+"#,
+        )],
+    );
+    let dirs = f.ws.shells[0].session.dirs().clone();
+    let host = std::rc::Rc::new(std::cell::RefCell::new(PluginHost::new(
+        dirs,
+        "python3".into(),
+        std::sync::Arc::new(|| {}),
+    )));
+    host.borrow_mut().start(&mut f.ws);
+    assert!(host.borrow_mut().is_running(), "host failed to start");
+    assert!(host.borrow().has_hook("on_query_completions"));
+    f.ws.shells[0].session.set_plugin_host(host.clone());
+    let s = &mut f.ws.shells[0].session;
+    s.run_command("move_to", &json!({"to": "eof"}));
+    for c in ["z", "z"] {
+        s.run_command("insert", &json!({"characters": c}));
+    }
+
+    // Plugin items only: INHIBIT_WORD_COMPLETIONS hides "zzword"; the
+    // plugin read the view (size 15) while the editor waited.
+    let t = popup_triggers(&f);
+    assert!(t.contains(&"zzfoo".to_owned()), "{t:?}");
+    assert!(t.contains(&"zzsize15".to_owned()), "{t:?}");
+    assert!(!t.contains(&"zzword".to_owned()), "{t:?}");
+    let foo = f.ws.shells[0]
+        .session
+        .popup()
+        .unwrap()
+        .items
+        .iter()
+        .find(|c| c.item.trigger == "zzfoo")
+        .cloned()
+        .unwrap();
+    assert_eq!(foo.item.annotation, "Foo");
+    assert_eq!(
+        foo.item.insert,
+        hl_snippets::Insert::Snippet("zzfoo(${1:x})".into())
+    );
+
+    // A snippet completion replaces the prefix and expands.
+    commit_trigger(&mut f, "zzfoo");
+    assert_eq!(f.text(), "zzword alpha\nzzfoo(x)");
+    assert!(f.ws.shells[0].session.popup().is_none());
+
+    // A command completion removes the prefix and runs the command.
+    let s = &mut f.ws.shells[0].session;
+    s.run_command("move_to", &json!({"to": "eof"}));
+    s.run_command("insert", &json!({"characters": " "}));
+    for c in ["z", "z"] {
+        s.run_command("insert", &json!({"characters": c}));
+    }
+    commit_trigger(&mut f, "zzcmd");
+    assert_eq!(f.text(), "zzword alpha\nzzfoo(x) CMD");
+
+    // KEEP_PREFIX leaves the typed prefix in place.
+    let s = &mut f.ws.shells[0].session;
+    s.run_command("insert", &json!({"characters": " "}));
+    for c in ["z", "z"] {
+        s.run_command("insert", &json!({"characters": c}));
+    }
+    commit_trigger(&mut f, "zzkeep");
+    assert_eq!(f.text(), "zzword alpha\nzzfoo(x) CMD zz!");
+
+    // A CompletionList filled later is merged when it arrives.
+    let s = &mut f.ws.shells[0].session;
+    s.run_command("insert", &json!({"characters": " "}));
+    for c in ["q", "q"] {
+        s.run_command("insert", &json!({"characters": c}));
+    }
+    assert!(!popup_triggers(&f).contains(&"qqlate".to_owned()));
+    let mut h = host.borrow_mut();
+    for _ in 0..200 {
+        h.poll(&mut f.ws);
+        h.after_input(&mut f.ws);
+        if popup_triggers(&f).contains(&"qqlate".to_owned()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let p = f.ws.shells[0]
+        .session
+        .popup()
+        .expect("late completions shown");
+    assert_eq!(p.items[0].item.trigger, "qqlate");
+    assert_eq!(p.items[0].item.kind.as_deref(), Some("function"));
+    let v = f.view();
+    assert_eq!(
+        api::serve(
+            &mut f.ws,
+            &mut h.api,
+            "view.is_auto_complete_visible",
+            json!({"view_id": v})
+        ),
+        Ok(json!(true))
+    );
+    drop(h);
+
+    // Hiding the popup forgets the query: nothing late reopens it.
+    let s = &mut f.ws.shells[0].session;
+    s.run_command("hide_auto_complete", &json!({}));
+    assert!(s.popup().is_none());
+    assert!(!s.plugin_completions_arrived(0, Vec::new(), 0));
+    host.borrow_mut().shutdown();
+}

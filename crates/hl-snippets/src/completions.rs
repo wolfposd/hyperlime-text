@@ -17,6 +17,11 @@ pub enum Insert {
     Text(String),
     /// A snippet body (expanded with fields).
     Snippet(String),
+    /// A command to run instead of inserting text: the command name, a
+    /// space and its JSON arguments (`"insert {\"characters\": \"x\"}"`,
+    /// Sublime's `COMPLETION_FORMAT_COMMAND`). The prefix is removed first
+    /// unless the item keeps it.
+    Command(String),
 }
 
 /// One candidate for the completion popup.
@@ -32,6 +37,9 @@ pub struct CompletionItem {
     pub details: String,
     /// What to insert.
     pub insert: Insert,
+    /// Leave the typed prefix in place when committing (Sublime's
+    /// `COMPLETION_FLAG_KEEP_PREFIX`); the insert goes after it.
+    pub keep_prefix: bool,
 }
 
 /// A ranked completion with the matched trigger characters.
@@ -119,6 +127,7 @@ impl CompletionSource for BufferWords {
                 kind: None,
                 details: String::new(),
                 insert: Insert::Text(w.clone()),
+                keep_prefix: false,
             })
             .collect()
     }

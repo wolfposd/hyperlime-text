@@ -221,6 +221,11 @@ pub struct Session {
     build: build::BuildState,
     library: LibraryHandle,
     popup: Option<Popup>,
+    /// The last `on_query_completions` round, whose late `CompletionList`s
+    /// are merged into the popup (see [`Session::plugin_completions_arrived`]).
+    completion_query: Option<CompletionQuery>,
+    /// Asks plugins for completions (installed with the plugin host).
+    completion_hook: Option<CompletionHook>,
     /// Project, find history and window count (see [`projects`]).
     pw: projects::ProjectState,
     /// Process-unique id of this window, for plugin handles.
@@ -239,6 +244,31 @@ pub struct Session {
 /// operand, match_all)`.
 pub type ContextHook =
     Rc<dyn Fn(u64, &Document, &str, hl_keymap::Operator, &Value, bool) -> Option<bool>>;
+
+/// See [`Session::set_plugin_host`]: `(view id, document, prefix, caret
+/// locations, query id)`.
+pub type CompletionHook =
+    Rc<dyn Fn(u64, &Document, &str, &[usize], u64) -> Option<crate::plugins::PluginCompletions>>;
+
+/// What the plugins answered for the popup now shown, kept so lists they
+/// fill later can be merged in while the caret stays put.
+#[derive(Debug)]
+struct CompletionQuery {
+    /// The id the host tags late lists with.
+    id: u64,
+    /// Where it was asked: the document, the last caret, the prefix.
+    doc: DocId,
+    caret: usize,
+    prefix: String,
+    /// The shortest prefix the popup was opened for.
+    min_prefix: usize,
+    /// The items so far and their flags.
+    items: Vec<hl_snippets::CompletionItem>,
+    flags: u32,
+}
+
+/// Source of completion query ids.
+static NEXT_COMPLETION_QUERY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Source of [`Session::key`]s.
 static NEXT_WINDOW_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -378,6 +408,8 @@ impl Session {
             build: build::BuildState::default(),
             library,
             popup: None,
+            completion_query: None,
+            completion_hook: None,
             pw: projects::ProjectState::default(),
         };
         s.reload_build_systems();
@@ -808,7 +840,13 @@ impl Session {
 
     /// Hides the completion popup.
     pub fn hide_popup(&mut self) {
+        self.close_popup();
+    }
+
+    /// Hides the completion popup and forgets the plugins' pending answers.
+    fn close_popup(&mut self) {
         self.popup = None;
+        self.completion_query = None;
     }
 
     /// Moves the popup's highlight by `delta` rows (wrapping).
@@ -819,49 +857,146 @@ impl Session {
         }
     }
 
-    /// Inserts the highlighted completion and hides the popup.
+    /// Inserts the highlighted completion and hides the popup. A command
+    /// completion removes the prefix (unless the item keeps it) and runs.
     fn commit_popup(&mut self) {
         let Some(p) = self.popup.take() else { return };
+        self.completion_query = None;
         let Some(c) = p.items.get(p.selected) else {
             return;
         };
+        let prefix = if c.item.keep_prefix { "" } else { &p.prefix };
+        let mut command = None;
         let args = match &c.item.insert {
-            hl_snippets::Insert::Text(t) => json!({"prefix": p.prefix, "text": t}),
+            hl_snippets::Insert::Text(t) => json!({"prefix": prefix, "text": t}),
             hl_snippets::Insert::Snippet(s) => {
-                json!({"prefix": p.prefix, "snippet": crate::language::trim_snippet(s)})
+                json!({"prefix": prefix, "snippet": crate::language::trim_snippet(s)})
+            }
+            hl_snippets::Insert::Command(cmd) => {
+                let (name, a) = cmd.split_once(' ').unwrap_or((cmd.as_str(), ""));
+                let a = serde_json::from_str(a.trim()).unwrap_or_else(|_| json!({}));
+                command = Some((name.trim().to_owned(), a));
+                json!({"prefix": prefix, "text": ""})
             }
         };
         self.doc.run_command("commit_completion", &args);
+        if let Some((name, a)) = command {
+            self.run_command(&name, &a);
+        }
         self.refresh_transient();
         self.sync_settings();
     }
 
-    /// Typing a word char opens or refreshes the popup (setting
-    /// `auto_complete`, at least two chars of prefix); backspace refreshes it
-    /// while shown; every other command hides it.
-    fn update_popup(&mut self, name: &str, args: &Value) {
-        let typed = name == "insert"
-            && args
-                .get("characters")
-                .and_then(Value::as_str)
-                .is_some_and(|c| {
-                    let mut it = c.chars();
-                    matches!((it.next(), it.next()), (Some(ch), None) if ch.is_alphanumeric() || ch == '_')
+    /// Opens (or recomputes) the popup for the prefix before the caret:
+    /// asks the plugins (`on_query_completions`) and merges their items
+    /// with the buffer words and the library. Hidden when there is nothing
+    /// to offer.
+    fn open_popup(&mut self, min_prefix: usize) {
+        self.completion_query = None;
+        let prefix = self.doc.view().completion_prefix();
+        if prefix.chars().count() < min_prefix {
+            self.popup = None;
+            return;
+        }
+        if let Some(hook) = self.completion_hook.clone() {
+            let id = NEXT_COMPLETION_QUERY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let vid = crate::plugins::view_id(self.key, self.active_id);
+            let locations: Vec<usize> = self.doc.view().selection().iter().map(|r| r.b).collect();
+            if let Some(r) = hook(vid, &self.doc, &prefix, &locations, id) {
+                self.completion_query = Some(CompletionQuery {
+                    id,
+                    doc: self.active_id,
+                    caret: locations.last().copied().unwrap_or(0),
+                    prefix,
+                    min_prefix,
+                    items: r.items,
+                    flags: r.flags,
                 });
-        let refresh = typed || (name == "left_delete" && self.popup.is_some());
-        self.popup = if refresh && self.doc.auto_complete_enabled() {
-            self.doc.compute_popup(2)
-        } else {
-            None
+            }
+        }
+        self.popup = self.compute_popup(min_prefix);
+    }
+
+    /// The popup for the current caret, with the plugins' items so far.
+    fn compute_popup(&self, min_prefix: usize) -> Option<Popup> {
+        let q = self.completion_query.as_ref();
+        self.doc
+            .compute_popup_with(min_prefix, q.map(|q| (q.items.as_slice(), q.flags)))
+    }
+
+    /// A plugin filled a `CompletionList` of query `id` late
+    /// (`completions.update`): merges `items` into the popup if the caret
+    /// and prefix are still where they were asked. True if the popup
+    /// changed.
+    pub fn plugin_completions_arrived(
+        &mut self,
+        id: u64,
+        items: Vec<hl_snippets::CompletionItem>,
+        flags: u32,
+    ) -> bool {
+        let Some(q) = self.completion_query.as_mut().filter(|q| q.id == id) else {
+            return false;
         };
+        let caret = self.doc.view().selection().last().map(|r| r.b);
+        if q.doc != self.active_id
+            || caret != Some(q.caret)
+            || self.doc.view().completion_prefix() != q.prefix
+        {
+            self.completion_query = None;
+            return false;
+        }
+        q.items.extend(items);
+        q.flags |= flags;
+        let min = q.min_prefix;
+        let selected = self
+            .popup
+            .as_ref()
+            .and_then(|p| p.items.get(p.selected))
+            .map(|c| c.item.trigger.clone());
+        let mut popup = self.compute_popup(min);
+        if let (Some(p), Some(t)) = (&mut popup, selected)
+            && let Some(i) = p.items.iter().position(|c| c.item.trigger == t)
+        {
+            p.selected = i;
+        }
+        let changed = popup != self.popup;
+        self.popup = popup;
+        changed
+    }
+
+    /// Typing a word char opens or refreshes the popup (setting
+    /// `auto_complete`, at least two chars of prefix); a char listed in the
+    /// `auto_complete_triggers` setting opens it with any prefix; backspace
+    /// refreshes it while shown; every other command hides it.
+    fn update_popup(&mut self, name: &str, args: &Value) {
+        let typed = match (name, args.get("characters").and_then(Value::as_str)) {
+            ("insert", Some(c)) => {
+                let mut it = c.chars();
+                match (it.next(), it.next()) {
+                    (Some(ch), None) => Some(ch),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let word = typed.is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+        if !self.doc.auto_complete_enabled() {
+            self.close_popup();
+        } else if word || (name == "left_delete" && self.popup.is_some()) {
+            self.open_popup(2);
+        } else if typed.is_some_and(|ch| self.doc.is_auto_complete_trigger(ch)) {
+            self.open_popup(0);
+        } else {
+            self.close_popup();
+        }
     }
 
     fn language_request(&mut self, name: &str, _args: &Value) {
         match name {
-            "auto_complete" => self.popup = self.doc.compute_popup(1),
-            "hide_auto_complete" => self.popup = None,
+            "auto_complete" => self.open_popup(0),
+            "hide_auto_complete" => self.close_popup(),
             "expand_tab_trigger" => {
-                self.popup = None;
+                self.close_popup();
                 match self.doc.tab_trigger() {
                     Some((prefix, body)) => {
                         self.doc.run_command(
@@ -875,7 +1010,7 @@ impl Session {
                 }
             }
             "goto_definition" => {
-                self.popup = None;
+                self.close_popup();
                 self.goto_definition();
             }
             _ => {}
@@ -1162,6 +1297,7 @@ impl Session {
     /// `on_post_*_command`), `on_pre_save` and palette/menu queries.
     pub fn set_plugin_host(&mut self, host: crate::plugins::HostRef) {
         self.context_hook = Some(crate::plugins::context_hook(&host));
+        self.completion_hook = Some(crate::plugins::completion_hook(&host));
         self.plugins = Some(host);
     }
 
@@ -1359,7 +1495,7 @@ impl Session {
         if self.window.contains(prev) {
             self.window.focus(prev);
         }
-        self.popup = None;
+        self.close_popup();
     }
 
     /// Gives keyboard focus to group `n`. An empty group gets a fresh
@@ -1397,7 +1533,7 @@ impl Session {
     pub fn move_to_group(&mut self, n: usize) -> bool {
         let moved = self.window.move_to_group(self.active_id, n);
         if moved {
-            self.popup = None;
+            self.close_popup();
         }
         moved
     }
@@ -1409,7 +1545,7 @@ impl Session {
             return false;
         }
         self.activate(id);
-        self.popup = None;
+        self.close_popup();
         true
     }
 
@@ -1563,7 +1699,7 @@ impl Session {
         if let Some(old) = replaced {
             self.drop_doc(old);
         }
-        self.popup = None;
+        self.close_popup();
         self.sync_settings();
         id
     }
@@ -1708,7 +1844,7 @@ impl Session {
                 },
             );
             self.active_id = id;
-            self.popup = None;
+            self.close_popup();
             self.doc.poll_highlights();
         }
         self.window.focus(id);

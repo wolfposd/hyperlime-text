@@ -236,6 +236,7 @@ impl CompletionEntry {
             kind: self.kind.clone(),
             details: self.details.clone(),
             insert: insert_for(&self.contents),
+            keep_prefix: false,
         }
     }
 }
@@ -252,6 +253,7 @@ impl SnippetFile {
             kind: Some("snippet".to_string()),
             details: String::new(),
             insert: Insert::Snippet(self.content.clone()),
+            keep_prefix: false,
         })
     }
 }

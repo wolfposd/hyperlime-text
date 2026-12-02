@@ -32,7 +32,7 @@ plugins of every package. This document is the contract between the editor
   answers while it waits for `command.run`). Responses may therefore arrive
   out of order relative to the requests they nest in.
 - The editor never blocks longer than a timeout on the host: `200 ms` for
-  `event.query_context`, `event.on_text_command`, `event.on_window_command`
+  `event.query_context`, `event.query_completions`, `event.on_text_command`, `event.on_window_command`
   and `command.query`, `5 s` for `command.run` and `event.on_pre_save`.
   On timeout the editor carries on as if the answer were "no / not handled"
   and logs it; the late response is dropped.
@@ -62,6 +62,7 @@ plugins of every package. This document is the contract between the editor
 | `command.query` | `kind`, `name`, `args`, `window_id`, `view_id`, `what` (`is_enabled`/`is_visible`/`is_checked`/`description`/`input`, or a list of them, answered as an object) | bool / str / null, or an object |
 | `input.call` | `id` (a live handler id from a `command.query` `input` answer), `method`, `arg`? | see below |
 | `event.query_context` | `view_id`, `key`, `operator` (int, `sublime.OP_*`), `operand`, `match_all` | `true`/`false`/`null` (null: no listener knows the key) |
+| `event.query_completions` | `view_id`, `prefix`, `locations` (the carets), `query_id` | `null` (no listener answered) or `{"items": [item], "flags": int, "pending": int}`, see below |
 | `event.on_text_command` | `view_id`, `window_id`, `name`, `args` | `null` or `[name, args]` (rewrite; an empty `name` cancels the command) |
 | `event.on_window_command` | `view_id`, `window_id`, `name`, `args` | `null` or `[name, args]` (same) |
 | `event.on_pre_save` | `view_id`, `window_id`, `edit_token` | `{}`; the host runs `on_pre_save` and waits for `on_pre_save_async` before answering, so the buffer it edits (with `edit_token`) is what gets saved |
@@ -75,6 +76,37 @@ cheap guard for the per-keystroke hooks): `event.on_text_command` /
 `event.on_window_command` are only sent when `on_text_command` /
 `on_window_command` is in the list, and `event.on_pre_save` only when
 `on_pre_save` is.
+
+### Completions (`on_query_completions`)
+
+The editor sends `event.query_completions` when the completion popup opens
+or refreshes (a word character typed, a character listed in the
+`auto_complete_triggers` setting, or `auto_complete`), only if
+`on_query_completions` is in `hooks`. While it waits, plugins may only read
+the view (as for `event.query_context`). Every listener's answer is merged:
+a list, an `(items, flags)` pair or a `CompletionList`. Each item is
+normalised to
+
+```json
+{"trigger": "pair", "annotation": "Anno", "completion": "pair($1)",
+ "format": 1, "kind": [3, "f", "Function"], "details": "", "flags": 0}
+```
+
+`format` is `sublime.COMPLETION_FORMAT_*` (0 text, 1 snippet, 2 command:
+`completion` is `"name {json args}"`; the prefix is removed and the command
+runs); `flags` per item is `COMPLETION_FLAG_KEEP_PREFIX` (1). A plain string
+is a text item; a legacy `[trigger, contents]` pair is a snippet, with a tab
+in the trigger separating the annotation. The list `flags` are OR-ed:
+`INHIBIT_WORD_COMPLETIONS` (8) hides buffer words,
+`INHIBIT_EXPLICIT_COMPLETIONS` (16) hides snippets and `.sublime-completions`,
+`INHIBIT_REORDER` (128) keeps the plugins' order. `DYNAMIC_COMPLETIONS` (32)
+needs nothing: the editor asks again on every typed character anyway.
+
+A `CompletionList` returned without items counts in `pending`; its
+`set_completions` (from any thread, later) sends a `completions.update`
+notification tagged with the `query_id`. The editor merges it into the
+popup if the caret and prefix are still where they were asked, and drops it
+otherwise.
 
 ### Command input handlers (`input()`)
 
@@ -144,6 +176,9 @@ host's API calls get read-only access to the queried view, like
   the full set of plugin commands and of implemented event hooks, sent after
   every (re)load. The editor routes
   a command it doesn't implement natively to the host if its name is here.
+- `completions.update` `{"query_id": int, "items": [item], "flags": int}`:
+  a `CompletionList` from `event.query_completions` was filled (see
+  "Completions" above).
 - `log` `{"message": str}`: same as a stderr line (structured).
 
 ### Requests (the API surface)
@@ -311,6 +346,7 @@ output and gets the same navigation.
 | `view.update_popup` | `content` | `null` (no-op when no popup is visible) |
 | `view.hide_popup` | — | `null` (fires `hide_token`) |
 | `view.is_popup_visible` | — | bool |
+| `view.is_auto_complete_visible` | — | bool (the completion popup is shown on this view) |
 
 Panel views also get the `event` notifications (`on_new`, `on_modified`,
 `on_selection_modified`, `on_close`, …): the watcher snapshots the hidden

@@ -23,9 +23,12 @@
 use std::sync::{Arc, RwLock};
 
 use hl_render::TextViewFrame;
-use hl_snippets::{BufferWords, Completion, LibrarySource, compute};
+use hl_snippets::{
+    BufferWords, Completion, CompletionItem, CompletionSource, LibrarySource, compute,
+};
 use hl_syntax::{Metadata, Symbol, matches_selector};
 use hl_text::Region;
+use serde_json::Value;
 
 use crate::document::Document;
 use crate::highlight_worker::{SCOPE_TIMEOUT, SYMBOL_TIMEOUT};
@@ -51,6 +54,15 @@ pub struct Popup {
     pub items: Vec<Completion>,
     /// Index of the highlighted item.
     pub selected: usize,
+}
+
+/// Completion items given as a list (the plugins' answers).
+struct ItemsSource<'a>(&'a [CompletionItem]);
+
+impl CompletionSource for ItemsSource<'_> {
+    fn candidates(&self, _prefix: &str) -> Vec<CompletionItem> {
+        self.0.to_vec()
+    }
 }
 
 /// A snippet file's `<content>` usually starts and ends with the newline
@@ -178,35 +190,96 @@ impl Document {
             .is_none_or(|s| s.get_bool("auto_complete", true))
     }
 
+    /// True if typing `ch` opens the popup here: an `auto_complete_triggers`
+    /// entry lists it in `characters` and its `selector` (if any) matches
+    /// the scope before the caret.
+    pub fn is_auto_complete_trigger(&self, ch: char) -> bool {
+        let Some(Value::Array(triggers)) = self
+            .settings()
+            .and_then(|s| s.get("auto_complete_triggers"))
+        else {
+            return false;
+        };
+        let caret = self.view().selection().last().map_or(0, |r| r.b);
+        let mut scope = None;
+        triggers.iter().any(|t| {
+            let chars = t.get("characters").and_then(Value::as_str).unwrap_or("");
+            if !chars.contains(ch) {
+                return false;
+            }
+            match t.get("selector").and_then(Value::as_str) {
+                Some(sel) if !sel.is_empty() => {
+                    let sc =
+                        scope.get_or_insert_with(|| self.scope_or_base(caret.saturating_sub(1)));
+                    matches_selector(sc, sel)
+                }
+                _ => true,
+            }
+        })
+    }
+
     /// The popup for the word before the last caret: buffer words plus the
-    /// snippets and completions whose scope matches. `None` when there is
-    /// no prefix or nothing to offer. `min_prefix` is the shortest prefix
-    /// that completes.
-    pub fn compute_popup(&self, min_prefix: usize) -> Option<Popup> {
+    /// snippets and completions whose scope matches, plus the items plugins
+    /// offered (`on_query_completions`) with their list flags. `None` when
+    /// the prefix is shorter than `min_prefix` or nothing matches.
+    ///
+    /// Plugin items come
+    /// first among equal triggers; `INHIBIT_WORD_COMPLETIONS` /
+    /// `INHIBIT_EXPLICIT_COMPLETIONS` drop the buffer words / the snippets
+    /// and `.sublime-completions`, `INHIBIT_REORDER` keeps the plugins'
+    /// order. With an empty prefix (`min_prefix` 0) buffer words are left
+    /// out.
+    pub fn compute_popup_with(
+        &self,
+        min_prefix: usize,
+        plugin: Option<(&[CompletionItem], u32)>,
+    ) -> Option<Popup> {
+        use crate::plugins::{
+            INHIBIT_EXPLICIT_COMPLETIONS, INHIBIT_REORDER, INHIBIT_WORD_COMPLETIONS,
+        };
         let prefix = self.view().completion_prefix();
         if prefix.chars().count() < min_prefix {
             return None;
         }
+        let (plugin_items, flags) = plugin.unwrap_or((&[], 0));
         let buf = self.view().buffer();
         let caret = self.view().selection().last()?.begin();
         let start = caret.saturating_sub(WORD_WINDOW);
         let end = (caret + WORD_WINDOW).min(buf.len());
-        let text = buf.substr(Region::new(start, end));
-        let words = BufferWords::new(&text, caret - start, 3);
+        let words = if prefix.is_empty() || flags & INHIBIT_WORD_COMPLETIONS != 0 {
+            BufferWords::new("", 0, 3)
+        } else {
+            let text = buf.substr(Region::new(start, end));
+            BufferWords::new(&text, caret - start, 3)
+        };
         let scope = self.scope_or_base(caret);
         let matches = |sel: &str| matches_selector(&scope, sel);
-        let guard = self.library.as_ref().and_then(|l| l.read().ok());
-        let items = match &guard {
+        let guard = if flags & INHIBIT_EXPLICIT_COMPLETIONS != 0 {
+            None
+        } else {
+            self.library.as_ref().and_then(|l| l.read().ok())
+        };
+        let plug = ItemsSource(plugin_items);
+        let mut items = match &guard {
             Some(lib) => {
                 let src = LibrarySource::new(lib, &matches);
-                compute(&prefix, &[&words, &src], MAX_COMPLETIONS)
+                compute(&prefix, &[&plug, &words, &src], MAX_COMPLETIONS)
             }
-            None => compute(&prefix, &[&words], MAX_COMPLETIONS),
+            None => compute(&prefix, &[&plug, &words], MAX_COMPLETIONS),
         };
-        // A lone candidate equal to what is typed has nothing to add.
+        let plugin_index = |c: &Completion| plugin_items.iter().position(|p| *p == c.item);
+        if flags & INHIBIT_REORDER != 0 {
+            items.sort_by_key(|c| plugin_index(c).unwrap_or(usize::MAX));
+        }
+        // A candidate equal to what is typed has nothing to add (a plugin's
+        // may still insert something else).
         let items: Vec<Completion> = items
             .into_iter()
-            .filter(|c| c.item.trigger != prefix)
+            .filter(|c| {
+                c.item.trigger != prefix
+                    || (plugin_index(c).is_some()
+                        && c.item.insert != hl_snippets::Insert::Text(prefix.clone()))
+            })
             .collect();
         (!items.is_empty()).then_some(Popup {
             prefix,
