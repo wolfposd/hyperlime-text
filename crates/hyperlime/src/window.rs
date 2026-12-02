@@ -198,6 +198,9 @@ pub struct Window {
     pub sidebar_visible: bool,
     /// `toggle_minimap` state; `None` follows the `show_minimap` setting.
     pub minimap: Option<bool>,
+    /// While distraction free mode is on: the sidebar and minimap state to
+    /// restore when it ends (`toggle_distraction_free`).
+    pub distraction_free: Option<(bool, Option<bool>)>,
     /// The transient (preview) tab: replaced by the next preview, made
     /// permanent by an edit or a double click.
     pub transient: Option<DocId>,
@@ -220,6 +223,7 @@ impl Window {
             folders: Vec::new(),
             sidebar_visible: false,
             minimap: None,
+            distraction_free: None,
             transient: None,
             next_id: 1,
         }

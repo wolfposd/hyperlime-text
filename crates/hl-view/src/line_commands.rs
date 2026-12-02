@@ -267,4 +267,136 @@ impl View {
         }
         out
     }
+
+    /// `wrap_lines {width}`: re-flows the paragraphs of each selection (the
+    /// paragraph around an empty caret: the non-blank lines touching it) so
+    /// no line is longer than `width` columns (tabs count to the next tab
+    /// stop). The first line's leading white space and line comment token
+    /// (if the view has one and the line starts with it) prefix every new
+    /// line. Blank lines separate paragraphs and stay.
+    pub(crate) fn cmd_wrap_lines(&mut self, width: usize) {
+        let width = width.max(1);
+        let buf = &self.buffer;
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for r in self.regions() {
+            let blank = |l: usize| buf.substr(buf.line_region(l)).trim().is_empty();
+            let (mut l1, mut l2) = (buf.line_of(r.begin()), buf.line_of(r.end()));
+            if r.is_empty() {
+                if blank(l1) {
+                    continue;
+                }
+                while l1 > 0 && !blank(l1 - 1) {
+                    l1 -= 1;
+                }
+                while l2 + 1 < buf.line_count() && !blank(l2 + 1) {
+                    l2 += 1;
+                }
+            } else if l2 > l1 && buf.line_region(l2).a == r.end() {
+                l2 -= 1;
+            }
+            match spans.last_mut() {
+                Some(last) if l1 <= last.1 + 1 => last.1 = last.1.max(l2),
+                _ => spans.push((l1, l2)),
+            }
+        }
+        let tab = self.settings.tab_size.max(1);
+        let comment = self.settings.line_comment.clone();
+        let specs: Vec<(Region, String)> = spans
+            .iter()
+            .map(|&(l1, l2)| {
+                let lines: Vec<String> =
+                    (l1..=l2).map(|l| buf.substr(buf.line_region(l))).collect();
+                let region = Region::new(buf.line_region(l1).a, buf.line_region(l2).b);
+                // Paragraphs are runs of non-blank lines; blank lines stay.
+                let mut out: Vec<String> = Vec::new();
+                let mut i = 0;
+                while i < lines.len() {
+                    if lines[i].trim().is_empty() {
+                        out.push(String::new());
+                        i += 1;
+                        continue;
+                    }
+                    let start = i;
+                    while i < lines.len() && !lines[i].trim().is_empty() {
+                        i += 1;
+                    }
+                    let para = &lines[start..i];
+                    let prefix = wrap_prefix(&para[0], comment.as_deref());
+                    let words: Vec<&str> = para
+                        .iter()
+                        .flat_map(|l| strip_wrap_prefix(l, &prefix).split_whitespace())
+                        .collect();
+                    out.extend(fill(&prefix, &words, width, tab));
+                }
+                (region, out.join("\n"))
+            })
+            .collect();
+        if specs.is_empty() {
+            return;
+        }
+        self.edit("wrap_lines", specs, |ap, _| {
+            ap.starts
+                .iter()
+                .zip(&ap.lens)
+                .map(|(&s, &n)| (Region::point(s + n), None))
+                .collect()
+        });
+    }
+}
+
+/// The prefix kept on every wrapped line: leading white space plus the
+/// line comment token (and the white space after it) when the line starts
+/// with it.
+fn wrap_prefix(line: &str, comment: Option<&str>) -> String {
+    let ws: String = line
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    let rest = &line[ws.len()..];
+    if let Some(tok) = comment.map(str::trim_end).filter(|t| !t.is_empty())
+        && let Some(after) = rest.strip_prefix(tok)
+    {
+        let gap: String = after.chars().take_while(|c| *c == ' ').collect();
+        return format!("{ws}{tok}{}", if gap.is_empty() { " ".into() } else { gap });
+    }
+    ws
+}
+
+/// `line` without `prefix` (or without its trimmed form, or just without
+/// leading white space).
+fn strip_wrap_prefix<'a>(line: &'a str, prefix: &str) -> &'a str {
+    line.strip_prefix(prefix)
+        .or_else(|| line.trim_start().strip_prefix(prefix.trim()))
+        .unwrap_or(line)
+}
+
+/// Columns `s` takes, tabs to the next stop.
+fn columns(s: &str, tab: usize) -> usize {
+    s.chars().fold(
+        0,
+        |c, ch| if ch == '\t' { c + tab - c % tab } else { c + 1 },
+    )
+}
+
+/// Greedy fill of `words` into lines of at most `width` columns, each
+/// starting with `prefix`; a word longer than the width gets its own line.
+fn fill(prefix: &str, words: &[&str], width: usize, tab: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = prefix.to_owned();
+    let mut empty = true;
+    for w in words {
+        let candidate = if empty {
+            format!("{cur}{w}")
+        } else {
+            format!("{cur} {w}")
+        };
+        if !empty && columns(&candidate, tab) > width {
+            out.push(std::mem::replace(&mut cur, format!("{prefix}{w}")));
+        } else {
+            cur = candidate;
+        }
+        empty = false;
+    }
+    out.push(cur);
+    out
 }

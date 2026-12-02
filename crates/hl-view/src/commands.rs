@@ -413,6 +413,20 @@ impl View {
             "permute_selection" => {
                 self.cmd_permute_selection(arg_str(args, "operation").unwrap_or(""))
             }
+            "wrap_lines" => {
+                let width = args
+                    .get("width")
+                    .and_then(Value::as_u64)
+                    .map(|w| w as usize)
+                    .filter(|w| *w > 0)
+                    .unwrap_or(if self.settings.wrap_width > 0 {
+                        self.settings.wrap_width
+                    } else {
+                        78
+                    });
+                self.cmd_wrap_lines(width);
+                CommandResult::Handled
+            }
             "trim_trailing_white_space" => {
                 self.cmd_trim_trailing_white_space(arg_bool(args, "not_on_caret", false));
                 CommandResult::Handled

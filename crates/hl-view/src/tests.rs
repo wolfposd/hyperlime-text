@@ -1325,3 +1325,29 @@ fn trim_trailing_white_space_all_and_not_on_caret() {
     v.run_command("undo", &json!({}));
     assert_eq!(v.buffer().text(), "a\nb\nc ");
 }
+
+#[test]
+fn wrap_lines_reflows_paragraphs() {
+    let mut v = view("  one two three four five six\n  seven|\n\nnext para stays");
+    v.run_command("wrap_lines", &json!({"width": 14}));
+    assert_eq!(
+        v.buffer().text(),
+        "  one two\n  three four\n  five six\n  seven\n\nnext para stays"
+    );
+    v.run_command("undo", &json!({}));
+    assert_eq!(
+        v.buffer().text(),
+        "  one two three four five six\n  seven\n\nnext para stays"
+    );
+
+    // A selection over two paragraphs; comment prefixes are kept.
+    let mut v = view("[// aa bb cc dd\n\n# x y|]");
+    v.settings_mut().line_comment = Some("// ".into());
+    v.run_command("wrap_lines", &json!({"width": 8}));
+    assert_eq!(v.buffer().text(), "// aa bb\n// cc dd\n\n# x y");
+
+    // An over-long word gets its own line; tabs count to the tab stop.
+    let mut v = view("\tabcdefghij k|");
+    v.run_command("wrap_lines", &json!({"width": 6}));
+    assert_eq!(v.buffer().text(), "\tabcdefghij\n\tk");
+}

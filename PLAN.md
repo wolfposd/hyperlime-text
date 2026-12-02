@@ -371,7 +371,8 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
   - done: `new_file_at`, `new_folder`, `rename_path`, `delete_file`, `delete_folder`, `open_containing_folder`, `open_dir`, `find_in_folder`, `copy_path`, `copy_file_name`, `open_url` (http/https/mailto only), `close_others_by_index`, `close_to_right_by_index`;
   - done: `trim_trailing_white_space_on_save` and `ensure_newline_at_eof_on_save`;
   - fixed: gutter icons of empty or undrawn regions were never shown;
-  - still unimplemented keymap commands: `find_under`, `find_under_prev`, `find_all_under`, `jump_back`, `jump_forward`, `next_view_in_stack`, `prev_view_in_stack`, `paste_and_indent`, `paste_from_history`, `reopen_last_file`, `show_scope_name`, `toggle_distraction_free`, `wrap_lines`; also `detect_indentation`, `convert_indentation`, `reindent`.
+  - done: every command the default keymap names is now registered (a test enforces it): `find_under`, `find_under_prev`, `find_all_under`, `jump_back` / `jump_forward` (jumps: tab switches and caret moves of 10+ lines without an edit), `next_view_in_stack` / `prev_view_in_stack` (MRU walk), `paste_and_indent`, `paste_from_history`, `reopen_last_file`, `show_scope_name` (status message for now), `toggle_distraction_free` (full screen without sidebar, minimap, status bar), `wrap_lines` (width from `rulers`, then `wrap_width`, then 78);
+  - not yet: `detect_indentation`, `convert_indentation`, `reindent`; the tab bar stays visible in distraction free mode.
 - `HtmlSheet`; `<img>` in minihtml (texture draw).
 - INLINE phantoms, which shift the text on their line.
 - A compatibility suite in CI: Package Control, LSP, GitGutter, SublimeLinter, Emmet, A File Icon and Terminus against the host, with a pass rate.

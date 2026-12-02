@@ -52,6 +52,8 @@ pub enum Request {
     },
     /// Open a new untitled tab.
     NewFile,
+    /// Reopen the most recently closed file.
+    ReopenLastFile,
     /// Show the open dialog.
     PromptOpen,
     /// Ask for a folder and add it to the sidebar.
@@ -243,6 +245,9 @@ pub const FIND_COMMANDS: &[&str] = &[
     "replace_next",
     "replace_all",
     "find_incremental",
+    "find_under",
+    "find_under_prev",
+    "find_all_under",
 ];
 
 /// Language commands the session carries out on the active document:
@@ -252,6 +257,7 @@ pub const LANGUAGE_COMMANDS: &[&str] = &[
     "hide_auto_complete",
     "expand_tab_trigger",
     "goto_definition",
+    "show_scope_name",
 ];
 
 /// Session commands implemented in `session/ext.rs`: tab closing, file
@@ -270,6 +276,7 @@ pub const EXT_COMMANDS: &[&str] = &[
     "expand_tabs",
     "unexpand_tabs",
     "toggle_full_screen",
+    "toggle_distraction_free",
     "about",
     // session/marks.rs
     "set_mark",
@@ -283,6 +290,11 @@ pub const EXT_COMMANDS: &[&str] = &[
     "prev_bookmark",
     "select_all_bookmarks",
     "clear_bookmarks",
+    // session/history.rs
+    "jump_back",
+    "jump_forward",
+    "next_view_in_stack",
+    "prev_view_in_stack",
 ];
 
 /// Commands that need the window shell (the UI tree) to run.
@@ -301,6 +313,7 @@ pub const SHELL_COMMANDS: &[&str] = &[
     "tab_context_menu",
     "status_bar_menu",
     "build_select",
+    "paste_from_history",
     "reveal_in_side_bar",
     "sidebar_new_file",
     "sidebar_new_folder",
@@ -338,6 +351,9 @@ pub fn build_registry() -> Reg {
     for name in hl_view::COMMAND_NAMES {
         reg.register_text(name, Box::new(ViewCommand(name)));
     }
+    // The session re-indents the text and runs `paste` (see
+    // `Session::reindent_paste`).
+    reg.register_text("paste_and_indent", Box::new(ViewCommand("paste")));
     reg.register_text("toggle_setting", Box::new(SettingCommand { toggle: true }));
     reg.register_text("set_setting", Box::new(SettingCommand { toggle: false }));
 
@@ -371,6 +387,9 @@ pub fn build_registry() -> Reg {
         Ok(Request::FocusNeighbouringGroup(false))
     });
     request(&mut reg, "new_file", |_| Ok(Request::NewFile));
+    request(&mut reg, "reopen_last_file", |_| {
+        Ok(Request::ReopenLastFile)
+    });
     request(&mut reg, "prompt_open_file", |_| Ok(Request::PromptOpen));
     request(&mut reg, "prompt_open", |_| Ok(Request::PromptOpen));
     request(&mut reg, "prompt_add_folder", |_| {

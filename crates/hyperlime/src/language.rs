@@ -184,6 +184,20 @@ impl Document {
             .map(|s| (prefix, trim_snippet(&s.content)))
     }
 
+    /// The default width for `wrap_lines`: the first of the `rulers`, else
+    /// `wrap_width`; `None` leaves it to the view (78).
+    pub fn wrap_lines_width(&self) -> Option<u64> {
+        let st = self.settings()?;
+        let ruler = match st.get("rulers") {
+            Some(Value::Array(a)) => a.first().and_then(|r| {
+                r.as_u64()
+                    .or_else(|| r.as_array().and_then(|x| x.first()).and_then(Value::as_u64))
+            }),
+            _ => None,
+        };
+        ruler.or_else(|| Some(st.get_u64("wrap_width", 0)).filter(|w| *w > 0))
+    }
+
     /// `auto_complete` setting.
     pub fn auto_complete_enabled(&self) -> bool {
         self.settings()

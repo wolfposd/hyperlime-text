@@ -1897,9 +1897,13 @@ impl Shell {
                 e.bg = Some(bg);
             }
         }
-        // Sidebar.
+        // Sidebar; no status bar in distraction free mode.
         let shown = self.session.window().sidebar_shown();
         self.ui.set_hidden(self.n.sidebar, !shown);
+        let df = self.session.window().distraction_free.is_some();
+        if self.ui.is_hidden(self.n.status) != df {
+            self.ui.set_hidden(self.n.status, df);
+        }
         if self.tree.folders != self.session.window().folders {
             self.rebuild_tree();
         }
@@ -2407,6 +2411,7 @@ impl Shell {
             "show_panel" => self.show_panel(args),
             "hide_panel" => self.hide_panel(),
             "build_select" => self.open_build_select(),
+            "paste_from_history" => self.open_paste_history(),
             "select_project" => self.open_project_picker(),
             "toggle_minimap" => {
                 let on = !self.session.doc.minimap_on();
@@ -2756,6 +2761,51 @@ impl Shell {
         self.panel_follow = true;
         self.ui.set_focus(Some(self.n.panel_embed));
         self.frame = None;
+    }
+
+    /// `paste_from_history`: a quick panel of the texts copied or cut in
+    /// this window, newest first; choosing one pastes it.
+    fn open_paste_history(&mut self) {
+        self.hide_overlay();
+        let history = self.session.clipboard_history();
+        if history.is_empty() {
+            self.set_message("The clipboard history is empty".into());
+            return;
+        }
+        let mut items = Vec::new();
+        let mut targets = Vec::new();
+        for text in history {
+            let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            let mut label: String = first.trim().chars().take(80).collect();
+            if label.chars().count() < first.trim().chars().count() {
+                label.push('\u{2026}');
+            }
+            let lines = text.lines().count();
+            let mut item = QuickPanelItem::new(label);
+            if lines > 1 {
+                item = item.with_annotation(format!("{lines} lines"));
+            }
+            items.push(item);
+            targets.push(Target::Command("paste".into(), json!({ "text": text })));
+        }
+        self.open_overlay(
+            Overlay {
+                kind: OverlayKind::Palette,
+                panel: self.n.root,
+                targets,
+                query: String::new(),
+                mode: GotoQuery::Files,
+                entries: Vec::new(),
+                picker: None,
+                symbols: None,
+                saved: None,
+                previewed: false,
+                input: None,
+            },
+            QuickPanel::new(items),
+            "",
+            "Paste from history",
+        );
     }
 
     /// `build {"select": true}`: a quick panel of systems and variants.
@@ -6111,6 +6161,43 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
         f.s.paint();
         let h = f.s.ui.rect(f.s.n.output).unwrap().h;
         assert!((205.0..=215.0).contains(&h), "{h}");
+    }
+
+    #[test]
+    fn paste_from_history_and_distraction_free() {
+        let mut f = fx(FILES, true);
+        f.run("paste_from_history", Value::Null);
+        assert!(!f.s.overlay_visible());
+        // Copy two texts (the second spans two lines), newest first.
+        f.run("select_all", Value::Null);
+        f.run("copy", Value::Null);
+        f.run("move_to", json!({"to": "bof"}));
+        f.run("expand_selection", json!({"to": "line"}));
+        f.run("copy", Value::Null);
+        f.run("paste_from_history", Value::Null);
+        assert!(f.s.overlay_visible());
+        // Rows show the first line: the line copied last, then the whole
+        // text (whose "3 lines" is the annotation).
+        assert_eq!(f.s.overlay_rows(), ["alpha", "alpha"]);
+        f.s.overlay_select(1);
+        assert!(!f.s.overlay_visible());
+        assert!(
+            f.text().starts_with("alpha\nbeta\ngamma\n"),
+            "{:?}",
+            f.text()
+        );
+
+        // Distraction free hides the sidebar and status bar, then restores.
+        f.s.paint();
+        assert!(!f.s.ui.is_hidden(f.s.n.status));
+        f.run("toggle_distraction_free", Value::Null);
+        f.s.paint();
+        assert!(f.s.ui.is_hidden(f.s.n.status));
+        assert!(f.s.ui.is_hidden(f.s.n.sidebar));
+        f.run("toggle_distraction_free", Value::Null);
+        f.s.paint();
+        assert!(!f.s.ui.is_hidden(f.s.n.status));
+        assert!(!f.s.ui.is_hidden(f.s.n.sidebar));
     }
 
     #[test]

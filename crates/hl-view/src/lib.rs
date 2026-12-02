@@ -241,6 +241,7 @@ pub const COMMAND_NAMES: &[&str] = &[
     "permute_lines",
     "permute_selection",
     "trim_trailing_white_space",
+    "wrap_lines",
     "insert_line_after",
     "insert_line_before",
     "sort_lines",

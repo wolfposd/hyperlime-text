@@ -43,6 +43,7 @@ use crate::window::{DocId, Layout, Window};
 
 mod build;
 mod ext;
+mod history;
 mod marks;
 mod menus;
 mod panels;
@@ -227,6 +228,12 @@ pub struct Session {
     completion_query: Option<CompletionQuery>,
     /// Asks plugins for completions (installed with the plugin host).
     completion_hook: Option<CompletionHook>,
+    /// Paths of closed tabs, newest last (`reopen_last_file`).
+    closed_files: Vec<PathBuf>,
+    /// The view stack and the jump history (see `session/history.rs`).
+    history: history::History,
+    /// Texts copied or cut, newest last (`paste_from_history`).
+    clip_history: Vec<String>,
     /// Project, find history and window count (see [`projects`]).
     pw: projects::ProjectState,
     /// Process-unique id of this window, for plugin handles.
@@ -267,6 +274,39 @@ struct CompletionQuery {
     items: Vec<hl_snippets::CompletionItem>,
     flags: u32,
 }
+
+/// Re-indents pasted `text` to `base` (see `Session::reindent_paste`).
+/// `strip_first`: the first line also drops its own indentation.
+fn reindent_lines(text: &str, base: &str, strip_first: bool) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let ws = |l: &str| l.len() - l.trim_start_matches([' ', '\t']).len();
+    let common = lines[1..]
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| ws(l))
+        .min()
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(lines.len());
+    out.push(if strip_first {
+        lines[0].trim_start_matches([' ', '\t']).to_owned()
+    } else {
+        lines[0].to_owned()
+    });
+    for l in &lines[1..] {
+        if l.trim().is_empty() {
+            out.push(String::new());
+        } else {
+            out.push(format!("{base}{}", &l[common.min(ws(l))..]));
+        }
+    }
+    out.join("\n")
+}
+
+/// Texts kept for `paste_from_history`.
+const MAX_CLIP_HISTORY: usize = 15;
+
+/// Closed files remembered for `reopen_last_file`.
+const MAX_CLOSED_FILES: usize = 32;
 
 /// Source of completion query ids.
 static NEXT_COMPLETION_QUERY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -411,6 +451,9 @@ impl Session {
             popup: None,
             completion_query: None,
             completion_hook: None,
+            closed_files: Vec::new(),
+            history: history::History::default(),
+            clip_history: Vec::new(),
             pw: projects::ProjectState::default(),
         };
         s.reload_build_systems();
@@ -747,6 +790,13 @@ impl Session {
     /// Like [`run_command`](Self::run_command), but text commands run on
     /// document `target` (the shown output panel) instead of the active one.
     pub fn run_command_in(&mut self, target: DocId, name: &str, args: &Value) -> RunResult {
+        let before = self.location();
+        let r = self.run_command_in_inner(target, name, args);
+        self.after_navigation(name, before);
+        r
+    }
+
+    fn run_command_in_inner(&mut self, target: DocId, name: &str, args: &Value) -> RunResult {
         if name == "commit_completion"
             && self.popup.is_some()
             && args.get("text").is_none()
@@ -759,6 +809,20 @@ impl Session {
         let mut args = args.clone();
         if name == "paste" && args.get("text").is_none() {
             args = json!({ "text": self.clip.get() });
+        }
+        if name == "paste_and_indent" {
+            name = "paste".into();
+            let text = args
+                .get("text")
+                .and_then(Value::as_str)
+                .map_or_else(|| self.clip.get(), str::to_owned);
+            args = json!({ "text": self.reindent_paste(&text) });
+        }
+        if name == "wrap_lines"
+            && args.get("width").is_none()
+            && let Some(w) = self.doc.wrap_lines_width()
+        {
+            args = json!({ "width": w });
         }
         let hooked = self.hook_kind(&name).map(str::to_owned);
         if let Some(kind) = &hooked {
@@ -810,6 +874,7 @@ impl Session {
                 match outcome {
                     CommandOutcome::Handled => RunResult::Ran,
                     CommandOutcome::Clipboard(t) => {
+                        self.remember_clip(&t);
                         self.clip.set(t);
                         RunResult::Ran
                     }
@@ -1014,6 +1079,11 @@ impl Session {
                 self.close_popup();
                 self.goto_definition();
             }
+            "show_scope_name" => {
+                let caret = self.doc.view().selection().last().map_or(0, |r| r.b);
+                let scope = self.doc.scope_or_base(caret);
+                self.messages.push(scope.trim_end().to_owned());
+            }
             _ => {}
         }
     }
@@ -1096,6 +1166,19 @@ impl Session {
                     self.move_to_group(group);
                 }
             },
+            Request::ReopenLastFile => {
+                // Skip files that are gone or already open again.
+                while let Some(p) = self.closed_files.pop() {
+                    if let Some(id) = self.doc_for_path(&p) {
+                        self.activate(id);
+                        break;
+                    }
+                    if p.is_file() {
+                        self.open_path(&p);
+                        break;
+                    }
+                }
+            }
             Request::NewFile => {
                 let doc = Document::untitled(self.syntaxes.clone(), self.doc.scheme().clone());
                 // Always a new tab: replacing a pristine untitled tab with
@@ -1854,6 +1937,7 @@ impl Session {
             self.doc.poll_highlights();
         }
         self.window.focus(id);
+        self.history.activated(id);
         true
     }
 
@@ -2007,6 +2091,16 @@ impl Session {
         if !self.window.contains(id) || !self.confirm_close_doc(id) {
             return false;
         }
+        if let Some(p) = self
+            .doc_ref(id)
+            .and_then(|d| d.path().map(Path::to_path_buf))
+        {
+            self.closed_files.retain(|c| *c != p);
+            self.closed_files.push(p);
+            if self.closed_files.len() > MAX_CLOSED_FILES {
+                self.closed_files.remove(0);
+            }
+        }
         self.remove_tab(id);
         true
     }
@@ -2022,6 +2116,7 @@ impl Session {
     /// position.
     fn remove_tab_parked(&mut self, id: DocId) -> Option<Parked> {
         let gi = self.window.group_of(id)?;
+        self.history.closed(id);
         let was_active = id == self.active_id;
         let next = self.window.close(id);
         if was_active {
@@ -2067,6 +2162,45 @@ impl Session {
         }
         self.reg.forget_view(id);
         self.parked.remove(&id)
+    }
+
+    /// Adds a copied or cut text to the clipboard history (newest last,
+    /// no duplicates, at most [`MAX_CLIP_HISTORY`]).
+    fn remember_clip(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.clip_history.retain(|t| t != text);
+        self.clip_history.push(text.to_owned());
+        if self.clip_history.len() > MAX_CLIP_HISTORY {
+            self.clip_history.remove(0);
+        }
+    }
+
+    /// The clipboard history, newest first (`paste_from_history`).
+    pub fn clipboard_history(&self) -> Vec<String> {
+        self.clip_history.iter().rev().cloned().collect()
+    }
+
+    /// `paste_and_indent`: re-indents `text` (several lines) to the caret's
+    /// line: the lines after the first lose their common indentation and get
+    /// the caret line's instead; the first loses its own when the caret
+    /// sits in the line's leading white space. Several carets paste as is.
+    fn reindent_paste(&self, text: &str) -> String {
+        let sel = self.doc.view().selection();
+        if sel.len() != 1 || !text.contains('\n') {
+            return text.to_owned();
+        }
+        let caret = sel.last().map_or(0, |r| r.begin());
+        let buf = self.doc.view().buffer();
+        let line = buf.substr(Region::new(buf.line_region(buf.line_of(caret)).a, caret));
+        let at_indent = line.chars().all(|c| c == ' ' || c == '\t');
+        let full = buf.substr(buf.line_region(buf.line_of(caret)));
+        let base: String = full
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        reindent_lines(text, &base, at_indent)
     }
 
     /// True when it is fine to close document `id` (clean, saved, or
@@ -2147,7 +2281,43 @@ impl Session {
         find_ops::slurp(self.find_doc_mut())
     }
 
+    /// `find_under` / `find_under_prev` / `find_all_under`: finds the
+    /// selected text (or the word at the caret, as a whole word) literally,
+    /// keeping the find panel's case setting; the text becomes the find
+    /// pattern.
+    fn find_under(&mut self, name: &str) {
+        let doc = self.find_doc_mut();
+        let empty = doc.view().selection().last().is_none_or(|r| r.is_empty());
+        let text = find_ops::slurp(doc);
+        if text.is_empty() {
+            return;
+        }
+        self.set_find_pattern(&text);
+        let mut st = self.find.clone();
+        st.opts.regex = false;
+        st.opts.whole_word = empty;
+        st.opts.in_selection = false;
+        st.opts.wrap = true;
+        let doc = self.find_doc_mut();
+        let msg = match name {
+            "find_all_under" => {
+                let n = find_ops::find_all_matches(doc, &st, None);
+                (n == 0).then(|| format!("Can't find \"{text}\""))
+            }
+            _ => find_ops::find_next(doc, &st, name == "find_under_prev", None)
+                .is_none()
+                .then(|| format!("Can't find \"{text}\"")),
+        };
+        if let Some(m) = msg {
+            self.messages.push(m);
+        }
+    }
+
     fn find_command(&mut self, name: &str, args: &Value) {
+        if matches!(name, "find_under" | "find_under_prev" | "find_all_under") {
+            self.find_under(name);
+            return;
+        }
         let st = self.find.merged(args);
         if !st.opts.in_selection {
             self.find_scope = None;
@@ -2626,6 +2796,139 @@ mod tests {
     }
 
     #[test]
+    fn find_under_family() {
+        let mut f = fx();
+        f.s.run_command("insert", &json!({"characters": "ab abc ab x ab"}));
+        put_carets(&mut f, &[1]);
+        // Empty caret: the word, whole-word: skips "abc".
+        f.s.run_command("find_under", &Value::Null);
+        assert_eq!(sel(&f), [(7, 9)]);
+        assert_eq!(f.s.find_state().pattern, "ab");
+        f.s.run_command("find_under", &Value::Null);
+        assert_eq!(sel(&f), [(12, 14)]);
+        f.s.run_command("find_under_prev", &Value::Null);
+        assert_eq!(sel(&f), [(7, 9)]);
+        put_carets(&mut f, &[0]);
+        f.s.run_command("find_all_under", &Value::Null);
+        assert_eq!(sel(&f), [(0, 2), (7, 9), (12, 14)]);
+        // A selection is found literally, inside words too.
+        f.s.doc
+            .view_mut()
+            .set_selection(hl_selection::Selection::from_regions([Region::new(0, 2)]));
+        f.s.run_command("find_all_under", &Value::Null);
+        assert_eq!(sel(&f).len(), 4);
+    }
+
+    #[test]
+    fn reindent_paste_lines() {
+        assert_eq!(
+            reindent_lines("a\n    b\n      c", "\t", false),
+            "a\n\tb\n\t  c"
+        );
+        assert_eq!(
+            reindent_lines("  x\n  y\n\n  z", "  ", true),
+            "x\n  y\n\n  z"
+        );
+        let mut f = fx();
+        f.s.run_command("insert", &json!({"characters": "fn f() {\n    "}));
+        f.s.clipboard_set("if a {\n\tb();\n}".into());
+        f.s.run_command("paste_and_indent", &Value::Null);
+        assert_eq!(f.text(), "fn f() {\n    if a {\n    \tb();\n    }");
+    }
+
+    #[test]
+    fn wrap_lines_uses_the_first_ruler() {
+        let mut f = fx();
+        f.s.run_command("set_setting", &json!({"setting": "rulers", "value": [9]}));
+        f.s.run_command("insert", &json!({"characters": "aaa bbb ccc"}));
+        f.s.run_command("wrap_lines", &Value::Null);
+        assert_eq!(f.text(), "aaa bbb\nccc");
+    }
+
+    #[test]
+    fn reopen_last_file_and_show_scope_name() {
+        let mut f = fx_with(Some("hello"));
+        let path = f.t.path().join("f.txt");
+        f.s.run_command("show_scope_name", &Value::Null);
+        assert_eq!(
+            f.s.take_messages().last().map(String::as_str),
+            Some("text.plain")
+        );
+        let id = f.s.active_id();
+        assert!(f.s.close_tab(id));
+        assert!(f.s.doc_for_path(&path).is_none());
+        f.s.run_command("reopen_last_file", &Value::Null);
+        let again = f.s.doc_for_path(&path).expect("reopened");
+        assert_eq!(f.s.active_id(), again);
+        // Nothing left to reopen: a no-op.
+        f.s.run_command("reopen_last_file", &Value::Null);
+        assert_eq!(f.s.active_id(), again);
+    }
+
+    #[test]
+    fn jump_history_and_view_stack() {
+        let mut f = fx();
+        let text: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        f.s.run_command("insert", &json!({"characters": text}));
+        let end = sel(&f);
+        // A move across many lines is a jump; a small move is not.
+        f.s.run_command("move_to", &json!({"to": "bof"}));
+        f.s.run_command("move", &json!({"by": "lines", "forward": true}));
+        let near_top = sel(&f);
+        f.s.run_command("move_to", &json!({"to": "eof"}));
+        f.s.run_command("jump_back", &Value::Null);
+        assert_eq!(sel(&f), near_top);
+        f.s.run_command("jump_back", &Value::Null);
+        assert_eq!(sel(&f), end);
+        f.s.run_command("jump_forward", &Value::Null);
+        assert_eq!(sel(&f), near_top);
+        // Typing many lines is an edit, not a jump: the way back stays.
+        f.s.run_command("insert", &json!({"characters": "\n".repeat(20)}));
+        f.s.run_command("jump_back", &Value::Null);
+        assert_eq!(sel(&f), end);
+
+        // Switching tabs is a jump too; the view stack walks the MRU order.
+        let a = f.s.active_id();
+        f.s.run_command("new_file", &Value::Null);
+        let b = f.s.active_id();
+        f.s.run_command("new_file", &Value::Null);
+        let c = f.s.active_id();
+        f.s.run_command("jump_back", &Value::Null);
+        assert_eq!(f.s.active_id(), b);
+        f.s.run_command("select_tab", &json!({"id": c}));
+        // MRU: c, b, a. Two presses walk to a; the walk then ends.
+        f.s.run_command("next_view_in_stack", &Value::Null);
+        assert_eq!(f.s.active_id(), b);
+        f.s.run_command("next_view_in_stack", &Value::Null);
+        assert_eq!(f.s.active_id(), a);
+        f.s.run_command("move", &json!({"by": "characters", "forward": true}));
+        // Now a is the most recent: one press goes back to c.
+        f.s.run_command("next_view_in_stack", &Value::Null);
+        assert_eq!(f.s.active_id(), c);
+        f.s.run_command("prev_view_in_stack", &Value::Null);
+        assert_eq!(f.s.active_id(), a);
+    }
+
+    #[test]
+    fn distraction_free_restores_the_window() {
+        let mut f = fx();
+        f.s.window_mut().sidebar_visible = true;
+        f.s.run_command("toggle_distraction_free", &Value::Null);
+        assert!(!f.s.window().sidebar_visible);
+        assert_eq!(f.s.window().minimap, Some(false));
+        f.s.run_command("toggle_distraction_free", &Value::Null);
+        assert!(f.s.window().sidebar_visible);
+        assert_eq!(f.s.window().minimap, None);
+        assert_eq!(
+            f.s.app_requests
+                .iter()
+                .filter(|r| matches!(r, AppRequest::ToggleFullScreen))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn bookmarks_toggle_navigate_and_clear() {
         let mut f = fx();
         f.s.run_command("insert", &json!({"characters": "a\nb\nc\nd"}));
@@ -2666,9 +2969,9 @@ mod tests {
         // Window command via the same path.
         assert_eq!(f.s.run_command("exit", &Value::Null), RunResult::Ran);
         assert!(f.s.exit_requested());
-        // Not implemented yet: consumed.
+        // Unknown commands (plugin commands, typos) are consumed.
         assert_eq!(
-            f.s.run_command("toggle_distraction_free", &Value::Null),
+            f.s.run_command("no_such_command", &Value::Null),
             RunResult::Unimplemented
         );
         assert_eq!(f.text(), "abc");
@@ -3025,9 +3328,8 @@ mod tests {
     }
 
     #[test]
-    fn default_keymap_commands_are_registered_or_known_later_wave() {
-        // Every command the default keymap names is either registered or one
-        // of the documented unimplemented ones.
+    fn default_keymap_commands_are_all_registered() {
+        // Every command the default keymap names is registered.
         let f = fx();
         let mut missing: Vec<String> =
             f.s.keymap()
@@ -3038,13 +3340,7 @@ mod tests {
                 .collect();
         missing.sort();
         missing.dedup();
-        assert!(missing.contains(&"toggle_distraction_free".to_owned()));
-        assert!(!missing.contains(&"toggle_bookmark".to_owned()));
-        assert!(!missing.contains(&"show_overlay".to_owned()));
-        assert!(!missing.contains(&"delete_line".to_owned()));
-        assert!(!missing.contains(&"insert_line_after".to_owned()));
-        assert!(!missing.contains(&"run_macro_file".to_owned()));
-        eprintln!("unimplemented: {missing:?}");
+        assert!(missing.is_empty(), "unimplemented: {missing:?}");
     }
 
     // ---- window model through the session ----

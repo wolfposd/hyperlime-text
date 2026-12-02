@@ -35,11 +35,29 @@ impl Session {
             "expand_tabs" => self.convert_indentation(args, true),
             "unexpand_tabs" => self.convert_indentation(args, false),
             "toggle_full_screen" => self.app_requests.push(AppRequest::ToggleFullScreen),
+            "toggle_distraction_free" => {
+                // Full screen without the sidebar, minimap and status bar;
+                // toggling again restores what was shown.
+                let w = &mut self.window;
+                match w.distraction_free.take() {
+                    Some((sidebar, minimap)) => {
+                        w.sidebar_visible = sidebar;
+                        w.minimap = minimap;
+                    }
+                    None => {
+                        w.distraction_free = Some((w.sidebar_visible, w.minimap));
+                        w.sidebar_visible = false;
+                        w.minimap = Some(false);
+                    }
+                }
+                self.app_requests.push(AppRequest::ToggleFullScreen);
+            }
             "about" => self.messages.push(format!(
                 "Hyperlime {} - an open-source, Sublime-compatible editor",
                 env!("CARGO_PKG_VERSION")
             )),
             other if self.mark_command(other, args) => {}
+            other if self.history_command(other, args) => {}
             other => self.messages.push(format!("unhandled command {other}")),
         }
     }
