@@ -117,6 +117,7 @@ mod line_commands;
 mod motion;
 mod plugin_edit;
 pub mod testing;
+pub mod transform;
 mod transpose;
 mod wrap;
 
@@ -235,6 +236,11 @@ pub const COMMAND_NAMES: &[&str] = &[
     "join_lines",
     "upper_case",
     "lower_case",
+    "title_case",
+    "swap_case",
+    "permute_lines",
+    "permute_selection",
+    "trim_trailing_white_space",
     "insert_line_after",
     "insert_line_before",
     "sort_lines",

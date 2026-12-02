@@ -22,6 +22,12 @@ impl Session {
         match name {
             "close_others" => self.close_around(args, false),
             "close_to_right" => self.close_around(args, true),
+            "close_others_by_index" | "close_to_right_by_index" => {
+                let right = name == "close_to_right_by_index";
+                if let Some(id) = self.tab_at(args) {
+                    self.close_around(&json!({ "id": id }), right);
+                }
+            }
             "set_line_endings" => self.set_line_endings(args),
             "set_encoding" => self.set_encoding(args),
             "reopen_with_encoding" => self.reopen_with_encoding(args),
@@ -33,8 +39,17 @@ impl Session {
                 "Hyperlime {} - an open-source, Sublime-compatible editor",
                 env!("CARGO_PKG_VERSION")
             )),
+            other if self.mark_command(other, args) => {}
             other => self.messages.push(format!("unhandled command {other}")),
         }
+    }
+
+    /// The tab at `args.group` (default 0) / `args.index` (Sublime's
+    /// `*_by_index` commands).
+    fn tab_at(&self, args: &Value) -> Option<DocId> {
+        let g = args.get("group").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let i = args.get("index").and_then(Value::as_u64)? as usize;
+        self.window.groups.get(g)?.sheets.get(i).copied()
     }
 
     /// The tab a menu command refers to: `args.id`, else the active tab.

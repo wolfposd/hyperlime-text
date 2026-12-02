@@ -256,10 +256,13 @@ pub const LANGUAGE_COMMANDS: &[&str] = &[
 
 /// Session commands implemented in `session/ext.rs`: tab closing, file
 /// format (line endings, encoding), syntax, indentation conversion, `about`
-/// and full screen.
+/// and full screen; and in `session/marks.rs`: the mark, the kill ring and
+/// bookmarks.
 pub const EXT_COMMANDS: &[&str] = &[
     "close_others",
     "close_to_right",
+    "close_others_by_index",
+    "close_to_right_by_index",
     "set_line_endings",
     "set_encoding",
     "reopen_with_encoding",
@@ -268,6 +271,18 @@ pub const EXT_COMMANDS: &[&str] = &[
     "unexpand_tabs",
     "toggle_full_screen",
     "about",
+    // session/marks.rs
+    "set_mark",
+    "swap_with_mark",
+    "select_to_mark",
+    "delete_to_mark",
+    "add_to_kill_ring",
+    "yank",
+    "toggle_bookmark",
+    "next_bookmark",
+    "prev_bookmark",
+    "select_all_bookmarks",
+    "clear_bookmarks",
 ];
 
 /// Commands that need the window shell (the UI tree) to run.
@@ -293,6 +308,23 @@ pub const SHELL_COMMANDS: &[&str] = &[
     "sidebar_delete",
     "sidebar_reveal",
     "sidebar_copy_path",
+];
+
+/// The Default package's file commands (`side_bar.py` and friends), carried
+/// out by the shell next to the sidebar operations they share
+/// (`shell/menus.rs`).
+pub const DEFAULT_FILE_COMMANDS: &[&str] = &[
+    "new_file_at",
+    "new_folder",
+    "rename_path",
+    "delete_file",
+    "delete_folder",
+    "open_containing_folder",
+    "open_dir",
+    "find_in_folder",
+    "copy_path",
+    "copy_file_name",
+    "open_url",
 ];
 
 fn zoom(w: &mut WindowCtx, f: impl Fn(f32) -> f32) {
@@ -396,7 +428,7 @@ pub fn build_registry() -> Reg {
             Ok(Request::Ext((*name).to_string(), a.clone()))
         });
     }
-    for name in SHELL_COMMANDS {
+    for name in SHELL_COMMANDS.iter().chain(DEFAULT_FILE_COMMANDS) {
         request(&mut reg, name, move |a| {
             Ok(Request::Shell((*name).to_string(), a.clone()))
         });

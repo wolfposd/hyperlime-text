@@ -538,15 +538,32 @@ pub struct PluginDeco {
 /// are drawn only with `DRAW_EMPTY` (as a box, or a filled block with
 /// `DRAW_EMPTY_AS_OVERWRITE`); an underline on an empty region underlines the
 /// character at that point. Gutter icons sit on the first row of the line
-/// holding the region's start.
+/// holding the region's start, also for empty or undrawn (no fill, no
+/// outline) regions; `HIDDEN` hides them too.
 pub fn apply_plugin_decorations(frame: &mut TextViewFrame, view: &View, decos: &[PluginDeco]) {
     let buf = view.buffer();
     let idx = view.fold_index();
     for deco in decos {
+        if deco.flags & rf::HIDDEN != 0 {
+            continue;
+        }
+        let r = deco.region;
+        // The icon shows whatever the region's own drawing (none for an
+        // empty region without DRAW_EMPTY, e.g. a bookmark).
+        if let Some(icon) = deco.icon {
+            let line = buf.line_of(r.begin().min(buf.len()));
+            let dl = idx.display_start(line);
+            if let Some(fl) = frame
+                .lines
+                .iter_mut()
+                .find(|l| l.number == dl && l.first_row)
+            {
+                fl.gutter_icon = Some((icon, deco.color));
+            }
+        }
         let Some(mut draw) = region_draw(deco.flags) else {
             continue;
         };
-        let r = deco.region;
         let empty = r.is_empty();
         if empty {
             if deco.flags & rf::DRAW_EMPTY != 0 {
@@ -588,17 +605,6 @@ pub fn apply_plugin_decorations(frame: &mut TextViewFrame, view: &View, decos: &
                     draw,
                     color: deco.color,
                 });
-            }
-        }
-        if let Some(icon) = deco.icon {
-            let line = buf.line_of(r.begin().min(buf.len()));
-            let dl = idx.display_start(line);
-            if let Some(fl) = frame
-                .lines
-                .iter_mut()
-                .find(|l| l.number == dl && l.first_row)
-            {
-                fl.gutter_icon = Some((icon, deco.color));
             }
         }
     }
@@ -1178,6 +1184,22 @@ mod tests {
                 .iter()
                 .all(|l| l.decorations.iter().all(|d| d.color == red))
         );
+
+        // An empty, undrawn region (a bookmark) still shows its icon; a
+        // HIDDEN one does not.
+        let mut f = build_frame(&v, &vp(&font, &c, 400, 0.0), &mut |_| Vec::new());
+        let undrawn = rf::DRAW_NO_FILL | rf::DRAW_NO_OUTLINE;
+        apply_plugin_decorations(
+            &mut f,
+            &v,
+            &[
+                deco(4, 4, undrawn, Some(GutterIcon::Bookmark)),
+                deco(7, 7, rf::HIDDEN, Some(GutterIcon::Cross)),
+            ],
+        );
+        assert_eq!(f.lines[1].gutter_icon, Some((GutterIcon::Bookmark, red)));
+        assert!(f.lines[1].decorations.is_empty());
+        assert!(f.lines[2].gutter_icon.is_none());
     }
 
     struct Fake;

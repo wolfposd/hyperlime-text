@@ -625,6 +625,11 @@ impl Document {
         "join_lines",
         "upper_case",
         "lower_case",
+        "title_case",
+        "swap_case",
+        "permute_lines",
+        "permute_selection",
+        "trim_trailing_white_space",
         "insert_line_after",
         "insert_line_before",
         "sort_lines",
@@ -1617,6 +1622,40 @@ impl Document {
             follow_caret,
             metrics,
         )
+    }
+
+    /// Applies the on-save settings as undoable edits:
+    /// `trim_trailing_white_space_on_save` (`true` / `"all"`, or
+    /// `"not_on_caret"`; `false` / `"none"` do nothing) and
+    /// `ensure_newline_at_eof_on_save`. Read-only views are left alone.
+    pub fn apply_save_settings(&mut self) {
+        if self.read_only {
+            return;
+        }
+        let (trim, eof) = match self.settings() {
+            Some(st) => (
+                st.get("trim_trailing_white_space_on_save"),
+                st.get_bool("ensure_newline_at_eof_on_save", false),
+            ),
+            None => return,
+        };
+        let trim = match trim {
+            Some(Value::Bool(true)) => Some(false),
+            Some(Value::String(s)) if s == "all" => Some(false),
+            Some(Value::String(s)) if s == "not_on_caret" => Some(true),
+            _ => None,
+        };
+        if let Some(not_on_caret) = trim {
+            self.run_command(
+                "trim_trailing_white_space",
+                &serde_json::json!({ "not_on_caret": not_on_caret }),
+            );
+        }
+        let buf = self.view.buffer();
+        let len = buf.len();
+        if eof && len > 0 && buf.substr(Region::new(len - 1, len)) != "\n" {
+            self.run_command("append", &serde_json::json!({ "characters": "\n" }));
+        }
     }
 
     /// Save to the current path. Errors if there is none.

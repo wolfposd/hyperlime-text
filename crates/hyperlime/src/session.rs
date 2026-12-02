@@ -43,6 +43,7 @@ use crate::window::{DocId, Layout, Window};
 
 mod build;
 mod ext;
+mod marks;
 mod menus;
 mod panels;
 mod projects;
@@ -1352,9 +1353,14 @@ impl Session {
         h.post_command(kind, self.key, Some(target), name, args);
     }
 
-    /// `on_pre_save` for document `id` before it is written: plugins may
-    /// edit the buffer (format on save) and the edit is saved.
+    /// Before document `id` is written: the on-save settings
+    /// (`trim_trailing_white_space_on_save`, `ensure_newline_at_eof_on_save`)
+    /// and then `on_pre_save`, where plugins may edit the buffer (format on
+    /// save); the edits are saved.
     fn pre_save_hook(&mut self, id: DocId) {
+        if let Some(doc) = self.document_mut(id) {
+            doc.apply_save_settings();
+        }
         let Some(host) = self.plugins.clone() else {
             return;
         };
@@ -2528,6 +2534,130 @@ mod tests {
         }
     }
 
+    fn sel(f: &Fx) -> Vec<(usize, usize)> {
+        f.s.doc
+            .view()
+            .selection()
+            .iter()
+            .map(|r| (r.a, r.b))
+            .collect()
+    }
+
+    fn put_carets(f: &mut Fx, points: &[usize]) {
+        f.s.doc
+            .view_mut()
+            .set_selection(hl_selection::Selection::from_regions(
+                points.iter().map(|&p| Region::point(p)),
+            ));
+    }
+
+    #[test]
+    fn mark_set_swap_select_and_delete() {
+        let mut f = fx();
+        f.s.run_command("insert", &json!({"characters": "hello world"}));
+        put_carets(&mut f, &[2]);
+        f.s.run_command("set_mark", &Value::Null);
+        assert_eq!(f.s.doc.plugin_regions_mapped("mark"), [Region::point(2)]);
+        put_carets(&mut f, &[8]);
+        f.s.run_command("select_to_mark", &Value::Null);
+        assert_eq!(sel(&f), [(2, 8)]);
+        put_carets(&mut f, &[8]);
+        f.s.run_command("swap_with_mark", &Value::Null);
+        assert_eq!(sel(&f), [(2, 2)]);
+        assert_eq!(f.s.doc.plugin_regions_mapped("mark"), [Region::point(8)]);
+        // The mark maps through edits.
+        f.s.run_command("insert", &json!({"characters": "XX"}));
+        assert_eq!(f.s.doc.plugin_regions_mapped("mark"), [Region::point(10)]);
+        f.s.run_command("delete_to_mark", &Value::Null);
+        assert_eq!(f.text(), "heXXrld");
+        f.s.run_command("clear_bookmarks", &json!({"name": "mark"}));
+        assert!(f.s.doc.plugin_regions_mapped("mark").is_empty());
+    }
+
+    #[test]
+    fn kill_ring_extends_and_yanks() {
+        marks::reset_kill_ring();
+        let mut f = fx();
+        f.s.run_command("insert", &json!({"characters": "one two\nthree\nfour"}));
+        // Forward kills at the same caret extend the entry (repeated
+        // ctrl+k): the rest of the line, its line break, the next line.
+        // Each kill is followed by deleting what it recorded.
+        for end in [7, 4, 8] {
+            put_carets(&mut f, &[3]);
+            f.s.run_command("add_to_kill_ring", &json!({"forward": true}));
+            f.s.doc
+                .view_mut()
+                .set_selection(hl_selection::Selection::from_regions([Region::new(3, end)]));
+            f.s.run_command("left_delete", &Value::Null);
+        }
+        assert_eq!(f.text(), "one\nfour");
+        let end = f.text().len();
+        put_carets(&mut f, &[end]);
+        f.s.run_command("yank", &Value::Null);
+        assert_eq!(f.text(), "one\nfour two\nthree");
+        // A kill elsewhere starts a new entry.
+        f.s.doc
+            .view_mut()
+            .set_selection(hl_selection::Selection::from_regions([Region::new(0, 3)]));
+        f.s.run_command("add_to_kill_ring", &json!({"forward": false}));
+        put_carets(&mut f, &[0]);
+        f.s.run_command("yank", &Value::Null);
+        assert!(f.text().starts_with("oneone\n"), "{}", f.text());
+    }
+
+    #[test]
+    fn on_save_trims_white_space_and_ensures_a_final_newline() {
+        let mut f = fx_with(Some("a  \nb\t"));
+        let path = f.t.path().join("f.txt");
+        f.s.run_command(
+            "set_setting",
+            &json!({"setting": "trim_trailing_white_space_on_save", "value": "all"}),
+        );
+        f.s.run_command(
+            "set_setting",
+            &json!({"setting": "ensure_newline_at_eof_on_save", "value": true}),
+        );
+        f.s.run_command("insert", &json!({"characters": "x "}));
+        assert!(f.s.save());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "x a\nb\n");
+        // One undo step per on-save edit, so the user can take them back.
+        f.s.run_command("undo", &Value::Null);
+        assert_eq!(f.text(), "x a\nb");
+    }
+
+    #[test]
+    fn bookmarks_toggle_navigate_and_clear() {
+        let mut f = fx();
+        f.s.run_command("insert", &json!({"characters": "a\nb\nc\nd"}));
+        put_carets(&mut f, &[2]);
+        f.s.run_command("toggle_bookmark", &Value::Null);
+        put_carets(&mut f, &[6]);
+        f.s.run_command("toggle_bookmark", &Value::Null);
+        let marks = f.s.doc.plugin_regions_mapped("bookmarks");
+        assert_eq!(marks, [Region::point(2), Region::point(6)]);
+        assert_eq!(f.s.doc.plugin_region("bookmarks").unwrap().icon, "bookmark");
+        put_carets(&mut f, &[0]);
+        f.s.run_command("next_bookmark", &Value::Null);
+        assert_eq!(sel(&f), [(2, 2)]);
+        f.s.run_command("next_bookmark", &Value::Null);
+        assert_eq!(sel(&f), [(6, 6)]);
+        f.s.run_command("next_bookmark", &Value::Null); // wraps
+        assert_eq!(sel(&f), [(2, 2)]);
+        f.s.run_command("prev_bookmark", &Value::Null); // wraps back
+        assert_eq!(sel(&f), [(6, 6)]);
+        f.s.run_command("select_all_bookmarks", &Value::Null);
+        assert_eq!(sel(&f), [(2, 2), (6, 6)]);
+        // Toggling on a bookmarked line removes it.
+        put_carets(&mut f, &[7]);
+        f.s.run_command("toggle_bookmark", &Value::Null);
+        assert_eq!(
+            f.s.doc.plugin_regions_mapped("bookmarks"),
+            [Region::point(2)]
+        );
+        f.s.run_command("clear_bookmarks", &Value::Null);
+        assert!(f.s.doc.plugin_regions_mapped("bookmarks").is_empty());
+    }
+
     #[test]
     fn text_vs_window_dispatch() {
         let mut f = fx();
@@ -2538,7 +2668,7 @@ mod tests {
         assert!(f.s.exit_requested());
         // Not implemented yet: consumed.
         assert_eq!(
-            f.s.run_command("toggle_bookmark", &Value::Null),
+            f.s.run_command("toggle_distraction_free", &Value::Null),
             RunResult::Unimplemented
         );
         assert_eq!(f.text(), "abc");
@@ -2908,7 +3038,8 @@ mod tests {
                 .collect();
         missing.sort();
         missing.dedup();
-        assert!(missing.contains(&"toggle_bookmark".to_owned()));
+        assert!(missing.contains(&"toggle_distraction_free".to_owned()));
+        assert!(!missing.contains(&"toggle_bookmark".to_owned()));
         assert!(!missing.contains(&"show_overlay".to_owned()));
         assert!(!missing.contains(&"delete_line".to_owned()));
         assert!(!missing.contains(&"insert_line_after".to_owned()));

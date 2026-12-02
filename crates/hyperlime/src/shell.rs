@@ -506,6 +506,9 @@ pub struct Shell {
     /// file manager).
     #[cfg(test)]
     revealed_in_finder: Option<PathBuf>,
+    /// The last URL `open_url` would have opened (tests only).
+    #[cfg(test)]
+    opened_url: Option<String>,
 }
 
 impl std::fmt::Debug for Shell {
@@ -766,6 +769,8 @@ impl Shell {
             panel_follow: true,
             #[cfg(test)]
             revealed_in_finder: None,
+            #[cfg(test)]
+            opened_url: None,
         };
         if let Some(e) = shell.ui.widget_mut::<Embed>(embed) {
             e.bg = Some(colors.background);
@@ -2435,6 +2440,9 @@ impl Shell {
             "context_menu" | "tab_context_menu" | "status_bar_menu" | "reveal_in_side_bar"
             | "sidebar_new_file" | "sidebar_new_folder" | "sidebar_rename" | "sidebar_delete"
             | "sidebar_reveal" | "sidebar_copy_path" => self.menu_command(name, args),
+            name if crate::commands::DEFAULT_FILE_COMMANDS.contains(&name) => {
+                self.menu_command(name, args)
+            }
             other => app_event::log(&format!("unhandled shell command {other}")),
         }
     }
@@ -2665,6 +2673,11 @@ impl Shell {
         }
         FindPanel::set_mode(&mut self.ui, self.n.find, mode);
         FindPanel::set_incremental(&mut self.ui, self.n.find, incremental);
+        if mode == FindMode::FindInFiles
+            && let Some(w) = args.get("where").and_then(Value::as_str)
+        {
+            FindPanel::set_where(&mut self.ui, self.n.find, w);
+        }
         let sel = self.session.slurp_selection();
         if !sel.is_empty() {
             FindPanel::set_pattern(&mut self.ui, self.n.find, &sel);

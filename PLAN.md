@@ -365,7 +365,13 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
   - kind badges tinted by category in the completion popup, plugin quick panels and Goto Symbol (`paint_kind_badge` in `hl-ui`);
   - the completion popup has a footer with the highlighted item's `details` as plain text;
   - not checked visually: the container has no GPU adapter for `--snapshot`.
-- Our own versions of the Default package's Python commands: `side_bar`, `transform`, `kill_ring`, `indentation` and others.
+- Default package commands, native (they work without Python; plugins reach them through `run_command`):
+  - done: `title_case`, `swap_case`, `permute_lines`, `permute_selection`, `trim_trailing_white_space` (hl-view);
+  - done: the mark (`set_mark`, `swap_with_mark`, `select_to_mark`, `delete_to_mark`, region key `"mark"`), a process-wide kill ring (`add_to_kill_ring`, `yank`) and bookmarks (`toggle_bookmark`, `next_bookmark`, `prev_bookmark`, `select_all_bookmarks`, `clear_bookmarks`, region key `"bookmarks"`), in `session/marks.rs`;
+  - done: `new_file_at`, `new_folder`, `rename_path`, `delete_file`, `delete_folder`, `open_containing_folder`, `open_dir`, `find_in_folder`, `copy_path`, `copy_file_name`, `open_url` (http/https/mailto only), `close_others_by_index`, `close_to_right_by_index`;
+  - done: `trim_trailing_white_space_on_save` and `ensure_newline_at_eof_on_save`;
+  - fixed: gutter icons of empty or undrawn regions were never shown;
+  - still unimplemented keymap commands: `find_under`, `find_under_prev`, `find_all_under`, `jump_back`, `jump_forward`, `next_view_in_stack`, `prev_view_in_stack`, `paste_and_indent`, `paste_from_history`, `reopen_last_file`, `show_scope_name`, `toggle_distraction_free`, `wrap_lines`; also `detect_indentation`, `convert_indentation`, `reindent`.
 - `HtmlSheet`; `<img>` in minihtml (texture draw).
 - INLINE phantoms, which shift the text on their line.
 - A compatibility suite in CI: Package Control, LSP, GitGutter, SublimeLinter, Emmet, A File Icon and Terminus against the host, with a pass rate.

@@ -334,10 +334,18 @@ impl View {
                 CommandResult::Handled
             }
             "sort_lines" => {
-                self.cmd_sort_lines(
-                    arg_bool(args, "case_sensitive", false),
-                    arg_bool(args, "reverse", false),
-                );
+                let case = arg_bool(args, "case_sensitive", false);
+                let reverse = arg_bool(args, "reverse", false);
+                self.cmd_reorder_lines(name, |lines| {
+                    if case {
+                        lines.sort();
+                    } else {
+                        lines.sort_by_key(|s| s.to_lowercase());
+                    }
+                    if reverse {
+                        lines.reverse();
+                    }
+                });
                 CommandResult::Handled
             }
             "insert_snippet" => self.cmd_insert_snippet(args),
@@ -386,11 +394,27 @@ impl View {
                 CommandResult::Handled
             }
             "upper_case" => {
-                self.cmd_case(true);
+                self.cmd_transform(name, str::to_uppercase);
                 CommandResult::Handled
             }
             "lower_case" => {
-                self.cmd_case(false);
+                self.cmd_transform(name, str::to_lowercase);
+                CommandResult::Handled
+            }
+            "title_case" => {
+                self.cmd_transform(name, crate::transform::title_case);
+                CommandResult::Handled
+            }
+            "swap_case" => {
+                self.cmd_transform(name, crate::transform::swap_case);
+                CommandResult::Handled
+            }
+            "permute_lines" => self.cmd_permute_lines(arg_str(args, "operation").unwrap_or("")),
+            "permute_selection" => {
+                self.cmd_permute_selection(arg_str(args, "operation").unwrap_or(""))
+            }
+            "trim_trailing_white_space" => {
+                self.cmd_trim_trailing_white_space(arg_bool(args, "not_on_caret", false));
                 CommandResult::Handled
             }
             "toggle_comment" => self.cmd_toggle_comment(arg_bool(args, "block", false)),
@@ -1207,7 +1231,9 @@ impl View {
         });
     }
 
-    fn cmd_case(&mut self, upper: bool) {
+    /// Replaces the text of every non-empty selection by `f(text)`, keeping
+    /// the selections around the results (`upper_case`, `title_case`, ...).
+    pub(crate) fn cmd_transform(&mut self, name: &str, f: impl Fn(&str) -> String) {
         let regs = self.regions();
         let specs: Vec<(Region, String)> = regs
             .iter()
@@ -1215,33 +1241,21 @@ impl View {
                 if r.is_empty() {
                     (*r, String::new())
                 } else {
-                    let t = self.buffer.substr(*r);
-                    (
-                        *r,
-                        if upper {
-                            t.to_uppercase()
-                        } else {
-                            t.to_lowercase()
-                        },
-                    )
+                    (*r, f(&self.buffer.substr(*r)))
                 }
             })
             .collect();
-        self.edit(
-            if upper { "upper_case" } else { "lower_case" },
-            specs,
-            |ap, orig| {
-                regs.iter()
-                    .enumerate()
-                    .map(|(i, r)| {
-                        if orig[i].is_empty() {
-                            caret(ap.starts[i])
-                        } else {
-                            plain(directed(*r, ap.starts[i], ap.starts[i] + ap.lens[i]))
-                        }
-                    })
-                    .collect()
-            },
-        );
+        self.edit(name, specs, |ap, orig| {
+            regs.iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    if orig[i].is_empty() {
+                        caret(ap.starts[i])
+                    } else {
+                        plain(directed(*r, ap.starts[i], ap.starts[i] + ap.lens[i]))
+                    }
+                })
+                .collect()
+        });
     }
 }

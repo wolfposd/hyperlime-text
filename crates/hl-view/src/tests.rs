@@ -1259,3 +1259,69 @@ fn append_adds_at_the_end_as_one_undo_step() {
         CommandResult::Error(_)
     ));
 }
+
+#[test]
+fn title_and_swap_case() {
+    let mut v = view("[hello wORLD|] x");
+    v.run_command("title_case", &json!({}));
+    assert_view(&v, "[Hello World|] x");
+    v.run_command("swap_case", &json!({}));
+    assert_view(&v, "[hELLO wORLD|] x");
+    v.run_command("undo", &json!({}));
+    assert_view(&v, "[Hello World|] x");
+}
+
+#[test]
+fn permute_lines_operations() {
+    let mut v = view("[b\na\nb\nc|]\nrest");
+    v.run_command("permute_lines", &json!({"operation": "reverse"}));
+    assert_eq!(v.buffer().text(), "c\nb\na\nb\nrest");
+    v.run_command("permute_lines", &json!({"operation": "unique"}));
+    assert_eq!(v.buffer().text(), "c\nb\na\nrest");
+    v.run_command("permute_lines", &json!({"operation": "shuffle"}));
+    let mut lines: Vec<String> = v
+        .buffer()
+        .text()
+        .lines()
+        .take(3)
+        .map(str::to_owned)
+        .collect();
+    lines.sort();
+    assert_eq!(lines, ["a", "b", "c"]);
+    assert!(v.buffer().text().ends_with("\nrest"));
+    assert!(matches!(
+        v.run_command("permute_lines", &json!({"operation": "nope"})),
+        CommandResult::Error(_)
+    ));
+    // sort_lines still works through the shared helper.
+    let mut v = view("[b\nA\nc|]");
+    v.run_command("sort_lines", &json!({}));
+    assert_eq!(v.buffer().text(), "A\nb\nc");
+}
+
+#[test]
+fn permute_selection_operations() {
+    let mut v = view("[c|] [a|] [B|] [a|]");
+    v.run_command("permute_selection", &json!({"operation": "sort"}));
+    assert_view(&v, "[a|] [a|] [B|] [c|]");
+    v.run_command(
+        "permute_selection",
+        &json!({"operation": "case_sensitive_sort"}),
+    );
+    assert_view(&v, "[B|] [a|] [a|] [c|]");
+    v.run_command("permute_selection", &json!({"operation": "reverse"}));
+    assert_view(&v, "[c|] [a|] [a|] [B|]");
+    v.run_command("permute_selection", &json!({"operation": "unique"}));
+    assert_eq!(v.buffer().text(), "c a  B");
+}
+
+#[test]
+fn trim_trailing_white_space_all_and_not_on_caret() {
+    let mut v = view("a  \nb\t \nc |");
+    v.run_command("trim_trailing_white_space", &json!({"not_on_caret": true}));
+    assert_view(&v, "a\nb\nc |");
+    v.run_command("trim_trailing_white_space", &json!({}));
+    assert_view(&v, "a\nb\nc|");
+    v.run_command("undo", &json!({}));
+    assert_eq!(v.buffer().text(), "a\nb\nc ");
+}

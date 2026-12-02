@@ -3,8 +3,8 @@
 
 use hl_text::Region;
 
-use crate::View;
 use crate::motion;
+use crate::{CommandResult, View};
 
 impl View {
     /// `delete_line`: removes every line touched by a selection, including
@@ -112,10 +112,10 @@ impl View {
         );
     }
 
-    /// `sort_lines {case_sensitive, reverse}`: sorts the lines of each
-    /// non-empty selection; with only empty selections the whole buffer is
-    /// sorted.
-    pub(crate) fn cmd_sort_lines(&mut self, case_sensitive: bool, reverse: bool) {
+    /// Reorders the full lines covered by each non-empty selection with
+    /// `f` (`sort_lines`, `permute_lines`); with only empty selections the
+    /// whole buffer is used. The new lines end up selected.
+    pub(crate) fn cmd_reorder_lines(&mut self, name: &str, mut f: impl FnMut(&mut Vec<String>)) {
         let mut regs: Vec<Region> = self
             .regions()
             .into_iter()
@@ -137,23 +137,134 @@ impl View {
                 let mut lines: Vec<String> = (l1..=l2)
                     .map(|l| self.buffer.substr(self.buffer.line_region(l)))
                     .collect();
-                if case_sensitive {
-                    lines.sort();
-                } else {
-                    lines.sort_by_key(|s| s.to_lowercase());
-                }
-                if reverse {
-                    lines.reverse();
-                }
+                f(&mut lines);
                 (span, lines.join("\n"))
             })
             .collect();
-        self.edit("sort_lines", specs, |ap, _| {
+        self.edit(name, specs, |ap, _| {
             ap.starts
                 .iter()
                 .zip(&ap.lens)
                 .map(|(&s, &n)| (Region::new(s, s + n), None))
                 .collect()
         });
+    }
+
+    /// `permute_lines {operation}`: `reverse`, `unique` (keeps the first of
+    /// equal lines) or `shuffle` the selected lines.
+    pub(crate) fn cmd_permute_lines(&mut self, op: &str) -> CommandResult {
+        match op {
+            "reverse" => self.cmd_reorder_lines("permute_lines", |l| l.reverse()),
+            "unique" => self.cmd_reorder_lines("permute_lines", |l| {
+                let mut seen = std::collections::HashSet::new();
+                l.retain(|x| seen.insert(x.clone()));
+            }),
+            "shuffle" => self.cmd_reorder_lines("permute_lines", |l| crate::transform::shuffle(l)),
+            _ => {
+                return CommandResult::Error(format!("permute_lines: unknown operation {op:?}"));
+            }
+        }
+        CommandResult::Handled
+    }
+
+    /// `permute_selection {operation}`: reorders the *texts* of the
+    /// non-empty selections among themselves: `sort`,
+    /// `case_sensitive_sort` (alias `sort_case_sensitive`), `reverse`,
+    /// `unique` (repeated texts become empty) or `shuffle`.
+    pub(crate) fn cmd_permute_selection(&mut self, op: &str) -> CommandResult {
+        let regs: Vec<Region> = self
+            .regions()
+            .into_iter()
+            .filter(|r| !r.is_empty())
+            .collect();
+        let mut texts: Vec<String> = regs.iter().map(|r| self.buffer.substr(*r)).collect();
+        match op {
+            "sort" => texts.sort_by_key(|s| s.to_lowercase()),
+            "case_sensitive_sort" | "sort_case_sensitive" => texts.sort(),
+            "reverse" => texts.reverse(),
+            "unique" => {
+                let mut seen = std::collections::HashSet::new();
+                for t in &mut texts {
+                    if !seen.insert(t.clone()) {
+                        t.clear();
+                    }
+                }
+            }
+            "shuffle" => crate::transform::shuffle(&mut texts),
+            _ => {
+                return CommandResult::Error(format!(
+                    "permute_selection: unknown operation {op:?}"
+                ));
+            }
+        }
+        if regs.len() < 2 && op != "unique" {
+            return CommandResult::Handled;
+        }
+        let specs: Vec<(Region, String)> = regs.iter().copied().zip(texts).collect();
+        self.edit("permute_selection", specs, |ap, _| {
+            ap.starts
+                .iter()
+                .zip(&ap.lens)
+                .map(|(&s, &n)| (Region::new(s, s + n), None))
+                .collect()
+        });
+        CommandResult::Handled
+    }
+
+    /// `trim_trailing_white_space`: removes spaces and tabs at the end of
+    /// every line (with `not_on_caret`, not on lines holding a caret, so
+    /// typing is not disturbed). Selections map through the edit.
+    pub(crate) fn cmd_trim_trailing_white_space(&mut self, not_on_caret: bool) {
+        let caret_lines: std::collections::HashSet<usize> = if not_on_caret {
+            self.regions()
+                .iter()
+                .map(|r| self.buffer.line_of(r.b))
+                .collect()
+        } else {
+            Default::default()
+        };
+        let specs = self.trailing_white_space(&caret_lines);
+        if specs.is_empty() {
+            return;
+        }
+        let before = self.regions();
+        let change_specs: Vec<(Region, String)> =
+            specs.iter().map(|r| (*r, String::new())).collect();
+        self.edit("trim_trailing_white_space", change_specs, |_, _| {
+            // Map each selection through the deletions.
+            before
+                .iter()
+                .map(|r| {
+                    let map = |p: usize| {
+                        p - specs
+                            .iter()
+                            .map(|d| d.end().min(p).saturating_sub(d.begin()))
+                            .sum::<usize>()
+                    };
+                    (Region::new(map(r.a), map(r.b)), None)
+                })
+                .collect()
+        });
+    }
+
+    /// The trailing space/tab runs of every line not in `skip`.
+    pub(crate) fn trailing_white_space(
+        &self,
+        skip: &std::collections::HashSet<usize>,
+    ) -> Vec<Region> {
+        let mut out = Vec::new();
+        for l in 0..self.buffer.line_count() {
+            if skip.contains(&l) {
+                continue;
+            }
+            let lr = self.buffer.line_region(l);
+            let text = self.buffer.substr(lr);
+            let kept = text.trim_end_matches([' ', '\t']).chars().count();
+            let len = text.chars().count();
+            if kept < len {
+                out.push(Region::new(lr.a + kept, lr.b));
+            }
+        }
+        out
     }
 }

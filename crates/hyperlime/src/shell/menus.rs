@@ -220,6 +220,114 @@ impl Shell {
                     self.set_message("Copied the path".into());
                 }
             }
+            _ => self.default_file_command(name, args),
+        }
+    }
+
+    /// The Default package's file commands
+    /// ([`DEFAULT_FILE_COMMANDS`](crate::commands::DEFAULT_FILE_COMMANDS)),
+    /// with Sublime's argument names: `dirs` / `paths` / `files` lists (the
+    /// first entry is used where one path is meant), `file`, `dir`, `url`.
+    fn default_file_command(&mut self, name: &str, args: &Value) {
+        let list = |k: &str| -> Vec<PathBuf> {
+            args.get(k)
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let one = |k: &str| list(k).into_iter().next();
+        let str_arg = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_owned);
+        let active_path = self.session.doc.path().map(Path::to_path_buf);
+        match name {
+            "new_file_at" => {
+                if let Some(dir) = one("dirs") {
+                    self.open_input(InputKind::NewFile(dir), "New file name:", "");
+                }
+            }
+            "new_folder" => {
+                if let Some(dir) = one("dirs") {
+                    self.open_input(InputKind::NewFolder(dir), "New folder name:", "");
+                }
+            }
+            "rename_path" => {
+                if let Some(p) = one("paths") {
+                    let current = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    self.open_input(InputKind::Rename(p), "Rename to:", &current);
+                }
+            }
+            "delete_file" => {
+                for p in list("files") {
+                    self.delete_path(&p);
+                }
+            }
+            "delete_folder" => {
+                for p in list("dirs") {
+                    self.delete_path(&p);
+                }
+            }
+            "open_containing_folder" => {
+                if let Some(p) = str_arg("file").map(PathBuf::from).or(active_path) {
+                    self.reveal_path(&p);
+                }
+            }
+            "open_dir" => {
+                if let Some(d) = str_arg("dir") {
+                    // Revealing a child selects nothing visible: open the
+                    // folder itself.
+                    self.reveal_path(&PathBuf::from(d).join("."));
+                }
+            }
+            "find_in_folder" => {
+                let dirs: Vec<String> = list("dirs")
+                    .iter()
+                    .map(|d| d.to_string_lossy().into_owned())
+                    .collect();
+                self.run_command(
+                    "show_panel",
+                    &serde_json::json!({"panel": "find_in_files", "where": dirs.join(", ")}),
+                );
+            }
+            "copy_path" | "copy_file_name" => {
+                let Some(p) = active_path else {
+                    self.set_message("The file has not been saved".into());
+                    return;
+                };
+                let text = if name == "copy_path" {
+                    p.to_string_lossy().into_owned()
+                } else {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                };
+                self.session.clipboard_set(text);
+                self.set_message(if name == "copy_path" {
+                    "Copied the path".into()
+                } else {
+                    "Copied the file name".into()
+                });
+            }
+            "open_url" => match str_arg("url") {
+                Some(url) if sidebar_ops::is_openable_url(&url) => {
+                    #[cfg(test)]
+                    {
+                        self.opened_url = Some(url.clone());
+                    }
+                    #[cfg(not(test))]
+                    if let Err(e) = sidebar_ops::open_url(&url) {
+                        self.set_message(format!("Could not open {url}: {e}"));
+                    }
+                }
+                Some(url) => self.set_message(format!("Not opening {url}: unsupported scheme")),
+                None => {}
+            },
             _ => {}
         }
     }
@@ -450,6 +558,7 @@ mod tests {
     use hl_keymap::{KeyPress, Platform};
     use hl_render::{FrameLine, TextViewFrame, WrapRows};
     use hl_ui::MonoMeasure;
+    use hl_ui::widgets::find_panel::FindPanel;
     use hl_ui::widgets::status_bar::StatusBar;
     use hl_ui::widgets::tab_bar::TabBar;
     use hl_ui::widgets::text_line::TextLine;
@@ -894,6 +1003,68 @@ mod tests {
         assert!(f.s.status_message().unwrap().contains("Trash"));
         let sb = f.s.ui.widget::<StatusBar>(f.s.n.status).unwrap();
         assert!(sb.position().starts_with("Line"));
+    }
+
+    #[test]
+    fn default_package_file_commands() {
+        let mut f = fx();
+        let root = f.root();
+        let a = root.join("a.txt");
+        let dirs = json!({"dirs": [root.join("sub").to_string_lossy()]});
+        // new_file_at / new_folder / rename_path prompt like the sidebar.
+        f.s.run_command("new_file_at", &dirs);
+        f.answer("n.txt");
+        assert!(root.join("sub/n.txt").is_file());
+        f.s.run_command("new_folder", &dirs);
+        f.answer("inner");
+        assert!(root.join("sub/inner").is_dir());
+        f.s.run_command(
+            "rename_path",
+            &json!({"paths": [root.join("b.txt").to_string_lossy()]}),
+        );
+        f.answer("bee.txt");
+        assert!(root.join("bee.txt").is_file());
+        // delete_file / delete_folder take lists.
+        f.s.run_command(
+            "delete_file",
+            &json!({"files": [root.join("sub/n.txt").to_string_lossy()]}),
+        );
+        assert!(!root.join("sub/n.txt").exists());
+        f.s.run_command(
+            "delete_folder",
+            &json!({"dirs": [root.join("sub/inner").to_string_lossy()]}),
+        );
+        assert!(!root.join("sub/inner").exists());
+        // copy_path / copy_file_name use the active file.
+        f.s.run_command("select_by_index", &json!({"index": 0}));
+        f.s.run_command("copy_path", &json!({}));
+        assert_eq!(f.s.session.clipboard_get(), a.to_string_lossy());
+        f.s.run_command("copy_file_name", &json!({}));
+        assert_eq!(f.s.session.clipboard_get(), "a.txt");
+        f.s.run_command("open_containing_folder", &json!({}));
+        assert_eq!(f.s.revealed_in_finder.as_deref(), Some(a.as_path()));
+        // find_in_folder opens Find in Files with the folders as "where".
+        f.s.run_command("find_in_folder", &dirs);
+        assert!(f.s.find_panel_visible());
+        assert_eq!(
+            FindPanel::where_text(&f.s.ui, f.s.n.find),
+            root.join("sub").to_string_lossy()
+        );
+        // open_url only hands web and mail links to the system.
+        f.s.run_command("open_url", &json!({"url": "https://example.com/x"}));
+        assert_eq!(f.s.opened_url.as_deref(), Some("https://example.com/x"));
+        f.s.run_command("open_url", &json!({"url": "file:///bin/sh"}));
+        assert_eq!(f.s.opened_url.as_deref(), Some("https://example.com/x"));
+        assert!(f.s.status_message().unwrap().contains("unsupported"));
+    }
+
+    #[test]
+    fn close_by_index_commands() {
+        let mut f = fx();
+        f.s.run_command("close_to_right_by_index", &json!({"group": 0, "index": 1}));
+        assert_eq!(f.titles(), ["a.txt", "b.txt"]);
+        f.s.run_command("close_others_by_index", &json!({"index": 1}));
+        assert_eq!(f.titles(), ["b.txt"]);
     }
 
     #[test]

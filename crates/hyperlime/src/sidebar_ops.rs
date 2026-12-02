@@ -114,6 +114,36 @@ pub fn reveal(path: &Path) -> io::Result<()> {
     Command::new(prog).args(args).spawn().map(|_| ())
 }
 
+/// True for the URL schemes `open_url` hands to the system: `http`,
+/// `https` and `mailto` (never local programs or files).
+pub fn is_openable_url(url: &str) -> bool {
+    let lower = url.trim_start().to_ascii_lowercase();
+    ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|s| lower.starts_with(s))
+}
+
+/// The program and arguments that open `url` in the default browser.
+pub fn open_url_command(url: &str) -> (String, Vec<String>) {
+    if cfg!(target_os = "macos") {
+        ("open".into(), vec![url.into()])
+    } else if cfg!(target_os = "windows") {
+        (
+            "rundll32".into(),
+            vec!["url.dll,FileProtocolHandler".into(), url.into()],
+        )
+    } else {
+        ("xdg-open".into(), vec![url.into()])
+    }
+}
+
+/// Runs [`open_url_command`] (detached).
+#[cfg_attr(test, allow(dead_code))]
+pub fn open_url(url: &str) -> io::Result<()> {
+    let (prog, args) = open_url_command(url);
+    Command::new(prog).args(args).spawn().map(|_| ())
+}
+
 /// The file manager's name for menu captions.
 pub fn file_manager_name() -> &'static str {
     if cfg!(target_os = "macos") {
