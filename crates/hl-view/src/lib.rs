@@ -181,6 +181,9 @@ pub struct ViewSettings {
     /// match dedents that line by one level. An invalid pattern never
     /// matches.
     pub decrease_indent_pattern: Option<String>,
+    /// Scale scope-driven font sizes (colour-scheme `font_size` rules) in
+    /// the editor. When false, every line stays at the view's font size.
+    pub dynamic_font_sizing: bool,
 }
 
 impl Default for ViewSettings {
@@ -197,6 +200,7 @@ impl Default for ViewSettings {
             block_comment: None,
             increase_indent_pattern: None,
             decrease_indent_pattern: None,
+            dynamic_font_sizing: true,
         }
     }
 }

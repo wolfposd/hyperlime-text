@@ -13,10 +13,17 @@
 	// "font_face": "Menlo",
 	// Font size in points. Cmd/Ctrl + and - zoom temporarily.
 	"font_size": 13,
+	// Hyperlime: scale the font of lines whose colour-scheme scope rules set
+	// "font_size" (e.g. Markdown headings render larger in the editor).
+	// Set to false to keep every line at the view's font size.
+	"dynamic_font_sizing": true,
 
 	// ---- Colours --------------------------------------------------------
-	// A .sublime-color-scheme resource in any package.
-	"color_scheme": "Packages/Default/Hyperlime Dark.sublime-color-scheme",
+	// A .sublime-color-scheme resource in any package. Bundled schemes:
+	//   "Hyperlime Light" (default, based on Xcode Basic)
+	//   "Hyperlime Dark"
+	//   the "Xcode Colors" package schemes
+	"color_scheme": "Packages/Default/Hyperlime Light.sublime-color-scheme",
 	// The UI theme. Bundled themes:
 	//   "Hyperlime Dark.sublime-theme"
 	//   "Hyperlime Light.sublime-theme"

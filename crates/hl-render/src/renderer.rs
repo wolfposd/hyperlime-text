@@ -60,11 +60,24 @@ struct ShapedLine {
     last_used: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Clone, Copy, PartialEq)]
 struct CharStyle {
     fg: Option<Rgba>,
     bold: bool,
     italic: bool,
+    /// Font size multiplier of the char (1.0 = the view's font size).
+    scale: f32,
+}
+
+impl Default for CharStyle {
+    fn default() -> Self {
+        CharStyle {
+            fg: None,
+            bold: false,
+            italic: false,
+            scale: 1.0,
+        }
+    }
 }
 
 struct Geometry {
@@ -75,7 +88,7 @@ struct Geometry {
     fold_w: f32,
     text_left: f32,
     /// The y (content coordinates) of each row's top; row `i` is
-    /// `tops[i] .. tops[i] + line_height + lines[i].extra_height_px`.
+    /// `tops[i] .. tops[i] + line_height * lines[i].height_scale + lines[i].extra_height_px`.
     tops: Vec<f32>,
 }
 
@@ -244,7 +257,7 @@ impl TextViewRenderer {
         let idx = g.tops.partition_point(|&t| t <= rel).saturating_sub(1);
         let line = frame.lines.get(idx)?;
         if idx == frame.lines.len() - 1 {
-            let bottom = g.tops[idx] + g.line_height + line.extra_height_px;
+            let bottom = g.tops[idx] + g.line_height * line.height_scale + line.extra_height_px;
             if rel >= bottom {
                 return None;
             }
@@ -443,7 +456,9 @@ impl TextViewRenderer {
         let mut arrows: Vec<RectInstance> = Vec::new();
         for (i, line) in frame.lines.iter().enumerate() {
             let top = g.tops[i] - frame.scroll_px.1;
-            let bottom = top + g.line_height + line.extra_height_px;
+            let row_h = g.line_height * line.height_scale;
+            let line_font_px = g.font_px * line.height_scale;
+            let bottom = top + row_h + line.extra_height_px;
             if bottom < 0.0 || top > h as f32 {
                 continue;
             }
@@ -481,9 +496,9 @@ impl TextViewRenderer {
                     &push,
                     (
                         xa - pad,
-                        top + (g.line_height * 0.32).round(),
+                        top + (row_h * 0.32).round(),
                         xb + pad,
-                        bottom - (g.line_height * 0.12).round(),
+                        bottom - (row_h * 0.12).round(),
                     ),
                     scale,
                     fg.with_alpha(0x40),
@@ -498,7 +513,7 @@ impl TextViewRenderer {
                     push(&mut under, bx(s0), top, bx(s1), bottom, bg);
                 }
                 if s.style.font_style.underline {
-                    let y = top + sl.baseline + (g.font_px * 0.1).round().max(1.0);
+                    let y = top + sl.baseline + (line_font_px * 0.1).round().max(1.0);
                     push(
                         &mut over,
                         bx(s0),
@@ -512,7 +527,7 @@ impl TextViewRenderer {
             for &(a, b) in &line.thick_underlines {
                 let (a, b) = (a.clamp(rs, re), b.clamp(rs, re));
                 if b > a {
-                    let y = top + sl.baseline + (g.font_px * 0.1).round().max(1.0);
+                    let y = top + sl.baseline + (line_font_px * 0.1).round().max(1.0);
                     push(&mut over, bx(a), y, bx(b), y + underline_h * 2.0, fg);
                 }
             }
@@ -557,11 +572,11 @@ impl TextViewRenderer {
                         push(&mut over, x1 - t, y0 + t, x1, y1 - t, c);
                     }
                     RegionDraw::SolidUnderline => {
-                        let y = top + sl.baseline + (g.font_px * 0.1).round().max(1.0);
+                        let y = top + sl.baseline + (line_font_px * 0.1).round().max(1.0);
                         push(&mut over, x0, y, x1, y + underline_h, d.color);
                     }
                     RegionDraw::StippledUnderline => {
-                        let y = top + sl.baseline + (g.font_px * 0.1).round().max(1.0);
+                        let y = top + sl.baseline + (line_font_px * 0.1).round().max(1.0);
                         let seg = (2.0 * scale).round().max(1.0);
                         let mut x = x0;
                         while x < x1 {
@@ -572,7 +587,7 @@ impl TextViewRenderer {
                     }
                     RegionDraw::SquigglyUnderline => {
                         // A zigzag of small rects under the baseline.
-                        let y = top + sl.baseline + (g.font_px * 0.1).round().max(1.0);
+                        let y = top + sl.baseline + (line_font_px * 0.1).round().max(1.0);
                         let amp = scale.max(1.0);
                         let seg = (2.0 * scale).round().max(1.0);
                         let mut x = x0;
@@ -593,8 +608,8 @@ impl TextViewRenderer {
                         // A one-cell outline box, inset vertically.
                         let (x1, y0, y1) = (
                             x0 + cell_w,
-                            top + (g.line_height * 0.2).round(),
-                            bottom - (g.line_height * 0.2).round(),
+                            top + (row_h * 0.2).round(),
+                            bottom - (row_h * 0.2).round(),
                         );
                         let t = underline_h;
                         let c = d.color;
@@ -887,7 +902,16 @@ impl TextViewRenderer {
         self.stats.misses += 1;
 
         let font_px = font.size_pt * scale;
-        let metrics = Metrics::new(font_px, Self::line_height_px(font, scale));
+        let line_h = Self::line_height_px(font, scale);
+        // A line's height follows the largest font scale of its spans; the
+        // buffer's default metrics use that scale and smaller runs override
+        // theirs per run.
+        let height_scale = spans
+            .iter()
+            .map(|s| s.style.font_scale)
+            .fold(1.0f32, f32::max)
+            .max(1.0);
+        let metrics = Metrics::new(font_px * height_scale, line_h * height_scale);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         buffer.set_wrap(Wrap::None);
         buffer.set_tab_width(TAB_WIDTH);
@@ -917,6 +941,9 @@ impl TextViewRenderer {
             }
             if st.italic {
                 a = a.style(GStyle::Italic);
+            }
+            if (st.scale - height_scale).abs() > f32::EPSILON {
+                a = a.metrics(Metrics::new(font_px * st.scale, line_h * st.scale));
             }
             runs.push((&text[start..end], a));
             start = end;
@@ -1040,6 +1067,7 @@ fn char_styles(
                 fg: Some(s.style.foreground),
                 bold: s.style.font_style.bold,
                 italic: s.style.font_style.italic,
+                scale: s.style.font_scale,
             };
         }
     }

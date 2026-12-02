@@ -304,6 +304,7 @@ mod tests {
                 foreground: red,
                 background: None,
                 font_style: FontStyle::default(),
+                ..Style::default()
             },
         };
         let r = runs_of("ab cd", &[span], fg, 4, 100);

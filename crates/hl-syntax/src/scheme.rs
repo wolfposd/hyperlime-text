@@ -12,6 +12,7 @@ use syntect::parsing::ScopeStack;
 
 use crate::color::{Vars, parse_with};
 use crate::error::{Error, Result};
+use crate::selector::Selector;
 
 const DEFAULT_DARK: &str = include_str!("../assets/Hyperlime Dark.sublime-color-scheme");
 
@@ -22,6 +23,9 @@ struct Rule {
     foreground: Option<Rgba>,
     background: Option<Rgba>,
     font_style: Option<FontStyle>,
+    /// Hyperlime extension: `font_size` multiplier for matching scopes
+    /// (syntect styles cannot carry it, so it is kept aside).
+    font_size: Option<f32>,
 }
 
 /// A loaded colour scheme.
@@ -39,6 +43,9 @@ pub struct ColorScheme {
     /// Foregrounds of the scope rules, for picking the minihtml `*ish`
     /// colours.
     rule_foregrounds: Vec<Rgba>,
+    /// `(selector, font_scale)` of the rules that set `font_size`, in file
+    /// order (the last best-scoring rule wins, like colour rules).
+    size_rules: Vec<(Selector, f32)>,
 }
 
 impl ColorScheme {
@@ -115,6 +122,7 @@ impl ColorScheme {
                     foreground: None,
                     background: None,
                     font_style: None,
+                    font_size: None,
                 };
                 if let Some(v) = r.get("foreground") {
                     rule.foreground = colour(
@@ -132,6 +140,14 @@ impl ColorScheme {
                 }
                 if let Some(s) = r.get("font_style").and_then(Value::as_str) {
                     rule.font_style = Some(parse_font_style(s));
+                }
+                if let Some(v) = r.get("font_size") {
+                    match v.as_f64().map(|f| f as f32).filter(|f| *f > 0.0) {
+                        Some(f) => rule.font_size = Some(f),
+                        None => warnings.push(format!(
+                            "rules[{i}] ({scope}): font_size must be a positive number"
+                        )),
+                    }
                 }
                 rules.push(rule);
             }
@@ -204,6 +220,7 @@ impl ColorScheme {
                             .get("fontStyle")
                             .and_then(Value::as_str)
                             .map(parse_font_style),
+                        font_size: None,
                     });
                 }
             }
@@ -284,6 +301,10 @@ impl ColorScheme {
             settings,
             scopes,
         };
+        let size_rules = rules
+            .iter()
+            .filter_map(|r| r.font_size.map(|f| (Selector::parse(&r.scope), f)))
+            .collect();
         ColorScheme {
             name,
             view,
@@ -291,6 +312,7 @@ impl ColorScheme {
             warnings,
             vars,
             rule_foregrounds,
+            size_rules,
         }
     }
 
@@ -315,11 +337,35 @@ impl ColorScheme {
     pub fn style_for_scope(&self, scope: &str) -> Style {
         let stack = ScopeStack::from_str(scope).unwrap_or_default();
         let hl = sh::Highlighter::new(&self.theme);
-        convert_style(hl.style_for_stack(stack.as_slice()), self.view.background)
+        let mut style = convert_style(hl.style_for_stack(stack.as_slice()), self.view.background);
+        style.font_scale = self.font_scale_for_stack(&stack);
+        style
+    }
+
+    /// The `font_size` multiplier of the best-matching size rule for
+    /// `stack` (1.0 when no rule matches). Like colour rules, the last of
+    /// two equally specific rules wins.
+    pub(crate) fn font_scale_for_stack(&self, stack: &ScopeStack) -> f32 {
+        let names: Vec<String> = stack.as_slice().iter().map(|s| s.build_string()).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut best = 0u32;
+        let mut scale = 1.0;
+        for (sel, s) in &self.size_rules {
+            let score = sel.score_stack(&refs);
+            if score > 0 && score >= best {
+                best = score;
+                scale = *s;
+            }
+        }
+        scale
     }
 
     pub(crate) fn theme(&self) -> &Arc<sh::Theme> {
         &self.theme
+    }
+
+    pub(crate) fn size_rules(&self) -> &[(Selector, f32)] {
+        &self.size_rules
     }
 
     /// The predefined minihtml CSS variables of this scheme, as raw CSS
@@ -421,6 +467,7 @@ pub(crate) fn convert_style(s: sh::Style, view_bg: Rgba) -> Style {
             italic: s.font_style.contains(sh::FontStyle::ITALIC),
             underline: s.font_style.contains(sh::FontStyle::UNDERLINE),
         },
+        font_scale: 1.0,
     }
 }
 
@@ -549,6 +596,44 @@ mod tests {
             "--pinkish",
         ] {
             assert!(v[name].starts_with('#'), "{name}: {}", v[name]);
+        }
+    }
+
+    #[test]
+    fn font_size_rules_scale_matching_scopes() {
+        let cs = ColorScheme::from_sublime_color_scheme(
+            r##"{
+            "globals": { "background": "#101014", "foreground": "#e0e0e8" },
+            "rules": [
+                { "scope": "markup.heading", "foreground": "#ff8800", "font_size": 1.4 },
+                { "scope": "markup.heading.1", "font_size": 1.8 },
+                { "scope": "markup.heading.1", "font_size": 2.0 },
+                { "scope": "comment", "font_size": "big" },
+                { "scope": "string", "foreground": "#44cc44" }
+            ]
+        }"##,
+        )
+        .unwrap();
+        // More specific scope wins; on equal specificity the last rule wins.
+        assert_eq!(cs.style_for_scope("markup.heading.1 markdown").font_scale, 2.0);
+        assert_eq!(cs.style_for_scope("markup.heading.2 markdown").font_scale, 1.4);
+        // No size rule: 1.0; invalid font_size is skipped with a warning.
+        assert_eq!(cs.style_for_scope("string").font_scale, 1.0);
+        assert!(cs.warnings().iter().any(|w| w.contains("font_size")));
+    }
+
+    #[test]
+    fn bundled_schemes_have_heading_font_sizes() {
+        const LIGHT: &str = include_str!("../assets/Hyperlime Light.sublime-color-scheme");
+        for (label, text) in [("dark", DEFAULT_DARK), ("light", LIGHT)] {
+            let cs = ColorScheme::from_sublime_color_scheme(text)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(cs.warnings().is_empty(), "{label}: {:?}", cs.warnings());
+            assert_eq!(cs.style_for_scope("markup.heading.1 markdown").font_scale, 1.8, "{label}");
+            assert_eq!(cs.style_for_scope("markup.heading.2 markdown").font_scale, 1.6, "{label}");
+            assert_eq!(cs.style_for_scope("markup.heading.3 markdown").font_scale, 1.4, "{label}");
+            assert_eq!(cs.style_for_scope("markup.heading.4 markdown").font_scale, 1.0, "{label}");
+            assert_eq!(cs.style_for_scope("keyword.control source.rust").font_scale, 1.0, "{label}");
         }
     }
 

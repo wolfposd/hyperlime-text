@@ -109,7 +109,7 @@ pub struct FontStyle {
 }
 
 /// The resolved style of a run of text.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Style {
     /// Text colour.
     pub foreground: Rgba,
@@ -117,6 +117,33 @@ pub struct Style {
     pub background: Option<Rgba>,
     /// Weight, slant, underline.
     pub font_style: FontStyle,
+    /// Font size multiplier for this run (1.0 = the view's font size).
+    /// Comes from a colour-scheme rule's `font_size`; the renderer draws
+    /// the run larger and the line taller accordingly.
+    pub font_scale: f32,
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Style {
+            foreground: Rgba::default(),
+            background: None,
+            font_style: FontStyle::default(),
+            font_scale: 1.0,
+        }
+    }
+}
+
+// `font_scale` is a plain multiplier (never NaN), so bit equality is fine.
+impl Eq for Style {}
+
+impl std::hash::Hash for Style {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.foreground.hash(state);
+        self.background.hash(state);
+        self.font_style.hash(state);
+        self.font_scale.to_bits().hash(state);
+    }
 }
 
 /// The colour-scheme "globals" that style the text view itself rather than

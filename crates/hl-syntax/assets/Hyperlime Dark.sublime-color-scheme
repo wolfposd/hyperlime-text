@@ -93,6 +93,12 @@
 
         { "name": "Markup heading", "scope": "markup.heading, entity.name.section",
           "foreground": "var(sky)", "font_style": "bold" },
+        { "name": "Markup heading 1", "scope": "markup.heading.1",
+          "foreground": "var(sky)", "font_style": "bold", "font_size": 1.8 },
+        { "name": "Markup heading 2", "scope": "markup.heading.2",
+          "foreground": "var(sky)", "font_style": "bold", "font_size": 1.6 },
+        { "name": "Markup heading 3", "scope": "markup.heading.3",
+          "foreground": "var(sky)", "font_style": "bold", "font_size": 1.4 },
         { "name": "Markup bold", "scope": "markup.bold",
           "foreground": "var(amber)", "font_style": "bold" },
         { "name": "Markup italic", "scope": "markup.italic",

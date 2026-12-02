@@ -29,6 +29,7 @@ use syntect::highlighting as sh;
 use syntect::parsing::{ParseState, ScopeStack};
 
 use crate::scheme::{ColorScheme, convert_style};
+use crate::selector::Selector;
 use crate::syntaxes::{SyntaxId, Syntaxes};
 
 /// Checkpoints are stored for lines that are multiples of roughly this many
@@ -60,6 +61,9 @@ pub struct Highlighter {
     syntax: SyntaxId,
     theme: Arc<sh::Theme>,
     view_bg: Rgba,
+    /// `(selector, font_scale)` rules from the scheme (syntect styles
+    /// cannot carry a font size, so it is resolved per scope stack).
+    size_rules: Vec<(Selector, f32)>,
     checkpoints: BTreeMap<usize, Checkpoint>,
     /// Checkpoints with key <= this reflect the current text.
     clean_until: usize,
@@ -87,6 +91,7 @@ impl Highlighter {
             syntax,
             theme: scheme.theme().clone(),
             view_bg: scheme.view_colors().background,
+            size_rules: scheme.size_rules().to_vec(),
             checkpoints: BTreeMap::new(),
             clean_until: 0,
             barrier: 0,
@@ -118,6 +123,7 @@ impl Highlighter {
     pub fn set_scheme(&mut self, scheme: &ColorScheme) {
         self.theme = scheme.theme().clone();
         self.view_bg = scheme.view_colors().background;
+        self.size_rules = scheme.size_rules().to_vec();
         self.reset();
     }
 
@@ -463,14 +469,25 @@ impl Highlighter {
         let line_chars = text.chars().count() - 1; // minus the '\n'
         let mut spans: Vec<StyledSpan> = Vec::new();
         let mut pos = 0usize;
-        for (style, piece, _) in sh::RangedHighlightIterator::new(hs, ops, text, hl) {
+        // Track the scope stack alongside the iterator (which applies each
+        // op after yielding the piece it ends) to resolve `font_size` rules.
+        let mut stack = hs.path.clone();
+        let mut op_idx = 0usize;
+        for (style, piece, range) in sh::RangedHighlightIterator::new(hs, ops, text, hl) {
+            while op_idx < ops.len() && ops[op_idx].0 <= range.start {
+                let _ = stack.apply(&ops[op_idx].1);
+                op_idx += 1;
+            }
             let start = pos;
             pos += piece.chars().count();
             let end = pos.min(line_chars);
             if start >= end {
                 continue;
             }
-            let style = convert_style(style, self.view_bg);
+            let mut style = convert_style(style, self.view_bg);
+            if !self.size_rules.is_empty() {
+                style.font_scale = font_scale_for(&self.size_rules, &stack);
+            }
             match spans.last_mut() {
                 Some(last) if last.style == style && last.end == start => last.end = end,
                 _ => spans.push(StyledSpan { start, end, style }),
@@ -499,6 +516,23 @@ pub(crate) fn scope_string(path: &ScopeStack) -> String {
     s
 }
 
+/// The `font_scale` of the best-matching size rule for `stack` (1.0 when no
+/// rule matches); on equal scores the last rule wins, like colour rules.
+fn font_scale_for(rules: &[(Selector, f32)], stack: &ScopeStack) -> f32 {
+    let names: Vec<String> = stack.as_slice().iter().map(|s| s.build_string()).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut best = 0u32;
+    let mut scale = 1.0;
+    for (sel, s) in rules {
+        let score = sel.score_stack(&refs);
+        if score > 0 && score >= best {
+            best = score;
+            scale = *s;
+        }
+    }
+    scale
+}
+
 #[cfg(test)]
 mod send_check {
     fn assert_send<T: Send>() {}
@@ -511,5 +545,61 @@ mod send_check {
     fn registry_and_scheme_are_send() {
         assert_send::<crate::Syntaxes>();
         assert_send::<crate::ColorScheme>();
+    }
+}
+
+#[cfg(test)]
+mod font_scale_tests {
+    use super::*;
+    use crate::scheme::ColorScheme;
+
+    const TEST_SYNTAX: &str = r#"
+%YAML 1.2
+---
+name: TestMd
+file_extensions: [md]
+scope: source.testmd
+contexts:
+  main:
+    - match: '^#\s.*$'
+      scope: markup.heading.1.testmd
+    - match: '\w+'
+      scope: text.testmd
+"#;
+
+    fn highlighter() -> (Highlighter, hl_buffer::Buffer) {
+        let mut syntaxes = crate::Syntaxes::empty();
+        let syntax = syntaxes
+            .add_sublime_syntax(TEST_SYNTAX, "TestMd.sublime-syntax")
+            .unwrap();
+        let scheme = ColorScheme::from_sublime_color_scheme(
+            r##"{
+                "globals": { "background": "#000000", "foreground": "#ffffff" },
+                "rules": [
+                    { "scope": "markup.heading", "foreground": "#ff8800", "font_size": 1.4 },
+                    { "scope": "markup.heading.1", "font_size": 2.0 }
+                ]
+            }"##,
+        )
+        .unwrap();
+        let buf = hl_buffer::Buffer::from_str("# Title\nplain\n");
+        (Highlighter::new(&syntaxes, syntax, &scheme), buf)
+    }
+
+    #[test]
+    fn heading_spans_carry_font_scale() {
+        let (mut hl, buf) = highlighter();
+        let spans = hl.highlight_lines(&buf, 0..2);
+        assert_eq!(spans.len(), 2);
+        let heading = &spans[0];
+        assert!(
+            heading.iter().all(|s| s.style.font_scale == 2.0),
+            "heading spans: {heading:?}"
+        );
+        assert!(
+            spans[1].iter().all(|s| s.style.font_scale == 1.0),
+            "plain line spans: {:?}",
+            spans[1]
+        );
     }
 }

@@ -210,7 +210,7 @@ pub fn viewport_extent(doc: &Document, g: &ViewGeom) -> (f32, f32) {
 pub fn layout_extent(doc: &Document, g: &ViewGeom) -> (f32, f32) {
     let buf = doc.view().buffer();
     let nvis = doc.view().fold_index().visible_count(buf.line_count());
-    let h = nvis as f32 * g.line_height() + g.extras.total();
+    let h = g.extras.total(g.line_height(), nvis);
     (layout_width_dip(doc, g), h)
 }
 

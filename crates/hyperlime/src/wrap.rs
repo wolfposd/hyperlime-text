@@ -20,7 +20,7 @@ use hl_render::{FontConfig, FrameLine, TextViewFrame, WrapRows};
 use hl_style::{StyledSpan, ViewColors};
 use hl_view::{DisplayLine, FoldIndex, View, WrapLayout};
 
-use crate::frame::{Metrics, Preedit, apply_fold_buttons, display_spans, line_height};
+use crate::frame::{Metrics, Preedit, apply_fold_buttons, display_spans, line_height, line_height_scale};
 use crate::phantoms::PhantomExtras;
 
 /// Minimum digits reserved in the gutter (matches the renderer's default).
@@ -213,7 +213,8 @@ impl Ctx<'_> {
     /// rows plus any phantom space reserved below it.
     fn height(&mut self, line: usize) -> f32 {
         let rows = self.rows(line).len();
-        rows as f32 * self.lh + self.p.extras.extra_of(self.idx.visible_index(line))
+        let sc = self.p.extras.scale_of(self.idx.visible_index(line));
+        rows as f32 * self.lh * sc + self.p.extras.extra_of(self.idx.visible_index(line))
     }
 
     /// Move the anchor by `dy` pixels (positive scrolls down), staying in the
@@ -420,6 +421,7 @@ fn build(
             line_sp = pe.splice_spans(&line_sp, &carets, ctx.p.colors.foreground);
             thick = pe.thick_ranges(&carets);
         }
+        let hs = line_height_scale(&mut line_sp, view.settings().dynamic_font_sizing);
         let markers: Vec<usize> = dl.markers().iter().map(|&(c, _)| c).collect();
         let r0 = if l == a.line {
             top_row.min(rows.len() - 1)
@@ -449,8 +451,9 @@ fn build(
                 .filter(|sp| sp.end > s && sp.start < e)
                 .copied()
                 .collect();
+            fl.height_scale = hs;
             lines.push(fl);
-            px += lh;
+            px += lh * hs;
             count += 1;
         }
         if count > 0 && r0 + count == rows.len() {

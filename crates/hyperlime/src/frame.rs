@@ -210,6 +210,7 @@ impl Preedit {
                 underline: true,
                 ..FontStyle::default()
             },
+            ..Style::default()
         };
         out.extend(
             self.ranges(&carets)
@@ -315,6 +316,23 @@ pub fn caret_row(frame: &TextViewFrame, line_no: usize, col: usize) -> Option<us
 /// Line height in physical pixels.
 pub fn line_height(font: &FontConfig, scale: f32) -> f32 {
     TextViewRenderer::line_height_px(font, scale)
+}
+
+/// The font scale of a line from its spans (the max `font_scale`), honouring
+/// the `dynamic_font_sizing` setting: when off, every span's scale is
+/// stripped to 1.0 and the line stays at the view's font size.
+pub fn line_height_scale(spans: &mut [StyledSpan], enabled: bool) -> f32 {
+    if !enabled {
+        for s in spans.iter_mut() {
+            s.style.font_scale = 1.0;
+        }
+        return 1.0;
+    }
+    spans
+        .iter()
+        .map(|s| s.style.font_scale)
+        .fold(1.0f32, f32::max)
+        .max(1.0)
 }
 
 /// Largest vertical scroll: the last line may scroll up to the window middle.
@@ -653,6 +671,7 @@ pub fn build_frame(
             FrameLine::plain(dl.line, buf.substr(buf.line_region(dl.line)))
         };
         fl.spans = display_spans(buf, dl, &line_spans, first, vp.colors.foreground);
+        fl.height_scale = line_height_scale(&mut fl.spans, view.settings().dynamic_font_sizing);
         fl.fold_markers = dl.markers().iter().map(|&(c, _)| c).collect();
         // Phantom space reserved below this display line.
         fl.extra_height_px = ex.extra_of(first_v + i);
@@ -755,6 +774,7 @@ pub fn display_spans(
                         foreground: fg.with_alpha(0xa0),
                         background: None,
                         font_style: FontStyle::default(),
+                        ..Style::default()
                     },
                 });
                 off += 1;
@@ -812,6 +832,41 @@ mod tests {
     fn build(v: &View, h: u32, sy: f32) -> TextViewFrame {
         let (f, c) = (FontConfig::default(), colors());
         build_frame(v, &vp(&f, &c, h, sy), &mut |_| Vec::new())
+    }
+
+    #[test]
+    fn build_frame_applies_scope_font_scale_unless_disabled() {
+        let scaled = |r: Range<usize>| -> Vec<Vec<StyledSpan>> {
+            (r.start..r.end)
+                .map(|l| {
+                    if l == 1 {
+                        vec![StyledSpan {
+                            start: 0,
+                            end: 3,
+                            style: Style {
+                                foreground: Rgba::WHITE,
+                                font_scale: 2.0,
+                                ..Style::default()
+                            },
+                        }]
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect()
+        };
+        let (f, c) = (FontConfig::default(), colors());
+        let v = view("aaa\nbbb\nccc\n");
+        let fr = build_frame(&v, &vp(&f, &c, 400, 0.0), &mut |r| scaled(r));
+        assert_eq!(fr.lines[0].height_scale, 1.0);
+        assert_eq!(fr.lines[1].height_scale, 2.0);
+        assert_eq!(fr.lines[2].height_scale, 1.0);
+        // With dynamic_font_sizing off the spans are stripped to 1.0.
+        let mut v2 = view("aaa\nbbb\nccc\n");
+        v2.settings_mut().dynamic_font_sizing = false;
+        let fr2 = build_frame(&v2, &vp(&f, &c, 400, 0.0), &mut |r| scaled(r));
+        assert_eq!(fr2.lines[1].height_scale, 1.0);
+        assert!(fr2.lines[1].spans.iter().all(|s| s.style.font_scale == 1.0));
     }
 
     #[test]
@@ -948,6 +1003,7 @@ mod tests {
                     bold,
                     ..FontStyle::default()
                 },
+                ..Style::default()
             },
         }
     }

@@ -229,6 +229,10 @@ pub struct Document {
     /// The phantom extras of the last layout (computed with the text area
     /// width, so the frame and the geometry agree).
     last_phantom_extras: crate::phantoms::PhantomExtras,
+    /// `(buffer line, font scale)` of the lines the last built frame scaled
+    /// (scope `font_size` rules); sparse. Fed back into the extras so the
+    /// scroll math uses the real row heights.
+    last_scaled_lines: Vec<(usize, f32)>,
     /// `view.set_name` override, shown in the tab before the file name.
     view_name: Option<String>,
     /// The plugin popup (`view.show_popup`), if visible.
@@ -322,6 +326,7 @@ impl Document {
             phantom_cache: RefCell::new(BTreeMap::new()),
             annotation_cache: RefCell::new(BTreeMap::new()),
             last_phantom_extras: crate::phantoms::PhantomExtras::default(),
+            last_scaled_lines: Vec::new(),
             view_name: None,
             plugin_popup: None,
             library: None,
@@ -530,6 +535,7 @@ impl Document {
             word_separators: seps,
             word_wrap: s.get_bool("word_wrap", defaults.word_wrap),
             wrap_width: s.get_u64("wrap_width", 0) as usize,
+            dynamic_font_sizing: s.get_bool("dynamic_font_sizing", defaults.dynamic_font_sizing),
             viewport_lines: self.view.settings().viewport_lines,
             // Language-specific fields come from syntax metadata, not from
             // settings: keep whatever the document set.
@@ -873,6 +879,26 @@ impl Document {
         })
     }
 
+    /// Records the font scales of a built frame (per buffer line, sparse).
+    fn record_line_scales(&mut self, f: &TextViewFrame) {
+        self.last_scaled_lines = f
+            .lines
+            .iter()
+            .filter(|fl| (fl.height_scale - 1.0).abs() > f32::EPSILON)
+            .map(|fl| (fl.number, fl.height_scale))
+            .collect();
+    }
+
+    /// The recorded line scales as `(visible row, scale)` for
+    /// [`PhantomExtras::set_scales`].
+    fn visible_scales(&self) -> Vec<(usize, f32)> {
+        let idx = self.view.fold_index();
+        self.last_scaled_lines
+            .iter()
+            .map(|&(l, s)| (idx.visible_index(idx.display_start(l)), s))
+            .collect()
+    }
+
     /// Whether the minimap is shown: the window's `toggle_minimap` state,
     /// else the `show_minimap` setting.
     pub fn minimap_on(&self) -> bool {
@@ -1023,7 +1049,8 @@ impl Document {
         let h = size_px.1 as f32;
         self.view.settings_mut().viewport_lines = ((h / lh).floor() as usize).max(1);
         // Phantom space reserved below lines, rendered at the text width.
-        let extras = self.compute_phantom_extras(size_px.0 as f32, font, scale_factor);
+        let mut extras = self.compute_phantom_extras(size_px.0 as f32, font, scale_factor);
+        extras.set_scales(self.visible_scales());
         self.last_phantom_extras = extras.clone();
         // Inline phantoms open blank columns in their line.
         let gaps = self.compute_inline_gaps(size_px.0 as f32, font, scale_factor, metrics);
@@ -1041,6 +1068,7 @@ impl Document {
                 metrics,
             );
             self.apply_line_highlight(&mut f);
+            self.record_line_scales(&f);
             return f;
         }
         let idx = self.view.fold_index();
@@ -1058,7 +1086,7 @@ impl Document {
         } else {
             scroll
                 .1
-                .clamp(0.0, (n as f32 * lh + extras.total() - h).max(0.0))
+                .clamp(0.0, (extras.total(lh, n) - h).max(0.0))
         };
         let vp = Viewport {
             size_px,
@@ -1073,6 +1101,7 @@ impl Document {
             extras,
         };
         let mut f = self.build_frame(&vp);
+        self.record_line_scales(&f);
         let (line, col) = self.caret_display();
         let new_x = if follow_caret {
             frame::horizontal_scroll_for_caret(&f, line, col, metrics)

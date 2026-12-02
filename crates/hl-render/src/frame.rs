@@ -162,6 +162,11 @@ pub struct FrameLine {
     /// at cumulative tops, so this pushes every following row down; `0.0`
     /// for a plain row. Only ever set on the last row of a buffer line.
     pub extra_height_px: f32,
+    /// Font size multiplier of this row (the max `font_scale` of its spans),
+    /// `1.0` for a plain row. The row's height is
+    /// `line_height * height_scale + extra_height_px` and its text is shaped
+    /// with per-run scaled metrics.
+    pub height_scale: f32,
 }
 
 impl FrameLine {
@@ -186,6 +191,7 @@ impl FrameLine {
             decorations: Vec::new(),
             gutter_icon: None,
             extra_height_px: 0.0,
+            height_scale: 1.0,
         }
     }
 
@@ -237,14 +243,14 @@ pub struct TextViewFrame {
 impl TextViewFrame {
     /// The y (content coordinates, physical pixels, scroll not applied) of
     /// each row's top: row `i` occupies
-    /// `tops[i] .. tops[i] + line_height + lines[i].extra_height_px`.
+    /// `tops[i] .. tops[i] + line_height * lines[i].height_scale + lines[i].extra_height_px`.
     pub fn row_tops(&self) -> Vec<f32> {
         let lh = TextViewRenderer::line_height_px(&self.font, self.scale_factor);
         let mut tops = Vec::with_capacity(self.lines.len());
         let mut y = 0.0;
         for l in &self.lines {
             tops.push(y);
-            y += lh + l.extra_height_px;
+            y += lh * l.height_scale + l.extra_height_px;
         }
         tops
     }
@@ -290,4 +296,36 @@ pub struct MinimapFrame {
     pub viewport_border: hl_style::Rgba,
     /// Alpha applied to run colours (0-255).
     pub run_alpha: u8,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_tops_use_per_line_height_scale() {
+        let font = FontConfig::default();
+        let mut f = TextViewFrame {
+            size_px: (100, 100),
+            scale_factor: 1.0,
+            colors: Default::default(),
+            font: font.clone(),
+            scroll_px: (0.0, 0.0),
+            gutter: false,
+            gutter_min_digits: 0,
+            lines: vec![
+                FrameLine::plain(0, "a"),
+                FrameLine::plain(1, "b"),
+                FrameLine::plain(2, "c"),
+            ],
+            fold_buttons: false,
+            fold_hover: false,
+            minimap: None,
+        };
+        let lh = TextViewRenderer::line_height_px(&font, 1.0);
+        assert_eq!(f.row_tops(), vec![0.0, lh, 2.0 * lh]);
+        f.lines[1].height_scale = 2.0;
+        f.lines[2].extra_height_px = 5.0;
+        assert_eq!(f.row_tops(), vec![0.0, lh, lh + 2.0 * lh]);
+    }
 }

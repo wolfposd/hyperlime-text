@@ -56,6 +56,10 @@ pub fn register(set: &mut PackageSet) {
                 include_bytes!("../../hl-syntax/assets/Hyperlime Dark.sublime-color-scheme"),
             ),
             (
+                "Hyperlime Light.sublime-color-scheme",
+                include_bytes!("../../hl-syntax/assets/Hyperlime Light.sublime-color-scheme"),
+            ),
+            (
                 "Delete Left Right.sublime-macro",
                 include_bytes!("../assets/Default/Delete Left Right.sublime-macro"),
             ),
@@ -154,6 +158,7 @@ mod tests {
             "Packages/Default/Main.sublime-menu",
             "Packages/Default/Context.sublime-menu",
             "Packages/Default/Hyperlime Dark.sublime-color-scheme",
+            "Packages/Default/Hyperlime Light.sublime-color-scheme",
             "Packages/Default/Delete Left Right.sublime-macro",
             "Packages/Hyperlime/Default.sublime-keymap",
         ] {

@@ -51,6 +51,13 @@ pub const TEXT_PAD: f32 = 4.0;
 pub struct PhantomExtras {
     /// `(visible row, extra px below that row)`, sorted by row.
     rows: Vec<(usize, f32)>,
+    /// `(visible row, font scale of that row)`, sorted by row; rows not
+    /// listed have scale 1.0. Driven by scope `font_size` rules, not by
+    /// phantoms; carried here so the scroll math sees the real row heights.
+    scales: Vec<(usize, f32)>,
+    /// `scale_prefix[i]` = sum of `scales[j].1 - 1.0` for `j <= i`, so the
+    /// extra height contributed by scales above a row is one lookup.
+    scale_prefix: Vec<f32>,
 }
 
 impl PhantomExtras {
@@ -68,7 +75,45 @@ impl PhantomExtras {
                 merged.push((r, e));
             }
         }
-        PhantomExtras { rows: merged }
+        PhantomExtras {
+            rows: merged,
+            scales: Vec::new(),
+            scale_prefix: Vec::new(),
+        }
+    }
+
+    /// Sets the per-visible-row font scales (`(row, scale)`, need not be
+    /// sorted; rows with scale 1.0 are dropped).
+    pub fn set_scales(&mut self, mut scales: Vec<(usize, f32)>) {
+        scales.retain(|&(_, s)| (s - 1.0).abs() > f32::EPSILON);
+        scales.sort_by_key(|&(r, _)| r);
+        scales.dedup_by_key(|&mut (r, _)| r);
+        let mut prefix = Vec::with_capacity(scales.len());
+        let mut acc = 0.0;
+        for &(_, s) in &scales {
+            acc += s - 1.0;
+            prefix.push(acc);
+        }
+        self.scales = scales;
+        self.scale_prefix = prefix;
+    }
+
+    /// The scale-driven extra height (`lh * Σ(scale-1)`) of all rows above
+    /// `v`.
+    fn scale_extra_above(&self, v: usize, lh: f32) -> f32 {
+        let i = self.scales.partition_point(|&(r, _)| r < v);
+        if i == 0 {
+            0.0
+        } else {
+            lh * self.scale_prefix[i - 1]
+        }
+    }
+
+    /// The font scale of visible row `v` (1.0 when not listed).
+    pub fn scale_of(&self, v: usize) -> f32 {
+        self.scales
+            .binary_search_by_key(&v, |&(r, _)| r)
+            .map_or(1.0, |i| self.scales[i].1)
     }
 
     /// True when no row has extra height.
@@ -94,19 +139,21 @@ impl PhantomExtras {
             })
     }
 
-    /// The total extra height of the document.
-    pub fn total(&self) -> f32 {
-        self.rows.iter().map(|&(_, e)| e).sum()
+    /// The total height of `nvis` rows (line heights at their font scales
+    /// plus reserved extra space).
+    pub fn total(&self, lh: f32, nvis: usize) -> f32 {
+        nvis as f32 * lh + self.scale_extra_above(nvis, lh) + self.rows.iter().map(|&(_, e)| e).sum::<f32>()
     }
 
     /// Content y (physical px, scroll not applied) of the top of row `v`.
     pub fn top_of(&self, v: usize, lh: f32) -> f32 {
-        v as f32 * lh + self.above(v)
+        v as f32 * lh + self.scale_extra_above(v, lh) + self.above(v)
     }
 
-    /// The height of row `v` including its reserved extra space.
+    /// The height of row `v` including its font scale and reserved extra
+    /// space.
     pub fn height_of(&self, v: usize, lh: f32) -> f32 {
-        lh + self.extra_of(v)
+        lh * self.scale_of(v) + self.extra_of(v)
     }
 
     /// The visible row whose `[top, top + height)` contains `y` (content
@@ -396,8 +443,8 @@ mod tests {
         assert_eq!(ex.above(0), 0.0);
         assert_eq!(ex.above(2), 10.0);
         assert_eq!(ex.above(3), 45.0);
-        assert_eq!(ex.total(), 45.0);
         let lh = 10.0;
+        assert_eq!(ex.total(lh, 10), 145.0);
         assert_eq!(ex.top_of(0, lh), 0.0);
         assert_eq!(ex.top_of(1, lh), 20.0); // pushed down by row 0's extra
         assert_eq!(ex.top_of(2, lh), 30.0); // 2*10 + above(2)=10
@@ -415,6 +462,31 @@ mod tests {
         assert_eq!(ex.row_at_y(75.0, lh, 10), 3);
         assert!(PhantomExtras::default().is_empty());
         assert_eq!(PhantomExtras::new(vec![]).top_of(5, lh), 50.0);
+    }
+
+    #[test]
+    fn extras_math_with_font_scales() {
+        let lh = 10.0;
+        let mut ex = PhantomExtras::new(vec![(2, 30.0)]);
+        ex.set_scales(vec![(1, 2.0), (3, 1.5), (4, 1.0)]); // row 4 dropped
+        assert_eq!(ex.scale_of(0), 1.0);
+        assert_eq!(ex.scale_of(1), 2.0);
+        assert_eq!(ex.scale_of(3), 1.5);
+        // Row heights: row 1 is double, row 3 is 1.5x.
+        assert_eq!(ex.height_of(1, lh), 20.0);
+        assert_eq!(ex.height_of(2, lh), 40.0); // 10 + 30 extra
+        assert_eq!(ex.height_of(3, lh), 15.0);
+        // Tops accumulate the scaled heights.
+        assert_eq!(ex.top_of(0, lh), 0.0);
+        assert_eq!(ex.top_of(1, lh), 10.0);
+        assert_eq!(ex.top_of(2, lh), 30.0);
+        assert_eq!(ex.top_of(3, lh), 70.0);
+        assert_eq!(ex.top_of(4, lh), 85.0);
+        assert_eq!(ex.total(lh, 5), 10.0 + 20.0 + 40.0 + 15.0 + 10.0);
+        assert_eq!(ex.row_at_y(30.0, lh, 10), 2);
+        assert_eq!(ex.row_at_y(69.9, lh, 10), 2);
+        assert_eq!(ex.row_at_y(70.0, lh, 10), 3);
+        assert_eq!(ex.row_at_y(84.9, lh, 10), 3);
     }
 
     /// Renders minihtml with the deterministic measurer and returns the
