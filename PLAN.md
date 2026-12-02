@@ -430,7 +430,12 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
 - Lookups merge the open files' current (unsaved) text over their index entries, the active file first.
 - Commands: `goto_definition` and `goto_reference` (F12 / Shift+F12; several results open a quick panel with kind badges and `file:line`), `goto_symbol_in_project` (Ctrl/Cmd+Shift+R), `rebuild_index`; menu and palette entries.
 - Plugin API: `window.lookup_symbol_in_index` / `_in_open_files`, `lookup_references_in_index` / `_in_open_files`, `symbol_locations(sym, source, type, kind_id, kind_letter)`.
-- Not yet: the hover popup with definitions and references (`show_definitions`); an "Indexing" status; file-system watching instead of the periodic rescan; per-project-folder `index_exclude_patterns`.
+- Follow-ups (done):
+  - `show_definitions` hover popup: resting on a symbol lists its definitions and references as `file:line` links (`hl-loc:N`, opened natively; a plugin's hover popup replaces it); hidden when the only definition is the hovered spot;
+  - "Indexing N/M" in the status bar while files are (re-)indexed; scans stat first and only index changed files, so quiet rescans show nothing;
+  - the folders are watched (`notify`, recursive, 200 ms debounce): edited files are re-indexed, new files a scan would list (`FileFilter::lists`) are indexed, deleted files and folders are forgotten, new folders trigger a rescan; events in excluded or ignored places are dropped; the periodic rescan is a 10-minute safety net (60 s if watching fails);
+  - fixed: hover zones (half of all hovers were reported as the margin); `hl-build`'s cancel test is no longer flaky (a cancelled build always reports no exit code).
+- Not yet: per-project-folder `index_exclude_patterns`.
 
 ### Working method
 - Sonnet subagents build crates and features; Haiku does config, docs and small fixes; the lead writes interface-heavy code (`hl-ui`, shared types) and reviews every hand-back with tests, snapshots and spot reads.

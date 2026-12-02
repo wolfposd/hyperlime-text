@@ -286,3 +286,79 @@ fn indexing_reports_progress_and_wakes_the_window() {
         "unchanged files: no progress"
     );
 }
+
+/// Polls `cond` for up to 20 s (file events arrive asynchronously).
+fn eventually(mut cond: impl FnMut() -> bool) -> bool {
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while std::time::Instant::now() < end {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+#[test]
+fn changes_made_outside_the_editor_are_picked_up_by_watching() {
+    let (_t, root) = project(&[("src/lib.rs", LIB_RS), (".gitignore", "target/\n")]);
+    let mut ix = SymbolIndex::new(Syntaxes::with_defaults(), None);
+    ix.configure(config(&root, None));
+    assert!(ix.wait_idle(WAIT));
+    let defs = |ix: &SymbolIndex, n: &str| ix.lookup(n, Which::Definitions).len();
+    assert_eq!(defs(&ix, "origin"), 1);
+    // An edit by another program (no save in the editor).
+    std::fs::write(root.join("src/lib.rs"), "fn edited_outside() {}\n").unwrap();
+    assert!(
+        eventually(|| defs(&ix, "edited_outside") == 1),
+        "edit picked up"
+    );
+    assert_eq!(defs(&ix, "origin"), 0);
+    // A new file in a scanned folder.
+    std::fs::write(root.join("src/new.rs"), "fn brand_new() {}\n").unwrap();
+    assert!(
+        eventually(|| defs(&ix, "brand_new") == 1),
+        "new file picked up"
+    );
+    // A new folder with a file (a rescan).
+    std::fs::create_dir_all(root.join("more/deep")).unwrap();
+    std::fs::write(root.join("more/deep/x.rs"), "fn deep_one() {}\n").unwrap();
+    assert!(
+        eventually(|| defs(&ix, "deep_one") == 1),
+        "new folder picked up"
+    );
+    // Ignored places stay out.
+    std::fs::create_dir_all(root.join("target")).unwrap();
+    std::fs::write(root.join("target/gen.rs"), "fn generated() {}\n").unwrap();
+    std::fs::write(root.join("src/.hidden.rs"), "fn hidden_one() {}\n").unwrap();
+    // A deleted file and a deleted folder are forgotten.
+    std::fs::remove_file(root.join("src/new.rs")).unwrap();
+    std::fs::remove_dir_all(root.join("more")).unwrap();
+    assert!(eventually(
+        || defs(&ix, "brand_new") == 0 && defs(&ix, "deep_one") == 0
+    ));
+    // (By now the ignored files' events were handled too.)
+    std::thread::sleep(CHANGE_DEBOUNCE * 3);
+    assert_eq!(defs(&ix, "generated"), 0);
+    assert_eq!(defs(&ix, "hidden_one"), 0);
+}
+
+#[test]
+fn single_paths_follow_the_scan_filter() {
+    let (_t, root) = project(&[(".gitignore", "target/\n*.tmp\n"), ("a.rs", "")]);
+    let f = FileFilter::default();
+    assert!(f.lists(&root, &root.join("a.rs")));
+    assert!(f.lists(&root, &root.join("src/deep/b.rs")));
+    assert!(
+        !f.lists(&root, &root.join("target/x.rs")),
+        "gitignored folder"
+    );
+    assert!(!f.lists(&root, &root.join("c.tmp")), "gitignored file");
+    assert!(
+        !f.lists(&root, &root.join(".git/HEAD")),
+        "hidden / excluded folder"
+    );
+    assert!(!f.lists(&root, &root.join("src/.env")), "hidden file");
+    assert!(!f.lists(&root, &root.join("logo.png")), "binary pattern");
+    assert!(!f.lists(&root, Path::new("/elsewhere/a.rs")));
+}

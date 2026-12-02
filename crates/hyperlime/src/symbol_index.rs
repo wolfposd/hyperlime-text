@@ -13,9 +13,18 @@
 //!   [`hl_syntax::Highlighter::symbols_for_lists`]). Files larger than
 //!   [`MAX_FILE_BYTES`] or not valid UTF-8 are skipped.
 //! * Entries remember the file's modification time and size; a rescan only
-//!   re-reads files whose stamp changed, so the periodic rescan
-//!   ([`RESCAN_EVERY`]) that picks up changes made outside the editor is a
-//!   cheap directory walk. A file saved in the editor is re-indexed at once.
+//!   re-reads files whose stamp changed. A file saved in the editor is
+//!   re-indexed at once.
+//! * The folders are watched (`notify`, recursively): changes made outside
+//!   the editor arrive as events, debounced for [`CHANGE_DEBOUNCE`]. A
+//!   changed indexed file is re-indexed, a new file that a scan would list
+//!   ([`FileFilter::lists`]: exclude patterns, hidden names, `.gitignore`)
+//!   is indexed, a deleted file or folder is forgotten, and a new folder
+//!   triggers a (stamp-based) rescan; events in excluded places (`.git`,
+//!   ignored build output) cost nothing more. A periodic rescan remains as
+//!   a safety net: every [`RESCAN_WATCHED`] while watching, every
+//!   [`RESCAN_EVERY`] when the watcher could not start (e.g. the inotify
+//!   watch limit).
 //! * With the `index_cache` setting (on by default) the index is kept in
 //!   `Cache/Symbol Index/<folders hash>.json` and loaded when the window
 //!   opens, so a restart only re-reads the files that changed meanwhile.
@@ -40,9 +49,13 @@ use crate::files::{FileFilter, list_files};
 pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// At most this many files are indexed per window.
 pub const MAX_FILES: usize = 100_000;
-/// How often the worker rescans the folders for changes made outside the
-/// editor.
+/// How often the worker rescans the folders when they cannot be watched.
 pub const RESCAN_EVERY: Duration = Duration::from_secs(60);
+/// How often it rescans them while watching (a safety net for missed
+/// events).
+pub const RESCAN_WATCHED: Duration = Duration::from_secs(600);
+/// File events are handled once none arrived for this long.
+pub const CHANGE_DEBOUNCE: Duration = Duration::from_millis(200);
 /// Bumped when the cache format or the indexing rules change.
 const CACHE_VERSION: u32 = 1;
 /// Messages are looked at every this many indexed files during a scan.
@@ -283,6 +296,10 @@ enum Msg {
     Saved(PathBuf),
     /// Forget everything (and the cache file) and index again.
     Rebuild,
+    /// Paths the folder watcher reported (not counted by `wait_idle`).
+    Changed(Vec<PathBuf>),
+    /// The window closed.
+    Shutdown,
 }
 
 /// The window's handle on its index (see the [module docs](self)).
@@ -315,6 +332,10 @@ impl SymbolIndex {
         let handled = Arc::new(AtomicU64::new(0));
         let progress = Arc::new(std::sync::Mutex::new(None));
         let worker = Worker {
+            self_tx: tx.clone(),
+            watcher: None,
+            changed: HashSet::new(),
+            change_deadline: None,
             rx,
             progress: progress.clone(),
             wake,
@@ -426,7 +447,22 @@ impl SymbolIndex {
     }
 }
 
+impl Drop for SymbolIndex {
+    fn drop(&mut self) {
+        // The watcher's callback holds a sender too, so the channel does
+        // not disconnect by itself.
+        let _ = self.tx.send(Msg::Shutdown);
+    }
+}
+
 struct Worker {
+    /// For the folder watcher's callback.
+    self_tx: Sender<Msg>,
+    /// Watches the folders (kept alive while configured).
+    watcher: Option<notify::RecommendedWatcher>,
+    /// Watcher paths waiting for the debounce, and when it ends.
+    changed: HashSet<PathBuf>,
+    change_deadline: Option<Instant>,
     rx: Receiver<Msg>,
     /// `(indexed, to index)` while a scan indexes changed files.
     progress: Arc<std::sync::Mutex<Option<(usize, usize)>>>,
@@ -448,13 +484,25 @@ impl Worker {
             let msg = if !self.queue.is_empty() {
                 self.queue.remove(0)
             } else {
-                match self.rx.recv_timeout(RESCAN_EVERY) {
+                let rescan = if self.watcher.is_some() {
+                    RESCAN_WATCHED
+                } else {
+                    RESCAN_EVERY
+                };
+                let timeout = self
+                    .change_deadline
+                    .map_or(rescan, |d| d.saturating_duration_since(Instant::now()));
+                match self.rx.recv_timeout(timeout) {
                     Ok(m) => m,
                     Err(RecvTimeoutError::Timeout) => {
-                        if self.config.is_some() {
+                        if self.change_deadline.is_some_and(|d| Instant::now() >= d) {
+                            self.change_deadline = None;
+                            let paths: Vec<PathBuf> = self.changed.drain().collect();
+                            self.apply_changes(paths);
+                        } else if self.config.is_some() {
                             self.scan();
-                            self.write_cache_if_idle();
                         }
+                        self.write_cache_if_idle();
                         continue;
                     }
                     Err(RecvTimeoutError::Disconnected) => {
@@ -463,11 +511,107 @@ impl Worker {
                     }
                 }
             };
-            self.handle(msg);
-            // Counted once its cache write is done too, so `wait_idle`
-            // means "nothing left to do".
-            self.write_cache_if_idle();
-            self.handled.fetch_add(1, Ordering::SeqCst);
+            match msg {
+                Msg::Changed(paths) => {
+                    // Debounced: handled once the events stop.
+                    self.changed.extend(paths);
+                    self.change_deadline = Some(Instant::now() + CHANGE_DEBOUNCE);
+                }
+                Msg::Shutdown => {
+                    self.watcher = None;
+                    self.write_cache();
+                    return;
+                }
+                msg => {
+                    self.handle(msg);
+                    // Counted once its cache write is done too, so
+                    // `wait_idle` means "nothing left to do".
+                    self.write_cache_if_idle();
+                    self.handled.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    /// Watches `roots` recursively; events come back as [`Msg::Changed`].
+    fn watch(&mut self, roots: &[PathBuf]) {
+        use notify::{EventKind, RecursiveMode, Watcher as _};
+        self.watcher = None;
+        let tx = self.self_tx.clone();
+        let made = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
+            let Ok(ev) = ev else { return };
+            if matches!(ev.kind, EventKind::Access(_)) || ev.paths.is_empty() {
+                return;
+            }
+            let _ = tx.send(Msg::Changed(ev.paths));
+        });
+        let mut w = match made {
+            Ok(w) => w,
+            Err(e) => {
+                crate::app_event::log(&format!("symbol index: cannot watch folders: {e}"));
+                return;
+            }
+        };
+        for r in roots {
+            if let Err(e) = w.watch(r, RecursiveMode::Recursive) {
+                crate::app_event::log(&format!("symbol index: cannot watch {}: {e}", r.display()));
+                return;
+            }
+        }
+        self.watcher = Some(w);
+    }
+
+    /// Handles a debounced batch of watcher paths (see the module docs).
+    fn apply_changes(&mut self, paths: Vec<PathBuf>) {
+        let Some(cfg) = self.config.clone() else {
+            return;
+        };
+        let mut rescan = false;
+        for p in paths {
+            let Some(root) = cfg.roots.iter().find(|r| p.starts_with(r)) else {
+                continue;
+            };
+            let known = self.data.read().is_ok_and(|d| d.files.contains_key(&p));
+            match std::fs::metadata(&p) {
+                Ok(m) if m.is_file() => {
+                    if known || cfg.filter.lists(root, &p) {
+                        self.update(&p);
+                    }
+                }
+                Ok(m) if m.is_dir() => {
+                    // A new or renamed folder: let a scan sort it out, unless
+                    // it is somewhere a scan would not look anyway.
+                    if p == *root || cfg.filter.lists(root, &p.join("x")) {
+                        rescan = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    // Gone: the file, or every file below a gone folder.
+                    let gone: Vec<PathBuf> = self
+                        .data
+                        .read()
+                        .map(|d| {
+                            d.files
+                                .keys()
+                                .filter(|f| f.starts_with(&p))
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !gone.is_empty()
+                        && let Ok(mut d) = self.data.write()
+                    {
+                        for f in &gone {
+                            d.remove_file(f);
+                        }
+                        self.dirty = true;
+                    }
+                }
+            }
+        }
+        if rescan {
+            self.scan();
         }
     }
 
@@ -485,6 +629,9 @@ impl Worker {
                     if let Some(f) = &c.cache_file {
                         self.load_cache(f, &c.roots);
                     }
+                    self.changed.clear();
+                    self.change_deadline = None;
+                    self.watch(&c.roots);
                 }
                 self.config = Some(c);
                 self.scan();
@@ -499,6 +646,8 @@ impl Worker {
                 self.dirty = true;
                 self.scan();
             }
+            // Handled in `run`.
+            Msg::Changed(_) | Msg::Shutdown => {}
             Msg::Saved(p) => {
                 let Some(cfg) = &self.config else { return };
                 if !cfg.roots.iter().any(|r| p.starts_with(r)) {
@@ -509,12 +658,15 @@ impl Worker {
         }
     }
 
-    /// True when `Configure` is waiting: the scan in progress is moot.
+    /// True when `Configure` or `Shutdown` is waiting: the scan in
+    /// progress is moot.
     fn poll_messages(&mut self) -> bool {
         while let Ok(m) = self.rx.try_recv() {
             self.queue.push(m);
         }
-        self.queue.iter().any(|m| matches!(m, Msg::Configure(_)))
+        self.queue
+            .iter()
+            .any(|m| matches!(m, Msg::Configure(_) | Msg::Shutdown))
     }
 
     /// Walks the folders: indexes new and changed files, forgets gone ones.

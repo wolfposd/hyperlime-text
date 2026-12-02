@@ -130,6 +130,42 @@ impl FileFilter {
         }
     }
 
+    /// True if [`list_files`] over `root` would list `path` (a file below
+    /// `root`): no hidden component, no excluded folder on the way, the
+    /// file name not excluded or binary, and no `.gitignore` ignoring it or
+    /// a folder above it. For single paths reported by a file watcher.
+    pub fn lists(&self, root: &Path, path: &Path) -> bool {
+        let Ok(rel) = path.strip_prefix(root) else {
+            return false;
+        };
+        let names = self.name_matchers();
+        let comps: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let Some((file, dirs)) = comps.split_last() else {
+            return false;
+        };
+        let mut dir = root.to_path_buf();
+        for d in dirs {
+            dir.push(d);
+            if d.starts_with('.') || names.hidden(d, true) {
+                return false;
+            }
+            // `list_files` always honours .gitignore (whatever the
+            // sidebar's `sidebar_respect_gitignore` says).
+            let stack = gitignore_stack(dir.parent().unwrap_or(root), root);
+            if gitignored(&stack, &dir, true) {
+                return false;
+            }
+        }
+        if file.starts_with('.') || names.hidden(file, false) || names.binary(file) {
+            return false;
+        }
+        let stack = gitignore_stack(path.parent().unwrap_or(root), root);
+        !gitignored(&stack, path, false)
+    }
+
     /// The patterns as "Where" exclude tokens for find in files
     /// (`folder/` for folders, plain globs for files), binary included.
     pub fn exclude_tokens(&self) -> Vec<String> {

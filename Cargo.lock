@@ -1544,6 +1544,7 @@ dependencies = [
  "hl-view",
  "ignore",
  "muda",
+ "notify",
  "png 0.18.1",
  "pollster",
  "rfd",
