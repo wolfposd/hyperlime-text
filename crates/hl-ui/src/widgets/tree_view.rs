@@ -67,12 +67,41 @@ pub struct Entry {
     pub kind: EntryKind,
     /// Optional filesystem path, forwarded in `open_file`.
     pub path: Option<String>,
-    /// Theme attributes such as `dirty`, `transient`, `file_light`, `ignored`.
+    /// Theme attributes such as `dirty`, `transient`, `file_light`,
+    /// `ignored`; git state as `vcs_modified`, `vcs_added`,
+    /// `vcs_untracked`, `vcs_deleted`, `vcs_renamed`, `vcs_conflict` (a
+    /// letter badge), `vcs_folder` (a dot: a change below) and
+    /// `vcs_ignored` (dimmed, like `ignored`).
     pub attributes: Vec<String>,
     /// Optional icon class for the theme.
     pub icon_class: Option<String>,
     /// For folders: the children, or `None` if not loaded yet.
     pub children: Option<Vec<Entry>>,
+}
+
+/// The git badge of an entry: its `vcs_*` attribute and default colour.
+fn vcs_badge(e: &Entry) -> Option<(&str, Rgba)> {
+    let a = e.attributes.iter().find(|a| a.starts_with("vcs_"))?;
+    let c = match a.as_str() {
+        "vcs_modified" | "vcs_renamed" | "vcs_folder" => Rgba::rgb(0xd8, 0x9a, 0x3c),
+        "vcs_added" | "vcs_untracked" => Rgba::rgb(0x6a, 0xb0, 0x5c),
+        "vcs_deleted" | "vcs_conflict" => Rgba::rgb(0xd0, 0x55, 0x55),
+        _ => return None,
+    };
+    Some((a.as_str(), c))
+}
+
+/// The badge letter of a `vcs_*` attribute.
+fn vcs_letter(attr: &str) -> &'static str {
+    match attr {
+        "vcs_modified" => "M",
+        "vcs_renamed" => "R",
+        "vcs_added" => "A",
+        "vcs_untracked" => "U",
+        "vcs_deleted" => "D",
+        "vcs_conflict" => "C",
+        _ => "",
+    }
 }
 
 impl Entry {
@@ -292,6 +321,29 @@ impl TreeView {
         n.children = ids;
         n.loaded = true;
         self.after_model_change();
+        true
+    }
+
+    /// Replaces the attributes of entry `id` that start with `prefix`
+    /// (e.g. `vcs_`) by `attrs`, keeping the others. True if anything
+    /// changed. For state that changes without reloading the folder (git
+    /// status).
+    pub fn set_attributes(&mut self, id: u64, prefix: &str, attrs: &[&str]) -> bool {
+        let Some(n) = self.nodes.get_mut(&id) else {
+            return false;
+        };
+        let mut next: Vec<String> = n
+            .entry
+            .attributes
+            .iter()
+            .filter(|a| !a.starts_with(prefix))
+            .cloned()
+            .collect();
+        next.extend(attrs.iter().map(|a| (*a).to_owned()));
+        if next == n.entry.attributes {
+            return false;
+        }
+        n.entry.attributes = next;
         true
     }
 
@@ -614,7 +666,7 @@ impl Widget for TreeView {
                 cx.list.rect(row_rect, hover_bg);
             }
             let mut ts = st.clone();
-            if node.entry.has_attr("ignored") {
+            if node.entry.has_attr("ignored") || node.entry.has_attr("vcs_ignored") {
                 ts.color = ts.color.with_alpha(ts.color.a / 2);
             }
             let x0 = content.x + depth as f32 * m.indent;
@@ -626,8 +678,32 @@ impl Widget for TreeView {
             cx.list.text(
                 Point::new(x0 + m.tri_w + m.pad_x, ty),
                 &node.entry.label,
-                ts,
+                ts.clone(),
             );
+            if let Some((badge, color)) = vcs_badge(&node.entry) {
+                let color = extra_color(cx.style, &format!("{badge}_fg")).unwrap_or(color);
+                let right = content.x + content.w - m.pad_x * 2.0;
+                if badge == "vcs_folder" {
+                    // A dot: something below changed.
+                    let d = (text_h * 0.3).round().max(3.0);
+                    cx.list.push(DrawCmd::Rect {
+                        rect: Rect::new(right - d, y + (m.row_h - d) / 2.0, d, d),
+                        color,
+                        radius: d / 2.0,
+                    });
+                } else {
+                    let letter = vcs_letter(badge);
+                    let w = ts.size_px * 0.62;
+                    cx.list.text(
+                        Point::new(right - w, ty),
+                        letter,
+                        crate::TextStyle {
+                            color,
+                            ..ts.clone()
+                        },
+                    );
+                }
+            }
         }
         cx.list.push(DrawCmd::PopClip);
     }

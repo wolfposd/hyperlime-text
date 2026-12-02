@@ -12,6 +12,7 @@ mod files;
 mod find_ops;
 mod frame;
 mod ghost;
+mod git;
 mod headless;
 mod highlight_worker;
 mod hot_exit;

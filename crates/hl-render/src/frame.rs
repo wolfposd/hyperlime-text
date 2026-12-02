@@ -64,6 +64,19 @@ pub enum RegionDraw {
     EmptyOverwrite,
 }
 
+/// A line's mark in the gutter's diff column (git "mini diff").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffMark {
+    /// The line is new.
+    Added,
+    /// The line changed.
+    Modified,
+    /// Lines were removed just above this line.
+    DeletedAbove,
+    /// Lines were removed after this (last) line.
+    DeletedBelow,
+}
+
 /// A plugin region's gutter icon (`view.add_regions`' `icon`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GutterIcon {
@@ -157,6 +170,9 @@ pub struct FrameLine {
     /// The gutter icon of a plugin region starting on this buffer line
     /// (first row only), drawn in the gutter left of the line number.
     pub gutter_icon: Option<(GutterIcon, Rgba)>,
+    /// The git diff mark of the buffer line (first row only), drawn at the
+    /// gutter's left edge.
+    pub diff_mark: Option<DiffMark>,
     /// Extra vertical space reserved below this row, in physical pixels
     /// (phantoms drawn below the row, region annotations). Rows are laid out
     /// at cumulative tops, so this pushes every following row down; `0.0`
@@ -190,6 +206,7 @@ impl FrameLine {
             fold_button: FoldButton::None,
             decorations: Vec::new(),
             gutter_icon: None,
+            diff_mark: None,
             extra_height_px: 0.0,
             height_scale: 1.0,
         }

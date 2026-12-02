@@ -22,7 +22,7 @@ mod ui_rects;
 pub mod wrap;
 
 pub use frame::{
-    Decoration, FoldButton, FontConfig, FrameLine, GutterIcon, MinimapFrame, MinimapRow,
+    Decoration, DiffMark, FoldButton, FontConfig, FrameLine, GutterIcon, MinimapFrame, MinimapRow,
     RegionDraw, TextViewFrame,
 };
 pub use renderer::{CacheStats, FOLD_COLUMN, TextViewRenderer};

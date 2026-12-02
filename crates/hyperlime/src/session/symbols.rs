@@ -84,6 +84,8 @@ impl Session {
 
     /// Tells the index a file was written.
     pub(super) fn index_saved(&mut self, path: Option<PathBuf>) {
+        // The file's git status changed too.
+        self.refresh_vcs();
         if let (Some(ix), Some(p)) = (self.symbol_index.as_mut(), path) {
             ix.saved(&p);
         }

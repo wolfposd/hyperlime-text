@@ -12,7 +12,9 @@ use glyphon::{
 };
 use hl_style::{Rgba, StyledSpan};
 
-use crate::frame::{FoldButton, FontConfig, FrameLine, GutterIcon, RegionDraw, TextViewFrame};
+use crate::frame::{
+    DiffMark, FoldButton, FontConfig, FrameLine, GutterIcon, RegionDraw, TextViewFrame,
+};
 use crate::rects::{RectInstance, RectPipeline};
 use crate::wrap::{self, WrapRows};
 
@@ -453,6 +455,15 @@ impl TextViewRenderer {
             });
         };
         let gutter_fg = colors.gutter_foreground.unwrap_or(fg.with_alpha(128));
+        let diff_added = colors
+            .line_diff_added
+            .unwrap_or(Rgba::rgb(0x6a, 0xb0, 0x5c));
+        let diff_modified = colors
+            .line_diff_modified
+            .unwrap_or(Rgba::rgb(0xd8, 0x9a, 0x3c));
+        let diff_deleted = colors
+            .line_diff_deleted
+            .unwrap_or(Rgba::rgb(0xd0, 0x55, 0x55));
         let mut arrows: Vec<RectInstance> = Vec::new();
         for (i, line) in frame.lines.iter().enumerate() {
             let top = g.tops[i] - frame.scroll_px.1;
@@ -474,6 +485,41 @@ impl TextViewRenderer {
                     let half = (3.0 * scale).round().max(2.0);
                     let down = line.fold_button == FoldButton::Open;
                     arrow(&mut arrows, &raw, cx, cy, half, down, gutter_fg);
+                }
+            }
+            if frame.gutter
+                && line.first_row
+                && let Some(mark) = line.diff_mark
+            {
+                // A thin bar at the gutter's left edge; removals are a
+                // short tick on the boundary where the lines were.
+                let (x0, x1) = (scale.round(), (3.0 * scale).round());
+                let full = top + row_h;
+                match mark {
+                    DiffMark::Added => raw(&mut arrows, x0, top, x1, full, diff_added),
+                    DiffMark::Modified => raw(&mut arrows, x0, top, x1, full, diff_modified),
+                    DiffMark::DeletedAbove => {
+                        let t = (2.0 * scale).round();
+                        raw(
+                            &mut arrows,
+                            x0,
+                            top - t / 2.0,
+                            x1 + 2.0 * scale,
+                            top + t / 2.0,
+                            diff_deleted,
+                        );
+                    }
+                    DiffMark::DeletedBelow => {
+                        let t = (2.0 * scale).round();
+                        raw(
+                            &mut arrows,
+                            x0,
+                            full - t / 2.0,
+                            x1 + 2.0 * scale,
+                            full + t / 2.0,
+                            diff_deleted,
+                        );
+                    }
                 }
             }
             let sl = &self.lines[&keys[i]];

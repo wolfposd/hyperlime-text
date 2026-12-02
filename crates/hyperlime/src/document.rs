@@ -229,6 +229,10 @@ pub struct Document {
     /// The phantom extras of the last layout (computed with the text area
     /// width, so the frame and the geometry agree).
     last_phantom_extras: crate::phantoms::PhantomExtras,
+    /// The git diff base of the file (see [`crate::git`]), if it has one.
+    diff_base: Option<std::sync::Arc<String>>,
+    /// The gutter marks for `(change count, base)`.
+    diff_cache: Option<(u64, usize, DiffMarks)>,
     /// `(buffer line, font scale)` of the lines the last built frame scaled
     /// (scope `font_size` rules); sparse. Fed back into the extras so the
     /// scroll math uses the real row heights.
@@ -246,6 +250,9 @@ impl std::fmt::Debug for Document {
             .finish_non_exhaustive()
     }
 }
+
+/// A document's git gutter marks: `(line, mark)`, sorted by line.
+pub type DiffMarks = std::rc::Rc<Vec<(usize, crate::git::DiffMark)>>;
 
 /// Lines `detect_indentation` looks at.
 const DETECT_INDENT_LINES: usize = 1000;
@@ -326,6 +333,8 @@ impl Document {
             phantom_cache: RefCell::new(BTreeMap::new()),
             annotation_cache: RefCell::new(BTreeMap::new()),
             last_phantom_extras: crate::phantoms::PhantomExtras::default(),
+            diff_base: None,
+            diff_cache: None,
             last_scaled_lines: Vec::new(),
             view_name: None,
             plugin_popup: None,
@@ -1763,7 +1772,74 @@ impl Document {
 
     /// Drops the caret-line tint when `highlight_line` is off, draws the
     /// match outlines and the plugin regions.
+    /// Sets (or clears) the git diff base the gutter marks compare with.
+    pub fn set_diff_base(&mut self, text: Option<String>) {
+        let same = match (&self.diff_base, &text) {
+            (Some(a), Some(b)) => a.as_str() == b,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.diff_base = text.map(std::sync::Arc::new);
+            self.diff_cache = None;
+        }
+    }
+
+    /// True if the file has a git diff base.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn has_diff_base(&self) -> bool {
+        self.diff_base.is_some()
+    }
+
+    /// The gutter's git marks (`(line, mark)`, sorted), recomputed when
+    /// the text or the base changed. Empty without a base or with
+    /// `mini_diff: false`.
+    pub fn diff_marks(&mut self) -> DiffMarks {
+        let on = self
+            .settings
+            .as_ref()
+            .is_none_or(|s| !matches!(s.get("mini_diff"), Some(Value::Bool(false))));
+        let Some(base) = self.diff_base.clone().filter(|_| on) else {
+            return std::rc::Rc::new(Vec::new());
+        };
+        let count = self.view.buffer().change_count();
+        let key = std::sync::Arc::as_ptr(&base) as usize;
+        if let Some((c, k, marks)) = &self.diff_cache
+            && *c == count
+            && *k == key
+        {
+            return marks.clone();
+        }
+        let text = self.view.buffer().text();
+        let marks = std::rc::Rc::new(crate::git::diff_marks(
+            &base,
+            &text,
+            std::time::Duration::from_millis(50),
+        ));
+        self.diff_cache = Some((count, key, marks.clone()));
+        marks
+    }
+
+    /// [`Self::apply_diff_marks`] for tests that build frames by hand.
+    #[cfg(test)]
+    pub fn apply_diff_marks_for_test(&mut self, f: &mut TextViewFrame) {
+        self.apply_diff_marks(f);
+    }
+
+    fn apply_diff_marks(&mut self, f: &mut TextViewFrame) {
+        let marks = self.diff_marks();
+        if marks.is_empty() {
+            return;
+        }
+        for fl in f.lines.iter_mut().filter(|l| l.first_row) {
+            if let Ok(i) = marks.binary_search_by_key(&fl.number, |&(l, _)| l) {
+                fl.diff_mark = Some(marks[i].1);
+            }
+        }
+    }
+
     fn apply_line_highlight(&mut self, f: &mut TextViewFrame) {
+        self.apply_diff_marks(f);
         if let (Some((pattern, opts)), None) = (&self.match_outline, &self.preedit) {
             let buf = self.view.buffer();
             let m = frame::visible_matches(buf, f, pattern, opts);

@@ -101,6 +101,9 @@ impl ColorScheme {
                     "gutter" => view.gutter = Some(c),
                     "gutter_foreground" => view.gutter_foreground = Some(c),
                     "guide" => view.guide = Some(c),
+                    "line_diff_added" => view.line_diff_added = Some(c),
+                    "line_diff_modified" => view.line_diff_modified = Some(c),
+                    "line_diff_deleted" => view.line_diff_deleted = Some(c),
                     _ => {}
                 }
             }

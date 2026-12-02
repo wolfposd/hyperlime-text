@@ -529,6 +529,8 @@ pub struct Shell {
     /// file manager).
     #[cfg(test)]
     revealed_in_finder: Option<PathBuf>,
+    /// The session's `vcs_version` the sidebar badges show.
+    vcs_seen: u64,
     /// The last URL `open_url` would have opened (tests only).
     #[cfg(test)]
     opened_url: Option<String>,
@@ -792,6 +794,7 @@ impl Shell {
             panel_sig: None,
             panel_dirty: true,
             panel_follow: true,
+            vcs_seen: u64::MAX,
             #[cfg(test)]
             revealed_in_finder: None,
             #[cfg(test)]
@@ -2021,6 +2024,7 @@ impl Shell {
                 e.bg = Some(bg);
             }
         }
+        self.sync_vcs_badges();
         // Sidebar; no status bar in distraction free mode.
         let shown = self.session.window().sidebar_shown();
         self.ui.set_hidden(self.n.sidebar, !shown);
@@ -2424,9 +2428,42 @@ impl Shell {
                 } else {
                     Entry::file(id, &e.name)
                 };
+                let entry = match self.session.vcs_attribute(&e.path, e.is_dir) {
+                    Some(a) => entry.with_attr(a),
+                    None => entry,
+                };
                 entry.with_path(e.path.to_string_lossy())
             })
             .collect()
+    }
+
+    /// Updates the sidebar's git badges after the repository state changed.
+    fn sync_vcs_badges(&mut self) {
+        let v = self.session.vcs_version();
+        if v == self.vcs_seen {
+            return;
+        }
+        self.vcs_seen = v;
+        let entries: Vec<(u64, PathBuf)> = self
+            .tree
+            .paths
+            .iter()
+            .map(|(i, p)| (*i, p.clone()))
+            .collect();
+        let Some(t) = self.ui.widget_mut::<TreeView>(self.n.tree) else {
+            return;
+        };
+        let mut changed = false;
+        for (id, path) in entries {
+            let is_dir = t
+                .node(id)
+                .is_some_and(|n| n.entry.kind == hl_ui::widgets::tree_view::EntryKind::Folder);
+            let attr = self.session.vcs_attribute(&path, is_dir);
+            changed |= t.set_attributes(id, "vcs_", attr.as_slice());
+        }
+        if changed {
+            self.side_dirty = true;
+        }
     }
 
     fn rebuild_tree(&mut self) {
@@ -6409,6 +6446,66 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
         assert!(doc.path().unwrap().ends_with("c.rs"));
         let sel = doc.view().selection().last().unwrap();
         assert_eq!(doc.view().buffer().rowcol(sel.begin()), (2, 3));
+    }
+
+    #[test]
+    fn sidebar_shows_git_badges() {
+        let mut f = fx(&[("a.txt", "a\n"), ("b.txt", "b\n")], true);
+        let root = f.t.path().join("proj");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !git(&["init", "-q"]) {
+            return; // no git
+        }
+        assert!(git(&["add", "-A"]) && git(&["commit", "-qm", "init"]));
+        std::fs::write(root.join("b.txt"), "changed\n").unwrap();
+        std::fs::write(root.join("new.txt"), "n\n").unwrap();
+        f.s.session.sync_settings();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while f.s.session.repo_state(&root).is_none() && std::time::Instant::now() < end {
+            f.s.poll_background();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        f.s.rebuild_tree();
+        f.s.paint();
+        let attrs_of = |f: &Fx, name: &str| -> Vec<String> {
+            let id =
+                f.s.tree
+                    .paths
+                    .iter()
+                    .find(|(_, p)| p.file_name().is_some_and(|n| n == name))
+                    .map(|(i, _)| *i)
+                    .unwrap_or_else(|| panic!("{name} in the tree"));
+            let t = f.s.ui.widget::<TreeView>(f.s.n.tree).unwrap();
+            t.node(id).unwrap().entry.attributes.clone()
+        };
+        assert!(attrs_of(&f, "b.txt").contains(&"vcs_modified".to_owned()));
+        assert!(attrs_of(&f, "new.txt").contains(&"vcs_untracked".to_owned()));
+        assert!(!attrs_of(&f, "a.txt").iter().any(|a| a.starts_with("vcs_")));
+        // Committing everything clears the badges (set_attributes in place).
+        assert!(git(&["add", "-A"]) && git(&["commit", "-qm", "two"]));
+        let v = f.s.session.vcs_version();
+        f.s.session.refresh_vcs();
+        while f.s.session.vcs_version() == v && std::time::Instant::now() < end {
+            f.s.poll_background();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        f.s.paint();
+        assert!(!attrs_of(&f, "b.txt").iter().any(|a| a.starts_with("vcs_")));
     }
 
     #[test]

@@ -49,6 +49,7 @@ mod menus;
 mod panels;
 mod projects;
 pub(crate) mod symbols;
+mod vcs;
 
 /// Points minihtml's `res://Packages/...` image sources at the package
 /// files under `dirs` (a lazily scanned, private package set, so rendering
@@ -256,6 +257,8 @@ pub struct Session {
     symbol_index: Option<crate::symbol_index::SymbolIndex>,
     /// The folders the index was last configured for.
     index_folders: Option<Vec<PathBuf>>,
+    /// Git status and diff bases (see `session/vcs.rs`).
+    vcs: vcs::Vcs,
     /// The locations the definitions hover popup links to.
     hover_locations: Vec<crate::symbol_index::Location>,
     /// The view stack and the jump history (see `session/history.rs`).
@@ -489,6 +492,7 @@ impl Session {
             symbol_index: None,
             index_folders: None,
             hover_locations: Vec::new(),
+            vcs: vcs::Vcs::default(),
             history: history::History::default(),
             clip_history: Vec::new(),
             pw: projects::ProjectState::default(),
@@ -679,6 +683,7 @@ impl Session {
     /// Returns true if anything visible changed.
     pub fn sync_settings(&mut self) -> bool {
         self.sync_symbol_index(false);
+        self.sync_vcs();
         let mut changed = self.doc.apply_settings();
         // Hidden documents (output panels) follow their own view settings.
         for p in self.parked.values_mut() {
@@ -2575,7 +2580,8 @@ impl Session {
     /// tab was opened.
     pub fn poll_background(&mut self) -> bool {
         let built = self.poll_build();
-        self.poll_find() || built
+        let vcs = self.poll_vcs();
+        self.poll_find() || built || vcs
     }
 
     fn poll_find(&mut self) -> bool {
@@ -2673,11 +2679,17 @@ impl Session {
                 {
                     st.insert(INDEX_STATUS_KEY.into(), format!("Indexing {done}/{total}"));
                 }
+                if let Some(b) = self.git_branch() {
+                    st.insert(GIT_STATUS_KEY.into(), format!("\u{2387} {b}"));
+                }
                 st
             },
         }
     }
 }
+
+/// The status bar key of the git branch (first of all entries).
+pub const GIT_STATUS_KEY: &str = "!hl-git";
 
 /// The status bar key of the indexing progress.
 pub const INDEX_STATUS_KEY: &str = "!hl-index";

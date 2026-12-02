@@ -437,6 +437,14 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
   - fixed: hover zones (half of all hovers were reported as the margin); `hl-build`'s cancel test is no longer flaky (a cancelled build always reports no exit code).
 - Not yet: per-project-folder `index_exclude_patterns`.
 
+**Wave G4: git integration (done)**
+- `crate::git`, through the `git` command line (setting `git_binary`): repository discovery, `git status --porcelain=v2 --branch -z` (branch, changed / untracked / ignored paths; untracked and ignored folders collapsed), the diff base from the index or `HEAD` (`git_diff_target`), and line marks from a `similar` line diff with a 50 ms limit.
+- A worker per window watches the repositories of the open folders and files and the bases of the open files; it re-reads them on a save, when the window gets focus and when `.git/index` or `.git/HEAD` change (commits, staging, checkouts elsewhere; polled every 2 s).
+- Gutter: added, modified and removed-line marks at the gutter's edge (`mini_diff`), colours from the scheme's `line_diff_added` / `line_diff_modified` / `line_diff_deleted` globals.
+- Sidebar: letter badges (M, A, U, D, R, C) and a dot on folders holding changes, git-ignored entries dimmed (`show_git_status`); theme attributes `vcs_*`.
+- Status bar: the branch (short commit when detached), first of the entries.
+- Not yet: staging / blame / diff views; badges in the OPEN FILES section.
+
 ### Working method
 - Sonnet subagents build crates and features; Haiku does config, docs and small fixes; the lead writes interface-heavy code (`hl-ui`, shared types) and reviews every hand-back with tests, snapshots and spot reads.
 - Independent crates share the main checkout; work touching the same files runs in separate git worktrees and is merged by the lead. Worktrees branch from `origin/main`, so push before starting them.

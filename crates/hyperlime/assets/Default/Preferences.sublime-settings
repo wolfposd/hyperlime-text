@@ -88,6 +88,15 @@
 	"auto_complete": true,
 	// Outline the bracket pair around the caret.
 	"match_brackets": true,
+	// Git: badges for changed files in the sidebar and the branch in the
+	// status bar.
+	"show_git_status": true,
+	// Git: marks in the gutter for added, changed and removed lines.
+	"mini_diff": true,
+	// What the gutter marks compare with: "index" (staged) or "head".
+	"git_diff_target": "index",
+	// Hyperlime: the git program (a name on PATH, or a full path).
+	"git_binary": "git",
 	// Index the symbols of the open folders (Goto Symbol in Project,
 	// Goto Definition and Goto Reference across files).
 	"index_files": true,

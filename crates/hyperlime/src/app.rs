@@ -1078,6 +1078,8 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::Focused(true) => {
                 self.note_focus(id);
+                // Commits or checkouts may have happened meanwhile.
+                self.windows[idx].shell.session.refresh_vcs();
                 self.autosave.mark_changed(Instant::now());
                 self.sync_menus();
                 return;

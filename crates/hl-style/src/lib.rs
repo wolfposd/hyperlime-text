@@ -169,6 +169,12 @@ pub struct ViewColors {
     pub gutter_foreground: Option<Rgba>,
     /// Indent guides and other subtle lines.
     pub guide: Option<Rgba>,
+    /// Gutter mark of added lines (git diff, `line_diff_added`).
+    pub line_diff_added: Option<Rgba>,
+    /// Gutter mark of changed lines (`line_diff_modified`).
+    pub line_diff_modified: Option<Rgba>,
+    /// Gutter mark where lines were removed (`line_diff_deleted`).
+    pub line_diff_deleted: Option<Rgba>,
 }
 
 impl Default for ViewColors {
@@ -183,6 +189,9 @@ impl Default for ViewColors {
             gutter: None,
             gutter_foreground: None,
             guide: None,
+            line_diff_added: None,
+            line_diff_modified: None,
+            line_diff_deleted: None,
         }
     }
 }

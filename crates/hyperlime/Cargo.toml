@@ -34,6 +34,8 @@ hl-minihtml = { path = "../hl-minihtml" }
 ignore = "0.4"
 # Watching the project folders for the symbol index.
 notify = "8.2"
+# Line diffs for the gutter's git marks.
+similar = "3.2"
 dirs = "6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
