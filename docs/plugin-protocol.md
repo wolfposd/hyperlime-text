@@ -404,8 +404,12 @@ limited to the visible text width) in the text view:
   carries it as per-row extra height, so wrap, scrolling and
   `view.text_to_layout` / `layout_to_text` / `visible_region` /
   `layout_extent` account for it).
-- `LAYOUT_INLINE` (0) is drawn as `LAYOUT_BELOW`: Hyperlime does not shift a
-  line's text sideways for inline phantoms.
+- `LAYOUT_INLINE` (0) takes horizontal space: the line shows blank columns
+  at the region's start, as many as the rendered content (plus padding)
+  needs, and the content is drawn over them, centred on the row. The text
+  after it shifts right (and wraps with it); `view.text_to_layout` and
+  clicks account for the gap. A caret at the region's start is drawn before
+  the phantom, as text typed there goes before it.
 
 Link clicks in a phantom fire `navigate_token` with `[href]`, like popups.
 

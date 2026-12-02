@@ -317,7 +317,7 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
 - Phantoms (F3-B):
   - `add_phantom`, `erase_phantoms`, `query_phantom(s)` and a diffing `PhantomSet`;
   - BELOW and BLOCK layouts reserve extra line height, which frame, wrap, scrolling and geometry account for;
-  - INLINE is drawn as BELOW for now;
+  - INLINE was drawn as BELOW until F4;
   - region `annotations` are drawn right-aligned, with `on_navigate` / `on_close`.
 - Input handlers (F3-C): TextInputHandler, ListInputHandler and BackInputHandler in the palette, with breadcrumbs, preview, validate, `next_input` chains and Escape to go back; `command.query` reports `input`, and `input.call` drives the handlers.
 - Panel views (F3-D): see below.
@@ -375,7 +375,7 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
   - done: `detect_indentation` (command, and on open while the `detect_indentation` setting is on, the default): tabs vs spaces and the space width from the first 1000 lines;
   - not yet: `reindent`; the tab bar stays visible in distraction free mode; `show_scope_name` as a popup.
 - `HtmlSheet`; `<img>` in minihtml (texture draw).
-- INLINE phantoms, which shift the text on their line.
+- INLINE phantoms (done): `hl_view::Gap`s, blank columns spliced into the displayed line as a `Piece::Gap` beside fold markers, so frames, wrapping, carets, selections, clicks and `text_to_layout` all shift past them; the document sizes each gap from the rendered content in no-break-space cells and the box is drawn over it, centred on the row; a caret at the phantom's point is drawn before it. Not yet: content taller than a line is not given extra line height.
 - A compatibility suite in CI: Package Control, LSP, GitGutter, SublimeLinter, Emmet, A File Icon and Terminus against the host, with a pass rate.
 - Phase 3 exit test: Package Control installs a package in the real app, and LSP works with rust-analyzer and pyright.
 

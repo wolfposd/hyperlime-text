@@ -7,9 +7,13 @@
 //! `LAYOUT_BLOCK` phantoms reserve vertical space below their line
 //! ([`PhantomExtras`], carried by the frame as
 //! [`hl_render::FrameLine::extra_height_px`], so wrap, scrolling and the
-//! caret-to-y mapping all account for them); `LAYOUT_INLINE` phantoms are
-//! drawn like `LAYOUT_BELOW` (Hyperlime does not shift the text of a line
-//! sideways for inline phantoms). Region annotations are drawn right-aligned
+//! caret-to-y mapping all account for them). `LAYOUT_INLINE` phantoms take
+//! horizontal space instead: the view shows blank gap columns at the
+//! region's start ([`hl_view::Gap`], spliced into the displayed line like a
+//! fold marker, so carets, selections, wrapping and clicks shift past it)
+//! and the box is drawn over the gap, centred on its row. A caret
+//! at the phantom's position is drawn before it, since text typed there
+//! goes before the phantom. Region annotations are drawn right-aligned
 //! at the end of their region's last line, with a left border in
 //! `annotation_color`.
 //!
@@ -24,8 +28,7 @@ use hl_ui::{
 };
 use serde_json::json;
 
-/// `sublime.LAYOUT_INLINE` (drawn as BELOW here, see the module docs).
-#[cfg_attr(not(test), allow(dead_code))]
+/// `sublime.LAYOUT_INLINE`: in the line, at the region's start.
 pub const LAYOUT_INLINE: u32 = 0;
 /// `sublime.LAYOUT_BELOW`: below the line, at the region's start column.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -138,10 +141,11 @@ pub struct PhantomPlace {
 
 /// The view-local rect (physical px, scroll applied) of each phantom.
 /// `frame` is the built frame (its rows carry the reserved extras);
-/// `x_of(line, col)` maps an anchor to a view-local x (gutter included,
-/// scroll applied); `text_left` is the view-local x of the text area's left
-/// edge. Boxes are clamped to the frame's width; phantoms on one line stack
-/// in `places` order.
+/// `x_of(line, col)` maps an anchor (displayed column) to a view-local x
+/// (gutter included, scroll applied); `text_left` is the view-local x of
+/// the text area's left edge. BELOW / BLOCK boxes are clamped to the
+/// frame's width and stack below their line in `places` order; INLINE boxes
+/// sit on the row of their gap, vertically centred on it.
 pub fn phantom_rects(
     frame: &TextViewFrame,
     places: &[PhantomPlace],
@@ -164,6 +168,20 @@ pub fn phantom_rects(
     let mut out = Vec::with_capacity(places.len());
     let mut stacked: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
     for p in places {
+        if p.layout == LAYOUT_INLINE {
+            let Some(row) = crate::frame::caret_row(frame, p.line, p.col)
+                .filter(|&r| frame.lines[r].number == p.line)
+            else {
+                continue;
+            };
+            // Centred on the row, so content one line high lines up with
+            // the text (the padding may stick out above and below).
+            let x = x_of(p.line, p.col);
+            let (bw, bh) = (p.size.w + 2.0 * BOX_PAD, p.size.h + 2.0 * BOX_PAD);
+            let y = tops[row] - frame.scroll_px.1 + (lh - bh) / 2.0;
+            out.push((p.id, Rect::new(x, y, bw, bh)));
+            continue;
+        }
         let Some(row) = last_row_of(p.line) else {
             continue;
         };
@@ -171,7 +189,6 @@ pub fn phantom_rects(
         let bh = p.size.h + 2.0 * BOX_PAD;
         let x = match p.layout {
             LAYOUT_BLOCK => text_left,
-            // LAYOUT_INLINE is drawn as BELOW (see the module docs).
             _ => x_of(p.line, p.col),
         };
         let x = x.clamp(text_left, (w - bw).max(text_left));
@@ -465,7 +482,7 @@ mod tests {
                 id: 3,
                 line: 2,
                 col: 2,
-                layout: LAYOUT_INLINE, // drawn as BELOW
+                layout: LAYOUT_INLINE,
                 size: Size::new(40.0, h2 - 2.0 * BOX_PAD),
             },
         ];
@@ -481,9 +498,11 @@ mod tests {
         // BLOCK at the left edge, stacked under the first phantom.
         let r2 = get(2);
         assert_eq!((r2.x, r2.y), (40.0, lh + h0));
-        // INLINE drawn as BELOW on line 2.
+        // INLINE on line 2's row at its gap column, centred on the row,
+        // not stacked with the others.
         let r3 = get(3);
-        assert_eq!((r3.x, r3.y), (56.0, tops[2] + lh));
+        assert_eq!(r3.x, 56.0);
+        assert!((r3.y - (tops[2] + (lh - h2) / 2.0)).abs() < 0.01);
         assert!((r3.h - h2).abs() < 0.01);
         // Scrolling moves the boxes up.
         let mut f2 = frame(&["aa", "bb", "cc", "dd"], &[(0, 20.0), (2, 20.0)]);

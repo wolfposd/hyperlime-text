@@ -3,7 +3,7 @@
 use hl_text::{Point, Region};
 use serde_json::Value;
 
-use crate::folds::{self, DisplayLine, FoldIndex};
+use crate::folds::{self, DisplayLine, FoldIndex, Gap};
 use crate::{CommandResult, View};
 
 impl View {
@@ -34,7 +34,30 @@ impl View {
 
     /// The displayed line starting at buffer line `line` (not hidden).
     pub fn display_line(&self, line: usize) -> DisplayLine {
-        DisplayLine::new(&self.buffer, &self.folds, line)
+        DisplayLine::with_gaps(&self.buffer, &self.folds, &self.inline_gaps, line)
+    }
+
+    /// Sets the inline gaps (blank space for inline phantoms) shown by
+    /// [`display_line`](Self::display_line). The view does not map them
+    /// through edits: the app recomputes them from its (mapped) phantoms
+    /// before each layout. Gaps past the end of the buffer are dropped.
+    pub fn set_inline_gaps(&mut self, mut gaps: Vec<Gap>) {
+        let len = self.buffer.len();
+        gaps.retain(|g| g.at <= len && g.cells > 0);
+        gaps.sort();
+        self.inline_gaps = gaps;
+    }
+
+    /// The inline gaps (see [`set_inline_gaps`](Self::set_inline_gaps)).
+    pub fn inline_gaps(&self) -> &[Gap] {
+        &self.inline_gaps
+    }
+
+    /// True when displayed lines may differ from buffer lines (folds or
+    /// inline gaps), so columns must go through
+    /// [`display_line`](Self::display_line).
+    pub fn has_display_pieces(&self) -> bool {
+        !self.folds.is_empty() || !self.inline_gaps.is_empty()
     }
 
     /// The block `line` starts, if it is foldable (see [`folds`]).

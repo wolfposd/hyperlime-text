@@ -190,7 +190,7 @@ impl Ctx<'_> {
     /// The text shown for the displayed line starting at `line`: the buffer
     /// text (folds collapsed) with the preedit spliced in.
     fn text(&self, line: usize) -> String {
-        let text = if self.idx.is_empty() {
+        let text = if self.idx.is_empty() && self.view.inline_gaps().is_empty() {
             self.buf.substr(self.buf.line_region(line))
         } else {
             self.display(line).text(self.buf)
@@ -733,6 +733,20 @@ mod tests {
         let f = s.lay(&v, 600, false);
         assert!(f.lines.iter().all(|l| l.carets.is_empty()));
         assert!(f.lines.iter().all(|l| l.thick_underlines == vec![(7, 9)]));
+    }
+
+    #[test]
+    fn inline_gaps_are_wrapped_with_the_text() {
+        let mut v = wrapped_view("aaaa bbbb| cccc");
+        v.set_inline_gaps(vec![hl_view::Gap { at: 5, cells: 3 }]);
+        let f = Setup::new().lay(&v, 600, false);
+        let g = hl_view::GAP_CHAR;
+        let rows: Vec<&str> = f.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(rows.concat(), format!("aaaa {g}{g}{g}bbbb cccc"));
+        assert!(rows.len() >= 2, "{rows:?}");
+        // The caret after "bbbb" (buffer 9) is drawn at displayed column 12.
+        let l = f.lines.iter().find(|l| !l.carets.is_empty()).unwrap();
+        assert_eq!(l.carets, vec![12]);
     }
 
     #[test]

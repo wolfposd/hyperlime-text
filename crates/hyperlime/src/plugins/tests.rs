@@ -3407,3 +3407,92 @@ class Comp(sublime_plugin.EventListener):
     assert!(!s.plugin_completions_arrived(0, Vec::new(), 0));
     host.borrow_mut().shutdown();
 }
+
+/// An INLINE phantom opens blank columns in its line: the text after it
+/// shifts right, no height is reserved, the box sits over the gap, carets
+/// and clicks map past it, and edits before it move it along.
+#[test]
+fn inline_phantoms_shift_the_text() {
+    let mut f = fx("ab cd\nnext\n");
+    gfx(&mut f);
+    let v = f.view();
+    let pid = f
+        .ok(
+            "view.add_phantom",
+            json!({
+                "view_id": v, "key": "hint", "region": [2, 2],
+                "content": "<b>XYZ</b>", "layout": 0,
+            }),
+        )
+        .as_u64()
+        .unwrap();
+    f.ws.shells[0].invalidate();
+    f.ws.shells[0].paint();
+    let gap = hl_view::GAP_CHAR;
+    let (text, cells) = {
+        let (_, frame) = f.ws.shells[0].editor_frame().unwrap();
+        let l0 = &frame.lines[0];
+        assert_eq!(l0.extra_height_px, 0.0, "inline phantoms take no height");
+        let cells = l0.text.chars().filter(|&c| c == gap).count();
+        (l0.text.clone(), cells)
+    };
+    assert!(cells >= 3, "gap wide enough for the content: {text:?}");
+    assert_eq!(text, format!("ab{} cd", gap.to_string().repeat(cells)));
+    // The box sits on line 0 at column 2.
+    let shown = f.ws.shells[0].phantom_shown();
+    let (_, r) = shown
+        .iter()
+        .find(|(a, _)| *a == crate::phantoms::BoxAnchor::Phantom(pid))
+        .cloned()
+        .expect("inline box shown");
+    let embed = f.ws.shells[0].editor_rect().unwrap();
+    assert_eq!(r.x - embed.x, 40.0 + 2.0 * 8.0);
+    let lh = {
+        let (_, frame) = f.ws.shells[0].editor_frame().unwrap();
+        crate::frame::line_height(&frame.font, frame.scale_factor)
+    };
+    assert!(r.y - embed.y < lh, "on line 0: {r:?}");
+
+    // A click after the gap lands after it. (A click on the gap itself hits
+    // the phantom's box, which keeps it; the gap's columns all map to the
+    // phantom's position.)
+    let click = |f: &mut Fx, col: usize| {
+        let x = embed.x + 40.0 + col as f32 * 8.0;
+        let y = embed.y + lh / 2.0;
+        let sh = &mut f.ws.shells[0];
+        sh.pointer_down(x, y, hl_ui::MouseButton::Left, hl_keymap::Modifiers::NONE);
+        sh.pointer_up(x, y, hl_ui::MouseButton::Left, hl_keymap::Modifiers::NONE);
+        let r = sh.session.doc.view().selection().last().unwrap();
+        r.b
+    };
+    assert_eq!(click(&mut f, 2 + cells + 2), 4);
+    let dl = f.ws.shells[0].session.doc.view().display_line(0);
+    assert!((2..=2 + cells).all(|c| dl.pos_of(c) == 2));
+    // The caret at the phantom's position is drawn before the gap.
+    f.ws.shells[0].run_command("move", &json!({"by": "characters", "forward": false}));
+    f.ws.shells[0].run_command("move", &json!({"by": "characters", "forward": false}));
+    assert_eq!(f.ws.shells[0].session.doc.caret_display(), (0, 2));
+
+    // Typing at the phantom's position goes before it and moves it along.
+    f.ws.shells[0].run_command("insert", &json!({"characters": "Q"}));
+    assert_eq!(f.text(), "abQ cd\nnext\n");
+    assert_eq!(
+        f.ok("view.query_phantom", json!({"view_id": v, "id": pid})),
+        json!([3, 3])
+    );
+    f.ws.shells[0].invalidate();
+    f.ws.shells[0].paint();
+    let (_, frame) = f.ws.shells[0].editor_frame().unwrap();
+    assert!(
+        frame.lines[0].text.starts_with("abQ\u{a0}"),
+        "{:?}",
+        frame.lines[0].text
+    );
+
+    // Erasing it closes the gap.
+    f.ok("view.erase_phantoms", json!({"view_id": v, "key": "hint"}));
+    f.ws.shells[0].invalidate();
+    f.ws.shells[0].paint();
+    let (_, frame) = f.ws.shells[0].editor_frame().unwrap();
+    assert_eq!(frame.lines[0].text, "abQ cd");
+}

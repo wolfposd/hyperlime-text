@@ -984,6 +984,11 @@ impl Document {
         // Phantom space reserved below lines, rendered at the text width.
         let extras = self.compute_phantom_extras(size_px.0 as f32, font, scale_factor);
         self.last_phantom_extras = extras.clone();
+        // Inline phantoms open blank columns in their line.
+        let gaps = self.compute_inline_gaps(size_px.0 as f32, font, scale_factor, metrics);
+        if gaps.as_slice() != self.view.inline_gaps() {
+            self.view.set_inline_gaps(gaps);
+        }
         if self.view.settings().word_wrap {
             let mut f = self.layout_wrapped(
                 size_px,
@@ -1310,10 +1315,10 @@ impl Document {
         layout
     }
 
-    /// The extra height per visible line that the phantoms reserve below
-    /// their line (physical px), rendering their content at `width_px`
-    /// (the visible text width). All layouts (BELOW, BLOCK, and INLINE drawn
-    /// as BELOW) take vertical space.
+    /// The extra height per visible line that the BELOW and BLOCK phantoms
+    /// reserve below their line (physical px), rendering their content at
+    /// `width_px` (the visible text width). INLINE phantoms take horizontal
+    /// space instead (see [`Self::compute_inline_gaps`]).
     fn extras_impl(
         &self,
         ps: &[PluginPhantom],
@@ -1326,7 +1331,10 @@ impl Document {
         let idx = self.view.fold_index();
         let font_px = font.size_pt * scale;
         let mut rows: Vec<(usize, f32)> = Vec::new();
-        for p in ps {
+        for p in ps
+            .iter()
+            .filter(|p| p.layout != crate::phantoms::LAYOUT_INLINE)
+        {
             let pt = p.region.begin().min(buf.len());
             let line = idx.display_start(buf.line_of(pt));
             let v = idx.visible_index(line);
@@ -1383,6 +1391,59 @@ impl Document {
         }
     }
 
+    /// The inline gaps of the INLINE phantoms: each takes as many blank
+    /// columns at its region's start as its rendered content (plus padding)
+    /// needs, measured in the width of a [`hl_view::GAP_CHAR`] of the view
+    /// font. Content is rendered at `width_px` like the other phantoms.
+    fn compute_inline_gaps(
+        &mut self,
+        width_px: f32,
+        font: &FontConfig,
+        scale: f32,
+        metrics: &mut dyn Metrics,
+    ) -> Vec<hl_view::Gap> {
+        let ps: Vec<PluginPhantom> = self
+            .plugin_phantoms_mapped()
+            .into_iter()
+            .filter(|p| p.layout == crate::phantoms::LAYOUT_INLINE)
+            .collect();
+        if ps.is_empty() {
+            return Vec::new();
+        }
+        let gap = hl_view::GAP_CHAR.to_string();
+        let cell = metrics
+            .char_x_offsets(font, scale, &gap)
+            .last()
+            .copied()
+            .filter(|w| *w > 0.5)
+            .unwrap_or(font.size_pt * scale * 0.6);
+        let font_px = font.size_pt * scale;
+        let text = self.layout_env.as_ref().and_then(|e| e.text.clone());
+        let mut mono = hl_ui::MonoMeasure;
+        let mut borrowed;
+        let m: &mut dyn hl_ui::TextMeasure = match &text {
+            Some(t) => {
+                borrowed = t.borrow_mut();
+                &mut *borrowed
+            }
+            None => &mut mono,
+        };
+        let len = self.view.buffer().len();
+        let mut gaps: Vec<hl_view::Gap> = ps
+            .iter()
+            .map(|p| {
+                let l = self.phantom_layout_cached(p.id, &p.content, width_px, font_px, scale, m);
+                let w = l.size.w + 2.0 * crate::phantoms::BOX_PAD;
+                hl_view::Gap {
+                    at: p.region.begin().min(len),
+                    cells: (w / cell).ceil().max(1.0) as usize,
+                }
+            })
+            .collect();
+        gaps.sort();
+        gaps
+    }
+
     /// The phantom extras of the last layout (valid while the buffer,
     /// phantoms, font and view size did not change).
     pub fn last_phantom_extras(&self) -> &crate::phantoms::PhantomExtras {
@@ -1407,7 +1468,9 @@ impl Document {
         for p in &ps {
             let pt = p.region.begin().min(buf.len());
             let line = idx.display_start(buf.line_of(pt));
-            let col = pt - buf.line_region(line).a;
+            // Displayed column (folds and inline gaps counted); an inline
+            // phantom sits on its own gap, just after the caret position.
+            let col = self.view.display_line(line).col_of(pt);
             let layout = self.phantom_layout_cached(p.id, &p.content, area_w, font_px, scale, m);
             out.push(PhantomBox {
                 id: p.id,

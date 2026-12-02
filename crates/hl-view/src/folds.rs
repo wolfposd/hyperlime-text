@@ -37,6 +37,20 @@ use hl_text::{Change, Point, Region};
 /// The character drawn in place of folded text.
 pub const MARKER_CHAR: char = '\u{2026}';
 
+/// The character filling an inline gap (see [`Piece::Gap`]): a no-break
+/// space, so the gap is blank and never wraps apart.
+pub const GAP_CHAR: char = '\u{00A0}';
+
+/// An inline gap: `cells` blank columns shown before the buffer position
+/// `at` (an inline phantom's space). Gaps take no buffer text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Gap {
+    /// The buffer position the gap sits at.
+    pub at: Point,
+    /// Its width in columns ([`GAP_CHAR`]s).
+    pub cells: usize,
+}
+
 /// The set of folded regions of a view. See the [module docs](self).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Folds {
@@ -354,6 +368,21 @@ pub enum Piece {
     Text(Region),
     /// A fold, drawn as one [`MARKER_CHAR`].
     Marker(Region),
+    /// An inline gap, drawn as `cells` [`GAP_CHAR`]s. A caret at `at` is
+    /// drawn before the gap (text typed there goes before it), the text at
+    /// `at` after it.
+    Gap(Gap),
+}
+
+impl Piece {
+    /// Displayed columns the piece takes.
+    pub fn width(&self) -> usize {
+        match self {
+            Piece::Text(r) => r.size(),
+            Piece::Marker(_) => 1,
+            Piece::Gap(g) => g.cells,
+        }
+    }
 }
 
 /// How one displayed line is assembled: buffer text interleaved with fold
@@ -372,6 +401,50 @@ impl DisplayLine {
     /// The displayed line starting at buffer line `line` (which must not be
     /// hidden; use [`FoldIndex::display_start`] first).
     pub fn new(buf: &Buffer, folds: &Folds, line: usize) -> Self {
+        Self::with_gaps(buf, folds, &[], line)
+    }
+
+    /// [`new`](Self::new) with inline `gaps` (sorted by position) spliced
+    /// in. Gaps hidden by a fold are left out.
+    pub fn with_gaps(buf: &Buffer, folds: &Folds, gaps: &[Gap], line: usize) -> Self {
+        let mut dl = Self::folds_only(buf, folds, line);
+        if gaps.is_empty() {
+            return dl;
+        }
+        let (start, end) = (buf.line_region(line).a, buf.line_region(dl.end_line).b);
+        let lo = gaps.partition_point(|g| g.at < start);
+        let mut pieces = Vec::with_capacity(dl.pieces.len() + 2);
+        let mut gi = lo;
+        for p in dl.pieces.drain(..) {
+            let Piece::Text(r) = p else {
+                pieces.push(p);
+                continue;
+            };
+            let mut pos = r.begin();
+            while let Some(g) = gaps.get(gi).filter(|g| g.at <= r.end() && g.at <= end) {
+                if g.at < pos {
+                    // Inside a fold (or before this piece): hidden.
+                    gi += 1;
+                    continue;
+                }
+                if g.at > pos {
+                    pieces.push(Piece::Text(Region::new(pos, g.at)));
+                    pos = g.at;
+                }
+                if g.cells > 0 {
+                    pieces.push(Piece::Gap(*g));
+                }
+                gi += 1;
+            }
+            if pos < r.end() || r.is_empty() {
+                pieces.push(Piece::Text(Region::new(pos, r.end())));
+            }
+        }
+        dl.pieces = pieces;
+        dl
+    }
+
+    fn folds_only(buf: &Buffer, folds: &Folds, line: usize) -> Self {
         let lr = buf.line_region(line);
         let fs = folds.folded_regions();
         let mut i = fs.partition_point(|f| f.begin() < lr.a);
@@ -411,6 +484,24 @@ impl DisplayLine {
         self.pieces.iter().any(|p| matches!(p, Piece::Marker(_)))
     }
 
+    /// True if the line is plain buffer text (no markers, no gaps).
+    pub fn is_plain(&self) -> bool {
+        self.pieces.iter().all(|p| matches!(p, Piece::Text(_)))
+    }
+
+    /// The displayed column of every gap, with the gap.
+    pub fn gaps(&self) -> Vec<(usize, Gap)> {
+        let mut off = 0;
+        let mut out = Vec::new();
+        for p in &self.pieces {
+            if let Piece::Gap(g) = p {
+                out.push((off, *g));
+            }
+            off += p.width();
+        }
+        out
+    }
+
     /// The displayed text (markers as [`MARKER_CHAR`]).
     pub fn text(&self, buf: &Buffer) -> String {
         let mut s = String::new();
@@ -418,6 +509,7 @@ impl DisplayLine {
             match p {
                 Piece::Text(r) => s.push_str(&buf.substr(*r)),
                 Piece::Marker(_) => s.push(MARKER_CHAR),
+                Piece::Gap(g) => s.extend(std::iter::repeat_n(GAP_CHAR, g.cells)),
             }
         }
         s
@@ -425,13 +517,7 @@ impl DisplayLine {
 
     /// Length of the displayed text in chars.
     pub fn len(&self) -> usize {
-        self.pieces
-            .iter()
-            .map(|p| match p {
-                Piece::Text(r) => r.size(),
-                Piece::Marker(_) => 1,
-            })
-            .sum()
+        self.pieces.iter().map(Piece::width).sum()
     }
 
     /// True if the displayed text is empty.
@@ -460,6 +546,14 @@ impl DisplayLine {
                         return off + 1;
                     }
                     off += 1;
+                }
+                // A position at the gap was answered by the text before it
+                // (or here, when the gap starts the line): before the gap.
+                Piece::Gap(g) => {
+                    if pos <= g.at {
+                        return off;
+                    }
+                    off += g.cells;
                 }
             }
         }
@@ -490,6 +584,14 @@ impl DisplayLine {
                     off += 1;
                     last = f.end();
                 }
+                // Every column of a gap is its position.
+                Piece::Gap(g) => {
+                    if col <= off + g.cells {
+                        return g.at;
+                    }
+                    off += g.cells;
+                    last = g.at;
+                }
             }
         }
         last
@@ -506,6 +608,7 @@ impl DisplayLine {
                     out.push((off, *f));
                     off += 1;
                 }
+                Piece::Gap(g) => off += g.cells,
             }
         }
         out

@@ -249,3 +249,42 @@ fn fold_index_visible_mapping() {
     assert_eq!(idx.display_end(1), 3);
     assert_eq!(idx.display_start(5), 4);
 }
+
+#[test]
+fn display_line_with_inline_gaps() {
+    let gap = |at: usize, cells: usize| crate::folds::Gap { at, cells };
+    let mut v = view("abcd\nxy");
+    v.set_inline_gaps(vec![gap(2, 3), gap(0, 1)]);
+    let d = v.display_line(0);
+    let g = crate::GAP_CHAR;
+    assert_eq!(d.text(v.buffer()), format!("{g}ab{g}{g}{g}cd"));
+    assert!(!d.is_plain() && !d.has_markers());
+    // A caret at a gap is drawn before it; the text at the gap after it.
+    assert_eq!(d.col_of(0), 0);
+    assert_eq!(d.col_of(1), 2);
+    assert_eq!(d.col_of(2), 3);
+    assert_eq!(d.col_of(3), 7);
+    assert_eq!(d.col_of(4), 8);
+    // Every column of a gap maps to its position.
+    for c in 3..=6 {
+        assert_eq!(d.pos_of(c), 2, "col {c}");
+    }
+    assert_eq!(d.pos_of(7), 3);
+    assert_eq!(d.pos_of(8), 4);
+    assert_eq!(d.gaps(), vec![(0, gap(0, 1)), (3, gap(2, 3))]);
+    assert_eq!(d.len(), 8);
+    // Line 1 has no gaps.
+    assert!(v.display_line(1).is_plain());
+
+    // A gap inside a fold is hidden; one at the fold's start shows before
+    // the marker; one at the end of the line shows at the end.
+    let mut v = view("abcdef");
+    v.set_inline_gaps(vec![gap(1, 1), gap(3, 2), gap(6, 1)]);
+    v.fold_regions(vec![hl_text::Region::new(1, 4)]);
+    let d = v.display_line(0);
+    let m = crate::MARKER_CHAR;
+    assert_eq!(d.text(v.buffer()), format!("a{g}{m}ef{g}"));
+    assert_eq!(d.col_of(4), 3);
+    assert_eq!(d.col_of(6), 5);
+    assert!(v.has_display_pieces());
+}

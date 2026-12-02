@@ -137,7 +137,7 @@ use hl_undo::UndoHistory;
 
 pub use brackets::{matching_bracket, matching_bracket_bounded};
 pub use clock::{Clock, ManualClock, MonotonicClock};
-pub use folds::{DisplayLine, FoldIndex, Folds, MARKER_CHAR, Piece};
+pub use folds::{DisplayLine, FoldIndex, Folds, GAP_CHAR, Gap, MARKER_CHAR, Piece};
 pub use motion::{Class, class_of, is_word_at, visual_col, word_at};
 pub use wrap::{MonospaceLayout, WrapLayout};
 
@@ -298,6 +298,9 @@ pub struct View {
     pub(crate) snippet_resolver: Option<SnippetResolver>,
     pub(crate) folds: Folds,
     pub(crate) folds_seen: u64,
+    /// Inline gaps (inline phantoms' space), sorted; set by the app before
+    /// layout, see [`View::set_inline_gaps`].
+    pub(crate) inline_gaps: Vec<Gap>,
 }
 
 impl fmt::Debug for View {
@@ -343,6 +346,7 @@ impl View {
             snippet_resolver: None,
             folds: Folds::new(),
             folds_seen: taken,
+            inline_gaps: Vec::new(),
         }
     }
 

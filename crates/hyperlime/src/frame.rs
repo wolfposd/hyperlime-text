@@ -647,7 +647,7 @@ pub fn build_frame(
     let line_spans = spans(first..last);
     let mut lines: Vec<FrameLine> = Vec::with_capacity(dls.len());
     for (i, dl) in dls.iter().enumerate() {
-        let mut fl = if dl.has_markers() {
+        let mut fl = if !dl.is_plain() {
             FrameLine::plain(dl.line, dl.text(buf))
         } else {
             FrameLine::plain(dl.line, buf.substr(buf.line_region(dl.line)))
@@ -724,7 +724,7 @@ pub fn display_spans(
     fg: Rgba,
 ) -> Vec<StyledSpan> {
     let get = |l: usize| line_spans.get(l - first).map_or(&[][..], Vec::as_slice);
-    if !dl.has_markers() {
+    if dl.is_plain() {
         return get(dl.line).to_vec();
     }
     let mut out = Vec::new();
@@ -759,6 +759,8 @@ pub fn display_spans(
                 });
                 off += 1;
             }
+            // Blank inline phantom space: no span.
+            Piece::Gap(g) => off += g.cells,
         }
     }
     out

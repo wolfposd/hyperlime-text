@@ -4437,7 +4437,7 @@ impl Shell {
         let m = self.metrics.as_ref()?;
         let y = y.clamp(0.0, frame.size_px.1 as f32 - 1.0);
         let buf = self.session.doc.view().buffer();
-        let view_has_folds = !self.session.doc.view().folds().is_empty();
+        let view_has_folds = self.session.doc.view().has_display_pieces();
         let hit = m.borrow_mut().hit_test(frame, x, y);
         Some(match hit {
             Some((i, col)) => {
@@ -4626,7 +4626,7 @@ impl Shell {
         let y = y.clamp(0.0, frame.size_px.1 as f32 - 1.0);
         let d = self.session.document(doc)?;
         let buf = d.view().buffer();
-        let view_has_folds = !d.view().folds().is_empty();
+        let view_has_folds = d.view().has_display_pieces();
         let hit = m.borrow_mut().hit_test(frame, x, y);
         Some(match hit {
             Some((i, col)) => {
