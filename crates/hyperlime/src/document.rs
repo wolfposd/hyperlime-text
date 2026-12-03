@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use hl_buffer::Buffer;
 use hl_buffer::io::{self as bio, FileFormat};
 use hl_style::ViewColors;
 use hl_syntax::{ColorScheme, SyntaxId, Syntaxes};
@@ -259,25 +260,27 @@ const DETECT_INDENT_LINES: usize = 1000;
 impl Document {
     /// An empty untitled document.
     pub fn untitled(syntaxes: Arc<Syntaxes>, scheme: ColorScheme) -> Self {
-        Self::from_parts(syntaxes, scheme, None, "", FileFormat::default())
+        Self::from_parts(syntaxes, scheme, None, Buffer::new(), FileFormat::default())
     }
 
     /// Open `path`. A missing file gives an empty buffer that saves to
     /// `path`; other I/O errors are returned.
     pub fn open(path: &Path, syntaxes: Arc<Syntaxes>, scheme: ColorScheme) -> io::Result<Self> {
         match bio::load_file(path, bio::default_fallback()) {
+            // The loaded buffer as it is: copying it into a string and a
+            // new rope left the first rope's freed chunks resident.
             Ok((buffer, format)) => Ok(Self::from_parts(
                 syntaxes,
                 scheme,
                 Some(path.to_path_buf()),
-                &buffer.text(),
+                buffer,
                 format,
             )),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::from_parts(
                 syntaxes,
                 scheme,
                 Some(path.to_path_buf()),
-                "",
+                Buffer::new(),
                 FileFormat::default(),
             )),
             Err(e) => Err(e),
@@ -293,11 +296,12 @@ impl Document {
         syntaxes: Arc<Syntaxes>,
         scheme: ColorScheme,
         path: Option<PathBuf>,
-        text: &str,
+        buffer: Buffer,
         format: FileFormat,
     ) -> Self {
-        let view = View::with_text(text);
-        let id = detect_syntax(&syntaxes, path.as_deref(), text);
+        let first = buffer.substr(buffer.full_line_region(0));
+        let id = detect_syntax(&syntaxes, path.as_deref(), &first);
+        let view = View::with_buffer(buffer);
         let highlights = Highlights::new(&syntaxes, id, &scheme, view.buffer().snapshot());
         let hl_lines = view.buffer().line_count();
         let mut d = Self {
@@ -350,7 +354,13 @@ impl Document {
     /// A scratch document named `name` holding `text`: it is never "dirty"
     /// for close prompts (like Sublime's Find Results buffer).
     pub fn scratch(syntaxes: Arc<Syntaxes>, scheme: ColorScheme, name: &str, text: &str) -> Self {
-        let mut d = Self::from_parts(syntaxes, scheme, None, text, FileFormat::default());
+        let mut d = Self::from_parts(
+            syntaxes,
+            scheme,
+            None,
+            Buffer::from_str(text),
+            FileFormat::default(),
+        );
         d.scratch_name = Some(name.to_string());
         d
     }
@@ -450,7 +460,7 @@ impl Document {
             self.syntaxes.clone(),
             self.scheme.clone(),
             Some(path.to_path_buf()),
-            &text,
+            Buffer::from_str(&text),
             FileFormat {
                 encoding,
                 bom,

@@ -48,9 +48,12 @@ use hl_buffer::{BufferSnapshot, LineSource};
 use hl_style::StyledSpan;
 use hl_syntax::{ColorScheme, Highlighter, Metadata, Symbol, SymbolList, SyntaxId, Syntaxes};
 
-/// Lines parsed between two looks at the worker's inbox (about 30 ms of
-/// parsing with the pure-Rust regex engine).
-const CHUNK: usize = 1000;
+/// Lines parsed between two looks at the worker's inbox: a scope lookup
+/// (typing asks for one per keystroke) waits for the chunk in progress, so
+/// keep it to a few milliseconds of parsing (1000 lines took ~75 ms for
+/// Rust). Looking at the inbox is a `try_recv`, so small chunks cost
+/// nothing measurable.
+const CHUNK: usize = 64;
 /// Cached lines kept at most; beyond it lines far from the viewport go.
 const CACHE_LIMIT: usize = 8000;
 
@@ -174,6 +177,11 @@ impl Worker {
             }
             Request::Want(r) => self.want = Some(r),
             Request::Scope { point, reply } => {
+                // Parse (and keep) the states up to the line first: the
+                // lookup itself stores nothing, so without this each lookup
+                // past the parsed frontier re-parses everything before it.
+                let line = self.snap.line_of(point);
+                self.hl.highlight_lines(&self.snap, line..line);
                 let value = self.hl.scope_at(&self.snap, point);
                 let _ = reply.send(Answer {
                     version: self.snap.version(),
@@ -181,6 +189,8 @@ impl Worker {
                 });
             }
             Request::ScopeRanges { lines, reply } => {
+                self.hl
+                    .highlight_lines(&self.snap, lines.start..lines.start);
                 let value = self.hl.scope_ranges(&self.snap, lines);
                 let _ = reply.send(Answer {
                     version: self.snap.version(),
@@ -363,6 +373,11 @@ pub struct Highlights {
     visible: Range<usize>,
     /// Recent scope answers `((epoch, version, point), scope)`, newest last.
     scope_cache: RefCell<Vec<ScopeEntry>>,
+    /// A scope lookup that timed out and is still being worked on: until it
+    /// is answered, new lookups don't wait (the worker is busy parsing a
+    /// long way, e.g. to the middle of a large file just opened, and every
+    /// keystroke would otherwise stall for the full timeout).
+    late_scope: RefCell<Option<Receiver<Answer<Option<String>>>>>,
     /// The symbols of one `(epoch, version)`.
     symbol_cache: RefCell<Option<SymbolEntry>>,
     index_cache: RefCell<Option<IndexEntry>>,
@@ -420,6 +435,7 @@ impl Highlights {
             requested: None,
             visible: 0..0,
             scope_cache: RefCell::new(Vec::new()),
+            late_scope: RefCell::new(None),
             symbol_cache: RefCell::new(None),
             index_cache: RefCell::new(None),
         }
@@ -596,9 +612,30 @@ impl Highlights {
         if let Some((_, v)) = self.scope_cache.borrow().iter().find(|(k, _)| *k == key) {
             return v.clone();
         }
+        let busy = {
+            let mut late = self.late_scope.borrow_mut();
+            match late.as_ref().map(Receiver::try_recv) {
+                Some(Err(TryRecvError::Empty)) => true,
+                Some(_) => {
+                    *late = None;
+                    false
+                }
+                None => false,
+            }
+        };
+        if busy {
+            return None;
+        }
         let (reply, rx) = mpsc::channel();
         self.tx.send(Request::Scope { point, reply }).ok()?;
-        let answer = rx.recv_timeout(timeout).ok()?;
+        let answer = match rx.recv_timeout(timeout) {
+            Ok(a) => a,
+            Err(RecvTimeoutError::Timeout) => {
+                *self.late_scope.borrow_mut() = Some(rx);
+                return None;
+            }
+            Err(RecvTimeoutError::Disconnected) => return None,
+        };
         if answer.version != self.version {
             return None;
         }
@@ -747,6 +784,30 @@ mod tests {
             s.push_str(&format!("def f{i}(x):\n    return x + {i}  # c\n"));
         }
         s
+    }
+
+    #[test]
+    fn scope_lookups_do_not_wait_while_a_late_one_is_parsing() {
+        let text = sample(40_000);
+        let (buf, hs, ..) = setup(&text);
+        let far = buf.len() - 3;
+        // Far past anything parsed: the worker cannot answer in 1 ms.
+        assert_eq!(hs.scope_at(far, Duration::from_millis(1)), None);
+        // While it is still at it, a new lookup returns at once.
+        let t = Instant::now();
+        assert_eq!(hs.scope_at(0, WAIT), None);
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        // Once the late answer is in, lookups wait for answers again (and
+        // the states it parsed are kept: the far lookup is quick now).
+        let deadline = Instant::now() + WAIT;
+        let scope = loop {
+            if let Some(s) = hs.scope_at(far, WAIT) {
+                break s;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(scope.starts_with("source.python"), "{scope}");
     }
 
     #[test]

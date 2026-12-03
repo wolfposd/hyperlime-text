@@ -7544,4 +7544,132 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
             g.overlay_rows()
         );
     }
+
+    // ---- Benchmarks (`cargo test --release -p hyperlime bench_ -- --ignored --nocapture`).
+    // They time the editor core (command, buffer, highlighting, frame
+    // building) with fake font metrics; GPU shaping and drawing are not
+    // included. See PLAN.md "Performance" for the targets.
+
+    /// A Rust-ish source of `lines` lines.
+    fn bench_source(lines: usize) -> String {
+        let mut s = String::new();
+        for i in 0..lines {
+            match i % 6 {
+                0 => s.push_str(&format!("/// Doc comment for item {i}.\n")),
+                1 => s.push_str(&format!(
+                    "pub fn item_{i}(x: u32, name: &str) -> Option<u32> {{\n"
+                )),
+                2 => s.push_str("    let msg = format!(\"value {} of {}\", x, name);\n"),
+                3 => s.push_str("    if x > 10 { return Some(x * 2); } // fast path\n"),
+                4 => s.push_str("    None\n"),
+                _ => s.push_str("}\n"),
+            }
+        }
+        s
+    }
+
+    fn percentile(sorted: &[Duration], p: f64) -> Duration {
+        sorted[((sorted.len() - 1) as f64 * p).round() as usize]
+    }
+
+    /// Paints, waits until the visible lines are highlighted and paints
+    /// again with the new colours.
+    fn settle(f: &mut Fx) {
+        f.s.paint();
+        f.s.session.doc.wait_highlighted();
+        f.s.poll_background();
+        f.s.paint();
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_typing_latency() {
+        for lines in [1_000, 50_000] {
+            let src = bench_source(lines);
+            let mut f = fx(&[("big.rs", src.as_str())], false);
+            settle(&mut f);
+            // Type in the middle of the file.
+            f.s.session.goto_row_col(lines / 2, 0);
+            settle(&mut f);
+            let mut keys = Vec::new();
+            let mut recolor = Vec::new();
+            for c in "let value = compute(42); // typed\n"
+                .chars()
+                .cycle()
+                .take(300)
+            {
+                let t = Instant::now();
+                let k = if c == '\n' {
+                    "enter".to_owned()
+                } else {
+                    c.to_string()
+                };
+                f.key(&k);
+                f.s.paint();
+                keys.push(t.elapsed());
+                if std::env::var_os("HL_BENCH_TRACE").is_some()
+                    && t.elapsed() > Duration::from_millis(20)
+                {
+                    eprintln!("slow key {k:?} {:?}", t.elapsed());
+                }
+                settle(&mut f);
+                recolor.push(t.elapsed());
+            }
+            keys.sort();
+            recolor.sort();
+            eprintln!(
+                "BENCH typing {lines} lines: keystroke+frame p50 {:?} p99 {:?} max {:?}; until recoloured p50 {:?} p99 {:?}",
+                percentile(&keys, 0.5),
+                percentile(&keys, 0.99),
+                keys[keys.len() - 1],
+                percentile(&recolor, 0.5),
+                percentile(&recolor, 0.99),
+            );
+        }
+    }
+
+    /// Resident memory of this process in bytes (Linux only).
+    fn rss_bytes() -> Option<u64> {
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        Some(pages * 4096)
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_memory_per_buffer() {
+        let src = bench_source(400_000); // ≈ 14 MB
+        let mut f = fx(&[("small.txt", "x\n")], false);
+        settle(&mut f);
+        let path = f.t.path().join("proj/big.rs");
+        std::fs::write(&path, &src).unwrap();
+        let Some(before) = rss_bytes() else {
+            eprintln!("BENCH memory: /proc/self/statm unavailable");
+            return;
+        };
+        let t = Instant::now();
+        f.s.session.open_files(std::slice::from_ref(&path));
+        let loaded = rss_bytes().unwrap();
+        settle(&mut f);
+        let opened = t.elapsed();
+        let after = rss_bytes().unwrap();
+        // The idle parse of the whole file (its checkpoints stay cached).
+        std::thread::sleep(Duration::from_secs(8));
+        f.s.poll_background();
+        let parsed = rss_bytes().unwrap();
+        eprintln!(
+            "BENCH memory stages: loaded +{:.1} MB, visible highlighted +{:.1} MB, fully parsed +{:.1} MB",
+            (loaded.saturating_sub(before)) as f64 / 1_048_576.0,
+            (after.saturating_sub(before)) as f64 / 1_048_576.0,
+            (parsed.saturating_sub(before)) as f64 / 1_048_576.0,
+        );
+        let mb = |b: u64| b as f64 / 1_048_576.0;
+        eprintln!(
+            "BENCH memory: file {:.1} MB, resident +{:.1} MB ({:.2}x), open+highlight {:?}",
+            mb(src.len() as u64),
+            mb(after.saturating_sub(before)),
+            after.saturating_sub(before) as f64 / src.len() as f64,
+            opened,
+        );
+    }
 }

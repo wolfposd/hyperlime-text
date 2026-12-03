@@ -332,7 +332,11 @@ impl View {
     /// A view over `text` (line endings normalised to `\n`), cursor at 0,
     /// not dirty, with an empty undo history.
     pub fn with_text(text: &str) -> Self {
-        let buffer = Buffer::from_str(text);
+        Self::with_buffer(Buffer::from_str(text))
+    }
+
+    /// A view of `buffer` (e.g. as loaded from a file), caret at the start.
+    pub fn with_buffer(buffer: Buffer) -> Self {
         let mut selection = Selection::new();
         selection.set_single(Region::point(0));
         let taken = buffer.change_count();

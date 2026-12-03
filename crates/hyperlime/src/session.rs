@@ -410,6 +410,16 @@ impl Session {
         interactive: bool,
         shared: Option<Shared>,
     ) -> Result<Session, String> {
+        // Phase timings for `HL_LOG` (start-up performance).
+        let mut lap = std::time::Instant::now();
+        let mut phase = |name: &str| {
+            let now = std::time::Instant::now();
+            app_event::log(&format!(
+                "startup: {name} {:.1} ms",
+                (now - lap).as_secs_f64() * 1e3
+            ));
+            lap = now;
+        };
         if let Err(e) = dirs.ensure() {
             app_event::log(&format!("cannot create {}: {e}", dirs.root.display()));
         }
@@ -426,17 +436,19 @@ impl Session {
         let (store, keymap, library, syntaxes, shared_clip) = match shared {
             Some(sh) => (sh.store, sh.keymap, sh.library, sh.syntaxes, sh.clip),
             None => {
+                phase("packages");
                 let store = SettingsStore::new(&packages, platform, None);
                 for e in store.errors() {
                     app_event::log(&format!("settings problem: {e}"));
                 }
-                (
-                    store,
-                    load_keymap(&packages, platform),
-                    load_library(&packages),
-                    Arc::new(load_syntaxes(&packages)),
-                    None,
-                )
+                phase("settings");
+                let keymap = load_keymap(&packages, platform);
+                phase("keymap");
+                let library = load_library(&packages);
+                phase("snippets");
+                let syntaxes = Arc::new(load_syntaxes(&packages));
+                phase("syntaxes");
+                (store, keymap, library, syntaxes, None)
             }
         };
         let mut doc = Document::untitled(syntaxes.clone(), ColorScheme::default_dark());

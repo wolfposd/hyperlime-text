@@ -458,6 +458,13 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
 - `session/spell.rs`: words of the visible lines in `spelling_selector` scopes (scopes from the highlight worker), minus `added_words` / `ignored_words`, marked with squiggly underlines (region key `spell`, scope `region.redish invalid.illegal.spelling`); `next_misspelling` / `prev_misspelling` (whole document), `spell_suggestions` (quick panel: replacements, Add to dictionary, Ignore), `add_word` (User Preferences), `ignore_word` (view). F6, Ctrl+F6, Ctrl+Shift+F6 and palette entries, Sublime's settings.
 - Not yet: a provider addon itself (by design, separate); suggestions in the context menu on a misspelled word.
 
+**Wave G7: performance pass (done for the editor core)**
+- Measuring: `HL_LOG=1` logs start-up phase timings; `cargo test --release -p hyperlime bench_ -- --ignored --nocapture` runs the typing (1k / 50k-line Rust file, keystroke + frame and until recoloured, p50 / p99 / max; `HL_BENCH_TRACE=1` lists slow keys) and memory-per-buffer benchmarks. They use fake font metrics: GPU shaping and drawing are not included and still need measuring on real hardware.
+- Start-up: headless session build ≈ 36 ms in release (target 300 ms); the bundled syntax set is stored uncompressed (73 → 24 ms to load, the largest phase).
+- Typing: the highlight worker looks at its inbox every 64 lines instead of every 1000 (a scope lookup, made on every keystroke for completions, waited behind a ~75 ms parse chunk); scope lookups keep the parse states they need; while a lookup that timed out is still being worked on, new ones don't wait (no 20 ms stall per key after jumping into a large unparsed file). 50k-line file: p99 152 → 18 ms; p50 ≈ 5 ms (two scope lookups, ≤ 31 lines replayed each).
+- Memory: a loaded file's buffer is used as is (it was copied into a string and a second rope, leaving the first rope's freed chunks resident): 12.7 MB file 2.4× → 1.28× resident after opening.
+- Not yet: real-window measurements (first frame, shaping per keystroke); the first lookup after jumping deep into a large file still waits for the parse to get there (answered as the base scope meanwhile).
+
 ### Working method
 - Sonnet subagents build crates and features; Haiku does config, docs and small fixes; the lead writes interface-heavy code (`hl-ui`, shared types) and reviews every hand-back with tests, snapshots and spot reads.
 - Independent crates share the main checkout; work touching the same files runs in separate git worktrees and is merged by the lead. Worktrees branch from `origin/main`, so push before starting them.

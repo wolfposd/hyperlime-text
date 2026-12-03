@@ -49,10 +49,11 @@ fn plain_text_set() -> SyntaxSet {
 /// The bundled syntaxes (vendored sublimehq/Packages), compiled by the
 /// build script.
 fn defaults_set() -> SyntaxSet {
-    syntect::dumps::from_binary(include_bytes!(concat!(
+    syntect::dumps::from_uncompressed_data(include_bytes!(concat!(
         env!("OUT_DIR"),
         "/defaults.packdump"
     )))
+    .expect("the bundled syntax dump matches this build")
 }
 
 /// `(packages path, plist text)` of the bundled `.tmPreferences` files.

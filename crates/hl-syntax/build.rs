@@ -58,6 +58,9 @@ fn main() {
     for (path, e) in errors {
         println!("cargo:warning=bundled syntax {path} failed to load: {e}");
     }
-    syntect::dumps::dump_to_file(&set, out_dir.join("defaults.packdump")).expect("write dump");
+    // Uncompressed: the lazily loaded contexts inside are compressed
+    // already; compressing the whole set again only slows start-up.
+    syntect::dumps::dump_to_uncompressed_file(&set, out_dir.join("defaults.packdump"))
+        .expect("write dump");
     std::fs::write(out_dir.join("tm_preferences.rs"), prefs).expect("write prefs list");
 }
