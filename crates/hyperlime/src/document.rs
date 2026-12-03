@@ -619,7 +619,15 @@ impl Document {
         };
         let defaults = hl_view::ViewSettings::default();
         let seps = s.get_str("word_separators", &defaults.word_separators);
+        let draw_white_space = match s.get("draw_white_space") {
+            Some(serde_json::Value::String(w)) => hl_view::WhiteSpace::from_words([w.as_str()]),
+            Some(serde_json::Value::Array(a)) => {
+                hl_view::WhiteSpace::from_words(a.iter().filter_map(|v| v.as_str()))
+            }
+            _ => defaults.draw_white_space,
+        };
         let want = hl_view::ViewSettings {
+            draw_white_space,
             tab_size: (s.get_u64("tab_size", defaults.tab_size as u64) as usize).max(1),
             translate_tabs_to_spaces: s.get_bool(
                 "translate_tabs_to_spaces",
@@ -1996,6 +2004,7 @@ impl Document {
             }
         }
         self.apply_plugin_decorations(f);
+        frame::apply_white_space(f, self.view.settings().draw_white_space);
     }
 
     /// The word-wrapped variant of [`layout`](Self::layout).

@@ -515,8 +515,8 @@ impl View {
                 }
                 t
             } else if chars == "\t" && self.settings.translate_tabs_to_spaces {
-                let col = motion::visual_col(&self.buffer, tab, b);
-                " ".repeat(tab - col % tab)
+                // Always a full tab_size, not up to the next tab stop.
+                " ".repeat(tab)
             } else {
                 chars.to_string()
             };

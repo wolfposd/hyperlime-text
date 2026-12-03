@@ -956,6 +956,16 @@ impl App {
                         Err(e) => app_event::log(&format!("new window: {e}")),
                     }
                 }
+                AppRequest::EditSettings {
+                    base_file,
+                    user_file,
+                } => match self.windows[idx].shell.session.new_window_session() {
+                    Ok(mut s) => {
+                        s.edit_settings_here(base_file, user_file);
+                        self.create_window(el, s, Some(id), None);
+                    }
+                    Err(e) => app_event::log(&format!("new window: {e}")),
+                },
                 AppRequest::OpenIn(path) => {
                     match self.windows[idx].shell.session.new_window_session() {
                         Ok(mut s) => {

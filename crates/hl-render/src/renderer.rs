@@ -691,6 +691,48 @@ impl TextViewRenderer {
             if !tail_done {
                 push(&mut under, bx(re), top, bx(re) + cell_w, bottom, sel_color);
             }
+            // White space to mark: a faint centred dot for each space, a
+            // dash stretched over the width of each tab.
+            let mid = ((top + bottom) / 2.0).round();
+            let dot = (1.5 * scale).round().max(1.0);
+            let ws_color = fg.with_alpha(0x60);
+            for &(a, b) in &line.white_space {
+                let (a, b) = (a.min(b).max(rs), a.max(b).min(re));
+                for (c, ch) in line
+                    .text
+                    .chars()
+                    .enumerate()
+                    .skip(a - rs)
+                    .take(b.saturating_sub(a))
+                {
+                    let c = c + rs;
+                    match ch {
+                        ' ' => {
+                            let cx = ((bx(c) + bx(c + 1)) / 2.0).round();
+                            push(
+                                &mut over,
+                                cx - dot / 2.0,
+                                mid - dot / 2.0,
+                                cx - dot / 2.0 + dot,
+                                mid - dot / 2.0 + dot,
+                                ws_color,
+                            );
+                        }
+                        '\t' => {
+                            let inset = (cell_w * 0.2).round();
+                            push(
+                                &mut over,
+                                bx(c) + inset,
+                                mid,
+                                bx(c + 1) - inset,
+                                mid + underline_h,
+                                ws_color,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
             for &c in &line.carets {
                 let x = bx(c).round();
                 push(&mut over, x, top, x + caret_w, bottom, caret_color);

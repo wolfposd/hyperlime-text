@@ -143,6 +143,10 @@ pub struct FrameLine {
     pub selections: Vec<(usize, usize)>,
     /// Caret positions (line columns) drawn on this row.
     pub carets: Vec<usize>,
+    /// Character ranges `(start, end)` (half-open, line columns) whose
+    /// spaces and tabs are drawn as faint marks: a dot per space, a dash
+    /// stretched over each tab. Clipped to the row like `spans`.
+    pub white_space: Vec<(usize, usize)>,
     /// Character ranges `(start, end)` (half-open, line columns) drawn with a
     /// thick underline in the text's foreground colour: the selected clause
     /// of IME composition text. Clipped to the row like `spans`.
@@ -200,6 +204,7 @@ impl FrameLine {
             spans: Vec::new(),
             selections: Vec::new(),
             carets: Vec::new(),
+            white_space: Vec::new(),
             thick_underlines: Vec::new(),
             outlines: Vec::new(),
             highlighted: false,

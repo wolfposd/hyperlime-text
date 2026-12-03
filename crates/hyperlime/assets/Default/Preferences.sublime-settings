@@ -41,6 +41,9 @@
 	"translate_tabs_to_spaces": false,
 	// Copy the current line's indentation to new lines.
 	"auto_indent": true,
+	// Pick tab_size and translate_tabs_to_spaces from the file's own
+	// indentation when it is opened.
+	"detect_indentation": true,
 
 	// ---- Wrapping and scrolling -----------------------------------------
 	// Soft-wrap long lines (true or false).
@@ -49,10 +52,28 @@
 	"save_all_on_build": true,
 	// Column to wrap at with word_wrap on; 0 wraps at the window edge.
 	"wrap_width": 0,
+	// Column rulers. Not drawn yet: the first entry is the width that Wrap
+	// Paragraph at Ruler (wrap_lines) uses, else wrap_width.
+	"rulers": [],
 	// Allow scrolling the last line up to the middle of the window
 	// (ignored while word_wrap is on).
 	"scroll_past_end": true,
 
+	// The gutter (line numbers, fold arrows, git marks) is shown while both
+	// of these are true; setting either to false hides it.
+	"gutter": true,
+	"line_numbers": true,
+	// Which white space is drawn as faint marks (a dot for a space, a dash
+	// for a tab). A list of any of:
+	//   "none"            nothing (the same as an empty list)
+	//   "selection"       white space under the selection
+	//   "leading"         white space before the first character of a line
+	//   "trailing"        white space after the last character of a line
+	//   "isolated"        a single space between two other characters
+	//   "all"             all white space
+	//   "selection_none"  with "all", "leading", "trailing" or "isolated": skip the
+	//                     selection
+	"draw_white_space": ["selection"],
 	// Show fold arrows in the gutter (open-fold arrows appear while the
 	// pointer is over the gutter; folded blocks always show one).
 	"fold_buttons": true,
@@ -65,6 +86,14 @@
 	"word_separators": "./\\()\"'-:,.;<>~!@#$%^&*|+=[]{}`~?",
 	// Insert closing brackets and quotes, and skip over them when typed.
 	"auto_match_enabled": true,
+
+	// ---- Saving ---------------------------------------------------------
+	// Remove trailing white space when saving (one undo step): false or
+	// "none" leaves it, true or "all" removes all of it, "not_on_caret"
+	// keeps the white space right before a caret.
+	"trim_trailing_white_space_on_save": false,
+	// Make sure a saved file ends with a newline.
+	"ensure_newline_at_eof_on_save": false,
 
 	// ---- Sidebar, Goto Anything and Find in Files -------------------------
 	// Folders hidden from the sidebar, Goto Anything and Find in Files
@@ -89,6 +118,12 @@
 	// Where typing opens it: code and markup tags, not comments or
 	// strings (an empty value: everywhere; Ctrl+Space works anywhere).
 	"auto_complete_selector": "meta.tag, source - comment - string.quoted.double.block - string.quoted.single.block - string.unquoted.heredoc",
+	// Extra characters that open the completion popup while typing, each
+	// {"characters": ".", "selector": "source"}; the selector is optional
+	// and checked against the scope before the caret. For example, to open
+	// it after "." and "::" in code:
+	//   [{"characters": ".:", "selector": "source - comment - string"}]
+	"auto_complete_triggers": [],
 	// Outline the bracket pair around the caret.
 	"match_brackets": true,
 	// Git: badges for changed files in the sidebar and the branch in the
@@ -152,4 +187,8 @@
 	// Reopen the files and folders of the last session at start-up (the
 	// text of unsaved buffers needs "hot_exit").
 	"remember_open_files": true,
+	// Packages whose plugins are not loaded (and whose files the plugin
+	// host skips). Changing the list loads or unloads them without a
+	// restart.
+	"ignored_packages": [],
 }

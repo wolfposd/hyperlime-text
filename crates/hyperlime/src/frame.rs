@@ -630,6 +630,58 @@ pub fn apply_plugin_decorations(frame: &mut TextViewFrame, view: &View, decos: &
     }
 }
 
+/// Fills each row's `white_space` ranges from the `draw_white_space`
+/// setting: the spaces and tabs that get a mark.
+pub fn apply_white_space(frame: &mut TextViewFrame, ws: hl_view::WhiteSpace) {
+    if !ws.any() {
+        return;
+    }
+    for fl in &mut frame.lines {
+        let chars: Vec<char> = fl.text.chars().collect();
+        let is_ws = |c: char| c == ' ' || c == '\t';
+        let first = chars.iter().position(|&c| !is_ws(c)).unwrap_or(chars.len());
+        let end = chars.iter().rposition(|&c| !is_ws(c)).map_or(0, |i| i + 1);
+        let sel = |i: usize| {
+            let col = fl.row_start + i;
+            fl.selections
+                .iter()
+                .any(|&(a, b)| a.min(b) <= col && col < a.max(b))
+        };
+        let marks: Vec<bool> = chars
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                if !is_ws(c) {
+                    return false;
+                }
+                let under = sel(i);
+                let base = ws.all
+                    || (ws.leading && fl.row_start == 0 && i < first)
+                    || (ws.trailing && fl.last_row && i >= end)
+                    || (ws.isolated
+                        && c == ' '
+                        && i > 0
+                        && chars.get(i + 1).is_some_and(|&n| !is_ws(n))
+                        && !is_ws(chars[i - 1]));
+                (base && !(ws.except_selection && under)) || (ws.selection && under)
+            })
+            .collect();
+        let mut i = 0;
+        while i < marks.len() {
+            if marks[i] {
+                let start = i;
+                while i < marks.len() && marks[i] {
+                    i += 1;
+                }
+                fl.white_space
+                    .push((fl.row_start + start, fl.row_start + i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
 /// Build the frame for the visible lines. `spans` supplies styled spans for a
 /// range of lines (one `Vec` per line). Folded regions collapse: each frame
 /// line is a *displayed* line (see [`hl_view::DisplayLine`]), numbered by its
@@ -1294,5 +1346,31 @@ mod tests {
         assert_eq!(horizontal_scroll_for_caret(&f, 0, 200, &mut Fake), None);
         let back = horizontal_scroll_for_caret(&f, 0, 0, &mut Fake).unwrap();
         assert!(back <= 2.0);
+    }
+
+    #[test]
+    fn white_space_ranges_follow_the_setting() {
+        use hl_view::WhiteSpace;
+        let ranges = |words: &[&str], sel: Option<(usize, usize)>| {
+            let (font, c) = (FontConfig::default(), colors());
+            let v = view("  a b  ");
+            let mut f = build_frame(&v, &vp(&font, &c, 400, 0.0), &mut |_| Vec::new());
+            f.lines[0].selections.clear();
+            if let Some(s) = sel {
+                f.lines[0].selections.push(s);
+            }
+            apply_white_space(&mut f, WhiteSpace::from_words(words.iter().copied()));
+            f.lines[0].white_space.clone()
+        };
+        assert_eq!(ranges(&["none"], Some((0, 3))), vec![]);
+        assert_eq!(ranges(&["selection"], Some((1, 4))), vec![(1, 2), (3, 4)]);
+        assert_eq!(ranges(&["leading"], None), vec![(0, 2)]);
+        assert_eq!(ranges(&["trailing"], None), vec![(5, 7)]);
+        assert_eq!(ranges(&["isolated"], None), vec![(3, 4)]);
+        assert_eq!(ranges(&["all"], None), vec![(0, 2), (3, 4), (5, 7)]);
+        assert_eq!(
+            ranges(&["all", "selection_none"], Some((0, 4))),
+            vec![(5, 7)]
+        );
     }
 }

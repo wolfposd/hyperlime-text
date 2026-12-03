@@ -141,9 +141,55 @@ pub use folds::{DisplayLine, FoldIndex, Folds, GAP_CHAR, Gap, MARKER_CHAR, Piece
 pub use motion::{Class, class_of, is_word_at, visual_col, word_at};
 pub use wrap::{MonospaceLayout, WrapLayout};
 
+/// Which white space is drawn as marks (`draw_white_space`): a dot for a
+/// space, a dash for a tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct WhiteSpace {
+    /// `"all"`: every space and tab.
+    pub all: bool,
+    /// `"leading"`: white space before the first other character of a line.
+    pub leading: bool,
+    /// `"trailing"`: white space after the last other character of a line.
+    pub trailing: bool,
+    /// `"isolated"`: a single space between two other characters.
+    pub isolated: bool,
+    /// `"selection"`: white space under the selection.
+    pub selection: bool,
+    /// `"selection_none"`: the `all` / `leading` / `trailing` / `isolated` marks skip the
+    /// selection.
+    pub except_selection: bool,
+}
+
+impl WhiteSpace {
+    /// Parses the `draw_white_space` words; `"none"` and unknown words
+    /// draw nothing.
+    pub fn from_words<'a>(words: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut w = Self::default();
+        for word in words {
+            match word {
+                "all" => w.all = true,
+                "leading" => w.leading = true,
+                "trailing" => w.trailing = true,
+                "isolated" => w.isolated = true,
+                "selection" => w.selection = true,
+                "selection_none" => w.except_selection = true,
+                _ => {}
+            }
+        }
+        w
+    }
+
+    /// Whether anything is drawn at all.
+    pub fn any(&self) -> bool {
+        self.all || self.leading || self.trailing || self.isolated || self.selection
+    }
+}
+
 /// Per-view editing settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewSettings {
+    /// `draw_white_space`.
+    pub draw_white_space: WhiteSpace,
     /// Width of a tab stop in columns.
     pub tab_size: usize,
     /// Insert spaces instead of tab characters when indenting or typing Tab.
@@ -189,6 +235,10 @@ pub struct ViewSettings {
 impl Default for ViewSettings {
     fn default() -> Self {
         Self {
+            draw_white_space: WhiteSpace {
+                selection: true,
+                ..WhiteSpace::default()
+            },
             tab_size: 4,
             translate_tabs_to_spaces: false,
             auto_indent: true,

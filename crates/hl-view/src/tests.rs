@@ -112,7 +112,10 @@ fn insert_tab_translates() {
     let mut v = view("ab|");
     v.settings_mut().translate_tabs_to_spaces = true;
     run(&mut v, "insert", json!({"characters": "\t"}));
-    assert_view(&v, "ab  |");
+    // A full tab_size (4 by default), whatever the column.
+    assert_view(&v, "ab    |");
+    run(&mut v, "insert", json!({"characters": "\t"}));
+    assert_view(&v, "ab        |");
 }
 
 // ---- deletion ------------------------------------------------------------

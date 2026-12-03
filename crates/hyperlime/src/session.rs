@@ -131,6 +131,12 @@ pub enum AppRequest {
     NewWindow,
     /// Open a project file (or a folder) in a new window.
     OpenIn(PathBuf),
+    /// Open the settings (read-only defaults beside the user's file) in a
+    /// new window: `base_file`, `user_file` as in `edit_settings`.
+    EditSettings {
+        base_file: Option<String>,
+        user_file: Option<String>,
+    },
     /// Toggle full screen for the window.
     ToggleFullScreen,
     /// Help ▸ Check for Updates (see [`crate::update`]).
@@ -1431,7 +1437,13 @@ impl Session {
                 }
             }
             Request::SaveMacro(name) => self.save_macro(name),
-            Request::EditSettings(file) => self.edit_settings(file),
+            Request::EditSettings {
+                base_file,
+                user_file,
+            } => self.app_requests.push(AppRequest::EditSettings {
+                base_file,
+                user_file,
+            }),
             Request::Ext(name, args) => self.ext_command(&name, &args),
         }
     }
@@ -1497,12 +1509,32 @@ impl Session {
         }
     }
 
-    fn edit_settings(&mut self, user_file: Option<String>) {
+    /// Preferences / Key Bindings: the package defaults, read-only, in the
+    /// left column and the user's file in the right one (as in Sublime).
+    /// With only `user_file`, that file alone opens; with neither, the
+    /// user's Preferences beside Hyperlime's defaults.
+    pub fn edit_settings_here(&mut self, base_file: Option<String>, user_file: Option<String>) {
         let packages = self.dirs.packages();
-        let path = match user_file {
-            Some(f) => PathBuf::from(f.replace("${packages}", &packages.to_string_lossy())),
-            None => self.dirs.user_preferences(),
+        let expand =
+            |f: String| PathBuf::from(f.replace("${packages}", &packages.to_string_lossy()));
+        let base = match (base_file, &user_file) {
+            (Some(b), _) => Some(expand(b)),
+            (None, None) => Some(
+                packages
+                    .join("Default")
+                    .join("Preferences.sublime-settings"),
+            ),
+            (None, Some(_)) => None,
         };
+        let path = user_file
+            .map(expand)
+            .unwrap_or_else(|| self.dirs.user_preferences());
+        if let Some(base) = base
+            && self.show_defaults(&base)
+        {
+            // The user's file goes in the right column.
+            self.window.focus_group(1);
+        }
         let missing = !path.exists();
         self.open_path(&path);
         if missing && self.doc.path() == Some(path.as_path()) {
@@ -1511,6 +1543,53 @@ impl Session {
                 &json!({"contents": "// Hyperlime user preferences. Keys here override Packages/Default/Preferences.sublime-settings.\n{\n\t$0\n}\n"}),
             );
         }
+    }
+
+    /// Shows the package file `base` (a path under `Packages/`) read-only
+    /// in the first group of a two-column layout, titled "file — Package".
+    /// False (and a message) if it cannot be read.
+    fn show_defaults(&mut self, base: &Path) -> bool {
+        let Ok(rel) = base.strip_prefix(self.dirs.packages()) else {
+            self.messages
+                .push(format!("{} is not inside Packages", base.display()));
+            return false;
+        };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let text = match self.packages.load_resource(&format!("Packages/{rel}")) {
+            Ok(t) => t,
+            Err(e) => {
+                self.messages.push(format!("{rel}: {e}"));
+                return false;
+            }
+        };
+        let package = rel.split('/').next().unwrap_or_default();
+        let file = rel.rsplit('/').next().unwrap_or_default();
+        let name = format!("{file} \u{2014} {package}");
+        if self.window.groups.len() < 2 {
+            let two = json!({"cols": [0.0, 0.5, 1.0], "rows": [0.0, 1.0], "cells": [[0, 0, 1, 1], [1, 0, 2, 1]]});
+            if let Ok(l) = Layout::from_json(&two) {
+                self.set_layout(l);
+            }
+        }
+        let shown = self.window.all_docs().into_iter().find(|&id| {
+            self.doc_ref(id)
+                .is_some_and(|d| d.is_scratch() && d.name() == name)
+        });
+        match shown {
+            Some(id) => {
+                self.activate(id);
+            }
+            None => {
+                let mut doc = self.new_scratch_doc(&name, &text);
+                if let Some(syn) = self.syntaxes.by_name("JSON") {
+                    doc.set_syntax_id(syn);
+                }
+                doc.set_read_only(true);
+                self.window.focus_group(0);
+                self.install_with(doc, false, false);
+            }
+        }
+        true
     }
 
     // ---- documents --------------------------------------------------------
@@ -3692,9 +3771,9 @@ mod tests {
     #[test]
     fn edit_settings_opens_user_preferences() {
         let mut f = fx();
-        f.s.run_command(
-            "edit_settings",
-            &json!({"user_file": "${packages}/User/Preferences.sublime-settings"}),
+        f.s.edit_settings_here(
+            None,
+            Some("${packages}/User/Preferences.sublime-settings".into()),
         );
         assert_eq!(
             f.s.doc.path(),
@@ -3706,6 +3785,76 @@ mod tests {
         f.s.save();
         assert!(f.s.dirs().user_preferences().exists());
         assert!(!f.s.doc.syntax_name().is_empty());
+    }
+
+    #[test]
+    fn preferences_open_defaults_left_and_user_file_right() {
+        let mut f = fx();
+        let base = || Some("${packages}/Default/Preferences.sublime-settings".to_string());
+        let user = || Some("${packages}/User/Preferences.sublime-settings".to_string());
+        f.s.edit_settings_here(base(), user());
+        // Two columns; the user's file is active in the right one.
+        assert_eq!(f.s.window().groups.len(), 2);
+        assert_eq!(f.s.window().active_group, 1);
+        assert_eq!(
+            f.s.doc.path(),
+            Some(f.s.dirs().user_preferences().as_path())
+        );
+        // The defaults are a read-only scratch tab in the left column.
+        let left = f.s.window().groups[0].active.expect("left tab");
+        let d = f.s.document(left).unwrap();
+        assert_eq!(d.name(), "Preferences.sublime-settings \u{2014} Default");
+        assert!(d.is_read_only() && d.is_scratch());
+        assert!(d.view().buffer().text().contains("\"color_scheme\""));
+        assert_eq!(
+            d.syntax_name(),
+            f.s.doc.syntax_name(),
+            "same syntax as the user file"
+        );
+        // Again: no second defaults tab, no third column.
+        f.s.edit_settings_here(base(), user());
+        assert_eq!(f.s.window().groups.len(), 2);
+        let tabs = f.s.window().groups[0].sheets.len();
+        assert!(tabs <= 2, "one defaults tab, not one per call: {tabs}");
+        let defaults =
+            f.s.window()
+                .all_docs()
+                .into_iter()
+                .filter(|&i| {
+                    f.s.document(i)
+                        .unwrap()
+                        .name()
+                        .ends_with("\u{2014} Default")
+                })
+                .count();
+        assert_eq!(defaults, 1);
+        // Without arguments: the same pair.
+        let mut g = fx();
+        g.s.edit_settings_here(None, None);
+        assert_eq!(g.s.window().groups.len(), 2);
+        assert_eq!(
+            g.s.doc.path(),
+            Some(g.s.dirs().user_preferences().as_path())
+        );
+        // Only a user file: it opens alone.
+        let mut h = fx();
+        h.s.edit_settings_here(None, Some("${packages}/User/Other.sublime-settings".into()));
+        assert_eq!(h.s.window().groups.len(), 1);
+    }
+
+    #[test]
+    fn edit_settings_command_asks_for_a_new_window() {
+        let mut f = fx();
+        f.s.run_command("edit_settings", &json!({}));
+        assert_eq!(
+            f.s.take_app_requests(),
+            [AppRequest::EditSettings {
+                base_file: None,
+                user_file: None
+            }]
+        );
+        // This window is untouched.
+        assert_eq!(f.s.window().groups.len(), 1);
     }
 
     #[test]

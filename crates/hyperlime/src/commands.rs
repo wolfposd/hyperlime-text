@@ -108,8 +108,14 @@ pub enum Request {
     RunMacro,
     /// Save the recorded macro (optional name or file).
     SaveMacro(Option<String>),
-    /// Open a user settings file (`${packages}` is expanded).
-    EditSettings(Option<String>),
+    /// Open a user settings file, with the package defaults read-only
+    /// beside it (`${packages}` is expanded).
+    EditSettings {
+        /// The defaults shown read-only beside the user file.
+        base_file: Option<String>,
+        /// The user's file (default: the user's Preferences).
+        user_file: Option<String>,
+    },
     /// A project command ([`crate::project::COMMANDS`]) with its arguments.
     Project(String, Value),
     /// A command the session carries out in `session/ext.rs`
@@ -594,7 +600,10 @@ pub fn build_registry() -> Reg {
         });
     }
     request(&mut reg, "edit_settings", |a| {
-        Ok(Request::EditSettings(str_arg(a, "user_file")))
+        Ok(Request::EditSettings {
+            base_file: str_arg(a, "base_file"),
+            user_file: str_arg(a, "user_file"),
+        })
     });
 
     reg.register_window(

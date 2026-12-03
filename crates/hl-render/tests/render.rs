@@ -127,6 +127,36 @@ fn pixels_background_caret_selection() {
 }
 
 #[test]
+fn whitespace_in_a_selection_is_marked() {
+    let Some(mut g) = gpu() else { return };
+    // Tab, space, tab; only the first two are selected.
+    let mut line = FrameLine::plain(0, "\t \tx");
+    line.selections.push((0, 2));
+    line.white_space.push((0, 2));
+    let f = frame(vec![line]);
+    let img = g.render(&f);
+    let lh = hl_render::TextViewRenderer::line_height_px(&f.font, 1.0);
+    let mid = (lh / 2.0).round() as u32;
+    let r = g.renderer();
+    let mut x = |c| r.x_for_col(&f, &f.lines[0], c);
+    // The dash covers the middle of the tab's whole width.
+    let tab_mid = ((x(0) + x(1)) / 2.0) as u32;
+    let blue = [0, 0, 255, 255];
+    assert_ne!(img.pixel(tab_mid, mid), blue, "tab dash");
+    assert_ne!(img.pixel(x(0) as u32 + 6, mid), blue, "dash is stretched");
+    // The space has a centred dot.
+    let sp_mid = ((x(1) + x(2)) / 2.0) as u32;
+    assert!(
+        (mid - 1..=mid + 1).any(|y| img.pixel(sp_mid, y) != blue),
+        "space dot"
+    );
+    // The unselected second tab has no mark.
+    let bg = f.colors.background;
+    let t2 = ((x(2) + x(3)) / 2.0) as u32;
+    assert_eq!(img.pixel(t2, mid), [bg.r, bg.g, bg.b, 255]);
+}
+
+#[test]
 fn gutter_and_scale() {
     let Some(mut g) = gpu() else { return };
     let mut f = frame(vec![FrameLine::plain(0, "x")]);
