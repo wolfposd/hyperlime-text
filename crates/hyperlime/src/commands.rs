@@ -303,6 +303,7 @@ pub const EXT_COMMANDS: &[&str] = &[
     "toggle_distraction_free",
     "about",
     "check_for_updates",
+    "install_package_control",
     // session/marks.rs
     "set_mark",
     "swap_with_mark",

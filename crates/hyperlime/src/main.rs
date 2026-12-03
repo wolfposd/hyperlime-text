@@ -32,6 +32,7 @@ mod menu_model;
 mod menus;
 mod minimap;
 mod mouse;
+mod package_control;
 mod paths;
 #[cfg(test)]
 mod perf_bench;

@@ -30,6 +30,7 @@ class Host(object):
             "host.init": self._init,
             "plugins.load_all": self._load_all,
             "plugins.reload": self._reload,
+            "plugins.reconcile": self._reconcile,
             "command.run": self._command_run,
             "command.query": self._command_query,
             "input.call": self._input_call,
@@ -72,6 +73,10 @@ class Host(object):
     def _load_all(self, p):
         import sublime_plugin
         return sublime_plugin.load_all()
+
+    def _reconcile(self, p):
+        import sublime_plugin
+        return sublime_plugin.reconcile_packages()
 
     def _reload(self, p):
         import sublime_plugin

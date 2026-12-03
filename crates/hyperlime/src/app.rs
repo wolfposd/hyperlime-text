@@ -943,6 +943,21 @@ impl App {
                             .push_message("Checking for updates\u{2026}".into());
                     }
                 },
+                AppRequest::InstallPackageControl => {
+                    let session = &mut self.windows[idx].shell.session;
+                    session.push_message("Installing Package Control\u{2026}".into());
+                    let dir = session.dirs().installed();
+                    let proxy = self.proxy.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("install-package-control".into())
+                        .spawn(move || {
+                            let r = crate::package_control::install(&dir);
+                            let _ = proxy.send_event(AppEvent::PackageControlInstalled(r));
+                        });
+                    if spawned.is_err() {
+                        app_event::log("cannot start the Package Control download");
+                    }
+                }
                 AppRequest::ToggleFullScreen => {
                     let w = &self.windows[idx].gfx.window;
                     let on = w.fullscreen().is_none();
@@ -1092,6 +1107,26 @@ impl App {
         }
     }
 
+    /// Has the running plugin host load packages that were just installed.
+    /// False when there is no host or it failed.
+    fn reconcile_plugins(&mut self) -> bool {
+        let Some(host) = self.plugins.clone() else {
+            return false;
+        };
+        let ok = {
+            let mut host = host.borrow_mut();
+            let mut ws = AppWorkspace::new(&mut self.windows, &self.focus_order);
+            let ok = host.reconcile(&mut ws);
+            host.after_input(&mut ws);
+            ok
+        };
+        for w in self.windows.iter_mut() {
+            w.shell.invalidate();
+            w.request_redraw();
+        }
+        ok
+    }
+
     /// Serves the plugin host after its reader thread woke the loop.
     fn poll_plugins(&mut self) {
         let Some(host) = self.plugins.clone() else {
@@ -1186,6 +1221,20 @@ impl ApplicationHandler<AppEvent> for App {
                     self.pending_remote.push(inc);
                 } else {
                     self.handle_remote(el, inc);
+                }
+            }
+            AppEvent::PackageControlInstalled(result) => {
+                app_event::log(&format!("package control: {result:?}"));
+                if let Some(i) = self.target_window() {
+                    let loaded = result.is_ok() && self.reconcile_plugins();
+                    let msg = match result {
+                        Ok(_) if loaded => "Package Control installed".into(),
+                        Ok(_) => "Package Control installed: restart Hyperlime to load it".into(),
+                        Err(e) => format!("Package Control: {e}"),
+                    };
+                    self.windows[i].shell.session.push_message(msg);
+                    self.windows[i].shell.invalidate();
+                    self.windows[i].request_redraw();
                 }
             }
             AppEvent::UpdateChecked { outcome, manual } => {

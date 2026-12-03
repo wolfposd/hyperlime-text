@@ -904,6 +904,23 @@ impl PluginHost {
         }
     }
 
+    /// Loads packages that appeared in `Packages` / `Installed Packages`
+    /// (and unloads vanished ones) without restarting the host. False when
+    /// the host is not running or the call failed.
+    pub fn reconcile(&mut self, ws: &mut dyn Workspace) -> bool {
+        match self.call(ws, "plugins.reconcile", json!({}), INIT_TIMEOUT) {
+            Ok(r) => {
+                log_load_result(&r);
+                self.hooks = hooks_of(&r);
+                true
+            }
+            Err(e) => {
+                app_event::log(&format!("plugins.reconcile: {e}"));
+                false
+            }
+        }
+    }
+
     /// Reloads one plugin file after it was saved.
     pub fn reload(&mut self, ws: &mut dyn Workspace, path: &Path) {
         if let Ok(r) = self.call(ws, "plugins.reload", json!({"path": path}), INIT_TIMEOUT) {

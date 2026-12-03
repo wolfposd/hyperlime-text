@@ -137,6 +137,8 @@ pub enum AppRequest {
         base_file: Option<String>,
         user_file: Option<String>,
     },
+    /// Download Package Control into `Installed Packages`.
+    InstallPackageControl,
     /// Toggle full screen for the window.
     ToggleFullScreen,
     /// Help ▸ Check for Updates (see [`crate::update`]).

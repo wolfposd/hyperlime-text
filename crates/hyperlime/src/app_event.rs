@@ -23,6 +23,9 @@ pub enum AppEvent {
     /// [`crate::instance`]).
     Remote(crate::instance::Incoming),
     /// An update check finished (`manual`: asked for from the menu).
+    /// The Package Control download finished (the saved package, or why
+    /// not).
+    PackageControlInstalled(Result<PathBuf, String>),
     UpdateChecked {
         outcome: crate::update::Outcome,
         manual: bool,

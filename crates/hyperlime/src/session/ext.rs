@@ -63,6 +63,17 @@ impl Session {
                 self.app_requests.push(AppRequest::ToggleFullScreen);
             }
             "check_for_updates" => self.app_requests.push(AppRequest::CheckForUpdates),
+            "install_package_control" => {
+                if crate::package_control::is_installed(
+                    &self.dirs.installed(),
+                    &self.dirs.packages(),
+                ) {
+                    self.messages
+                        .push("Package Control is already installed".into());
+                } else {
+                    self.app_requests.push(AppRequest::InstallPackageControl);
+                }
+            }
             "about" => self.messages.push(format!(
                 "Hyperlime {} - an open-source, Sublime-compatible editor",
                 env!("CARGO_PKG_VERSION")

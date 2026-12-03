@@ -39,6 +39,7 @@
     { "caption": "Code Folding: Unfold", "command": "unfold" },
     { "caption": "Code Folding: Unfold All", "command": "unfold_all" },
     { "caption": "View: Toggle Full Screen", "command": "toggle_full_screen" },
+    { "caption": "Install Package Control", "command": "install_package_control" },
     { "caption": "View: Toggle Word Wrap", "command": "toggle_setting", "args": { "setting": "word_wrap" } },
     { "caption": "Indentation: Toggle Tabs/Spaces", "command": "toggle_setting", "args": { "setting": "translate_tabs_to_spaces" } },
     { "caption": "Settings: Toggle Auto Indent", "command": "toggle_setting", "args": { "setting": "auto_indent" } },
