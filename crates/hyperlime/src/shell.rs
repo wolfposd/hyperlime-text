@@ -2042,6 +2042,14 @@ impl Shell {
         if self.ui.is_hidden(self.n.status) != df {
             self.ui.set_hidden(self.n.status, df);
         }
+        // ... and no tab bars.
+        let tab_nodes: Vec<NodeId> = self.groups.iter().map(|g| g.tabs).collect();
+        for t in tab_nodes {
+            if self.ui.contains(t) && self.ui.is_hidden(t) != df {
+                self.ui.set_hidden(t, df);
+                self.frame = None;
+            }
+        }
         if self.tree.folders != self.session.window().folders {
             self.rebuild_tree();
         }
@@ -6026,6 +6034,11 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
     fn completion_popup_is_a_node_near_the_caret() {
         let mut f = fx(RS, false);
         f.run("select_by_index", json!({"index": 1}));
+        // Prose: let typing open the popup anywhere.
+        f.run(
+            "set_setting",
+            json!({"setting": "auto_complete_selector", "value": ""}),
+        );
         f.run("move_to", json!({"to": "eof"}));
         f.typ("he");
         f.s.paint();
@@ -6679,8 +6692,10 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
         f.s.paint();
         assert!(f.s.ui.is_hidden(f.s.n.status));
         assert!(f.s.ui.is_hidden(f.s.n.sidebar));
+        assert!(f.s.ui.is_hidden(f.s.groups[0].tabs), "no tab bar");
         f.run("toggle_distraction_free", Value::Null);
         f.s.paint();
+        assert!(!f.s.ui.is_hidden(f.s.groups[0].tabs));
         assert!(!f.s.ui.is_hidden(f.s.n.status));
         assert!(!f.s.ui.is_hidden(f.s.n.sidebar));
     }

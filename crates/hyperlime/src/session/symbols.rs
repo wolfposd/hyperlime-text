@@ -60,13 +60,18 @@ impl Session {
                 .collect(),
             _ => vec!["*.log".to_owned()],
         };
-        let filter = crate::files::FileFilter::from_settings(&vs).extended(&[], &[], &exclude);
+        // Each folder's filter (a project folder adds its own exclude and
+        // index_exclude_patterns) plus the global index_exclude_patterns.
+        let filters: Vec<crate::files::FileFilter> = folders
+            .iter()
+            .map(|f| self.file_filter_for(f).extended(&[], &[], &exclude))
+            .collect();
         let cache_file = vs
             .get_bool("index_cache", true)
             .then(|| symbol_index::cache_file_for(&self.dirs.cache(), folders));
         let config = Config {
             roots: folders.clone(),
-            filter,
+            filters,
             cache_file,
         };
         let syntaxes = (*self.syntaxes).clone();
@@ -647,6 +652,33 @@ mod tests {
             Some(crate::session::INDEX_STATUS_KEY)
         );
         ix.set_progress(None);
+    }
+
+    #[test]
+    fn project_folders_add_their_own_index_exclude_patterns() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("keep.rs"), "fn kept() {}\n").unwrap();
+        std::fs::write(root.join("out.gen.rs"), "fn generated() {}\n").unwrap();
+        let project = t.path().join("p.sublime-project");
+        let spec = json!({"folders": [{"path": root, "index_exclude_patterns": ["*.gen.rs"]}]});
+        std::fs::write(&project, spec.to_string()).unwrap();
+        let mut s =
+            Session::with_args(DataDirs::at(t.path().join("data")), &[], &[], false).unwrap();
+        s.open_files(std::slice::from_ref(&project));
+        s.sync_settings();
+        let ix = s.symbol_index().expect("the project folder is indexed");
+        assert!(ix.wait_idle(Duration::from_secs(120)));
+        assert_eq!(
+            s.symbol_locations("kept", Which::Definitions, Source::Index)
+                .len(),
+            1
+        );
+        assert!(
+            s.symbol_locations("generated", Which::Definitions, Source::Index)
+                .is_empty()
+        );
     }
 
     #[test]

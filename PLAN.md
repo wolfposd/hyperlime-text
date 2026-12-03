@@ -358,7 +358,7 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
   - a `CompletionList` filled later arrives as `completions.update` and is merged while the caret and prefix stay put;
   - the `auto_complete_triggers` setting (`characters` + `selector`) opens the popup; explicit `auto_complete` works with an empty prefix;
   - `view.is_auto_complete_visible`;
-  - not yet: `auto_complete_selector`.
+  - `auto_complete_selector` (Sublime's default: code and tags, not comments, strings or plain text; empty means everywhere) decides where typing opens the popup; `auto_complete` works anywhere.
 - Kinds and details (done):
   - `hl_snippets::Kind` (category, letter, name) for `.sublime-completions` kinds (string or `[category, letter, name]`), snippets and plugin items;
   - `sublime.KIND_*` carry their documented letters and names;
@@ -373,13 +373,14 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
   - fixed: gutter icons of empty or undrawn regions were never shown;
   - done: every command the default keymap names is now registered (a test enforces it): `find_under`, `find_under_prev`, `find_all_under`, `jump_back` / `jump_forward` (jumps: tab switches and caret moves of 10+ lines without an edit), `next_view_in_stack` / `prev_view_in_stack` (MRU walk), `paste_and_indent`, `paste_from_history`, `reopen_last_file`, `show_scope_name` (status message for now), `toggle_distraction_free` (full screen without sidebar, minimap, status bar), `wrap_lines` (width from `rulers`, then `wrap_width`, then 78);
   - done: `detect_indentation` (command, and on open while the `detect_indentation` setting is on, the default): tabs vs spaces and the space width from the first 1000 lines;
-  - not yet: `reindent`; the tab bar stays visible in distraction free mode; `show_scope_name` as a popup.
+  - done later: `reindent` (previous line's level, `increase_indent_pattern` / `decrease_indent_pattern`); distraction free mode hides the tab bars too;
+  - not yet: `show_scope_name` as a popup.
 - `HtmlSheet` and `<img>` (done):
   - `hl_ui::DrawCmd::Image` (decoded RGBA, `Arc<Image>`) drawn by `hl-render` with its own textured-quad pipeline, textures cached by pixel hash; `DrawCmd::translated` replaces the per-kind offset copies;
   - minihtml `<img>`: `res://Packages/...` (through a per-thread resource loader the session installs over the package set) and `data:image/png;base64,...`; width/height attributes or CSS, aspect ratio, intrinsic size times the render scale, `@2x`; an inline-block that wraps and can be a link;
   - `Window.new_html_sheet`, `sublime.HtmlSheet` (`set_contents`), `Sheet.set_name/group/close/...`, `TextSheet`, `window.sheets_in_group` & co.: an HTML sheet is a read-only scratch `Document` (so tabs, groups, close and drag need no new model) with the markup attached; the group overlays a scrollable `HtmlSheetView` page; `subl:cmd {args}` links run commands;
   - not yet: JPEG/GIF/SVG images (PNG only); `DrawCmd::Texture` (theme nine-patches) is still not drawn; keyboard scrolling and text selection in an HTML sheet; `Window.selected_sheets` / multi-select; `promote_sheet`; images are not scaled by CSS px lengths (only intrinsic size and the `width`/`height` attributes follow the DPI scale); `ImageSheet` is not produced.
-- INLINE phantoms (done): `hl_view::Gap`s, blank columns spliced into the displayed line as a `Piece::Gap` beside fold markers, so frames, wrapping, carets, selections, clicks and `text_to_layout` all shift past them; the document sizes each gap from the rendered content in no-break-space cells and the box is drawn over it, centred on the row; a caret at the phantom's point is drawn before it. Not yet: content taller than a line is not given extra line height.
+- INLINE phantoms (done): `hl_view::Gap`s, blank columns spliced into the displayed line as a `Piece::Gap` beside fold markers, so frames, wrapping, carets, selections, clicks and `text_to_layout` all shift past them; the document sizes each gap from the rendered content in no-break-space cells and the box is drawn over it, centred on the row; a caret at the phantom's point is drawn before it. Content taller than a line makes the row taller (the box starts at the row's top; BELOW boxes stack after it).
 - Package compatibility suite (done): `plugin_host/compat`, run with `cd crates/hyperlime/plugin_host && python3 -m compat --out DIR` (needs the network; the module docstring and CONTRIBUTING.md describe it).
   - Package Control 4.2.8, LSP 4070-2.16.0, GitGutter 1.11.15, SublimeLinter 4.30.0, Emmet 2.4.5, A File Icon 4.0.1 and Terminus 0.3.37 are pinned by commit in `compat/manifest.json` (libraries by SHA-256) and downloaded at run time, never vendored. Each runs in its own interpreter against the fake editor: load errors, commands, listeners, every host -> editor API call, smoke actions (command queries, view/window events, completions, command hooks, a few commands, unload). The called methods are compared with the `"ns.method"` literals of `plugins/api.rs`, so the report names the real-editor gaps per package.
   - CI: `.github/workflows/compat.yml` (Python 3.8, plus 3.14 for A File Icon) on pushes to `main`, weekly and on demand. It uploads `report.json` / `report.md`, writes the table to the job summary and never fails the main CI.
@@ -435,7 +436,7 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
   - "Indexing N/M" in the status bar while files are (re-)indexed; scans stat first and only index changed files, so quiet rescans show nothing;
   - the folders are watched (`notify`, recursive, 200 ms debounce): edited files are re-indexed, new files a scan would list (`FileFilter::lists`) are indexed, deleted files and folders are forgotten, new folders trigger a rescan; events in excluded or ignored places are dropped; the periodic rescan is a 10-minute safety net (60 s if watching fails);
   - fixed: hover zones (half of all hovers were reported as the margin); `hl-build`'s cancel test is no longer flaky (a cancelled build always reports no exit code).
-- Not yet: per-project-folder `index_exclude_patterns`.
+- Per-project-folder `index_exclude_patterns` (and the folder's exclude patterns) apply to the index (one filter per root).
 
 **Wave G4: git integration (done)**
 - `crate::git`, through the `git` command line (setting `git_binary`): repository discovery, `git status --porcelain=v2 --branch -z` (branch, changed / untracked / ignored paths; untracked and ignored folders collapsed), the diff base from the index or `HEAD` (`git_diff_target`), and line marks from a `similar` line diff with a 50 ms limit.

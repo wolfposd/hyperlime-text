@@ -413,6 +413,10 @@ impl View {
             "permute_selection" => {
                 self.cmd_permute_selection(arg_str(args, "operation").unwrap_or(""))
             }
+            "reindent" => {
+                self.cmd_reindent();
+                CommandResult::Handled
+            }
             "wrap_lines" => {
                 let width = args
                     .get("width")

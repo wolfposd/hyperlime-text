@@ -232,6 +232,22 @@ impl Document {
             .is_none_or(|s| s.get_bool("auto_complete", true))
     }
 
+    /// True if typing may open the completion popup at the caret: its scope
+    /// matches the `auto_complete_selector` setting (unset or empty:
+    /// everywhere).
+    pub fn auto_complete_here(&self) -> bool {
+        let sel = self
+            .settings()
+            .map(|s| s.get_str("auto_complete_selector", ""))
+            .unwrap_or_default();
+        if sel.trim().is_empty() {
+            return true;
+        }
+        let caret = self.view().selection().last().map_or(0, |r| r.b);
+        // The scope of the char just typed (before the caret).
+        matches_selector(&self.scope_or_base(caret.saturating_sub(1)), &sel)
+    }
+
     /// True if typing `ch` opens the popup here: an `auto_complete_triggers`
     /// entry lists it in `characters` and its `selector` (if any) matches
     /// the scope before the caret.

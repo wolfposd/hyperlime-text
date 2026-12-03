@@ -190,6 +190,23 @@ fn tab_trigger_expands_and_tab_walks_the_fields() {
 fn completion_popup_flow() {
     let mut f = fx("a.txt", "hello_world helper\n");
     f.end();
+    // Plain text is not code: auto_complete_selector keeps typing quiet
+    // (Ctrl+Space still works), as in Sublime.
+    f.typ("he");
+    assert!(f.s.popup().is_none(), "no popup while typing prose");
+    f.s.run_command("auto_complete", &serde_json::Value::Null);
+    assert!(
+        f.s.popup().is_some(),
+        "explicit auto_complete works anywhere"
+    );
+    f.s.run_command("hide_auto_complete", &serde_json::Value::Null);
+    f.s.run_command("left_delete", &serde_json::Value::Null);
+    f.s.run_command("left_delete", &serde_json::Value::Null);
+    // An empty selector: everywhere.
+    f.s.run_command(
+        "set_setting",
+        &serde_json::json!({"setting": "auto_complete_selector", "value": ""}),
+    );
     f.typ("h");
     assert!(f.s.popup().is_none(), "needs two chars");
     f.typ("e");
@@ -304,4 +321,22 @@ fn goto_definition_searches_other_open_documents() {
     assert!(f.s.doc.path().unwrap().ends_with("b.rs"));
     let r = f.s.doc.view().selection().last().unwrap();
     assert_eq!(f.s.doc.view().buffer().substr(r), "helper");
+}
+
+#[test]
+fn auto_complete_selector_keeps_comments_quiet() {
+    let mut f = fx("a.rs", "fn hello_world() {}\n// \n");
+    // In a comment: no popup while typing.
+    f.s.run_command("move_to", &serde_json::json!({"to": "bof"}));
+    f.s.run_command("move", &serde_json::json!({"by": "lines", "forward": true}));
+    f.s.run_command("move_to", &serde_json::json!({"to": "eol"}));
+    f.typ("he");
+    assert!(f.s.popup().is_none(), "comment");
+    // In code: the popup opens.
+    f.end();
+    f.typ("he");
+    assert!(
+        f.popup_triggers().contains(&"hello_world".to_string()),
+        "code"
+    );
 }

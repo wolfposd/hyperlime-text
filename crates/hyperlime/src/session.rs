@@ -1104,7 +1104,8 @@ impl Session {
     }
 
     /// Typing a word char opens or refreshes the popup (setting
-    /// `auto_complete`, at least two chars of prefix); a char listed in the
+    /// `auto_complete`, at least two chars of prefix, where the caret's
+    /// scope matches `auto_complete_selector`); a char listed in the
     /// `auto_complete_triggers` setting opens it with any prefix; backspace
     /// refreshes it while shown; every other command hides it.
     fn update_popup(&mut self, name: &str, args: &Value) {
@@ -1121,7 +1122,9 @@ impl Session {
         let word = typed.is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
         if !self.doc.auto_complete_enabled() {
             self.close_popup();
-        } else if word || (name == "left_delete" && self.popup.is_some()) {
+        } else if (word && self.doc.auto_complete_here())
+            || (name == "left_delete" && self.popup.is_some())
+        {
             self.open_popup(2);
         } else if typed.is_some_and(|ch| self.doc.is_auto_complete_trigger(ch)) {
             self.open_popup(0);

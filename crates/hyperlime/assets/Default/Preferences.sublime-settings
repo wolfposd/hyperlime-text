@@ -86,6 +86,9 @@
 	],
 	// Show the completion popup while typing (Ctrl+Space always shows it).
 	"auto_complete": true,
+	// Where typing opens it: code and markup tags, not comments or
+	// strings (an empty value: everywhere; Ctrl+Space works anywhere).
+	"auto_complete_selector": "meta.tag, source - comment - string.quoted.double.block - string.quoted.single.block - string.unquoted.heredoc",
 	// Outline the bracket pair around the caret.
 	"match_brackets": true,
 	// Git: badges for changed files in the sidebar and the branch in the

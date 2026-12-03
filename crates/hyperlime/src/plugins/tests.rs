@@ -3355,6 +3355,11 @@ class Comp(sublime_plugin.EventListener):
     assert!(host.borrow().has_hook("on_query_completions"));
     f.ws.shells[0].session.set_plugin_host(host.clone());
     let s = &mut f.ws.shells[0].session;
+    // a.txt is prose: let typing open the popup anywhere.
+    s.run_command(
+        "set_setting",
+        &json!({"setting": "auto_complete_selector", "value": ""}),
+    );
     s.run_command("move_to", &json!({"to": "eof"}));
     for c in ["z", "z"] {
         s.run_command("insert", &json!({"characters": c}));
@@ -3530,6 +3535,38 @@ fn inline_phantoms_shift_the_text() {
         "{:?}",
         frame.lines[0].text
     );
+
+    // Content taller than a line makes its row taller; the box starts at
+    // the row's top.
+    let tall = f
+        .ok(
+            "view.add_phantom",
+            json!({
+                "view_id": v, "key": "tall", "region": [8, 8],
+                "content": "<div>one</div><div>two</div><div>three</div>", "layout": 0,
+            }),
+        )
+        .as_u64()
+        .unwrap();
+    f.ws.shells[0].invalidate();
+    f.ws.shells[0].paint();
+    let (extra1, top0) = {
+        let (_, frame) = f.ws.shells[0].editor_frame().unwrap();
+        (frame.lines[1].extra_height_px, frame.row_tops()[0])
+    };
+    assert!(extra1 > 0.0, "line 1 grows for the tall phantom");
+    let (_, r) = f.ws.shells[0]
+        .phantom_shown()
+        .into_iter()
+        .find(|(a, _)| *a == crate::phantoms::BoxAnchor::Phantom(tall))
+        .expect("tall box shown");
+    let embed = f.ws.shells[0].editor_rect().unwrap();
+    assert!(
+        (r.y - embed.y - (top0 + lh)).abs() < 1.0,
+        "at line 1's top: {r:?}"
+    );
+    assert!(r.h > lh, "{r:?}");
+    f.ok("view.erase_phantoms", json!({"view_id": v, "key": "tall"}));
 
     // Erasing it closes the gap.
     f.ok("view.erase_phantoms", json!({"view_id": v, "key": "hint"}));

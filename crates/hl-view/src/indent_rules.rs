@@ -70,7 +70,118 @@ pub(crate) fn dedent_len(line: &str, tab: usize) -> usize {
     }
 }
 
+/// Visual width of `line`'s leading white space (tabs to `tab` stops).
+fn indent_width(line: &str, tab: usize) -> usize {
+    let mut w = 0;
+    for c in line.chars() {
+        match c {
+            ' ' => w += 1,
+            '\t' => w += tab - w % tab,
+            _ => break,
+        }
+    }
+    w
+}
+
 impl View {
+    /// `reindent`: re-indents the lines of each selection (an empty one:
+    /// its line) from the syntax's rules. Each line gets the indentation
+    /// level of the previous non-blank line, one more if that line matches
+    /// `increase_indent_pattern`, one less if this line matches
+    /// `decrease_indent_pattern`; blank lines lose their white space. One
+    /// undo step; carets keep their place relative to the line's text.
+    pub(crate) fn cmd_reindent(&mut self) {
+        let tab = self.tab();
+        let unit = indent_unit(&self.settings, tab);
+        let mut lines: Vec<usize> = Vec::new();
+        for r in self.regions() {
+            let l1 = self.buffer.line_of(r.begin());
+            let mut l2 = self.buffer.line_of(r.end());
+            if l2 > l1 && self.buffer.line_region(l2).a == r.end() {
+                l2 -= 1;
+            }
+            lines.extend(l1..=l2);
+        }
+        lines.sort_unstable();
+        lines.dedup();
+        // New texts, computed top-down so a re-indented line is the base of
+        // the next one.
+        let mut new_text: std::collections::HashMap<usize, String> = Default::default();
+        let text_of = |me: &View, nt: &std::collections::HashMap<usize, String>, l: usize| {
+            nt.get(&l)
+                .cloned()
+                .unwrap_or_else(|| me.buffer.substr(me.buffer.line_region(l)))
+        };
+        for &l in &lines {
+            let cur = text_of(self, &new_text, l);
+            let body = cur.trim_start_matches([' ', '\t']);
+            if body.is_empty() {
+                new_text.insert(l, String::new());
+                continue;
+            }
+            let prev = (0..l)
+                .rev()
+                .map(|p| text_of(self, &new_text, p))
+                .find(|t| !t.trim().is_empty());
+            let mut level = prev.as_ref().map_or(0, |p| indent_width(p, tab) / tab);
+            if prev
+                .as_ref()
+                .is_some_and(|p| increase_indent(&self.settings, p))
+            {
+                level += 1;
+            }
+            if decrease_indent(&self.settings, body) {
+                level = level.saturating_sub(1);
+            }
+            new_text.insert(l, format!("{}{body}", unit.repeat(level)));
+        }
+        let before = self.regions();
+        let specs: Vec<(Region, String)> = lines
+            .iter()
+            .map(|&l| (self.buffer.line_region(l), new_text[&l].clone()))
+            .filter(|(r, t)| self.buffer.substr(*r) != *t)
+            .collect();
+        if specs.is_empty() {
+            return;
+        }
+        // Where each old position lands: chars before the line's text keep
+        // their distance from the text start.
+        let old: Vec<(Region, String)> = specs
+            .iter()
+            .map(|(r, _)| (*r, self.buffer.substr(*r)))
+            .collect();
+        let map_point = |p: usize| -> usize {
+            let mut shift: isize = 0;
+            for ((r, old_t), (_, new_t)) in old.iter().zip(&specs) {
+                let old_ws = old_t
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .count();
+                let new_ws = new_t
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .count();
+                let delta = new_t.chars().count() as isize - old_t.chars().count() as isize;
+                if p > r.end() {
+                    shift += delta;
+                } else if p >= r.begin() {
+                    let col = p - r.begin();
+                    let in_text = col.saturating_sub(old_ws);
+                    let new_col = (new_ws + in_text).min(new_t.chars().count());
+                    return (r.begin() as isize + shift) as usize + new_col;
+                }
+            }
+            (p as isize + shift).max(0) as usize
+        };
+        let mapped: Vec<Region> = before
+            .iter()
+            .map(|r| Region::new(map_point(r.a), map_point(r.b)))
+            .collect();
+        self.edit("reindent", specs, |_, _| {
+            mapped.into_iter().map(|r| (r, None)).collect()
+        });
+    }
+
     /// `expand_selection {"to": "indentation"}`: select the block of lines
     /// around each caret that have the same or deeper indentation than the
     /// caret's line. Blank lines do not end the block (they are included),
@@ -315,5 +426,42 @@ mod tests {
             CommandResult::Error(_)
         ));
         assert_view(&v, "a|b");
+    }
+}
+
+#[cfg(test)]
+mod reindent_tests {
+    use crate::testing::{assert_view, view};
+    use serde_json::json;
+
+    fn rules(s: &str) -> crate::View {
+        let mut v = view(s);
+        v.settings_mut().increase_indent_pattern = Some(r"\{\s*$".to_string());
+        v.settings_mut().decrease_indent_pattern = Some(r"^\s*[}\])]".to_string());
+        v
+    }
+
+    #[test]
+    fn reindent_follows_the_rules() {
+        let mut v = rules("[fn f() {\n      a();\nif x {\nb();\n    }\n   \n }|]");
+        v.run_command("reindent", &json!({}));
+        assert_eq!(
+            v.buffer().text(),
+            "fn f() {\n\ta();\n\tif x {\n\t\tb();\n\t}\n\n}"
+        );
+        v.run_command("undo", &json!({}));
+        assert_eq!(
+            v.buffer().text(),
+            "fn f() {\n      a();\nif x {\nb();\n    }\n   \n }"
+        );
+        // An empty caret re-indents its line and keeps its place in the text.
+        let mut v = rules("fn f() {\nab|c();\n}");
+        v.settings_mut().translate_tabs_to_spaces = true;
+        v.run_command("reindent", &json!({}));
+        assert_view(&v, "fn f() {\n    ab|c();\n}");
+        // Already right: nothing happens (no undo step).
+        let mut v = rules("a\n|b");
+        v.run_command("reindent", &json!({}));
+        assert_view(&v, "a\n|b");
     }
 }

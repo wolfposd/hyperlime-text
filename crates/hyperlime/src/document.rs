@@ -750,6 +750,8 @@ impl Document {
         "permute_lines",
         "permute_selection",
         "trim_trailing_white_space",
+        "wrap_lines",
+        "reindent",
         "insert_line_after",
         "insert_line_before",
         "sort_lines",
@@ -1424,7 +1426,8 @@ impl Document {
     /// The extra height per visible line that the BELOW and BLOCK phantoms
     /// reserve below their line (physical px), rendering their content at
     /// `width_px` (the visible text width). INLINE phantoms take horizontal
-    /// space instead (see [`Self::compute_inline_gaps`]).
+    /// space instead (see [`Self::compute_inline_gaps`]), plus whatever
+    /// their content is taller than the line.
     fn extras_impl(
         &self,
         ps: &[PluginPhantom],
@@ -1447,6 +1450,25 @@ impl Document {
             let l = self.phantom_layout_cached(p.id, &p.content, width_px, font_px, scale, m);
             rows.push((v, l.size.h + 2.0 * crate::phantoms::BOX_PAD));
         }
+        // INLINE content taller than the line grows it (the tallest one on
+        // the line counts).
+        let lh = frame::line_height(font, scale);
+        let mut tall: std::collections::BTreeMap<usize, f32> = Default::default();
+        for p in ps
+            .iter()
+            .filter(|p| p.layout == crate::phantoms::LAYOUT_INLINE)
+        {
+            let pt = p.region.begin().min(buf.len());
+            let v = idx.visible_index(idx.display_start(buf.line_of(pt)));
+            let l = self.phantom_layout_cached(p.id, &p.content, width_px, font_px, scale, m);
+            // Content taller than the line (the padding may stick out).
+            let over = l.size.h + 2.0 * crate::phantoms::BOX_PAD - lh;
+            if l.size.h > lh + 0.5 {
+                let e = tall.entry(v).or_insert(0.0);
+                *e = e.max(over);
+            }
+        }
+        rows.extend(tall);
         crate::phantoms::PhantomExtras::new(rows)
     }
 

@@ -11,7 +11,8 @@
 //! horizontal space instead: the view shows blank gap columns at the
 //! region's start ([`hl_view::Gap`], spliced into the displayed line like a
 //! fold marker, so carets, selections, wrapping and clicks shift past it)
-//! and the box is drawn over the gap, centred on its row. A caret
+//! and the box is drawn over the gap, centred on its row (content taller
+//! than the line makes the row taller, like BELOW space). A caret
 //! at the phantom's position is drawn before it, since text typed there
 //! goes before the phantom. Region annotations are drawn right-aligned
 //! at the end of their region's last line, with a left border in
@@ -216,6 +217,16 @@ pub fn phantom_rects(
     };
     let mut out = Vec::with_capacity(places.len());
     let mut stacked: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
+    // How far the tallest INLINE box of each line reaches below the line:
+    // BELOW / BLOCK boxes stack after it.
+    for p in places
+        .iter()
+        .filter(|p| p.layout == LAYOUT_INLINE && p.size.h > lh + 0.5)
+    {
+        let over = (p.size.h + 2.0 * BOX_PAD - lh).max(0.0);
+        let e = stacked.entry(p.line).or_insert(0.0);
+        *e = e.max(over);
+    }
     for p in places {
         if p.layout == LAYOUT_INLINE {
             let Some(row) = crate::frame::caret_row(frame, p.line, p.col)
@@ -224,10 +235,16 @@ pub fn phantom_rects(
                 continue;
             };
             // Centred on the row, so content one line high lines up with
-            // the text (the padding may stick out above and below).
+            // the text (the padding may stick out above and below); taller
+            // content starts at the row's top and uses the extra height the
+            // row reserved for it.
             let x = x_of(p.line, p.col);
             let (bw, bh) = (p.size.w + 2.0 * BOX_PAD, p.size.h + 2.0 * BOX_PAD);
-            let y = tops[row] - frame.scroll_px.1 + (lh - bh) / 2.0;
+            let y = if p.size.h > lh + 0.5 {
+                tops[row] - frame.scroll_px.1
+            } else {
+                tops[row] - frame.scroll_px.1 + (lh - bh) / 2.0
+            };
             out.push((p.id, Rect::new(x, y, bw, bh)));
             continue;
         }
@@ -549,11 +566,12 @@ mod tests {
         // BLOCK at the left edge, stacked under the first phantom.
         let r2 = get(2);
         assert_eq!((r2.x, r2.y), (40.0, lh + h0));
-        // INLINE on line 2's row at its gap column, centred on the row,
-        // not stacked with the others.
+        // INLINE on line 2's row at its gap column, not stacked with the
+        // others; two lines of content are taller than the row, so the box
+        // starts at the row's top (the row reserves the rest).
         let r3 = get(3);
         assert_eq!(r3.x, 56.0);
-        assert!((r3.y - (tops[2] + (lh - h2) / 2.0)).abs() < 0.01);
+        assert!((r3.y - tops[2]).abs() < 0.01, "{r3:?}");
         assert!((r3.h - h2).abs() < 0.01);
         // Scrolling moves the boxes up.
         let mut f2 = frame(&["aa", "bb", "cc", "dd"], &[(0, 20.0), (2, 20.0)]);

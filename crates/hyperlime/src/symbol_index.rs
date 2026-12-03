@@ -255,13 +255,24 @@ pub fn kind_name(k: SymbolKind) -> &'static str {
 pub struct Config {
     /// The window's folders.
     pub roots: Vec<PathBuf>,
-    /// Which files (Goto Anything's filter plus `index_exclude_patterns`).
-    pub filter: FileFilter,
+    /// Which files (Goto Anything's filter plus `index_exclude_patterns`):
+    /// one per root (a project folder adds its own patterns), or a single
+    /// one for every root.
+    pub filters: Vec<FileFilter>,
     /// The cache file (`None`: `index_cache` is off).
     pub cache_file: Option<PathBuf>,
 }
 
 impl Config {
+    /// The filter of root `i`.
+    fn filter(&self, i: usize) -> FileFilter {
+        self.filters
+            .get(i)
+            .or(self.filters.last())
+            .cloned()
+            .unwrap_or_default()
+    }
+
     fn signature(&self) -> String {
         format!("{self:?}")
     }
@@ -568,20 +579,22 @@ impl Worker {
         };
         let mut rescan = false;
         for p in paths {
-            let Some(root) = cfg.roots.iter().find(|r| p.starts_with(r)) else {
+            let Some(i) = cfg.roots.iter().position(|r| p.starts_with(r)) else {
                 continue;
             };
+            let root = &cfg.roots[i];
+            let filter = cfg.filter(i);
             let known = self.data.read().is_ok_and(|d| d.files.contains_key(&p));
             match std::fs::metadata(&p) {
                 Ok(m) if m.is_file() => {
-                    if known || cfg.filter.lists(root, &p) {
+                    if known || filter.lists(root, &p) {
                         self.update(&p);
                     }
                 }
                 Ok(m) if m.is_dir() => {
                     // A new or renamed folder: let a scan sort it out, unless
                     // it is somewhere a scan would not look anyway.
-                    if p == *root || cfg.filter.lists(root, &p.join("x")) {
+                    if p == *root || filter.lists(root, &p.join("x")) {
                         rescan = true;
                     }
                 }
@@ -674,7 +687,11 @@ impl Worker {
         let Some(cfg) = self.config.clone() else {
             return;
         };
-        let files = list_files(&cfg.roots, MAX_FILES, &cfg.filter);
+        let mut files: Vec<PathBuf> = Vec::new();
+        for (i, root) in cfg.roots.iter().enumerate() {
+            let left = MAX_FILES.saturating_sub(files.len());
+            files.extend(list_files(std::slice::from_ref(root), left, &cfg.filter(i)));
+        }
         let mut seen: HashSet<PathBuf> = HashSet::with_capacity(files.len());
         // First the cheap part: which files changed.
         let mut todo: Vec<(PathBuf, (u128, u64))> = Vec::new();

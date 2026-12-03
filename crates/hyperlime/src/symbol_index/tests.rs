@@ -128,7 +128,7 @@ fn project(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
 fn config(root: &Path, cache: Option<PathBuf>) -> Config {
     Config {
         roots: vec![root.to_path_buf()],
-        filter: FileFilter::default(),
+        filters: vec![FileFilter::default()],
         cache_file: cache,
     }
 }
@@ -157,7 +157,7 @@ fn the_worker_indexes_updates_and_forgets_files() {
     filter.binary.push("*.log".into());
     let mut ix = SymbolIndex::new(Syntaxes::with_defaults(), None);
     ix.configure(Config {
-        filter,
+        filters: vec![filter],
         ..config(&root, None)
     });
     assert!(ix.wait_idle(WAIT));
@@ -198,11 +198,11 @@ fn the_worker_indexes_updates_and_forgets_files() {
     // Configuring the same thing again does nothing.
     let before = ix.sent;
     ix.configure(Config {
-        filter: {
+        filters: vec![{
             let mut f = FileFilter::default();
             f.binary.push("*.log".into());
             f
-        },
+        }],
         ..config(&root, None)
     });
     assert_eq!(ix.sent, before);
@@ -277,7 +277,7 @@ fn indexing_reports_progress_and_wakes_the_window() {
     let after_rebuild = wakes.load(Ordering::SeqCst);
     assert!(after_rebuild > before, "a rebuild re-indexes everything");
     let mut cfg = config(&root, None);
-    cfg.filter.files.push("never-matches-*".into());
+    cfg.filters[0].files.push("never-matches-*".into());
     ix.configure(cfg);
     assert!(ix.wait_idle(WAIT));
     assert_eq!(
