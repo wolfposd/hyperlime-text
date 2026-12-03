@@ -904,11 +904,12 @@ pub struct SNode {
     pub children: Vec<SChild>,
 }
 
-/// A loaded `<img>`: the pixels and the `width` / `height` attributes.
+/// A loaded `<img>`: the source and the `width` / `height` attributes.
 #[derive(Clone, Debug)]
 pub struct ImgInfo {
-    /// The decoded pixels.
-    pub image: std::sync::Arc<hl_ui::Image>,
+    /// The loaded image source: decoded pixels, or an SVG that the layout
+    /// rasterises at the size it gives the box.
+    pub image: crate::images::ImageSource,
     /// Image pixels per CSS px (`0.5` for `name@2x.png`, else `1`).
     pub density: f32,
     /// The `width` attribute, unparsed.

@@ -113,7 +113,7 @@ pub enum Request {
     /// A project command ([`crate::project::COMMANDS`]) with its arguments.
     Project(String, Value),
     /// A command the session carries out in `session/ext.rs`
-    /// ([`EXT_COMMANDS`]).
+    /// ([`EXT_COMMANDS`]) or `session/vcs.rs` ([`GIT_COMMANDS`]).
     Ext(String, Value),
 }
 
@@ -126,6 +126,13 @@ pub struct WindowCtx {
     pub font_size: f32,
     /// Zoom set by the font size commands; reset by `reset_font_size`.
     pub font_override: Option<f32>,
+    /// The active file is in a git work tree (the file's git commands
+    /// show).
+    pub git_file: bool,
+    /// The active file or a folder of the window is in a git work tree.
+    pub git_repo: bool,
+    /// The active tab is a blame view (`show_git_commit` shows).
+    pub git_blame_view: bool,
 }
 
 const MIN_FONT: f32 = 6.0;
@@ -335,6 +342,36 @@ pub const SHELL_COMMANDS: &[&str] = &[
     "sidebar_copy_path",
 ];
 
+/// The git views (`session/vcs.rs`): the active (or `id`) file's diff and
+/// blame, the whole work tree's diff, and the commit of the blame line
+/// under the caret. Shown in menus and the palette only where they apply.
+pub const GIT_COMMANDS: &[&str] = &[
+    "show_git_diff",
+    "show_git_diff_all",
+    "show_git_blame",
+    "show_git_commit",
+];
+
+/// A [`GIT_COMMANDS`] entry: queues [`Request::Ext`]; visible when the
+/// window has what it needs (see [`WindowCtx::git_file`]).
+struct GitCommand(&'static str);
+
+impl Command<WindowCtx> for GitCommand {
+    fn run(&mut self, w: &mut WindowCtx, args: &Value) -> CommandOutcome {
+        w.requests
+            .push(Request::Ext(self.0.to_owned(), args.clone()));
+        CommandOutcome::Handled
+    }
+
+    fn is_visible(&self, w: &WindowCtx, _args: &Value) -> bool {
+        match self.0 {
+            "show_git_diff_all" => w.git_repo,
+            "show_git_commit" => w.git_blame_view,
+            _ => w.git_file,
+        }
+    }
+}
+
 /// The Default package's file commands (`side_bar.py` and friends), carried
 /// out by the shell next to the sidebar operations they share
 /// (`shell/menus.rs`).
@@ -458,6 +495,9 @@ pub fn build_registry() -> Reg {
         request(&mut reg, name, move |a| {
             Ok(Request::Ext((*name).to_string(), a.clone()))
         });
+    }
+    for &name in GIT_COMMANDS {
+        reg.register_window(name, Box::new(GitCommand(name)));
     }
     for name in SHELL_COMMANDS.iter().chain(DEFAULT_FILE_COMMANDS) {
         request(&mut reg, name, move |a| {

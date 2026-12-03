@@ -591,6 +591,7 @@ impl Session {
     /// palette open).
     pub fn palette_entries(&mut self) -> Vec<hl_commands::PaletteEntry> {
         let pal = Palette::from_packages(&self.packages, self.platform);
+        self.sync_git_flags();
         let mut cache = HashMap::new();
         let mut out = Vec::new();
         for e in pal.entries {
@@ -1199,13 +1200,72 @@ impl Session {
                 }
                 None => self.messages.push("No folders to index".into()),
             },
-            "show_scope_name" => {
-                let caret = self.doc.view().selection().last().map_or(0, |r| r.b);
-                let scope = self.doc.scope_or_base(caret);
-                self.messages.push(scope.trim_end().to_owned());
-            }
+            "show_scope_name" => self.show_scope_name(),
             _ => {}
         }
+    }
+
+    /// `show_scope_name`: the scope stack of the first caret as a status
+    /// message and as a popup at the caret — one scope per line, the colour
+    /// scheme's style for the stack, and a "Copy" link that copies the
+    /// scope string to the clipboard. Escape or a caret move hides the
+    /// popup (the usual popup rules).
+    fn show_scope_name(&mut self) {
+        let caret = self.doc.view().selection().first().map_or(0, |r| r.b);
+        let scope = self.doc.scope_or_base(caret);
+        let scope = scope.trim_end().to_owned();
+        self.messages.push(scope.clone());
+        let mut html = String::from("<body id=\"show-scope-name\">");
+        for s in scope.split_whitespace() {
+            html.push_str(&format!("<div>{}</div>", symbols::escape_html(s)));
+        }
+        // The colour scheme's resolved style for the whole stack.
+        let style = self.doc.scheme().style_for_scope(&scope);
+        let fg = style.foreground;
+        let hex = format!("#{:02x}{:02x}{:02x}", fg.r, fg.g, fg.b);
+        let mut font = Vec::new();
+        if style.font_style.bold {
+            font.push("bold");
+        }
+        if style.font_style.italic {
+            font.push("italic");
+        }
+        if style.font_style.underline {
+            font.push("underline");
+        }
+        let style_text = if font.is_empty() {
+            hex.clone()
+        } else {
+            format!("{hex}, {}", font.join(", "))
+        };
+        html.push_str(&format!(
+            "<div class=\"meta\" style=\"color:{hex}\">{}</div>",
+            symbols::escape_html(&style_text)
+        ));
+        html.push_str("<div><a href=\"hl-copy-scope\">Copy</a></div></body>");
+        let sel_at_show = self
+            .doc
+            .view()
+            .selection()
+            .regions()
+            .iter()
+            .map(|r| (r.region.a, r.region.b))
+            .collect();
+        // Bump the version across popups so the window re-renders even
+        // when the previous popup had the same one.
+        let version = self.doc.plugin_popup().map_or(1, |p| p.version + 1);
+        self.doc.set_plugin_popup(crate::document::PluginPopup {
+            content: html,
+            flags: 0,
+            location: -1,
+            max_width: 320.0,
+            max_height: 240.0,
+            navigate_token: None,
+            copy_link: Some(("hl-copy-scope".to_owned(), scope)),
+            hide_token: None,
+            sel_at_show,
+            version,
+        });
     }
 
     /// Puts the caret at 0-based `row` / `col` (clamped) of the active
@@ -3072,6 +3132,31 @@ mod tests {
         // Nothing left to reopen: a no-op.
         f.s.run_command("reopen_last_file", &Value::Null);
         assert_eq!(f.s.active_id(), again);
+    }
+
+    #[test]
+    fn show_scope_name_popup_and_copy_link() {
+        let mut f = fx_with(Some("hello"));
+        f.s.run_command("show_scope_name", &Value::Null);
+        let popup = f.s.doc.plugin_popup().expect("a popup").clone();
+        assert!(
+            popup.content.contains("<div>text.plain</div>"),
+            "{}",
+            popup.content
+        );
+        assert!(popup.content.contains("href=\"hl-copy-scope\""));
+        assert!(popup.navigate_token.is_none());
+        // Another link is not ours (the popup stays).
+        assert!(!f.s.hover_navigate("elsewhere"));
+        assert!(f.s.doc.plugin_popup().is_some());
+        // "Copy" copies the scope string and hides the popup.
+        assert!(f.s.hover_navigate("hl-copy-scope"));
+        assert_eq!(f.s.clipboard_get(), "text.plain");
+        assert!(f.s.doc.plugin_popup().is_none());
+        // A plugin popup (no copy link) is left to the plugin.
+        f.s.run_command("show_scope_name", &Value::Null);
+        f.s.doc.hide_plugin_popup();
+        assert!(!f.s.hover_navigate("hl-copy-scope"));
     }
 
     #[test]

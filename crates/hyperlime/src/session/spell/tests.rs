@@ -127,3 +127,81 @@ fn without_a_provider_spell_check_says_so() {
     s.update_spelling(0..3);
     assert!(s.take_messages().is_empty());
 }
+
+/// The captions of `entries` (`-` for separators).
+fn captions(entries: &[crate::menu_model::Entry]) -> Vec<String> {
+    entries
+        .iter()
+        .map(|e| {
+            if e.separator {
+                "-".into()
+            } else {
+                e.caption.clone()
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn context_menu_on_a_misspelled_word_starts_with_suggestions() {
+    if !have_python() {
+        return;
+    }
+    let (_t, mut s) = fx("{}");
+    assert_eq!(
+        marks_until(&mut s, |m| !m.is_empty()),
+        [Region::new(10, 13)]
+    );
+    let plain = captions(&s.context_menu_entries());
+    // The caret stays at 0: the clicked position decides.
+    for point in [10, 11, 13] {
+        let entries = s.context_menu_entries_at(Some(point));
+        let c = captions(&entries);
+        assert_eq!(
+            c[..5],
+            ["the", "tea", "Add to Dictionary", "Ignore", "-"],
+            "{c:?}"
+        );
+        assert_eq!(c[5..], plain[..]);
+        assert_eq!(entries[0].command.as_deref(), Some("spell_replace"));
+        assert_eq!(entries[0].args, json!({"a": 10, "b": 13, "text": "the"}));
+        assert_eq!(entries[2].command.as_deref(), Some("add_word"));
+        assert_eq!(entries[2].args, json!({"word": "teh"}));
+        assert_eq!(entries[3].command.as_deref(), Some("ignore_word"));
+    }
+    // Elsewhere (including the code `teh`, which is not marked) the menu
+    // is unchanged.
+    for point in [Some(5), Some(23), None] {
+        assert_eq!(captions(&s.context_menu_entries_at(point)), plain);
+    }
+
+    // Choosing a suggestion replaces the word through spell_replace.
+    let e = s.context_menu_entries_at(Some(11)).remove(0);
+    s.run_command(e.command.as_deref().unwrap(), &e.args);
+    assert!(
+        s.doc
+            .view()
+            .buffer()
+            .text()
+            .starts_with("# this is the comment\n")
+    );
+    assert!(marks_until(&mut s, <[Region]>::is_empty).is_empty());
+
+    // A word without suggestions: a disabled row, then Add / Ignore, which
+    // go through add_word / ignore_word.
+    s.run_command("move_to", &json!({"to": "eof"}));
+    s.run_command("insert", &json!({"characters": "# zzyzx\n"}));
+    let marks = marks_until(&mut s, |m| !m.is_empty());
+    assert_eq!(marks.len(), 1);
+    let r = marks[0];
+    let entries = s.context_menu_entries_at(Some(r.begin() + 1));
+    assert_eq!(
+        captions(&entries)[..4],
+        ["No Suggestions", "Add to Dictionary", "Ignore", "-"]
+    );
+    assert!(!entries[0].enabled && entries[0].command.is_none());
+    let ignore = &entries[2];
+    s.run_command(ignore.command.as_deref().unwrap(), &ignore.args);
+    assert!(marks_until(&mut s, <[Region]>::is_empty).is_empty());
+    assert_eq!(captions(&s.context_menu_entries_at(Some(r.begin()))), plain);
+}

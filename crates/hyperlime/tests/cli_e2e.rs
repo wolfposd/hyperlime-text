@@ -20,7 +20,10 @@ fn forwards_to_the_running_instance_and_waits() {
     let data = t.path().join("data");
     let local = data.join("Local");
     std::fs::create_dir_all(&local).unwrap();
-    let work = t.path().join("work");
+    // Canonical: the client resolves relative paths against its current
+    // directory, which the OS reports symlink-free (`/var` is a symlink to
+    // `/private/var` on macOS).
+    let work = std::fs::canonicalize(t.path()).unwrap().join("work");
     std::fs::create_dir_all(work.join("dir")).unwrap();
     std::fs::write(work.join("a.txt"), "a\n").unwrap();
     let listener = UnixListener::bind(local.join("instance.sock")).unwrap();

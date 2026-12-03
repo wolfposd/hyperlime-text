@@ -17,14 +17,16 @@
 //! render their children. Supported entities: `&amp;` `&lt; &gt; &quot;`
 //! `&apos;` `&nbsp;` `&#NN;` `&#xNN;`.
 //!
-//! `<img src="...">` draws a PNG as a [`hl_ui::DrawCmd::Image`]: `src` is
+//! `<img src="...">` draws an image as a [`hl_ui::DrawCmd::Image`]: `src` is
 //! `res://Packages/...` (bytes from the embedder's
-//! [`set_resource_loader`]) or a `data:image/png;base64,...` URI. The `width`
-//! / `height` attributes (px or `%`) or the CSS `width` / `height` size it,
-//! a single dimension keeps the aspect ratio, and with neither the intrinsic
-//! size is used (times [`RenderOpts::scale`]; `name@2x.png` counts half).
-//! Images flow inline like an inline-block (they wrap, and `display: block`
-//! works). Unloadable images, and formats other than PNG, render nothing.
+//! [`set_resource_loader`]) or a `data:image/...;base64,...` URI. The format
+//! is sniffed from the bytes (PNG, JPEG, the first GIF frame, SVG); SVGs are
+//! rasterised at the size the layout gives them, at the display scale. The
+//! `width` / `height` attributes (px or `%`) or the CSS `width` / `height`
+//! size it, a single dimension keeps the aspect ratio, and with neither the
+//! intrinsic size is used (times [`RenderOpts::scale`]; `name@2x.png` counts
+//! half). Images flow inline like an inline-block (they wrap, and
+//! `display: block` works). Unloadable images render nothing.
 //!
 //! Default styles are Hyperlime's own (the docs do not fix values): blocks
 //! have no margin except `p`, headings, `pre` and lists (`0.5em 0`), lists

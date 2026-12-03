@@ -147,9 +147,17 @@ impl Shell {
         );
     }
 
-    /// The editor's context menu at `(x, y)`.
+    /// The editor's context menu at `(x, y)` (window px): the buffer
+    /// position there picks the spelling entries (a misspelled word under
+    /// the pointer, not at the caret).
     pub(super) fn editor_context_menu(&mut self, x: f32, y: f32) {
-        let entries = self.session.context_menu_entries();
+        let point = if self.over_editor(x, y) {
+            let (lx, ly) = self.local((x, y));
+            self.point_at(lx, ly)
+        } else {
+            None
+        };
+        let entries = self.session.context_menu_entries_at(point);
         self.open_menu(entries, x, y);
     }
 
@@ -684,7 +692,17 @@ mod tests {
     }
 
     fn fx() -> Fx {
+        fx_with(None)
+    }
+
+    /// The fixture, with `prefs` as the User Preferences.
+    fn fx_with(prefs: Option<serde_json::Value>) -> Fx {
         let t = tempfile::tempdir().unwrap();
+        if let Some(p) = prefs {
+            let dirs = DataDirs::at(t.path().join("data"));
+            std::fs::create_dir_all(dirs.user()).unwrap();
+            std::fs::write(dirs.user_preferences(), p.to_string()).unwrap();
+        }
         let root = std::fs::canonicalize(t.path()).unwrap().join("proj");
         std::fs::create_dir_all(root.join("sub")).unwrap();
         for (n, c) in [
@@ -750,6 +768,48 @@ mod tests {
             hl_keymap::Modifiers::NONE,
         );
         assert!(!f.s.overlay_visible());
+    }
+
+    #[test]
+    fn right_click_on_a_misspelled_word_offers_suggestions() {
+        use crate::spell::tests::{FAKE_PROVIDER, have_python};
+        if !have_python() {
+            return;
+        }
+        let mut f = fx_with(Some(json!({
+            "spell_check": true,
+            "spell_check_provider": ["python3", "-c", FAKE_PROVIDER],
+        })));
+        // "alpha" and "beta" are unknown to the fake provider.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while f.s.session.doc.plugin_regions_mapped("spell").len() < 2
+            && std::time::Instant::now() < end
+        {
+            f.s.session.update_spelling(0..2);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(f.s.session.doc.plugin_regions_mapped("spell").len(), 2);
+        f.s.ensure_frame();
+        let r = f.s.editor_rect().unwrap();
+        let line_h = frame::line_height(&f.s.frame.as_ref().unwrap().font, 1.0);
+        // Right click on "beta" (line 1, column 2) with the caret at 0.
+        let (x, y) = (r.x + 40.0 + 2.0 * 8.0, r.y + line_h * 1.5);
+        f.s.pointer_down(x, y, hl_ui::MouseButton::Right, hl_keymap::Modifiers::NONE);
+        f.s.pointer_up(x, y, hl_ui::MouseButton::Right, hl_keymap::Modifiers::NONE);
+        let rows = f.rows();
+        assert_eq!(
+            rows[..3],
+            ["No Suggestions", "Add to Dictionary", "Ignore"],
+            "{rows:?}"
+        );
+        assert_eq!(rows[3], "Cut");
+        f.choose("Ignore");
+        let ignored = f.s.session.doc.settings().unwrap().get("ignored_words");
+        assert_eq!(ignored, Some(json!(["beta"])));
+
+        // A right click away from a misspelling: the plain menu.
+        f.s.menu_command("context_menu", &json!({"x": r.x + 300.0, "y": y}));
+        assert_eq!(f.rows()[0], "Cut");
     }
 
     #[test]

@@ -22,6 +22,7 @@ impl Session {
     }
 
     fn resolve_menu(&mut self, name: &str, dynamic: &HashMap<&str, Vec<Entry>>) -> Vec<Entry> {
+        self.sync_git_flags();
         let mut menu = Menu::default();
         menu.add_packages(&self.packages, name, self.platform);
         for e in &menu.errors {
@@ -83,6 +84,15 @@ impl Session {
         self.resolve_menu("Context", &HashMap::new())
     }
 
+    /// The editor's context menu for a right click at buffer position
+    /// `point`: on a word marked misspelled, the spelling entries
+    /// ([`Session::spelling_menu_entries`]) come first.
+    pub fn context_menu_entries_at(&mut self, point: Option<usize>) -> Vec<Entry> {
+        let mut entries = point.map_or_else(Vec::new, |p| self.spelling_menu_entries(p));
+        entries.extend(self.context_menu_entries());
+        entries
+    }
+
     /// The context menu of tab `id`.
     pub fn tab_menu_entries(&self, id: DocId) -> Vec<Entry> {
         let Some(g) = self.window.group_of(id) else {
@@ -90,16 +100,20 @@ impl Session {
         };
         let sheets = &self.window.groups[g].sheets;
         let index = sheets.iter().position(|&s| s == id).unwrap_or(0);
-        let has_path = self.doc_ref(id).is_some_and(|d| d.path().is_some());
-        menu_model::tab_menu(
+        let path = self.doc_ref(id).and_then(|d| d.path());
+        let mut entries = menu_model::tab_menu(
             &self.shortcuts(),
             id,
             index,
             sheets.len(),
-            has_path,
+            path.is_some(),
             self.window.groups.len(),
             g,
-        )
+        );
+        if path.and_then(crate::git::find_repo).is_some() {
+            entries.extend(menu_model::git_tab_entries(id));
+        }
+        entries
     }
 
     /// The syntaxes a user can pick (Set Syntax), as `(name, argument)`

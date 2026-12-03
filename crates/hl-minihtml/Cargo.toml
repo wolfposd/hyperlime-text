@@ -14,3 +14,9 @@ hl-style.workspace = true
 hl-ui = { path = "../hl-ui" }
 hl-syntax = { path = "../hl-syntax" }
 png = "0.18"
+# Image formats of `<img>`: sniffed from the bytes, not the extension.
+gif = { version = "0.14", default-features = false, features = ["std"] }
+jpeg-decoder = { version = "0.3", default-features = false }
+resvg = { version = "0.50", default-features = false }
+tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
+usvg = { version = "0.50", default-features = false }

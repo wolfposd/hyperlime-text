@@ -1333,6 +1333,7 @@ fn view(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
                 max_width,
                 max_height,
                 navigate_token,
+                copy_link: None,
                 hide_token,
                 sel_at_show,
                 version,

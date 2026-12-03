@@ -1,0 +1,8 @@
+// Hyperlime's additions to the text-area context menu (shown only where
+// they apply: a file in a git work tree, a blame view).
+[
+    { "caption": "-", "id": "git" },
+    { "caption": "Git: Diff File", "command": "show_git_diff" },
+    { "caption": "Git: Blame File", "command": "show_git_blame" },
+    { "caption": "Git: Show Commit of Line", "command": "show_git_commit" }
+]

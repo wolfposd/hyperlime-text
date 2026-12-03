@@ -158,12 +158,13 @@ Each phase ends in something usable. Rough estimates assume 2–3 experienced en
 
 ### Phase 4 — Depth & polish (≈3 months)
 - Full sublime-syntax v2 (`branch_point`/`fail`, `extends`) passing the upstream **syntax test files** (`# <- scope` assertions). These make an excellent conformance suite.
-- Symbol index (goto definition/reference), git integration, spell check, vi mode (an open re-implementation of Vintage), distraction-free mode, `subl`-compatible CLI with `--wait` (use as `$EDITOR`).
+- Symbol index (goto definition/reference), git integration, spell check, distraction-free mode, `subl`-compatible CLI with `--wait` (use as `$EDITOR`). (vi mode moved to Phase 5: after go-live.)
 - Performance work: startup under 300 ms, typing latency under 8 ms, memory per buffer close to file size.
 - Platform packaging: signed/notarised `.app`, MSI/winget, AppImage/Flatpak/deb/rpm, auto-update (`self_update` or Sparkle/WinSparkle).
 
 ### Phase 5 — Beyond parity (ongoing)
 Built-in LSP and DAP, tree-sitter as an optional second highlighting backend, remote/SSH editing, collaborative editing (CRDT over the rope).
+- **Future work after go-live:** vi mode (an open re-implementation of Vintage), dropped from Phase 4 on 2026-12-03.
 
 ---
 
@@ -371,15 +372,15 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
   - done: `new_file_at`, `new_folder`, `rename_path`, `delete_file`, `delete_folder`, `open_containing_folder`, `open_dir`, `find_in_folder`, `copy_path`, `copy_file_name`, `open_url` (http/https/mailto only), `close_others_by_index`, `close_to_right_by_index`;
   - done: `trim_trailing_white_space_on_save` and `ensure_newline_at_eof_on_save`;
   - fixed: gutter icons of empty or undrawn regions were never shown;
-  - done: every command the default keymap names is now registered (a test enforces it): `find_under`, `find_under_prev`, `find_all_under`, `jump_back` / `jump_forward` (jumps: tab switches and caret moves of 10+ lines without an edit), `next_view_in_stack` / `prev_view_in_stack` (MRU walk), `paste_and_indent`, `paste_from_history`, `reopen_last_file`, `show_scope_name` (status message for now), `toggle_distraction_free` (full screen without sidebar, minimap, status bar), `wrap_lines` (width from `rulers`, then `wrap_width`, then 78);
+  - done: every command the default keymap names is now registered (a test enforces it): `find_under`, `find_under_prev`, `find_all_under`, `jump_back` / `jump_forward` (jumps: tab switches and caret moves of 10+ lines without an edit), `next_view_in_stack` / `prev_view_in_stack` (MRU walk), `paste_and_indent`, `paste_from_history`, `reopen_last_file`, `show_scope_name` (status message and popup), `toggle_distraction_free` (full screen without sidebar, minimap, status bar), `wrap_lines` (width from `rulers`, then `wrap_width`, then 78);
   - done: `detect_indentation` (command, and on open while the `detect_indentation` setting is on, the default): tabs vs spaces and the space width from the first 1000 lines;
   - done later: `reindent` (previous line's level, `increase_indent_pattern` / `decrease_indent_pattern`); distraction free mode hides the tab bars too;
-  - not yet: `show_scope_name` as a popup.
+  - done later: `show_scope_name` popup at the caret (the first caret's scope stack, one per line; the colour scheme's foreground and font style for it; a Copy link to the clipboard).
 - `HtmlSheet` and `<img>` (done):
   - `hl_ui::DrawCmd::Image` (decoded RGBA, `Arc<Image>`) drawn by `hl-render` with its own textured-quad pipeline, textures cached by pixel hash; `DrawCmd::translated` replaces the per-kind offset copies;
   - minihtml `<img>`: `res://Packages/...` (through a per-thread resource loader the session installs over the package set) and `data:image/png;base64,...`; width/height attributes or CSS, aspect ratio, intrinsic size times the render scale, `@2x`; an inline-block that wraps and can be a link;
   - `Window.new_html_sheet`, `sublime.HtmlSheet` (`set_contents`), `Sheet.set_name/group/close/...`, `TextSheet`, `window.sheets_in_group` & co.: an HTML sheet is a read-only scratch `Document` (so tabs, groups, close and drag need no new model) with the markup attached; the group overlays a scrollable `HtmlSheetView` page; `subl:cmd {args}` links run commands;
-  - not yet: JPEG/GIF/SVG images (PNG only); `DrawCmd::Texture` (theme nine-patches) is still not drawn; keyboard scrolling and text selection in an HTML sheet; `Window.selected_sheets` / multi-select; `promote_sheet`; images are not scaled by CSS px lengths (only intrinsic size and the `width`/`height` attributes follow the DPI scale); `ImageSheet` is not produced.
+  - done: JPEG/GIF/SVG images, sniffed by content (magic bytes / `<svg` markup), not by extension or media type: `jpeg-decoder`, `gif` (first frame) and `usvg`+`resvg`+`tiny-skia`, the SVG rasterised at the used size in device px; not yet: `DrawCmd::Texture` (theme nine-patches) is still not drawn; keyboard scrolling and text selection in an HTML sheet; `Window.selected_sheets` / multi-select; `promote_sheet`; images are not scaled by CSS px lengths (only intrinsic size and the `width`/`height` attributes follow the DPI scale); `ImageSheet` is not produced.
 - INLINE phantoms (done): `hl_view::Gap`s, blank columns spliced into the displayed line as a `Piece::Gap` beside fold markers, so frames, wrapping, carets, selections, clicks and `text_to_layout` all shift past them; the document sizes each gap from the rendered content in no-break-space cells and the box is drawn over it, centred on the row; a caret at the phantom's point is drawn before it. Content taller than a line makes the row taller (the box starts at the row's top; BELOW boxes stack after it).
 - Package compatibility suite (done): `plugin_host/compat`, run with `cd crates/hyperlime/plugin_host && python3 -m compat --out DIR` (needs the network; the module docstring and CONTRIBUTING.md describe it).
   - Package Control 4.2.8, LSP 4070-2.16.0, GitGutter 1.11.15, SublimeLinter 4.30.0, Emmet 2.4.5, A File Icon 4.0.1 and Terminus 0.3.37 are pinned by commit in `compat/manifest.json` (libraries by SHA-256) and downloaded at run time, never vendored. Each runs in its own interpreter against the fake editor: load errors, commands, listeners, every host -> editor API call, smoke actions (command queries, view/window events, completions, command hooks, a few commands, unload). The called methods are compared with the `"ns.method"` literals of `plugins/api.rs`, so the report names the real-editor gaps per package.
@@ -444,7 +445,8 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
 - Gutter: added, modified and removed-line marks at the gutter's edge (`mini_diff`), colours from the scheme's `line_diff_added` / `line_diff_modified` / `line_diff_deleted` globals.
 - Sidebar: letter badges (M, A, U, D, R, C) and a dot on folders holding changes, git-ignored entries dimmed (`show_git_status`); theme attributes `vcs_*`.
 - Status bar: the branch (short commit when detached), first of the entries.
-- Not yet: staging / blame / diff views; badges in the OPEN FILES section.
+- Diff and blame views (palette "Git: …", editor and tab context menus, shown only for files in a work tree): Diff File / Diff All (`git diff` against the gutter's base, read-only `Diff` scratch tab), Blame File (short commit, author, date, line in fixed columns; the file as saved, the tab name says so when the buffer is dirty), Show Commit of Line in a blame view (`git show`). Git runs on its own thread; errors and empty results are status messages.
+- Not yet: staging; badges in the OPEN FILES section.
 
 **Wave G5: `subl`-compatible command line (done)**
 - `crate::instance`: one app per data folder listens on a local endpoint in `Local` (a Unix socket, mode 0600; on Windows TCP on 127.0.0.1 with a random token in `instance.json`). A later `hyperlime ARGS` sends a JSON request there and exits; with `--wait` it blocks until every tab it opened (or its window) is closed, so it works as `$EDITOR`. Without an instance it becomes the app (with `--wait` it starts the app as a separate process and then waits).
@@ -456,7 +458,8 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
 - No checker or dictionaries in Hyperlime: a spell check *provider* is a separately downloaded program, named by `spell_check_provider`, speaking newline-delimited JSON on stdio (the plugin host's message shape): `initialize` (dictionaries, added words), `check` (batches of words, answered with the misspelled ones), `suggest`, `add_word`. Documented with a minimal example in `docs/spell-check-provider.md`.
 - `crate::spell`: the provider client on a worker thread, a per-window verdict cache (each word asked once), word extraction (letters with inner apostrophes; no digits, underscores, camelCase or all-caps).
 - `session/spell.rs`: words of the visible lines in `spelling_selector` scopes (scopes from the highlight worker), minus `added_words` / `ignored_words`, marked with squiggly underlines (region key `spell`, scope `region.redish invalid.illegal.spelling`); `next_misspelling` / `prev_misspelling` (whole document), `spell_suggestions` (quick panel: replacements, Add to dictionary, Ignore), `add_word` (User Preferences), `ignore_word` (view). F6, Ctrl+F6, Ctrl+Shift+F6 and palette entries, Sublime's settings.
-- Not yet: a provider addon itself (by design, separate); suggestions in the context menu on a misspelled word.
+- Editor context menu: a right click on a marked word (the clicked position, not the caret) starts the menu with up to 5 suggestions (`spell_replace`), Add to Dictionary (`add_word`), Ignore (`ignore_word`), a separator; asked synchronously on the click with a 500 ms wait (no answer: a disabled "No Suggestions" row).
+- Not yet: a provider addon itself (by design, separate).
 
 **Wave G7: performance pass (done for the editor core)**
 - Measuring: `HL_LOG=1` logs start-up phase timings; `cargo test --release -p hyperlime bench_ -- --ignored --nocapture` runs the typing (1k / 50k-line Rust file, keystroke + frame and until recoloured, p50 / p99 / max; `HL_BENCH_TRACE=1` lists slow keys) and memory-per-buffer benchmarks. They use fake font metrics: GPU shaping and drawing are not included and still need measuring on real hardware.

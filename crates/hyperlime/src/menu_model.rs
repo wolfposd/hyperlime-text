@@ -266,6 +266,17 @@ pub fn tab_menu(
     entries
 }
 
+/// The git entries appended to the context menu of tab `id` when its file
+/// is in a git work tree: a separator, Diff File and Blame File.
+pub fn git_tab_entries(id: DocId) -> Vec<Entry> {
+    let by_id = json!({ "id": id });
+    vec![
+        Entry::separator(),
+        Entry::item("Git: Diff File", "show_git_diff", by_id.clone()),
+        Entry::item("Git: Blame File", "show_git_blame", by_id),
+    ]
+}
+
 /// The sidebar context menu for `target`: a folder (`is_dir`) or a file;
 /// `is_root` for a top-level folder, which cannot be renamed or deleted
 /// from here.

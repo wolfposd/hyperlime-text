@@ -3,7 +3,9 @@
 //! the misspelled words of the visible lines with squiggly underlines (the
 //! region key `"spell"`), and carries out the spelling commands:
 //! `next_misspelling`, `prev_misspelling`, `spell_suggestions` (a quick
-//! panel of replacements), `add_word` and `ignore_word`.
+//! panel of replacements), `add_word` and `ignore_word`. A right click on
+//! a marked word puts the same choices at the top of the editor's context
+//! menu ([`Session::spelling_menu_entries`]).
 //!
 //! Settings (Sublime's names): `spell_check` (per view, default off),
 //! `dictionary` (passed to the provider, `Packages/...` resolved to a
@@ -19,6 +21,7 @@ use serde_json::{Value, json};
 
 use super::Session;
 use crate::frame::region_flags as rf;
+use crate::menu_model::Entry;
 use crate::spell::{self, SpellChecker};
 use crate::window::DocId;
 
@@ -27,6 +30,15 @@ pub const SPELL_KEY: &str = "spell";
 
 /// How long marking the visible lines waits for their scopes.
 const SCOPES_TIMEOUT: Duration = Duration::from_millis(30);
+
+/// How long the context menu waits for the provider's suggestions. The
+/// menu is built synchronously on the right click (as `spell_suggestions`
+/// does, with a shorter wait): a local provider answers in a few ms, and a
+/// slow one leaves the menu without suggestions (Add / Ignore still work)
+/// rather than holding the click up.
+const MENU_SUGGEST_TIMEOUT: Duration = Duration::from_millis(500);
+/// Suggestions shown in the context menu.
+const MENU_SUGGESTIONS: usize = 5;
 
 /// The window's spelling state.
 #[derive(Debug, Default)]
@@ -213,6 +225,52 @@ impl Session {
             .filter(|(_, w)| checker.verdict(w) == Some(false))
             .map(|(r, _)| *r)
             .collect()
+    }
+
+    /// The spelling entries the editor's context menu starts with when
+    /// `point` (the right-clicked position, not the caret) is in a word
+    /// marked misspelled: the provider's suggestions (each runs
+    /// `spell_replace` on that word), "Add to Dictionary" (`add_word`),
+    /// "Ignore" (`ignore_word`) and a separator. Empty anywhere else.
+    pub fn spelling_menu_entries(&mut self, point: usize) -> Vec<Entry> {
+        let Some(r) = self
+            .doc
+            .plugin_regions_mapped(SPELL_KEY)
+            .into_iter()
+            .find(|r| !r.is_empty() && r.begin() <= point && point <= r.end())
+        else {
+            return Vec::new();
+        };
+        let Some(checker) = self.spell.checker.as_ref() else {
+            return Vec::new();
+        };
+        let word = self.doc.view().buffer().substr(r);
+        let suggestions = checker.suggest(&word, MENU_SUGGESTIONS, MENU_SUGGEST_TIMEOUT);
+        let (a, b) = (r.begin(), r.end());
+        let mut out: Vec<Entry> = suggestions
+            .iter()
+            .map(|s| Entry::item(s, "spell_replace", json!({"a": a, "b": b, "text": s})))
+            .collect();
+        if out.is_empty() {
+            out.push(Entry {
+                caption: "No Suggestions".into(),
+                enabled: false,
+                args: Value::Null,
+                ..Entry::default()
+            });
+        }
+        out.push(Entry::item(
+            "Add to Dictionary",
+            "add_word",
+            json!({ "word": word }),
+        ));
+        out.push(Entry::item(
+            "Ignore",
+            "ignore_word",
+            json!({ "word": word }),
+        ));
+        out.push(Entry::separator());
+        out
     }
 
     /// Carries out a spelling command; false if `name` is none.

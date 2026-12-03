@@ -25,5 +25,9 @@
 	{ "caption": "Project: Edit Project", "command": "edit_project" },
 	{ "caption": "Preferences: Settings", "command": "edit_settings", "args": {"base_file": "${packages}/Default/Preferences.sublime-settings", "user_file": "${packages}/User/Preferences.sublime-settings"} },
 	{ "caption": "Preferences: Select UI Theme", "command": "select_ui_theme" },
-	{ "caption": "Preferences: Select Color Scheme", "command": "select_color_scheme" }
+	{ "caption": "Preferences: Select Color Scheme", "command": "select_color_scheme" },
+	{ "caption": "Git: Diff File", "command": "show_git_diff" },
+	{ "caption": "Git: Diff All", "command": "show_git_diff_all" },
+	{ "caption": "Git: Blame File", "command": "show_git_blame" },
+	{ "caption": "Git: Show Commit of Line", "command": "show_git_commit" }
 ]

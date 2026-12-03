@@ -127,6 +127,10 @@ pub struct PluginPopup {
     pub max_height: f32,
     /// The `callback` token for `on_navigate(href)`, if any.
     pub navigate_token: Option<u64>,
+    /// A built-in link action for popups Hyperlime itself shows (no plugin
+    /// `on_navigate` token): a click on a link with href `.0` copies `.1`
+    /// to the clipboard (the `show_scope_name` popup's "Copy").
+    pub copy_link: Option<(String, String)>,
     /// The `callback` token for `on_hide()`, if any (fires once, on hide).
     pub hide_token: Option<u64>,
     /// The selection when the popup was shown (hide on change unless

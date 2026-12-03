@@ -88,6 +88,10 @@ pub fn register(set: &mut PackageSet) {
                 "Hyperlime.sublime-commands",
                 include_bytes!("../assets/Hyperlime/Hyperlime.sublime-commands"),
             ),
+            (
+                "Context.sublime-menu",
+                include_bytes!("../assets/Hyperlime/Context.sublime-menu"),
+            ),
         ],
     );
     set.add_embedded("Hyperlime Snippets", hl_snippets::builtin_files());

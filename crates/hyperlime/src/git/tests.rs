@@ -153,3 +153,99 @@ fn line_marks() {
         vec![(1, DiffMark::DeletedBelow)]
     );
 }
+
+#[test]
+fn blame_porcelain_parses_and_formats_in_columns() {
+    let c1 = "a".repeat(40);
+    let zero = "0".repeat(40);
+    let out = format!(
+        "{c1} 1 1 2\nauthor Ada Lovelace\nauthor-mail <a@a>\nauthor-time 1700000000\n\
+         author-tz +0100\nsummary first\nfilename f.txt\n\tone\n\
+         {c1} 2 2\nauthor Ada Lovelace\nauthor-time 1700000000\nauthor-tz -1200\n\
+         filename f.txt\n\ttwo words\n\
+         {zero} 3 3 1\nauthor Not Committed Yet\nauthor-time 0\nauthor-tz +0000\n\
+         filename f.txt\n\t\n"
+    );
+    let lines = parse_blame(&out);
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0].commit, c1);
+    assert_eq!(lines[0].author, "Ada Lovelace");
+    // 2023-11-14 22:13:20 UTC, in the author's zone.
+    assert_eq!(lines[0].date, "2023-11-14");
+    assert_eq!(lines[1].date, "2023-11-14");
+    assert_eq!(lines[1].text, "two words");
+    assert_eq!(lines[2].date, "1970-01-01");
+    assert_eq!(lines[2].text, "");
+    let text = format_blame(&lines);
+    let rows: Vec<&str> = text.lines().collect();
+    assert_eq!(rows[0], "aaaaaaaa  Ada Lovelace       2023-11-14  one");
+    assert_eq!(rows[2], "00000000  Not Committed Yet  1970-01-01  ");
+    // Fixed columns: the text starts at the same place on every line.
+    let at = rows[0].find("one").unwrap();
+    assert_eq!(rows[1].find("two").unwrap(), at);
+    assert_eq!(blame_line_commit(rows[0]), Some("aaaaaaaa"));
+    assert_eq!(blame_line_commit(rows[2]), None, "not committed");
+    assert_eq!(blame_line_commit("diff --git"), None);
+    assert_eq!(ymd(1_700_000_000 + 2 * 3600), "2023-11-15");
+    assert_eq!(ymd(951_782_400), "2000-02-29");
+    assert_eq!(ymd(-86_400), "1969-12-31");
+    assert_eq!(tz_seconds("+0530"), 5 * 3600 + 30 * 60);
+    assert_eq!(tz_seconds("-0800"), -8 * 3600);
+}
+
+#[test]
+fn diff_blame_and_show_from_git() {
+    if !have_git() {
+        eprintln!("git not found; skipping");
+        return;
+    }
+    let (_t, root) = repo();
+    let a = root.join("a.txt");
+    assert_eq!(
+        diff_text("git", &root, Some(&a), DiffTarget::Index).unwrap(),
+        "",
+        "unchanged"
+    );
+    std::fs::write(&a, "one\nTWO\nthree\n").unwrap();
+    std::fs::write(root.join("sub/b.txt"), "B\n").unwrap();
+    let d = diff_text("git", &root, Some(&a), DiffTarget::Index).unwrap();
+    assert!(d.contains("--- a/a.txt\n+++ b/a.txt\n"), "{d}");
+    assert!(d.contains("-two\n+TWO\n"), "{d}");
+    assert!(!d.contains("b.txt"), "only the file");
+    // Staged: no diff against the index, still one against HEAD.
+    git(&root, &["add", "a.txt"]);
+    assert_eq!(
+        diff_text("git", &root, Some(&a), DiffTarget::Index).unwrap(),
+        ""
+    );
+    assert!(
+        diff_text("git", &root, Some(&a), DiffTarget::Head)
+            .unwrap()
+            .contains("+TWO")
+    );
+    let all = diff_text("git", &root, None, DiffTarget::Head).unwrap();
+    assert!(
+        all.contains("a/a.txt") && all.contains("a/sub/b.txt"),
+        "{all}"
+    );
+
+    let b = blame("git", &root, &a).unwrap();
+    assert_eq!(b.len(), 3);
+    assert_eq!(b[0].author, "t");
+    assert_eq!(b[0].text, "one");
+    assert!(b[0].date.len() == 10 && b[0].date.starts_with("20"));
+    assert!(b[1].commit.bytes().all(|c| c == b'0'), "TWO is uncommitted");
+    assert_eq!(b[1].text, "TWO");
+    let view = format_blame(&b);
+    let first = view.lines().next().unwrap();
+    let commit = blame_line_commit(first).unwrap();
+    assert!(b[0].commit.starts_with(commit));
+    let shown = show_commit("git", &root, commit).unwrap();
+    assert!(shown.contains("init") && shown.contains("+one"), "{shown}");
+
+    // Errors are messages: a missing binary, a path outside, a bad commit.
+    let e = diff_text("/no/such/git", &root, None, DiffTarget::Index).unwrap_err();
+    assert!(e.starts_with("Git: cannot run"), "{e}");
+    assert!(blame("git", &root, Path::new("/elsewhere/x")).is_err());
+    assert!(show_commit("git", &root, "deadbeefdead").is_err());
+}

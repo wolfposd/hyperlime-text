@@ -20,7 +20,7 @@ use crate::window::DocId;
 /// Rows per section of the definitions popup.
 const MAX_HOVER_ROWS: usize = 10;
 
-fn escape_html(s: &str) -> String {
+pub(crate) fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -286,10 +286,17 @@ impl Session {
                 .and_then(|d| self.doc_ref(d))
                 .map_or_else(String::new, |d| d.name());
         }
+        // The folders are canonical; a document opened through a symlinked
+        // path (`/var` -> `/private/var` on macOS) is not.
+        let canonical = super::canon(path);
         self.window
             .folders
             .iter()
-            .find_map(|f| path.strip_prefix(f).ok())
+            .find_map(|f| {
+                path.strip_prefix(f)
+                    .or_else(|_| canonical.strip_prefix(f))
+                    .ok()
+            })
             .map_or_else(
                 || path.to_string_lossy().into_owned(),
                 |r| r.to_string_lossy().into_owned(),
@@ -364,6 +371,7 @@ impl Session {
             max_width: 480.0,
             max_height: 320.0,
             navigate_token: None,
+            copy_link: None,
             hide_token: None,
             sel_at_show,
             version: 0,
@@ -375,6 +383,19 @@ impl Session {
     /// A link click in the definitions popup: `hl-loc:N` opens the location
     /// and hides the popup. False for other links (a plugin's popup).
     pub fn hover_navigate(&mut self, href: &str) -> bool {
+        // A built-in popup's copy link (`show_scope_name`'s "Copy").
+        if let Some(text) = self
+            .doc
+            .plugin_popup()
+            .and_then(|p| p.copy_link.as_ref())
+            .filter(|(h, _)| h == href)
+            .map(|(_, t)| t.clone())
+        {
+            self.clipboard_set(text);
+            self.doc.hide_plugin_popup();
+            self.messages.push("Copied scope to the clipboard".into());
+            return true;
+        }
         let Some(i) = href
             .strip_prefix("hl-loc:")
             .and_then(|n| n.parse::<usize>().ok())
@@ -487,6 +508,20 @@ mod tests {
             .find(|(n, _)| n == "show_locations")
             .expect("a quick panel of locations");
         args["locations"].as_array().unwrap().clone()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn display_path_is_folder_relative_through_a_symlink() {
+        let f = fx(None);
+        // The folder is canonical; the same file named through a symlink
+        // to it is still shown relative to the folder.
+        let link = f.root.parent().unwrap().join("link");
+        std::os::unix::fs::symlink(&f.root, &link).unwrap();
+        assert_eq!(f.s.display_path(&f.root.join("b.rs"), None), "b.rs");
+        assert_eq!(f.s.display_path(&link.join("b.rs"), None), "b.rs");
+        let outside = f.root.parent().unwrap().join("data");
+        assert!(f.s.display_path(&outside, None).ends_with("data"));
     }
 
     #[test]

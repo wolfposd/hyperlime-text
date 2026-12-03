@@ -49,7 +49,9 @@ struct Fx {
 
 fn fx(text: &str) -> Fx {
     let t = tempfile::tempdir().unwrap();
-    let root = t.path().join("proj");
+    // Canonical (`/var` is a symlink to `/private/var` on macOS), like the
+    // folders and the project index.
+    let root = std::fs::canonicalize(t.path()).unwrap().join("proj");
     std::fs::create_dir_all(&root).unwrap();
     let file = root.join("a.txt");
     std::fs::write(&file, text).unwrap();
@@ -1641,7 +1643,9 @@ fn watcher_reports_post_save_even_when_the_save_edited_the_buffer() {
 /// (palette, menus) sees it too.
 fn fx_pkg(text: &str, pkg: &str, files: &[(&str, &str)]) -> Fx {
     let t = tempfile::tempdir().unwrap();
-    let root = t.path().join("proj");
+    // Canonical (`/var` is a symlink to `/private/var` on macOS), like the
+    // folders and the project index.
+    let root = std::fs::canonicalize(t.path()).unwrap().join("proj");
     std::fs::create_dir_all(&root).unwrap();
     let file = root.join("a.txt");
     std::fs::write(&file, text).unwrap();
@@ -1885,7 +1889,9 @@ class Hooks(sublime_plugin.EventListener):
 /// Like [`fx`], but the opened file has another name (its syntax follows).
 fn fx_as(name: &str, text: &str) -> Fx {
     let t = tempfile::tempdir().unwrap();
-    let root = t.path().join("proj");
+    // Canonical (`/var` is a symlink to `/private/var` on macOS), like the
+    // folders and the project index.
+    let root = std::fs::canonicalize(t.path()).unwrap().join("proj");
     std::fs::create_dir_all(&root).unwrap();
     let file = root.join(name);
     std::fs::write(&file, text).unwrap();

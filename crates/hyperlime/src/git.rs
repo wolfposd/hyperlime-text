@@ -20,6 +20,10 @@
 //! * Line marks come from a line diff of the base and the current text
 //!   ([`diff_marks`], the `similar` crate with a time limit so a huge file
 //!   never blocks the frame).
+//! * The diff and blame views show Git's own output: `git diff` against
+//!   the same base (files as saved, not unsaved edits), `git blame
+//!   --line-porcelain` laid out in columns ([`format_blame`]) and `git
+//!   show`. They run on a thread of their own (`session/vcs.rs`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -306,6 +310,191 @@ pub fn diff_marks(base: &str, current: &str, deadline: Duration) -> Vec<(usize, 
     });
     out.dedup_by_key(|(l, _)| *l);
     out
+}
+
+// ---- diff and blame views ------------------------------------------------
+
+/// Runs `git -C root args…` and returns its standard output, or a message
+/// for the status bar: Git missing, or Git's own first error line.
+fn run_text(git: &str, root: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(git)
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .stdin(Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| format!("Git: cannot run `{git}` ({e}); see the git_binary setting"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = err
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("failed");
+        return Err(format!("Git: {line}"));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"))
+}
+
+/// `path` relative to work tree `root`, with `/` separators.
+fn rel_path(root: &Path, path: &Path) -> Result<String, String> {
+    path.strip_prefix(root)
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+        .map_err(|_| format!("Git: {} is outside {}", path.display(), root.display()))
+}
+
+/// The unified diff (`git diff`) of the work tree against `target` (the
+/// same base as the gutter marks): of file `path` only, or of the whole
+/// work tree `root` without it. Files on disk are compared, not unsaved
+/// edits. Empty when nothing changed.
+pub fn diff_text(
+    git: &str,
+    root: &Path,
+    path: Option<&Path>,
+    target: DiffTarget,
+) -> Result<String, String> {
+    let rel = path.map(|p| rel_path(root, p)).transpose()?;
+    let mut args = vec!["diff", "--no-color", "--no-ext-diff"];
+    if target == DiffTarget::Head {
+        args.push("HEAD");
+    }
+    if let Some(rel) = &rel {
+        args.push("--");
+        args.push(rel);
+    }
+    run_text(git, root, &args)
+}
+
+/// `git show <commit>`: the commit's message and patch.
+pub fn show_commit(git: &str, root: &Path, commit: &str) -> Result<String, String> {
+    run_text(
+        git,
+        root,
+        &["show", "--no-color", "--no-ext-diff", commit, "--"],
+    )
+}
+
+/// One line of `git blame` output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlameLine {
+    /// The full commit id (all zeros: not committed yet).
+    pub commit: String,
+    /// The author's name.
+    pub author: String,
+    /// The author date as `YYYY-MM-DD` in the author's time zone.
+    pub date: String,
+    /// The line's text.
+    pub text: String,
+}
+
+/// How many hex digits of a commit id the blame view shows.
+pub const SHORT_HASH: usize = 8;
+
+/// `git blame` of file `path` as saved on disk (unsaved edits are not
+/// blamed), parsed.
+pub fn blame(git: &str, root: &Path, path: &Path) -> Result<Vec<BlameLine>, String> {
+    let rel = rel_path(root, path)?;
+    let out = run_text(git, root, &["blame", "--line-porcelain", "--", &rel])?;
+    Ok(parse_blame(&out))
+}
+
+/// Parses `git blame --line-porcelain` output: per line a header
+/// `<commit> <orig line> <final line> [<group size>]`, `key value` lines
+/// (`author`, `author-time`, `author-tz`, …) and the text after a tab.
+pub fn parse_blame(out: &str) -> Vec<BlameLine> {
+    let mut lines = Vec::new();
+    let mut commit = String::new();
+    let mut author = String::new();
+    let mut time: Option<i64> = None;
+    let mut tz = 0i64;
+    for l in out.lines() {
+        if let Some(text) = l.strip_prefix('\t') {
+            lines.push(BlameLine {
+                commit: std::mem::take(&mut commit),
+                author: std::mem::take(&mut author),
+                date: time.take().map(|t| ymd(t + tz)).unwrap_or_default(),
+                text: text.to_owned(),
+            });
+            tz = 0;
+        } else if commit.is_empty() {
+            let id = l.split(' ').next().unwrap_or("");
+            if id.len() >= 40 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                commit = id.to_owned();
+            }
+        } else if let Some(a) = l.strip_prefix("author ") {
+            author = a.to_owned();
+        } else if let Some(t) = l.strip_prefix("author-time ") {
+            time = t.trim().parse().ok();
+        } else if let Some(z) = l.strip_prefix("author-tz ") {
+            tz = tz_seconds(z.trim());
+        }
+    }
+    lines
+}
+
+/// `+hhmm` / `-hhmm` as seconds east of UTC (0 if malformed).
+fn tz_seconds(z: &str) -> i64 {
+    let (sign, digits) = match z.as_bytes().first() {
+        Some(b'-') => (-1, &z[1..]),
+        Some(b'+') => (1, &z[1..]),
+        _ => (1, z),
+    };
+    match (digits.get(..2), digits.get(2..4)) {
+        (Some(h), Some(m)) => match (h.parse::<i64>(), m.parse::<i64>()) {
+            (Ok(h), Ok(m)) => sign * (h * 3600 + m * 60),
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// The calendar date (`YYYY-MM-DD`) of Unix time `secs` (proleptic
+/// Gregorian; the usual days-to-civil arithmetic).
+fn ymd(secs: i64) -> String {
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// The longest author name the blame view shows (longer ones are cut).
+const MAX_AUTHOR: usize = 24;
+
+/// The blame view's text: per line the short commit, the author, the date
+/// and the line, in fixed-width columns. Line *n* of the view is line *n*
+/// of the file.
+pub fn format_blame(lines: &[BlameLine]) -> String {
+    let author_w = lines
+        .iter()
+        .map(|l| l.author.chars().count().min(MAX_AUTHOR))
+        .max()
+        .unwrap_or(0);
+    let mut out = String::new();
+    for l in lines {
+        let hash: String = l.commit.chars().take(SHORT_HASH).collect();
+        let author: String = l.author.chars().take(MAX_AUTHOR).collect();
+        let pad = author_w - author.chars().count();
+        out.push_str(&format!(
+            "{hash:<SHORT_HASH$}  {author}{:pad$}  {:<10}  {}\n",
+            "", l.date, l.text
+        ));
+    }
+    out
+}
+
+/// The commit a blame view line names (its first column), or `None` for
+/// a line that is not committed yet or is no blame line.
+pub fn blame_line_commit(line: &str) -> Option<&str> {
+    let id = line.split(' ').next()?;
+    (id.len() >= 7 && id.bytes().all(|b| b.is_ascii_hexdigit()) && !id.bytes().all(|b| b == b'0'))
+        .then_some(id)
 }
 
 #[cfg(test)]

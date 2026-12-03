@@ -87,9 +87,10 @@ pub fn render(src: &str, opts: &RenderOpts, m: &mut dyn TextMeasure) -> Layout {
 /// Gives every loaded `<img>` its used size (CSS, then the attributes, then
 /// the intrinsic size; one given dimension keeps the aspect ratio) and makes
 /// it a sized box: inline images become inline-blocks so they wrap and
-/// align like boxes.
+/// align like boxes. SVGs are rasterised here, at exactly the used size in
+/// device px (the display scale is already folded into it).
 fn size_images(node: &mut SNode, opts: &RenderOpts) {
-    if let Some(img) = &node.img {
+    if let Some(mut img) = node.img.take() {
         let attr = |a: &Option<String>| -> Option<f32> {
             let a = a.as_deref()?.trim();
             if let Some(p) = a.strip_suffix('%') {
@@ -103,21 +104,35 @@ fn size_images(node: &mut SNode, opts: &RenderOpts) {
                 .ok()?;
             Some(n * opts.scale)
         };
-        let s = &mut node.style;
-        let w = s.width.or_else(|| attr(&img.attr_width));
-        let h = s.height.or_else(|| attr(&img.attr_height));
         let k = opts.scale * img.density;
-        let (iw, ih) = (img.image.width as f32 * k, img.image.height as f32 * k);
+        let (iw, ih) = img.image.intrinsic_size();
+        let (iw, ih) = (iw * k, ih * k);
+        let w = node.style.width.or_else(|| attr(&img.attr_width));
+        let h = node.style.height.or_else(|| attr(&img.attr_height));
         let (w, h) = match (w, h) {
             (Some(w), Some(h)) => (w, h),
             (Some(w), None) => (w, w * ih / iw),
             (None, Some(h)) => (h * iw / ih, h),
             (None, None) => (iw, ih),
         };
-        s.width = Some(w.max(0.0));
-        s.height = Some(h.max(0.0));
-        if s.display == Display::Inline {
-            s.display = Display::InlineBlock;
+        let svg = match &img.image {
+            crate::images::ImageSource::Svg(s) => Some(s.clone()),
+            crate::images::ImageSource::Pixels(_) => None,
+        };
+        let raster = svg.as_ref().and_then(|s| s.rasterize(w, h));
+        // An SVG that will not rasterise renders nothing (like any other
+        // undecodable image).
+        if svg.is_none() || raster.is_some() {
+            if let Some(px) = raster {
+                img.image = crate::images::ImageSource::Pixels(std::sync::Arc::new(px));
+                img.density = 1.0; // already rasterised at the used size
+            }
+            node.style.width = Some(w.max(0.0));
+            node.style.height = Some(h.max(0.0));
+            if node.style.display == Display::Inline {
+                node.style.display = Display::InlineBlock;
+            }
+            node.img = Some(img);
         }
     }
     for c in &mut node.children {
@@ -300,10 +315,12 @@ fn layout_node(
         });
     }
     push_borders(s, box_x, box_y, box_w, box_h, out);
-    if let Some(img) = &node.img {
+    if let Some(img) = &node.img
+        && let Some(pixels) = img.image.pixels()
+    {
         out.push(DrawCmd::Image {
             rect: Rect::new(cx, cy, cw, content_h),
-            image: img.image.clone(),
+            image: pixels.clone(),
             opacity: 1.0,
         });
     }
@@ -1209,6 +1226,39 @@ mod tests {
         );
         assert_eq!(l.link_at(Point::new(8.0, 8.0)), Some("subl:go"));
         assert_eq!(l.link_at(Point::new(40.0, 8.0)), None);
+    }
+
+    #[test]
+    fn svg_img_rasterizes_at_the_used_size() {
+        use crate::images::tests::{TINY_SVG, base64_encode};
+        let uri = format!(
+            "data:image/svg+xml;base64,{}",
+            base64_encode(TINY_SVG.as_bytes())
+        );
+        // Intrinsic size 10x6 at scale 1.
+        let l = render_str(&format!("<img src=\"{uri}\">"), 320.0);
+        let im = images(&l);
+        assert_eq!(im.len(), 1);
+        assert_eq!((im[0].0.w, im[0].0.h, im[0].1), (10.0, 6.0, 10));
+        // A CSS size rasterises at exactly that size in device px.
+        let l = render_str(
+            &format!("<img src=\"{uri}\" style=\"width: 40px; height: 12px\">"),
+            320.0,
+        );
+        let im = images(&l);
+        assert_eq!((im[0].0.w, im[0].0.h, im[0].1), (40.0, 12.0, 40));
+        // One attribute dimension keeps the aspect ratio (10x6 -> 20x12).
+        let l = render_str(&format!("<img src=\"{uri}\" width=\"20\">"), 320.0);
+        let im = images(&l);
+        assert_eq!((im[0].0.w, im[0].0.h, im[0].1), (20.0, 12.0, 20));
+        // The display scale doubles the intrinsic size and the raster.
+        let opts = RenderOpts {
+            scale: 2.0,
+            ..RenderOpts::default()
+        };
+        let l = render(&format!("<img src=\"{uri}\">"), &opts, &mut MonoMeasure);
+        let im = images(&l);
+        assert_eq!((im[0].0.w, im[0].0.h, im[0].1), (20.0, 12.0, 20));
     }
 
     #[test]

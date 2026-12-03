@@ -6604,7 +6604,9 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
     #[test]
     fn sidebar_shows_git_badges() {
         let mut f = fx(&[("a.txt", "a\n"), ("b.txt", "b\n")], true);
-        let root = f.t.path().join("proj");
+        // Repositories are keyed by their canonical root (`/var` is a
+        // symlink to `/private/var` on macOS).
+        let root = std::fs::canonicalize(f.t.path().join("proj")).unwrap();
         let git = |args: &[&str]| {
             std::process::Command::new("git")
                 .arg("-C")
@@ -6653,10 +6655,12 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
         assert!(git(&["add", "-A"]) && git(&["commit", "-qm", "two"]));
         let v = f.s.session.vcs_version();
         f.s.session.refresh_vcs();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while f.s.session.vcs_version() == v && std::time::Instant::now() < end {
             f.s.poll_background();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        assert!(f.s.session.repo_state(&root).is_some());
         f.s.paint();
         assert!(!attrs_of(&f, "b.txt").iter().any(|a| a.starts_with("vcs_")));
     }
