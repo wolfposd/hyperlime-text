@@ -445,6 +445,12 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
 - Status bar: the branch (short commit when detached), first of the entries.
 - Not yet: staging / blame / diff views; badges in the OPEN FILES section.
 
+**Wave G5: `subl`-compatible command line (done)**
+- `crate::instance`: one app per data folder listens on a local endpoint in `Local` (a Unix socket, mode 0600; on Windows TCP on 127.0.0.1 with a random token in `instance.json`). A later `hyperlime ARGS` sends a JSON request there and exits; with `--wait` it blocks until every tab it opened (or its window) is closed, so it works as `$EDITOR`. Without an instance it becomes the app (with `--wait` it starts the app as a separate process and then waits).
+- Options: `-n` / `--new-window`, `-a` / `--add`, `-w` / `--wait`, `-b` / `--background`, `--project`, `--command 'name {args}'`, `-` (stdin into a new tab), `FILE:LINE[:COLUMN]`; `-s` and `--launch-or-new-window` are accepted.
+- Tests: protocol round trip, waits, positions, the shell's request handling, and the real binary against a stand-in instance.
+- Not yet: a `subl`-named launcher installed by the packages (see packaging).
+
 ### Working method
 - Sonnet subagents build crates and features; Haiku does config, docs and small fixes; the lead writes interface-heavy code (`hl-ui`, shared types) and reviews every hand-back with tests, snapshots and spot reads.
 - Independent crates share the main checkout; work touching the same files runs in separate git worktrees and is merged by the lead. Worktrees branch from `origin/main`, so push before starting them.

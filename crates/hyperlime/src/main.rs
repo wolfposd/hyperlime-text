@@ -19,6 +19,7 @@ mod hot_exit;
 mod html_popup;
 mod html_sheet;
 mod input_panel;
+mod instance;
 mod keymap;
 mod language;
 mod menu_model;
@@ -45,7 +46,18 @@ mod wrap;
 
 use std::path::PathBuf;
 
-const USAGE: &str = "Usage: hyperlime [--project FILE.sublime-project] [FILE|DIR]...\n       hyperlime --snapshot OUT.png [--size WxH] [--scale N] [--folder DIR] [--commands JSON] [--settings JSON] [--type TEXT] [FILE...]";
+const USAGE: &str = "Usage: hyperlime [OPTIONS] [FILE[:LINE[:COLUMN]]|DIR|-]...
+
+With an instance running, the arguments go to it (like `subl`).
+  -n, --new-window   open in a new window
+  -a, --add          add the folders to the current window
+  -w, --wait         wait until the opened files are closed (for $EDITOR)
+  -b, --background   do not bring the window to the front
+  --project FILE     open a .sublime-project file
+  --command 'CMD'    run a command, e.g. --command 'goto_line {\"line\": 3}'
+  -                  read stdin into a new tab
+  --version, --help
+       hyperlime --snapshot OUT.png [--size WxH] [--scale N] [--folder DIR] [--commands JSON] [--settings JSON] [--type TEXT] [FILE...]";
 
 fn main() {
     if let Err(e) = real_main() {
@@ -68,6 +80,9 @@ fn real_main() -> Result<(), String> {
     let mut type_text = None;
     let mut dump_session = false;
     let mut headless_edit = None;
+    let mut req = instance::Request::default();
+    let mut new_instance = false;
+    let cwd = std::env::current_dir().unwrap_or_default();
     while let Some(a) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
         match a.as_str() {
@@ -84,7 +99,23 @@ fn real_main() -> Result<(), String> {
             "--scale" => {
                 scale = value("--scale")?.parse().map_err(|_| "bad --scale")?;
             }
-            "--project" => projects.push(app::path_arg(&value("--project")?)),
+            "--project" => projects.push(cwd.join(value("--project")?)),
+            "-n" | "--new-window" => req.new_window = true,
+            "-a" | "--add" => req.add = true,
+            "-w" | "--wait" => req.wait = true,
+            "-b" | "--background" => req.background = true,
+            // Accepted for `subl` compatibility.
+            "-s" | "--stay" | "--launch-or-new-window" => {}
+            "--command" => req.command = Some(value("--command")?),
+            // Hidden: start an app even when one is running (also what
+            // `--wait` starts when none is).
+            "--new-instance" => new_instance = true,
+            "-" => {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                    .map_err(|e| format!("reading stdin: {e}"))?;
+                req.stdin = Some(text);
+            }
             "--folder" => folders.push(app::path_arg(&value("--folder")?)),
             "--commands" => commands = snapshot::parse_commands(&value("--commands")?)?,
             "--settings" => settings = snapshot::parse_settings(&value("--settings")?)?,
@@ -97,10 +128,22 @@ fn real_main() -> Result<(), String> {
                 headless_edit = Some(snapshot::parse_commands(&value("--headless-edit")?)?);
             }
             s if app_event::is_psn_arg(s) => {}
-            s if s.starts_with("--") => return Err(format!("unknown option {s}\n{USAGE}")),
-            _ => paths.push(app::path_arg(&a)),
+            s if s.starts_with('-') && s.len() > 1 => {
+                return Err(format!("unknown option {s}\n{USAGE}"));
+            }
+            _ => {
+                let f = instance::parse_file_arg(&a, &cwd);
+                if f.path.is_dir() {
+                    folders.push(f.path);
+                } else if f.path.extension().is_some_and(|e| e == "sublime-project") {
+                    projects.push(f.path);
+                } else {
+                    req.files.push(f);
+                }
+            }
         }
     }
+    paths.extend(req.files.iter().map(|f| f.path.clone()));
     if let Some(out) = snap {
         return snapshot::run(snapshot::SnapshotArgs {
             out,
@@ -114,13 +157,43 @@ fn real_main() -> Result<(), String> {
             preedit,
         });
     }
+    if dump_session || headless_edit.is_some() {
+        let launch = startup::Launch::classify(&paths, &folders, &projects);
+        if dump_session {
+            return headless::dump(paths::DataDirs::from_env(), &launch);
+        }
+        if let Some(commands) = headless_edit {
+            return headless::edit(paths::DataDirs::from_env(), &launch, &commands);
+        }
+    }
+    req.folders = folders.clone();
+    req.projects = projects.clone();
+    // A running instance does it (`subl`).
+    let local = paths::DataDirs::from_env().local();
+    if !new_instance {
+        match instance::send(&local, req.clone()) {
+            instance::Sent::Done => return Ok(()),
+            instance::Sent::Failed(e) => return Err(e),
+            instance::Sent::NoInstance => {}
+        }
+        if req.wait {
+            // Waiting needs this process free: start the app beside it.
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            std::process::Command::new(exe)
+                .arg("--new-instance")
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("starting hyperlime: {e}"))?;
+            if !instance::wait_for_instance(&local, std::time::Duration::from_secs(20)) {
+                return Err("hyperlime did not start".into());
+            }
+            return match instance::send(&local, req) {
+                instance::Sent::Failed(e) => Err(e),
+                _ => Ok(()),
+            };
+        }
+    }
     let launch = startup::Launch::classify(&paths, &folders, &projects);
-    if dump_session {
-        return headless::dump(paths::DataDirs::from_env(), &launch);
-    }
-    if let Some(commands) = headless_edit {
-        return headless::edit(paths::DataDirs::from_env(), &launch, &commands);
-    }
     // The last session always comes back (hot exit); the arguments are
     // opened on top of it, see `startup`.
     let session = session::Session::with_args(paths::DataDirs::from_env(), &[], &[], true)?;
@@ -129,6 +202,18 @@ fn real_main() -> Result<(), String> {
     } else {
         None
     };
-    app::run(session, restore, launch);
+    // Positions, stdin text and --command apply once the window exists.
+    let first = (req.files.iter().any(|f| f.line.is_some())
+        || req.stdin.is_some()
+        || req.command.is_some())
+    .then(|| instance::Request {
+        folders: Vec::new(),
+        projects: Vec::new(),
+        new_window: false,
+        add: false,
+        wait: false,
+        ..req
+    });
+    app::run(session, restore, launch, first);
     Ok(())
 }

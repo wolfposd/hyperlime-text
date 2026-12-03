@@ -19,6 +19,9 @@ pub enum AppEvent {
     SettingsChanged,
     /// The plugin host sent something (see [`crate::plugins`]).
     Plugins,
+    /// The command line of another process (`subl`-style, see
+    /// [`crate::instance`]).
+    Remote(crate::instance::Incoming),
 }
 
 impl From<HighlightsReady> for AppEvent {

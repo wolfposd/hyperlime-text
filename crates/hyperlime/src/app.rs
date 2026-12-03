@@ -140,6 +140,12 @@ struct App {
     menubar: Option<MenuBar>,
     /// Python plugins (started with the first window; see [`crate::plugins`]).
     plugins: Option<std::rc::Rc<std::cell::RefCell<crate::plugins::PluginHost>>>,
+    /// Listens for other processes' command lines (see [`crate::instance`]).
+    _server: Option<crate::instance::Server>,
+    /// Requests that arrived before the first window.
+    pending_remote: Vec<crate::instance::Incoming>,
+    /// `--wait` requests waiting for their tabs to close.
+    waits: crate::instance::Waits,
 }
 
 /// The windows as the plugin API sees them, most recently focused first.
@@ -211,7 +217,12 @@ impl crate::plugins::Workspace for AppWorkspace<'_> {
 
 /// Run the editor on `session`; `restore` is the hot exit session of the
 /// last run (its first window is restored into `session`).
-pub fn run(session: Session, restore: Option<SessionFile>, launch: crate::startup::Launch) {
+pub fn run(
+    session: Session,
+    restore: Option<SessionFile>,
+    launch: crate::startup::Launch,
+    first: Option<crate::instance::Request>,
+) {
     let el = EventLoop::<AppEvent>::with_user_event()
         .build()
         .expect("event loop");
@@ -225,6 +236,24 @@ pub fn run(session: Session, restore: Option<SessionFile>, launch: crate::startu
         let _ = open_proxy.send_event(AppEvent::OpenFiles(paths));
     });
     let dirs = session.dirs().clone();
+    // Other processes' command lines arrive as events.
+    let remote_proxy = std::sync::Mutex::new(el.create_proxy());
+    let server = crate::instance::Server::start(&dirs.local(), move |inc| {
+        if let Ok(p) = remote_proxy.lock() {
+            let _ = p.send_event(AppEvent::Remote(inc));
+        }
+    });
+    if server.is_none() {
+        app_event::log("instance endpoint unavailable (another instance?)");
+    }
+    // This process's own positions / stdin / --command, once a window exists.
+    let pending_remote = first
+        .map(|request| crate::instance::Incoming {
+            request,
+            reply: std::sync::mpsc::channel().0,
+        })
+        .into_iter()
+        .collect();
     let mut app = App {
         windows: Vec::new(),
         initial: Some(session),
@@ -240,6 +269,9 @@ pub fn run(session: Session, restore: Option<SessionFile>, launch: crate::startu
         autosave: hot_exit::Autosaver::new(dirs, hot_exit::AUTOSAVE_INTERVAL, Instant::now()),
         menubar: None,
         plugins: None,
+        _server: server,
+        pending_remote,
+        waits: crate::instance::Waits::default(),
     };
     el.run_app(&mut app).expect("run");
 }
@@ -441,6 +473,70 @@ impl WindowState {
 impl App {
     fn index_of(&self, id: WindowId) -> Option<usize> {
         self.windows.iter().position(|w| w.id() == id)
+    }
+
+    /// Answers the `--wait` requests whose tabs (or window) are gone.
+    fn check_waits(&mut self) {
+        if self.waits.is_empty() {
+            return;
+        }
+        let windows = &self.windows;
+        self.waits.check(
+            |w, t| {
+                windows
+                    .iter()
+                    .any(|x| x.shell.session.key() == w && x.shell.session.window().contains(t))
+            },
+            |w| windows.iter().any(|x| x.shell.session.key() == w),
+        );
+    }
+
+    /// Carries out another process's command line (see [`crate::instance`]).
+    fn handle_remote(&mut self, el: &ActiveEventLoop, inc: crate::instance::Incoming) {
+        use crate::instance::Answer;
+        let r = inc.request;
+        self.autosave.mark_changed(Instant::now());
+        let wants_window = r.new_window
+            || (!r.add && (!r.folders.is_empty() || !r.projects.is_empty()))
+            || self.windows.is_empty();
+        let idx = if wants_window {
+            let near = self.target_window().map(|i| self.windows[i].id());
+            let made = match self.target_window() {
+                Some(i) => self.windows[i].shell.session.new_window_session(),
+                None => Err("no window".to_owned()),
+            };
+            match made {
+                Ok(s) => {
+                    let id = self.create_window(el, s, near, None);
+                    self.index_of(id)
+                }
+                Err(e) => {
+                    let _ = inc.reply.send(Answer::Error(e));
+                    return;
+                }
+            }
+        } else {
+            self.target_window()
+        };
+        let Some(idx) = idx else {
+            let _ = inc.reply.send(Answer::Error("no window".into()));
+            return;
+        };
+        let shell = &mut self.windows[idx].shell;
+        let key = shell.session.key();
+        let tabs = shell.open_request(&r);
+        let w = &self.windows[idx];
+        if !r.background {
+            w.gfx.window.focus_window();
+        }
+        w.request_redraw();
+        self.after_input(el, idx);
+        self.sync_menus();
+        let _ = inc.reply.send(Answer::Opened);
+        if r.wait {
+            let tabs = tabs.into_iter().map(|t| (key, t)).collect();
+            self.waits.add(tabs, Some(key), inc.reply);
+        }
     }
 
     /// The window Finder-opened files go to: the most recently focused one.
@@ -761,6 +857,7 @@ impl App {
     /// new windows, closing itself, quitting.
     fn after_input(&mut self, el: &ActiveEventLoop, idx: usize) {
         self.run_plugins(idx);
+        self.check_waits();
         let id = self.windows[idx].id();
         let reqs = self.windows[idx].shell.take_app_requests();
         for r in reqs {
@@ -942,6 +1039,7 @@ impl App {
             self.windows.remove(i);
             self.sync_window_counts();
         }
+        self.check_waits();
         self.focus_order.retain(|&w| w != id);
         if self.drag_src == Some(id) || self.drag_hover == Some(id) {
             self.drag_src = None;
@@ -991,6 +1089,13 @@ impl ApplicationHandler<AppEvent> for App {
                 self.run_menu_item(el, &id);
             }
             AppEvent::Plugins => self.poll_plugins(),
+            AppEvent::Remote(inc) => {
+                if self.windows.is_empty() {
+                    self.pending_remote.push(inc);
+                } else {
+                    self.handle_remote(el, inc);
+                }
+            }
             AppEvent::SettingsChanged => {
                 for w in &mut self.windows {
                     if w.shell.reload_settings() {
@@ -1049,6 +1154,9 @@ impl ApplicationHandler<AppEvent> for App {
             let launch = std::mem::take(&mut self.launch);
             self.open_initial_windows(el, session, restore, &launch);
             self.start_plugins();
+            for inc in std::mem::take(&mut self.pending_remote) {
+                self.handle_remote(el, inc);
+            }
             let proxy = std::sync::Mutex::new(self.proxy.clone());
             self.menubar = Some(MenuBar::new(move |id| {
                 if let Ok(p) = proxy.lock() {

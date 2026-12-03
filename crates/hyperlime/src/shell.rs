@@ -2381,6 +2381,53 @@ impl Shell {
         self.drain_session();
     }
 
+    /// Opens what another process's command line asks for (see
+    /// [`crate::instance`]): projects, folders, files (at their line and
+    /// column), stdin text in a new tab, then the command. Returns the tabs
+    /// it opened (for `--wait`).
+    pub fn open_request(&mut self, r: &crate::instance::Request) -> Vec<DocId> {
+        let mut tabs = Vec::new();
+        for p in &r.projects {
+            self.session.open_files(std::slice::from_ref(p));
+        }
+        for f in &r.folders {
+            self.session.add_folder(f);
+        }
+        for f in &r.files {
+            self.session.open_path(&f.path);
+            let id = self.session.active_id();
+            if self
+                .session
+                .doc
+                .path()
+                .is_some_and(|p| crate::session::canon(p) == crate::session::canon(&f.path))
+            {
+                if let Some(line) = f.line {
+                    self.session.goto_row_col(line - 1, f.col.unwrap_or(1) - 1);
+                }
+                tabs.push(id);
+            }
+        }
+        if let Some(text) = &r.stdin {
+            self.session.run_command("new_file", &Value::Null);
+            self.session
+                .run_command("append", &serde_json::json!({ "characters": text }));
+            self.session
+                .run_command("move_to", &serde_json::json!({"to": "bof"}));
+            tabs.push(self.session.active_id());
+        }
+        if let Some(cmd) = &r.command {
+            let (name, args) = cmd.trim().split_once(' ').unwrap_or((cmd.trim(), ""));
+            let args = serde_json::from_str(args.trim()).unwrap_or(Value::Null);
+            self.run_command(name, &args);
+        }
+        self.drain_session();
+        if !r.folders.is_empty() {
+            self.rebuild_tree();
+        }
+        tabs
+    }
+
     /// Picks up finished background work. True if a redraw is needed.
     pub fn poll_background(&mut self) -> bool {
         let opened = self.session.poll_background();
@@ -6446,6 +6493,32 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
         assert!(doc.path().unwrap().ends_with("c.rs"));
         let sel = doc.view().selection().last().unwrap();
         assert_eq!(doc.view().buffer().rowcol(sel.begin()), (2, 3));
+    }
+
+    #[test]
+    fn remote_requests_open_files_at_positions_stdin_and_commands() {
+        let mut f = fx(&[("a.txt", "one\ntwo\nthree\n"), ("b.txt", "b\n")], true);
+        let root = f.t.path().join("proj");
+        std::fs::write(root.join("c.txt"), "x\ny\nzzzz\n").unwrap();
+        let req = crate::instance::Request {
+            files: vec![crate::instance::FileArg {
+                path: root.join("c.txt"),
+                line: Some(3),
+                col: Some(2),
+            }],
+            stdin: Some("piped text\n".into()),
+            command: Some("insert {\"characters\": \"!\"}".into()),
+            ..crate::instance::Request::default()
+        };
+        let tabs = f.s.open_request(&req);
+        assert_eq!(tabs.len(), 2, "the file and the stdin tab");
+        // The command ran in the stdin tab (the active one, caret at 0).
+        assert_eq!(f.text(), "!piped text\n");
+        f.s.session.activate(tabs[0]);
+        let doc = &f.s.session.doc;
+        assert!(doc.path().unwrap().ends_with("c.txt"));
+        let sel = doc.view().selection().last().unwrap();
+        assert_eq!(doc.view().buffer().rowcol(sel.b), (2, 1));
     }
 
     #[test]

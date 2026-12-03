@@ -97,6 +97,21 @@ cargo run -p hyperlime --release -- path/to/file
 
 On macOS, `scripts/bundle-macos.sh` builds `target/release/Hyperlime.app`.
 
+### From the command line
+
+`hyperlime` works like Sublime's `subl`: while Hyperlime runs, the arguments
+go to the running instance.
+
+```sh
+hyperlime src/main.rs:42:7      # open at line 42, column 7
+hyperlime -a ~/project          # add a folder to the current window
+hyperlime -n notes.md           # in a new window
+git log | hyperlime -           # read stdin into a new tab
+export EDITOR="hyperlime --wait"  # wait until the file is closed
+```
+
+`hyperlime --help` lists every option.
+
 ## Learn more
 
 - [Technical overview](docs/technical.md): architecture, crates, building,

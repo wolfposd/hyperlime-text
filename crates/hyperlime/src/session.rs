@@ -1172,6 +1172,18 @@ impl Session {
         }
     }
 
+    /// Puts the caret at 0-based `row` / `col` (clamped) of the active
+    /// document, and scrolls there.
+    pub fn goto_row_col(&mut self, row: usize, col: usize) {
+        let buf = self.doc.view().buffer();
+        let row = row.min(buf.line_count().saturating_sub(1));
+        let line = buf.line_region(row);
+        let pt = (line.a + col).min(line.b);
+        self.doc
+            .view_mut()
+            .set_selection(hl_selection::Selection::from_regions([Region::point(pt)]));
+    }
+
     /// Selects `region` of the active document (a symbol).
     pub fn select_region(&mut self, region: std::ops::Range<usize>) {
         self.doc
