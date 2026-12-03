@@ -324,6 +324,40 @@ impl TreeView {
         true
     }
 
+    /// Like [`set_children`](Self::set_children), but children whose id is
+    /// already a child of `id` keep their node: its loaded children and
+    /// expansion stay (their entry's caption, path and attributes are
+    /// updated). For refreshing a folder after a change on disk. Returns
+    /// false if `id` is not a folder in the tree.
+    pub fn merge_children(&mut self, id: u64, children: Vec<Entry>) -> bool {
+        match self.nodes.get(&id) {
+            Some(n) if n.entry.kind == EntryKind::Folder => {}
+            _ => return false,
+        }
+        let old = std::mem::take(&mut self.nodes.get_mut(&id).expect("checked").children);
+        let ids: Vec<u64> = children.iter().map(|c| c.id).collect();
+        for o in &old {
+            if !ids.contains(o) {
+                self.remove_subtree(*o);
+                self.expanded.remove(o);
+            }
+        }
+        for mut c in children {
+            match self.nodes.get_mut(&c.id) {
+                Some(n) if old.contains(&c.id) && n.entry.kind == c.kind => {
+                    c.children = None;
+                    n.entry = c;
+                }
+                _ => self.insert(c, Some(id)),
+            }
+        }
+        let n = self.nodes.get_mut(&id).expect("checked");
+        n.children = ids;
+        n.loaded = true;
+        self.after_model_change();
+        true
+    }
+
     /// Replaces the attributes of entry `id` that start with `prefix`
     /// (e.g. `vcs_`) by `attrs`, keeping the others. True if anything
     /// changed. For state that changes without reloading the folder (git

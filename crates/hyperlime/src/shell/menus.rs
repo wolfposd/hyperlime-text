@@ -369,15 +369,7 @@ impl Shell {
 
     /// Reloads the sidebar listing of `dir` after a file operation.
     fn refresh_dir(&mut self, dir: &Path) {
-        let id = self
-            .tree
-            .paths
-            .iter()
-            .find(|(_, p)| p.as_path() == dir)
-            .map(|(i, _)| *i);
-        if let Some(id) = id {
-            self.load_folder(id);
-        }
+        self.sync_dir(dir);
     }
 
     fn delete_path(&mut self, path: &Path) {

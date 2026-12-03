@@ -727,6 +727,7 @@ pub fn build_frame(
         fold_buttons: false,
         fold_hover: false,
         minimap: None,
+        scrollbar: None,
     };
     if vp.fold_buttons {
         apply_fold_buttons(view, &mut frame, vp.fold_hover);

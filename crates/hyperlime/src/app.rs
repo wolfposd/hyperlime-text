@@ -408,18 +408,26 @@ impl WindowState {
             g.window.set_title(&title);
             self.last_title = title;
         }
-        let list = self.shell.paint();
+        let list = {
+            let _s = app_event::Slow::start(|| "redraw: paint (frame building)".to_owned());
+            self.shell.paint()
+        };
         let size = (g.config.width, g.config.height);
-        g.ui.borrow_mut().prepare(&g.device, &g.queue, &list, size);
+        {
+            let _s = app_event::Slow::start(|| "redraw: UI prepare".to_owned());
+            g.ui.borrow_mut().prepare(&g.device, &g.queue, &list, size);
+        }
         // One renderer slot per visible group, in group order.
         let frames = self.shell.editor_frames();
         for (slot, (_, frame)) in frames.iter().enumerate() {
+            let _s = app_event::Slow::start(|| "redraw: editor prepare (text shaping)".to_owned());
             g.editor
                 .borrow_mut()
                 .prepare_slot(slot, &g.device, &g.queue, frame);
         }
         let embeds: Vec<NodeId> = frames.iter().map(|(n, _)| *n).collect();
         let clear = g.editor.borrow().clear_color(&colors);
+        let _s = app_event::Slow::start(|| "redraw: acquire surface texture".to_owned());
         let tex = match g.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t)
             | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
@@ -429,6 +437,7 @@ impl WindowState {
                 return;
             }
         };
+        drop(_s);
         let view = tex.texture.create_view(&Default::default());
         let mut enc = g.device.create_command_encoder(&Default::default());
         {
@@ -473,6 +482,7 @@ impl WindowState {
         let want = match self.shell.splitter_cursor(x, y) {
             Some(true) => CursorIcon::ColResize,
             Some(false) => CursorIcon::RowResize,
+            None if self.shell.over_scrollbar(x, y) => CursorIcon::Default,
             None if self.shell.over_editor(x, y) => CursorIcon::Text,
             None => CursorIcon::Default,
         };
@@ -1134,6 +1144,7 @@ impl App {
 
 impl ApplicationHandler<AppEvent> for App {
     fn user_event(&mut self, el: &ActiveEventLoop, ev: AppEvent) {
+        let _slow = app_event::Slow::start(|| format!("user event {ev:?}"));
         match ev {
             AppEvent::HighlightsReady => {
                 // Background opens (and the like) finish here.
@@ -1208,6 +1219,7 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let _slow = app_event::Slow::start(|| "about_to_wait".to_owned());
         if self.windows.is_empty() {
             return;
         }
@@ -1260,6 +1272,7 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let _slow = app_event::Slow::start(|| format!("window event {event:?}"));
         if let Some(g) = &mut self.ghost
             && g.id() == id
         {

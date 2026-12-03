@@ -450,6 +450,7 @@ mod tests {
             fold_buttons: false,
             fold_hover: false,
             minimap: None,
+            scrollbar: None,
         }
     }
 

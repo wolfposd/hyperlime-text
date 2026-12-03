@@ -130,6 +130,28 @@ fn flattening_follows_expansion() {
 }
 
 #[test]
+fn merge_children_keeps_expanded_subfolders() {
+    let (mut ui, t) = setup(300.0, sample());
+    tv(&mut ui, t).expand(1);
+    tv(&mut ui, t).expand(5);
+    assert_eq!(ids(&ui, t), [1, 2, 3, 4, 5, 6, 10]);
+    // b.rs gone, n.rs new; docs keeps its loaded, expanded children.
+    assert!(tv(&mut ui, t).merge_children(
+        1,
+        vec![
+            Entry::folder(2, "src"),
+            Entry::file(3, "a.rs"),
+            Entry::folder(5, "docs"),
+            Entry::file(20, "n.rs"),
+        ],
+    ));
+    assert_eq!(ids(&ui, t), [1, 2, 3, 5, 6, 20, 10]);
+    assert!(tv(&mut ui, t).node(4).is_none());
+    assert!(tv(&mut ui, t).is_expanded(5));
+    assert!(!tv(&mut ui, t).merge_children(3, vec![]), "not a folder");
+}
+
+#[test]
 fn multiple_roots_and_lazy_set_children() {
     let (mut ui, t) = setup(300.0, vec![Entry::folder(1, "a"), Entry::folder(2, "b")]);
     assert!(tv(&mut ui, t).expand(1), "unloaded folder needs loading");

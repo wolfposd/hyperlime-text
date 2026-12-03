@@ -37,6 +37,7 @@ fn main_menu_has_the_top_level_menus_with_shortcuts() {
             "View",
             "Goto",
             "Tools",
+            "Project",
             "Debug",
             "Preferences",
             "Help"
@@ -51,6 +52,20 @@ fn main_menu_has_the_top_level_menus_with_shortcuts() {
     assert!(!find(&debug.children, "Continue").enabled);
     assert!(!find(&debug.children, "Stop").enabled);
     let file = find(&m, "File");
+    for c in ["Open Folder…", "Save All", "New Window"] {
+        assert!(find(&file.children, c).enabled, "{c}");
+    }
+    // The Project menu's commands are all served.
+    let project = find(&m, "Project");
+    for c in [
+        "Open Project…",
+        "Quick Switch Project…",
+        "Save Project As…",
+        "Edit Project",
+        "Add Folder to Project…",
+    ] {
+        assert!(find(&project.children, c).enabled, "{c}");
+    }
     let save = find(&file.children, "Save");
     assert_eq!(save.command.as_deref(), Some("save"));
     assert!(save.enabled);

@@ -15,6 +15,7 @@ mod document;
 mod file_format;
 mod files;
 mod find_ops;
+mod folder_watch;
 mod frame;
 mod ghost;
 mod git;

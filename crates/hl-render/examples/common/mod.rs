@@ -162,5 +162,6 @@ pub fn sample_frame(size_px: (u32, u32), scale: f32, scroll_y: f32) -> TextViewF
         fold_buttons: false,
         fold_hover: false,
         minimap: None,
+        scrollbar: None,
     }
 }

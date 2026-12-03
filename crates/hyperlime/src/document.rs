@@ -220,6 +220,8 @@ pub struct Document {
     minimap_override: Option<bool>,
     /// Layout of the minimap in the last frame (for clicks).
     minimap_layout: Option<minimap::Layout>,
+    /// The last frame's scroll bar (for clicks and drags), if shown.
+    scrollbar: Option<Scrollbar>,
     /// `view.set_status` entries, shown in the status bar sorted by key.
     plugin_statuses: BTreeMap<String, String>,
     /// `view.add_regions` sets by key, mapped forward lazily.
@@ -349,6 +351,7 @@ impl Document {
             minimap_setting: true,
             minimap_override: None,
             minimap_layout: None,
+            scrollbar: None,
             plugin_statuses: BTreeMap::new(),
             plugin_regions: BTreeMap::new(),
             plugin_phantoms: BTreeMap::new(),
@@ -1062,11 +1065,13 @@ impl Document {
         } else {
             self.minimap_layout = None;
         }
+        self.attach_scrollbar(&mut f, colors, scale_factor);
         f
     }
 
-    /// Adds the minimap to a built frame.
-    fn attach_minimap(&mut self, f: &mut TextViewFrame, colors: &ViewColors, scale: f32) {
+    /// The displayed line count, the fractional displayed line at the top
+    /// and the number of lines the view shows, for a built frame.
+    fn view_span(&self, f: &TextViewFrame, scale: f32) -> (usize, f32, f32) {
         let idx = self.view.fold_index();
         let total = idx.visible_count(self.view.buffer().line_count());
         let lh = frame::line_height(&f.font, scale);
@@ -1080,6 +1085,63 @@ impl Document {
         } else {
             h / lh
         };
+        (total, top, view_lines)
+    }
+
+    /// Adds the overlay scroll bar (right edge, over the minimap) when the
+    /// document does not fit.
+    fn attach_scrollbar(&mut self, f: &mut TextViewFrame, colors: &ViewColors, scale: f32) {
+        let (total, top, view_lines) = self.view_span(f, scale);
+        // As far as scrolling goes (see `frame::max_scroll_y`).
+        let max_top = if self.scroll_past_end {
+            total as f32 - 1.0 - view_lines / 2.0
+        } else {
+            total as f32 - view_lines
+        }
+        .max(top)
+        .max(0.0);
+        if max_top <= 0.0 {
+            self.scrollbar = None;
+            f.scrollbar = None;
+            return;
+        }
+        let sb = Scrollbar::new(f.size_px, scale, max_top, view_lines, top);
+        f.scrollbar = Some(hl_render::ScrollbarFrame {
+            x: sb.x,
+            width: sb.width,
+            thumb: (sb.thumb_top(top), sb.thumb_h),
+            color: colors.foreground.with_alpha(SCROLLBAR_ALPHA),
+        });
+        self.scrollbar = Some(sb);
+    }
+
+    /// What view `(x, y)` hits on the last frame's scroll bar: `Some(grab)`
+    /// with the grab offset into the thumb (a click on the track centres
+    /// the thumb there), `None` off the bar.
+    pub fn scrollbar_hit(&self, x: f32, y: f32) -> Option<f32> {
+        let sb = self.scrollbar?;
+        if x < sb.hit_left {
+            return None;
+        }
+        let t = sb.thumb_top(sb.top);
+        Some(if (t..t + sb.thumb_h).contains(&y) {
+            y - t
+        } else {
+            sb.thumb_h / 2.0
+        })
+    }
+
+    /// The top displayed line for the thumb dragged to view `y` with grab
+    /// offset `grab`.
+    pub fn scrollbar_target(&self, y: f32, grab: f32) -> Option<f32> {
+        self.scrollbar.map(|sb| sb.top_for(y - grab))
+    }
+
+    /// Adds the minimap to a built frame.
+    fn attach_minimap(&mut self, f: &mut TextViewFrame, colors: &ViewColors, scale: f32) {
+        let idx = self.view.fold_index();
+        let (total, top, view_lines) = self.view_span(f, scale);
+        let h = f.size_px.1 as f32;
         let layout = minimap::Layout::new(minimap::Geometry::new(scale), total, top, view_lines, h);
         // Plugin regions on the minimap (unless HIDE_ON_MINIMAP).
         let decos = self.plugin_decos();
@@ -2197,5 +2259,60 @@ mod tests {
         d.save().unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"xa\r\nb\r\n");
         let _ = fs::remove_file(&path);
+    }
+}
+
+/// The scroll bar thumb's opacity when fully shown.
+pub const SCROLLBAR_ALPHA: u8 = 0x55;
+
+/// The geometry of an overlay scroll bar (physical px, view coordinates).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scrollbar {
+    /// Left edge of the thumb.
+    pub x: f32,
+    /// Thumb width.
+    pub width: f32,
+    /// Where clicks start counting as on the bar.
+    pub hit_left: f32,
+    /// Height of the track (the view).
+    pub track_h: f32,
+    /// Height of the thumb.
+    pub thumb_h: f32,
+    /// The largest top line (fractional displayed lines).
+    pub max_top: f32,
+    /// The frame's top line.
+    pub top: f32,
+}
+
+impl Scrollbar {
+    fn new(size_px: (u32, u32), scale: f32, max_top: f32, view_lines: f32, top: f32) -> Self {
+        let width = (7.0 * scale).round();
+        let margin = (2.0 * scale).round();
+        let x = size_px.0 as f32 - margin - width;
+        let track_h = size_px.1 as f32;
+        let thumb_h = (track_h * view_lines / (max_top + view_lines))
+            .max((24.0 * scale).round())
+            .min(track_h);
+        Self {
+            x,
+            width,
+            hit_left: x - (4.0 * scale).round(),
+            track_h,
+            thumb_h,
+            max_top,
+            top,
+        }
+    }
+
+    /// The thumb's top for the view's top line `top`.
+    pub fn thumb_top(&self, top: f32) -> f32 {
+        let free = (self.track_h - self.thumb_h).max(0.0);
+        (top / self.max_top).clamp(0.0, 1.0) * free
+    }
+
+    /// The top line for a thumb top at `y`.
+    pub fn top_for(&self, y: f32) -> f32 {
+        let free = (self.track_h - self.thumb_h).max(1.0);
+        (y / free).clamp(0.0, 1.0) * self.max_top
     }
 }

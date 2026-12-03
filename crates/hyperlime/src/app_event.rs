@@ -52,6 +52,57 @@ fn parse_log_target(v: Option<&str>) -> LogTarget {
     }
 }
 
+/// Whether `HL_LOG` is set (read once).
+pub fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            parse_log_target(std::env::var("HL_LOG").ok().as_deref()),
+            LogTarget::Off
+        )
+    })
+}
+
+/// Main-thread work slower than this is logged by [`Slow`].
+const SLOW: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Logs, when dropped, how long a piece of main-thread work took if it was
+/// slow (over 100 ms) and `HL_LOG` is on: finds what makes the UI stall.
+pub struct Slow {
+    start: std::time::Instant,
+    what: Option<String>,
+}
+
+impl Slow {
+    /// Starts timing; `what` (only called when logging is on) names the
+    /// work in the log line.
+    pub fn start(what: impl FnOnce() -> String) -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            what: enabled().then(what),
+        }
+    }
+}
+
+impl Drop for Slow {
+    fn drop(&mut self) {
+        let took = self.start.elapsed();
+        if took >= SLOW
+            && let Some(w) = &self.what
+        {
+            let mut w = w.clone();
+            if w.len() > 200 {
+                let mut cut = 200;
+                while !w.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                w.truncate(cut);
+            }
+            log(&format!("slow: {} ms in {w}", took.as_millis()));
+        }
+    }
+}
+
 /// Appends a line to the `HL_LOG` destination, if enabled.
 pub fn log(msg: &str) {
     match parse_log_target(std::env::var("HL_LOG").ok().as_deref()) {

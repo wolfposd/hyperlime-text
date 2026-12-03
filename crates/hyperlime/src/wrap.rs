@@ -88,6 +88,7 @@ pub fn wrap_width_px(
         fold_buttons,
         fold_hover: false,
         minimap: None,
+        scrollbar: None,
     };
     metrics.wrap_width_px(&probe, wrap_cols)
 }
@@ -541,6 +542,7 @@ fn build(
         fold_buttons: false,
         fold_hover: false,
         minimap: None,
+        scrollbar: None,
     };
     if ctx.p.fold_buttons {
         apply_fold_buttons(view, &mut frame, ctx.p.fold_hover);

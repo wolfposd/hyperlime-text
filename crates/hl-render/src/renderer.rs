@@ -739,6 +739,10 @@ impl TextViewRenderer {
             raw(&mut over, x0, y0, x0 + t, y1, c);
             raw(&mut over, x1 - t, y0, x1, y1, c);
         }
+        if let Some(sb) = &frame.scrollbar {
+            let (top, th) = sb.thumb;
+            raw(&mut over, sb.x, top, sb.x + sb.width, top + th, sb.color);
+        }
         over.extend(arrows);
         self.slots[slot].n_under = under.len() as u32;
         self.slots[slot].n_over = over.len() as u32;

@@ -6,10 +6,14 @@
         "children": [
             { "id": "new_file", "caption": "&New File", "command": "new_file" },
             { "id": "open_file", "caption": "&Open File…", "command": "prompt_open_file" },
+            { "id": "open_folder", "caption": "Open &Folder…", "command": "prompt_open_folder" },
+            { "id": "reopen_closed", "caption": "&Reopen Closed File", "command": "reopen_last_file" },
             { "caption": "-", "id": "file_sep_1" },
             { "id": "save", "caption": "&Save", "command": "save" },
             { "id": "save_as", "caption": "Save &As…", "command": "prompt_save_as" },
+            { "id": "save_all", "caption": "Save A&ll", "command": "save_all" },
             { "caption": "-", "id": "file_sep_2" },
+            { "id": "new_window", "caption": "New &Window", "command": "new_window" },
             { "id": "close_file", "caption": "&Close File", "command": "close" },
             { "id": "close_window", "caption": "Close &Window", "command": "close_window" },
             { "caption": "-", "platform": "!OSX" },
@@ -125,6 +129,19 @@
                     { "caption": "&Save Macro…", "command": "save_macro" }
                 ]
             }
+        ]
+    },
+    {
+        "id": "project", "caption": "&Project",
+        "children": [
+            { "caption": "&Open Project…", "command": "prompt_open_project_or_workspace" },
+            { "caption": "&Quick Switch Project…", "command": "prompt_select_workspace" },
+            { "caption": "-" },
+            { "caption": "Save Project &As…", "command": "save_project_as" },
+            { "caption": "&Close Project", "command": "close_project" },
+            { "caption": "&Edit Project", "command": "edit_project" },
+            { "caption": "-" },
+            { "caption": "Add &Folder to Project…", "command": "prompt_add_folder" }
         ]
     },
     {

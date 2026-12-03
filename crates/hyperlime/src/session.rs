@@ -669,6 +669,11 @@ impl Session {
         self.wake = Some(f);
     }
 
+    /// The event loop's wake-up callback (see [`set_wake`](Self::set_wake)).
+    pub fn wake_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.wake.clone()
+    }
+
     /// The font in use (settings plus zoom).
     pub fn font(&self) -> &FontConfig {
         &self.font

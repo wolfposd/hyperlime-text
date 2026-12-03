@@ -46,7 +46,7 @@
 //! two shared handles ([`Shell::set_gfx`]), so tests drive it with fakes.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -419,6 +419,8 @@ struct EditorInput {
     last_ime: Option<(i32, i32)>,
     /// A drag that started on the minimap.
     minimap_drag: bool,
+    /// Dragging the scroll bar's thumb, grabbed this far below its top.
+    scrollbar_grab: Option<f32>,
 }
 
 /// The window shell. See the [module docs](self).
@@ -440,6 +442,11 @@ pub struct Shell {
     ed: EditorInput,
     frame: Option<TextViewFrame>,
     follow: bool,
+    /// The active document, its selection and change count when the session
+    /// was last drained: draining scrolls to the caret only when one of them
+    /// changed (background work, such as highlighting the lines scrolled
+    /// to, must not pull the view back to the caret).
+    caret_sig: Option<(DocId, Selection, u64)>,
     /// The nodes of every group, in group order.
     groups: Vec<GroupNodes>,
     /// The rectangle (logical px, relative to the area) last given to each
@@ -450,6 +457,9 @@ pub struct Shell {
     /// Frames of the groups that are not focused (`None` for the focused
     /// one and for empty groups). Valid while `frame` is.
     side_frames: Vec<Option<TextViewFrame>>,
+    /// When the scroll bars were last used (wheel scroll, a drag, the
+    /// pointer over one): they show for a moment, then fade out.
+    scrollbar_active: Option<Instant>,
     /// What `side_frames` were built from.
     side_sig: Option<SideSig>,
     /// The side frames must be rebuilt (scroll, highlights, settings).
@@ -531,6 +541,9 @@ pub struct Shell {
     revealed_in_finder: Option<PathBuf>,
     /// The session's `vcs_version` the sidebar badges show.
     vcs_seen: u64,
+    /// Watches the sidebar's folders for entries created, removed or
+    /// renamed on disk.
+    folder_watch: Option<crate::folder_watch::FolderWatch>,
     /// The last URL `open_url` would have opened (tests only).
     #[cfg(test)]
     opened_url: Option<String>,
@@ -753,13 +766,16 @@ impl Shell {
                 autoscroll_last: None,
                 last_ime: None,
                 minimap_drag: false,
+                scrollbar_grab: None,
             },
             frame: None,
             follow: true,
+            caret_sig: None,
             groups: vec![first],
             group_rects: vec![None],
             applied_layout: None,
             side_frames: vec![None],
+            scrollbar_active: None,
             side_sig: None,
             side_dirty: true,
             seen_group: 0,
@@ -795,6 +811,7 @@ impl Shell {
             panel_dirty: true,
             panel_follow: true,
             vcs_seen: u64::MAX,
+            folder_watch: None,
             #[cfg(test)]
             revealed_in_finder: None,
             #[cfg(test)]
@@ -1298,7 +1315,45 @@ impl Shell {
         self.sync_html_popup();
         self.sync_html_sheets();
         self.sync_phantoms();
+        self.fade_scrollbars(Instant::now());
         self.ui.paint()
+    }
+
+    /// How visible the scroll bars are at `now` (0 hidden, 1 shown).
+    fn scrollbar_visibility(&self, now: Instant) -> f32 {
+        if self.ed.scrollbar_grab.is_some() {
+            return 1.0;
+        }
+        let Some(at) = self.scrollbar_active else {
+            return 0.0;
+        };
+        let e = now.saturating_duration_since(at);
+        if e <= SCROLLBAR_HOLD {
+            1.0
+        } else {
+            1.0 - ((e - SCROLLBAR_HOLD).as_secs_f32() / SCROLLBAR_FADE.as_secs_f32()).min(1.0)
+        }
+    }
+
+    /// Sets the scroll bars' opacity in the built frames.
+    fn fade_scrollbars(&mut self, now: Instant) {
+        let a = (crate::document::SCROLLBAR_ALPHA as f32 * self.scrollbar_visibility(now)).round()
+            as u8;
+        let frames = self
+            .frame
+            .iter_mut()
+            .chain(self.side_frames.iter_mut().flatten())
+            .chain(self.panel_frame.iter_mut());
+        for f in frames {
+            if let Some(sb) = &mut f.scrollbar {
+                sb.color = sb.color.with_alpha(a);
+            }
+        }
+    }
+
+    /// The scroll bars were used: show them (again) from now.
+    fn touch_scrollbars(&mut self) {
+        self.scrollbar_active = Some(Instant::now());
     }
 
     /// Shows, hides and (re)renders the HTML sheet page of every group whose
@@ -2281,6 +2336,28 @@ impl Shell {
         if let Some(d) = self.message_deadline {
             next = Some(d);
         }
+        // Fading scroll bars: kept up while the pointer is over one, then
+        // a redraw per step of the fade.
+        if self.over_scrollbar(self.ed.mouse_pos.0, self.ed.mouse_pos.1) {
+            // Appearing under the pointer needs a redraw too.
+            redraw |= self.scrollbar_visibility(now) < 1.0;
+            self.scrollbar_active = Some(now);
+        }
+        if let Some(at) = self.scrollbar_active {
+            let fade_from = at + SCROLLBAR_HOLD;
+            let gone = fade_from + SCROLLBAR_FADE;
+            if now < fade_from {
+                next = Some(next.map_or(fade_from, |n: Instant| n.min(fade_from)));
+            } else {
+                redraw = true;
+                if now < gone {
+                    let step = now + FADE_STEP;
+                    next = Some(next.map_or(step, |n: Instant| n.min(step)));
+                } else {
+                    self.scrollbar_active = None;
+                }
+            }
+        }
         let outside = self.ed.drag.is_some() && {
             let (dx, dy) = self.pointer_overshoot();
             dx != 0.0 || dy != 0.0
@@ -2502,7 +2579,70 @@ impl Shell {
     pub fn poll_background(&mut self) -> bool {
         let opened = self.session.poll_background();
         self.drain_session();
+        self.sync_watched_dirs();
         opened
+    }
+
+    /// Re-reads the shown folders the watcher reported as changed.
+    fn sync_watched_dirs(&mut self) {
+        let Some(w) = &self.folder_watch else { return };
+        let mut dirs = w.take_changed();
+        dirs.sort();
+        for d in dirs {
+            if self.sync_dir(&d) {
+                self.side_dirty = true;
+            }
+        }
+    }
+
+    /// Re-reads the listing of `dir` if the sidebar shows it loaded: new
+    /// entries appear, gone ones disappear, the others keep their state
+    /// (expansion, loaded children). True if the entries changed.
+    fn sync_dir(&mut self, dir: &Path) -> bool {
+        let Some(id) = self
+            .tree
+            .paths
+            .iter()
+            .find(|(_, p)| p.as_path() == dir)
+            .map(|(i, _)| *i)
+        else {
+            return false;
+        };
+        let Some(old) = self
+            .ui
+            .widget::<TreeView>(self.n.tree)
+            .and_then(|t| t.node(id))
+            .filter(|n| n.loaded)
+            .map(|n| n.children.clone())
+        else {
+            return false;
+        };
+        let by_path: HashMap<PathBuf, u64> = old
+            .iter()
+            .filter_map(|c| self.tree.paths.get(c).map(|p| (p.clone(), *c)))
+            .collect();
+        let mut fresh = self.dir_entries(dir);
+        let mut kept = HashSet::new();
+        for e in &mut fresh {
+            let path = self.tree.paths.get(&e.id).cloned();
+            if let Some(old_id) = path.and_then(|p| by_path.get(&p).copied()) {
+                self.tree.paths.remove(&e.id);
+                e.id = old_id;
+                kept.insert(old_id);
+            }
+        }
+        // Forget the paths of gone entries and everything below them.
+        for (p, i) in &by_path {
+            if !kept.contains(i) {
+                self.tree.paths.retain(|_, q| !q.starts_with(p));
+            }
+        }
+        let new_ids: Vec<u64> = fresh.iter().map(|e| e.id).collect();
+        let changed = new_ids != old;
+        if let Some(t) = self.ui.widget_mut::<TreeView>(self.n.tree) {
+            t.merge_children(id, fresh);
+        }
+        changed
     }
 
     // ---- sidebar ---------------------------------------------------------------
@@ -2590,6 +2730,17 @@ impl Shell {
 
     fn rebuild_tree(&mut self) {
         self.tree.folders = self.session.window().folders.clone();
+        let watched = self.folder_watch.as_ref().map(|w| w.roots().to_vec());
+        if watched.as_ref() != Some(&self.tree.folders) {
+            self.folder_watch = if self.tree.folders.is_empty() {
+                None
+            } else {
+                crate::folder_watch::FolderWatch::new(
+                    &self.tree.folders,
+                    self.session.wake_handle(),
+                )
+            };
+        }
         self.tree.paths.clear();
         self.tree.revealed = None;
         let mut roots = vec![
@@ -2702,7 +2853,16 @@ impl Shell {
         }
         let reqs = self.session.take_app_requests();
         self.app_requests.extend(reqs);
-        self.follow = true;
+        let doc = &self.session.doc;
+        let sig = (
+            self.session.active_id(),
+            doc.view().selection().clone(),
+            doc.view().buffer().change_count(),
+        );
+        if self.caret_sig.as_ref() != Some(&sig) {
+            self.caret_sig = Some(sig);
+            self.follow = true;
+        }
         self.frame = None;
         self.panel_dirty = true;
     }
@@ -4626,6 +4786,10 @@ impl Shell {
             let (_, ly) = self.local((x, y));
             self.minimap_scroll(ly);
         }
+        if let Some(grab) = self.ed.scrollbar_grab {
+            let (_, ly) = self.local((x, y));
+            self.scrollbar_scroll(ly, grab);
+        }
         if self.ed.drag.is_some() {
             self.mouse_drag();
         }
@@ -4641,6 +4805,15 @@ impl Shell {
     }
 
     /// True if the pointer at `(x, y)` is over the editor (text cursor).
+    /// Whether `(x, y)` is over the editor's scroll bar.
+    pub fn over_scrollbar(&self, x: f32, y: f32) -> bool {
+        if !self.over_editor(x, y) {
+            return false;
+        }
+        let (lx, ly) = self.local((x, y));
+        self.session.doc.scrollbar_hit(lx, ly).is_some()
+    }
+
     pub fn over_editor(&self, x: f32, y: f32) -> bool {
         let hit = self.ui.hit_test(Point::new(x, y));
         hit.is_some() && self.groups.iter().any(|g| Some(g.embed) == hit)
@@ -4716,7 +4889,11 @@ impl Shell {
         }
         if over_editor && button == MouseButton::Left {
             let (lx, ly) = self.local((x, y));
-            if self.minimap_left().is_some_and(|l| lx >= l) {
+            self.ensure_frame();
+            if let Some(grab) = self.session.doc.scrollbar_hit(lx, ly) {
+                self.ed.scrollbar_grab = Some(grab);
+                self.scrollbar_scroll(ly, grab);
+            } else if self.minimap_left().is_some_and(|l| lx >= l) {
                 self.ed.minimap_drag = true;
                 self.minimap_scroll(ly);
             } else if !self.fold_click(lx, ly) {
@@ -4765,6 +4942,10 @@ impl Shell {
         self.ed.drag = None;
         self.ed.drag_panel = false;
         self.ed.minimap_drag = false;
+        if self.ed.scrollbar_grab.take().is_some() {
+            // The fade starts when the drag ends.
+            self.touch_scrollbars();
+        }
         self.ed.autoscroll_last = None;
     }
 
@@ -4788,6 +4969,9 @@ impl Shell {
             self.session.scroll_group(g, dx, dy);
             self.frame = None;
             self.side_dirty = true;
+            if dy != 0.0 {
+                self.touch_scrollbars();
+            }
         }
         let flags = self.html_popup_flags();
         if flags
@@ -4966,6 +5150,19 @@ impl Shell {
     fn minimap_left(&mut self) -> Option<f32> {
         let w = self.session.doc.minimap_width_px(self.scale);
         (w > 0.0).then(|| self.editor_size().0 as f32 - w)
+    }
+
+    /// Scroll the editor so the scroll bar's thumb, grabbed `grab` below its
+    /// top, is at editor-local `y`.
+    fn scrollbar_scroll(&mut self, y: f32, grab: f32) {
+        self.touch_scrollbars();
+        self.ensure_frame();
+        let lh = self.line_height_px();
+        if let Some(top) = self.session.doc.scrollbar_target(y, grab) {
+            let s = &mut self.session;
+            s.doc.scroll_to_visible(top, lh, &mut s.scroll);
+            self.frame = None;
+        }
     }
 
     /// Scroll the editor so the minimap line at editor-local `y` is centred.
@@ -5423,6 +5620,13 @@ impl Shell {
         self.end_drag();
     }
 }
+
+/// How long the scroll bars stay fully shown after use.
+const SCROLLBAR_HOLD: Duration = Duration::from_millis(1000);
+/// How long they take to fade out.
+const SCROLLBAR_FADE: Duration = Duration::from_millis(300);
+/// Redraw interval while fading.
+const FADE_STEP: Duration = Duration::from_millis(16);
 
 /// What [`Shell::tick`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6738,6 +6942,55 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
     }
 
     #[test]
+    fn sidebar_follows_files_created_and_deleted_on_disk() {
+        let mut f = fx(
+            &[("a.txt", "a\n"), ("b.txt", "b\n"), ("c.txt", "c\n")],
+            true,
+        );
+        // Folders are kept by their canonical path.
+        let root = std::fs::canonicalize(f.t.path().join("proj")).unwrap();
+        let id_of = |f: &Fx, p: &Path| {
+            f.s.tree
+                .paths
+                .iter()
+                .find(|(_, q)| q.as_path() == p)
+                .map(|(i, _)| *i)
+        };
+        f.s.paint();
+        // Expand `sub`: it must stay expanded when its parent is re-read.
+        let sub = id_of(&f, &root.join("sub"))
+            .unwrap_or_else(|| panic!("{:?}", f.s.tree.paths.values().collect::<Vec<_>>()));
+        f.s.ui
+            .widget_mut::<TreeView>(f.s.n.tree)
+            .unwrap()
+            .expand(sub);
+        f.s.load_folder(sub);
+        std::fs::write(root.join("new.txt"), "").unwrap();
+        std::fs::write(root.join("sub").join("inner.txt"), "").unwrap();
+        std::fs::remove_file(root.join("c.txt")).unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let done = |f: &Fx| {
+            id_of(f, &root.join("new.txt")).is_some()
+                && id_of(f, &root.join("sub").join("inner.txt")).is_some()
+                && id_of(f, &root.join("c.txt")).is_none()
+        };
+        while !done(&f) && std::time::Instant::now() < end {
+            f.s.poll_background();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            done(&f),
+            "{:?}",
+            f.s.tree.paths.values().collect::<Vec<_>>()
+        );
+        let t = f.s.ui.widget::<TreeView>(f.s.n.tree).unwrap();
+        assert!(t.is_expanded(sub), "sub stays expanded");
+        assert_eq!(id_of(&f, &root.join("sub")), Some(sub), "same entry");
+        let inner = id_of(&f, &root.join("sub").join("inner.txt")).unwrap();
+        assert!(t.row_of(inner).is_some(), "shown in the expanded folder");
+    }
+
+    #[test]
     fn sidebar_shows_git_badges() {
         let mut f = fx(&[("a.txt", "a\n"), ("b.txt", "b\n")], true);
         // Repositories are keyed by their canonical root (`/var` is a
@@ -6957,6 +7210,109 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
         f.s.pointer_moved(r.x + 200.0, r.y + 10.0);
         f.s.paint();
         assert!(!f.s.editor_frame().unwrap().1.fold_hover);
+    }
+
+    #[test]
+    fn background_work_does_not_scroll_back_to_the_caret() {
+        // 100 lines, caret on the last: scrolling to the top must stick
+        // while background results (highlighting, git, ...) come in.
+        let text: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        let mut f = fx(&[("a.txt", &text)], false);
+        f.run("move_to", json!({"to": "eof"}));
+        f.s.paint();
+        assert!(f.s.session.scroll.1 > 0.0, "the caret is revealed");
+        let r = f.s.editor_rect().unwrap();
+        f.s.scroll(r.x + 100.0, r.y + 100.0, 0.0, 1e6);
+        f.s.paint();
+        assert_eq!(f.s.session.scroll.1, 0.0);
+        for _ in 0..3 {
+            f.s.poll_background();
+            f.s.plugin_changed();
+            f.s.paint();
+        }
+        assert_eq!(f.s.session.scroll.1, 0.0, "stays at the top");
+        // Moving the caret reveals it again.
+        f.key("up");
+        f.s.paint();
+        assert!(f.s.session.scroll.1 > 0.0);
+    }
+
+    #[test]
+    fn scrollbar_shows_and_drags() {
+        let mut f = fx(&[("a.txt", "short\n"), ("b.txt", "x")], false);
+        f.s.paint();
+        assert!(f.s.editor_frame().unwrap().1.scrollbar.is_none(), "fits");
+        let text: String = (0..600).map(|i| format!("line {i}\n")).collect();
+        let mut f = fx(&[("a.txt", &text), ("b.txt", "x")], false);
+        f.s.paint();
+        let r = f.s.editor_rect().unwrap();
+        let sb = f.s.editor_frame().unwrap().1.scrollbar.expect("scroll bar");
+        assert_eq!(sb.thumb.0, 0.0, "at the top");
+        assert!(sb.x + sb.width <= r.w && sb.x > r.w - 20.0, "{sb:?} {r:?}");
+        // Drag the thumb to the bottom: the view ends up at the end.
+        let x = r.x + sb.x + sb.width / 2.0;
+        let y0 = r.y + sb.thumb.1 / 2.0;
+        f.s.pointer_down(x, y0, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_moved(x, r.y + r.h + 100.0);
+        f.s.pointer_up(x, r.y + r.h + 100.0, MouseButton::Left, Modifiers::NONE);
+        f.s.paint();
+        let sb = f.s.editor_frame().unwrap().1.scrollbar.unwrap();
+        assert!(
+            (sb.thumb.0 + sb.thumb.1 - r.h).abs() < 2.0,
+            "thumb at the bottom: {sb:?}"
+        );
+        assert!(
+            f.s.session.scroll.1 > 500.0 * 10.0,
+            "{:?}",
+            f.s.session.scroll
+        );
+        assert_eq!(f.s.session.doc.caret().0, 0, "the caret stays");
+        // A click on the track near the top scrolls back up there.
+        f.s.pointer_down(x, r.y + 1.0, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_up(x, r.y + 1.0, MouseButton::Left, Modifiers::NONE);
+        f.s.paint();
+        assert_eq!(f.s.session.scroll.1, 0.0);
+    }
+
+    #[test]
+    fn scrollbar_fades_after_scrolling() {
+        let text: String = (0..600).map(|i| format!("line {i}\n")).collect();
+        let mut f = fx(&[("a.txt", &text), ("b.txt", "x")], false);
+        let alpha = |f: &Fx| f.s.editor_frame().unwrap().1.scrollbar.unwrap().color.a;
+        f.s.paint();
+        assert_eq!(alpha(&f), 0, "hidden until used");
+        let r = f.s.editor_rect().unwrap();
+        f.s.scroll(r.x + 100.0, r.y + 100.0, 0.0, -50.0);
+        f.s.paint();
+        assert_eq!(
+            alpha(&f),
+            crate::document::SCROLLBAR_ALPHA,
+            "shown after a scroll"
+        );
+        let t0 = f.s.scrollbar_active.unwrap();
+        // Shown for a second (the next tick is due when the fade starts) ...
+        let t = f.s.tick(t0 + Duration::from_millis(500));
+        assert_eq!(t.next, Some(t0 + SCROLLBAR_HOLD));
+        // ... then fading, a redraw per step ...
+        let mid = t0 + SCROLLBAR_HOLD + SCROLLBAR_FADE / 2;
+        let t = f.s.tick(mid);
+        assert!(t.redraw);
+        assert_eq!(t.next, Some(mid + FADE_STEP));
+        f.s.fade_scrollbars(mid);
+        let a = alpha(&f);
+        assert!(a > 0 && a < crate::document::SCROLLBAR_ALPHA, "{a}");
+        // ... and gone.
+        let end = t0 + SCROLLBAR_HOLD + SCROLLBAR_FADE;
+        assert!(f.s.tick(end).redraw);
+        assert!(f.s.scrollbar_active.is_none());
+        f.s.fade_scrollbars(end);
+        assert_eq!(alpha(&f), 0);
+        // The pointer over the bar brings it back.
+        let sb = f.s.editor_frame().unwrap().1.scrollbar.unwrap();
+        f.s.pointer_moved(r.x + sb.x + 1.0, r.y + 10.0);
+        assert!(f.s.tick(Instant::now()).redraw);
+        f.s.paint();
+        assert_eq!(alpha(&f), crate::document::SCROLLBAR_ALPHA);
     }
 
     #[test]
@@ -7794,6 +8150,48 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
                 percentile(&recolor, 0.99),
             );
         }
+    }
+
+    /// Jumping between the ends of a 1M-line file: every UI-thread step
+    /// (the key with its frame, then background polls and frames while
+    /// the highlighter catches up) must stay short.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_jump_in_large_file() {
+        let src: String = (0..1_000_000)
+            .map(|i| format!("let x{i} = {i}; // line {i}\n"))
+            .collect();
+        let mut f = fx(&[("big.rs", src.as_str())], false);
+        settle(&mut f);
+        let mut worst = Duration::ZERO;
+        for (round, k) in ["primary+down", "primary+up", "primary+down", "primary+up"]
+            .iter()
+            .enumerate()
+        {
+            let t = Instant::now();
+            f.key(k);
+            let key = t.elapsed();
+            let t = Instant::now();
+            f.s.paint();
+            let paint = t.elapsed();
+            eprintln!("round {round} {k}: key {key:?} paint {paint:?}");
+            worst = worst.max(key).max(paint);
+            let end = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < end {
+                let t = Instant::now();
+                f.s.poll_background();
+                let poll = t.elapsed();
+                let t = Instant::now();
+                f.s.paint();
+                let paint = t.elapsed();
+                if poll.max(paint) > Duration::from_millis(30) {
+                    eprintln!("  slow: poll {poll:?} paint {paint:?}");
+                }
+                worst = worst.max(poll).max(paint);
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        }
+        eprintln!("BENCH jump 1M lines: worst UI step {worst:?}");
     }
 
     /// Resident memory of this process in bytes (Linux only).
