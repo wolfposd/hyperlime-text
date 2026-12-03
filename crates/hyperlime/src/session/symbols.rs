@@ -8,12 +8,14 @@
 //! symbol ([`Session::open_location`]).
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use hl_selection::Selection;
 use hl_text::Region;
 use serde_json::{Value, json};
 
 use super::Session;
+use crate::highlight_worker::SYMBOL_TIMEOUT;
 use crate::symbol_index::{self, Config, Location, SymbolIndex, Which};
 use crate::window::DocId;
 
@@ -96,18 +98,29 @@ impl Session {
         }
     }
 
-    /// The open tabs' definitions or references from their current text.
-    fn open_file_locations(&mut self, name: Option<&str>, which: Which) -> Vec<Location> {
+    /// The open tabs' definitions or references from their current text,
+    /// with the (canonical) paths of the files that answered within
+    /// `wait`: only those replace their project index entries.
+    fn open_file_locations(
+        &mut self,
+        name: Option<&str>,
+        which: Which,
+        wait: Duration,
+    ) -> (Vec<Location>, Vec<PathBuf>) {
         let mut out = Vec::new();
+        let mut covered = Vec::new();
         for id in self.window.all_docs() {
             let Some(doc) = self.doc_mut(id) else {
                 continue;
             };
             let path = doc.path().map(Path::to_path_buf).unwrap_or_default();
             let syntax = doc.syntax_name().to_owned();
-            let Some((defs, refs)) = doc.index_lists() else {
+            let Some((defs, refs)) = doc.index_lists_within(wait) else {
                 continue;
             };
+            if let Some(p) = doc.path() {
+                covered.push(super::canon(p));
+            }
             let list = match which {
                 Which::Definitions => defs,
                 Which::References => refs,
@@ -132,17 +145,29 @@ impl Session {
                 });
             }
         }
-        out
+        (out, covered)
     }
 
     /// Where `name` is defined or referenced. With [`Source::Any`], the
     /// open files (current text) replace their index entries; the active
     /// file's come first.
     pub fn symbol_locations(&mut self, name: &str, which: Which, source: Source) -> Vec<Location> {
+        self.symbol_locations_within(name, which, source, SYMBOL_TIMEOUT)
+    }
+
+    /// Like [`symbol_locations`](Self::symbol_locations), waiting at most
+    /// `wait` for each open file's symbols (files not ready are left out).
+    fn symbol_locations_within(
+        &mut self,
+        name: &str,
+        which: Which,
+        source: Source,
+        wait: Duration,
+    ) -> Vec<Location> {
         let open = if source == Source::Index {
-            Vec::new()
+            (Vec::new(), Vec::new())
         } else {
-            self.open_file_locations(Some(name), which)
+            self.open_file_locations(Some(name), which, wait)
         };
         let indexed = match (&self.symbol_index, source) {
             (Some(ix), Source::Any | Source::Index) => ix.lookup(name, which),
@@ -154,7 +179,7 @@ impl Session {
     /// Every definition in the project and the open files (Goto Symbol in
     /// Project).
     pub fn project_symbols(&mut self) -> Vec<Location> {
-        let open = self.open_file_locations(None, Which::Definitions);
+        let open = self.open_file_locations(None, Which::Definitions, SYMBOL_TIMEOUT);
         let indexed = self
             .symbol_index
             .as_ref()
@@ -165,7 +190,7 @@ impl Session {
 
     fn merge_locations(
         &self,
-        mut open: Vec<Location>,
+        (mut open, covered): (Vec<Location>, Vec<PathBuf>),
         indexed: Vec<Location>,
         source: Source,
     ) -> Vec<Location> {
@@ -175,13 +200,10 @@ impl Session {
             return open;
         }
         // Open files are covered by their current text, also when they
-        // have no symbols of that name any more.
+        // have no symbols of that name any more; ones whose symbols were
+        // not ready keep their index entries.
         let open_docs: Vec<PathBuf> = if source == Source::Any {
-            self.window
-                .all_docs()
-                .into_iter()
-                .filter_map(|id| self.doc_ref(id)?.path().map(super::canon))
-                .collect()
+            covered
         } else {
             Vec::new()
         };
@@ -321,13 +343,24 @@ impl Session {
             return false;
         }
         let here = self.doc.view().buffer().rowcol(start);
-        let defs = self.symbol_locations(&word, Which::Definitions, Source::Any);
+        // On hover (the main thread): never wait for a file's symbols;
+        // ones still being parsed show up on a later hover.
+        let defs =
+            self.symbol_locations_within(&word, Which::Definitions, Source::Any, Duration::ZERO);
         let active = self.active_id;
-        let at_itself = move |l: &Location| l.doc == Some(active) && (l.row, l.col) == here;
-        if defs.iter().all(at_itself) {
+        // The hovered spot itself, from the open file or (its symbols not
+        // ready yet) from the index entry of the same file.
+        let me = self.doc.path().map(super::canon);
+        let at_itself = move |l: &Location| {
+            (l.row, l.col) == here
+                && (l.doc == Some(active)
+                    || l.doc.is_none() && me.as_ref() == Some(&super::canon(&l.path)))
+        };
+        if defs.iter().all(&at_itself) {
             return false;
         }
-        let mut refs = self.symbol_locations(&word, Which::References, Source::Any);
+        let mut refs =
+            self.symbol_locations_within(&word, Which::References, Source::Any, Duration::ZERO);
         refs.retain(|l| !at_itself(l));
         let mut locs: Vec<Location> = Vec::new();
         let mut html = String::from(

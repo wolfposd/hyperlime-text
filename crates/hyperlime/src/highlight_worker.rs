@@ -358,6 +358,7 @@ pub type ScopeRanges = Vec<(usize, Range<usize>, String)>;
 /// The project index's lists of a buffer: `(definitions, references)`.
 pub type IndexLists = (Vec<Symbol>, Vec<Symbol>);
 type IndexEntry = ((u64, u64), IndexLists);
+type PendingIndex = ((u64, u64), Receiver<Answer<IndexLists>>);
 
 /// UI-side handle to the highlighter worker. See the [module docs](self).
 pub struct Highlights {
@@ -381,6 +382,10 @@ pub struct Highlights {
     /// The symbols of one `(epoch, version)`.
     symbol_cache: RefCell<Option<SymbolEntry>>,
     index_cache: RefCell<Option<IndexEntry>>,
+    /// An index-symbols request still being worked on, for its `(epoch,
+    /// version)`: a later call picks its answer up instead of asking again
+    /// (and a caller that cannot wait finds it cached next time).
+    index_pending: RefCell<Option<PendingIndex>>,
 }
 
 impl std::fmt::Debug for Highlights {
@@ -438,6 +443,7 @@ impl Highlights {
             late_scope: RefCell::new(None),
             symbol_cache: RefCell::new(None),
             index_cache: RefCell::new(None),
+            index_pending: RefCell::new(None),
         }
     }
 
@@ -489,6 +495,7 @@ impl Highlights {
         self.scope_cache.borrow_mut().clear();
         *self.symbol_cache.borrow_mut() = None;
         *self.index_cache.borrow_mut() = None;
+        *self.index_pending.borrow_mut() = None;
         let _ = self.tx.send(Request::Reset {
             epoch: self.epoch,
             syntaxes: syntaxes.clone(),
@@ -695,14 +702,27 @@ impl Highlights {
         {
             return Some(v.clone());
         }
-        let (reply, rx) = mpsc::channel();
-        self.tx
-            .send(Request::IndexSymbols {
-                metadata: Box::new(metadata.clone()),
-                reply,
-            })
-            .ok()?;
-        let answer = rx.recv_timeout(timeout).ok()?;
+        let mut pending = self.index_pending.borrow_mut();
+        if pending.as_ref().is_none_or(|(k, _)| *k != key) {
+            let (reply, rx) = mpsc::channel();
+            self.tx
+                .send(Request::IndexSymbols {
+                    metadata: Box::new(metadata.clone()),
+                    reply,
+                })
+                .ok()?;
+            *pending = Some((key, rx));
+        }
+        let answer = match pending.as_ref().map(|(_, rx)| rx.recv_timeout(timeout)) {
+            Some(Ok(a)) => a,
+            // Still being worked on: keep waiting for it next time.
+            Some(Err(mpsc::RecvTimeoutError::Timeout)) => return None,
+            _ => {
+                *pending = None;
+                return None;
+            }
+        };
+        *pending = None;
         if answer.version != self.version {
             return None;
         }
@@ -767,6 +787,35 @@ mod tests {
         r: Range<usize>,
     ) -> Vec<Vec<StyledSpan>> {
         Highlighter::new(syn, id, scheme).highlight_lines(buf, r)
+    }
+
+    #[test]
+    fn index_symbols_without_waiting_fills_the_cache_later() {
+        // Large enough that the worker needs a while for the whole file.
+        let text: String = (0..60_000)
+            .map(|i| format!("def f{i}(x):\n    return g{i}(x)\n"))
+            .collect();
+        let (_buf, hs, syn, _scheme, _id) = setup(&text);
+        let md = syn.metadata_for_scope("source.python");
+        let t = Instant::now();
+        let first = hs.index_symbols(&md, Duration::ZERO);
+        assert!(
+            t.elapsed() < Duration::from_millis(100),
+            "no waiting: {:?}",
+            t.elapsed()
+        );
+        // The one request keeps going; later calls pick its answer up.
+        let end = Instant::now() + WAIT;
+        let mut got = first;
+        while got.is_none() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+            got = hs.index_symbols(&md, Duration::ZERO);
+        }
+        let (defs, _refs) = got.expect("answer arrives");
+        assert_eq!(defs.len(), 60_000);
+        assert!(hs.index_pending.borrow().is_none());
+        // Cached now: answered at once.
+        assert!(hs.index_symbols(&md, Duration::ZERO).is_some());
     }
 
     /// Applies an edit the way `Document` does.

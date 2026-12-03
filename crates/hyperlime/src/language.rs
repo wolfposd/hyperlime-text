@@ -137,10 +137,15 @@ impl Document {
     /// references of the current text, see [`crate::symbol_index`]): a
     /// full parse on the worker, cached per text version; `None` if the
     /// worker is too slow.
-    pub fn index_lists(&mut self) -> Option<crate::highlight_worker::IndexLists> {
+    /// Waits at most `timeout` (zero: only lists that are ready; the
+    /// request keeps going and its answer is cached for the next call).
+    pub fn index_lists_within(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Option<crate::highlight_worker::IndexLists> {
         self.sync_highlighter();
         let md = self.metadata();
-        self.highlights.index_symbols(&md, SYMBOL_TIMEOUT)
+        self.highlights.index_symbols(&md, timeout)
     }
 
     /// Gives the document the snippet library: the view resolves

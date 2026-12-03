@@ -1289,6 +1289,16 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 return;
             }
+            WindowEvent::DroppedFile(path) => {
+                // Dropped from Finder or Explorer: files open in tabs,
+                // folders join the sidebar, projects open (winit reports
+                // each item of a multi-item drop separately).
+                self.autosave.mark_changed(Instant::now());
+                self.windows[idx].shell.open_files(&[path]);
+                self.after_input(el, idx);
+                self.sync_menus();
+                return;
+            }
             WindowEvent::Focused(true) => {
                 self.note_focus(id);
                 // Commits or checkouts may have happened meanwhile.

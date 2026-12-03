@@ -7316,6 +7316,24 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
     }
 
     #[test]
+    fn dropped_files_open_and_folders_join_the_sidebar() {
+        let mut f = fx(&[("a.txt", "a\n")], false);
+        let other = f.t.path().join("dropped");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("d.txt"), "dropped text\n").unwrap();
+        // What the window does for each dropped item.
+        f.s.open_files(&[other.join("d.txt")]);
+        assert_eq!(f.text(), "dropped text\n", "the file opens and is active");
+        f.s.open_files(std::slice::from_ref(&other));
+        let canon = std::fs::canonicalize(&other).unwrap();
+        assert!(
+            f.s.session.window().folders.contains(&canon),
+            "{:?}",
+            f.s.session.window().folders
+        );
+    }
+
+    #[test]
     fn toggle_minimap_and_click_scrolls() {
         let text: String = (0..600).map(|i| format!("line {i}\n")).collect();
         let mut f = fx(&[("a.txt", &text), ("b.txt", "x")], false);
