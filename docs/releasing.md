@@ -13,7 +13,7 @@ no debug info) and ship two programs:
 
 - `hyperlime`: the editor. It forwards its arguments to a running instance
   (see the README's command-line section).
-- `subl`: a small launcher (crate `hl-subl`) that runs `hyperlime` with its
+- `hlime`: a small launcher (crate `hl-hlime`) that runs `hyperlime` with its
   arguments and waits. When no instance is running, `hyperlime` starts the
   app as a separate process, so the terminal is free again. On Windows the
   launcher is the console program, and `hyperlime.exe` is a GUI program.
@@ -21,14 +21,13 @@ no debug info) and ship two programs:
 Where they go:
 
 - **macOS:** `Hyperlime.app/Contents/MacOS/hyperlime`, with the launcher at
-  `Contents/SharedSupport/bin/subl`. Users link it into their `PATH`:
-  `ln -s /Applications/Hyperlime.app/Contents/SharedSupport/bin/subl /usr/local/bin/subl`.
+  `Contents/SharedSupport/bin/hlime`. Users link it into their `PATH`:
+  `ln -s /Applications/Hyperlime.app/Contents/SharedSupport/bin/hlime /usr/local/bin/hlime`.
 - **Windows:** `Program Files\Hyperlime\`, which the MSI adds to `PATH` so
-  `subl` works in new terminals. The MSI also adds a Start menu entry and an
+  `hlime` works in new terminals. The MSI also adds a Start menu entry and an
   "Open with Hyperlime" context-menu entry.
-- **Linux:** `/usr/lib/hyperlime/{hyperlime,subl}`, with `/usr/bin/hyperlime`
-  linking to the launcher. No `/usr/bin/subl` is installed, because Sublime
-  Text's own packages use that name.
+- **Linux:** `/usr/lib/hyperlime/{hyperlime,hlime}`, with `/usr/bin/hyperlime`
+  and `/usr/bin/hlime` linking to the launcher.
 
 ## Making a release
 

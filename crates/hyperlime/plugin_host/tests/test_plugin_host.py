@@ -318,6 +318,26 @@ class CompletionTests(HostTestCase):
     def test_hook_is_reported(self):
         self.assertIn("on_query_completions", sublime_plugin.listener_hooks())
 
+    def test_view_event_listener_hooks_are_reported(self):
+        # LSP's hover, completions and context keys live in a
+        # ViewEventListener; the editor only asks for hooks it was told of.
+        self.write("VL/vl.py", """
+            import sublime_plugin
+
+            class Hover(sublime_plugin.ViewEventListener):
+                def on_hover(self, point, hover_zone):
+                    pass
+
+                def on_query_completions_async(self, prefix, locations):
+                    return None
+            """)
+        res = self.load()
+        self.assertEqual(res["errors"], [])
+        hooks = sublime_plugin.listener_hooks()
+        self.assertIn("on_hover", hooks)
+        self.assertIn("on_query_completions", hooks)
+        self.assertEqual(res["hooks"], hooks)
+
     def test_items_and_flags(self):
         r = self.q("p")
         self.assertEqual(r["pending"], 0)

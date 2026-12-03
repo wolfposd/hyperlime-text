@@ -5,7 +5,7 @@
 //! Unix domain socket (`instance.sock`, protected by the folder's
 //! permissions) or, on Windows, a TCP port on 127.0.0.1 with a random
 //! token (`instance.json`), since std has no named pipes. Running
-//! `hyperlime ARGS` (or the binary installed as `subl`) while an instance
+//! `hyperlime ARGS` (or the launcher `hlime`) while an instance
 //! runs sends the arguments there instead of starting a second app.
 //!
 //! # Protocol

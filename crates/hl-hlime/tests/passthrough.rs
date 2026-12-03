@@ -1,4 +1,4 @@
-//! The real `subl` binary against a stand-in `hyperlime` script.
+//! The real `hlime` binary against a stand-in `hyperlime` script.
 #![cfg(unix)]
 
 use std::io::Write;
@@ -19,7 +19,7 @@ fn arguments_streams_and_exit_code_pass_through() {
     )
     .unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_subl"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hlime"))
         .args(["-w", "file with space.txt:3"])
         .env("HYPERLIME_BIN", &fake)
         .stdin(Stdio::piped())
@@ -36,7 +36,7 @@ fn arguments_streams_and_exit_code_pass_through() {
 
 #[test]
 fn a_missing_hyperlime_is_reported() {
-    let out = Command::new(env!("CARGO_BIN_EXE_subl"))
+    let out = Command::new(env!("CARGO_BIN_EXE_hlime"))
         .env("HYPERLIME_BIN", "/nonexistent/hyperlime")
         .output()
         .unwrap();

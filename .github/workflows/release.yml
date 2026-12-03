@@ -73,7 +73,7 @@ jobs:
       - name: Smoke test
         run: |
           tar -xzf target/dist/hyperlime-*-linux-${{ matrix.arch }}.tar.gz -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP"/hyperlime-*/subl --version
+          "$RUNNER_TEMP"/hyperlime-*/hlime --version
       - uses: actions/upload-artifact@v4
         with:
           name: packages-linux-${{ matrix.arch }}
@@ -120,7 +120,7 @@ jobs:
           MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
         run: scripts/bundle-macos.sh --universal --dmg
       - name: Smoke test
-        run: target/dist/Hyperlime.app/Contents/SharedSupport/bin/subl --version
+        run: target/dist/Hyperlime.app/Contents/SharedSupport/bin/hlime --version
       - uses: actions/upload-artifact@v4
         with:
           name: packages-macos
@@ -149,8 +149,8 @@ jobs:
       - name: Smoke test
         shell: pwsh
         run: |
-          $out = & target\dist-release\subl.exe --version
-          if ($LASTEXITCODE -ne 0 -or $out -notmatch '^hyperlime ') { throw "subl --version: $out" }
+          $out = & target\dist-release\hlime.exe --version
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch '^hyperlime ') { throw "hlime --version: $out" }
       - uses: actions/upload-artifact@v4
         with:
           name: packages-windows

@@ -5,10 +5,9 @@
 #   hyperlime-VERSION-1.ARCH.rpm          (rpmbuild, when installed)
 #   Hyperlime-VERSION-ARCH.AppImage       (appimagetool, when on PATH or $APPIMAGETOOL)
 #
-# Layout everywhere: lib/hyperlime/{hyperlime,subl}; bin/hyperlime is the
-# `subl` launcher (a terminal is not held by the editor), the desktop entry
-# runs it too. A `subl` command is not installed (Sublime Text's packages
-# own that name); `ln -s /usr/lib/hyperlime/subl ~/.local/bin/subl` adds it.
+# Layout everywhere: lib/hyperlime/{hyperlime,hlime}; bin/hyperlime is the
+# `hlime` launcher (a terminal is not held by the editor), the desktop entry
+# runs it too; bin/hlime links to it as well.
 #
 # Options: --no-build (use target/dist-release as is), --flatpak (also fill in
 # the Flatpak manifest's version and checksum into target/dist).
@@ -28,7 +27,7 @@ for a in "$@"; do
 done
 
 if [ "$BUILD" = 1 ]; then
-  cargo build --profile dist-release -p hyperlime -p hl-subl
+  cargo build --profile dist-release -p hyperlime -p hl-hlime
 fi
 
 BIN="$ROOT/target/dist-release"
@@ -49,9 +48,10 @@ mkdir -p "$DIST" "$WORK"
 install_tree() {
   local p="$1"
   install -Dm755 "$BIN"/hyperlime "$p/lib/hyperlime/hyperlime"
-  install -Dm755 "$BIN"/subl "$p/lib/hyperlime/subl"
+  install -Dm755 "$BIN"/hlime "$p/lib/hyperlime/hlime"
   mkdir -p "$p/bin"
-  ln -sf ../lib/hyperlime/subl "$p/bin/hyperlime"
+  ln -sf ../lib/hyperlime/hlime "$p/bin/hyperlime"
+  ln -sf ../lib/hyperlime/hlime "$p/bin/hlime"
   install -Dm644 packaging/linux/org.hyperlime.Hyperlime.desktop \
     "$p/share/applications/org.hyperlime.Hyperlime.desktop"
   install -Dm644 assets/icons/hyperlime-256.png \
@@ -68,7 +68,7 @@ install_tree() {
 TAR_ROOT="$WORK/hyperlime-$VERSION"
 mkdir -p "$TAR_ROOT"
 install -Dm755 "$BIN"/hyperlime "$TAR_ROOT/hyperlime"
-install -Dm755 "$BIN"/subl "$TAR_ROOT/subl"
+install -Dm755 "$BIN"/hlime "$TAR_ROOT/hlime"
 install_tree "$TAR_ROOT/share-tmp"
 mv "$TAR_ROOT/share-tmp/share" "$TAR_ROOT/share"
 rm -rf "$TAR_ROOT/share-tmp"
@@ -149,7 +149,7 @@ if [ -n "$TOOL" ]; then
   cat > "$APPDIR/AppRun" <<'APPRUN'
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
-exec "$HERE/usr/lib/hyperlime/subl" "$@"
+exec "$HERE/usr/lib/hyperlime/hlime" "$@"
 APPRUN
   chmod 755 "$APPDIR/AppRun"
   APPIMAGE="$DIST/Hyperlime-$VERSION-$ARCH.AppImage"

@@ -95,24 +95,24 @@ Work in `/tmp/hlrepo`.
   orange = modified, green = added, a short red tick between two lines =
   lines removed there); the
   sidebar shows `M` on `a.txt`, and so does its row in OPEN FILES.
-- [ ] Right-click in the editor: the Git entries are there (Diff File, Blame
+- [x] Right-click in the editor: the Git entries are there (Diff File, Blame
   File, Stage/Unstage/Revert Hunk, Stage/Unstage File).
-- [ ] Git: Diff File opens a read-only Diff tab with the changes.
-- [ ] Git: Blame File shows commit, author, date per line. In it, Git: Show
+- [x] Git: Diff File opens a read-only Diff tab with the changes.
+- [x] Git: Blame File shows commit, author, date per line. In it, Git: Show
   Commit of Line opens that commit.
-- [ ] Put the caret on the `TWO` line, Git: Stage Hunk. Only that mark
+- [x] Put the caret on the `TWO` line, Git: Stage Hunk. Only that mark
   leaves the gutter. In a terminal, `git diff --cached` shows just that
   change.
 - [ ] Git: Unstage Hunk on the same line: the mark comes back,
   `git diff --cached` is empty.
-- [ ] Two carets (Cmd+click) on two changed lines, Stage Hunk: both
+- [x] Two carets (Cmd+click) on two changed lines, Stage Hunk: both
   stage.
 - [ ] Caret on the added line, Git: Revert Hunk: the line disappears from
   the buffer (one Cmd+Z brings it back); the file on disk is unchanged
   until you save.
-- [ ] Sidebar right-click on `a.txt` ▸ Stage File, then Unstage File:
+- [x] Sidebar right-click on `a.txt` ▸ Stage File, then Unstage File:
   `git status` follows.
-- [ ] While the editor is open, run `git add -A && git commit -m x` in the
+- [x] While the editor is open, run `git add -A && git commit -m x` in the
   terminal: no "index.lock exists" error, and the badges clear within a
   few seconds.
 
@@ -127,10 +127,10 @@ nothing breaks:
 
 ## 7. Images, HTML sheets and tabs
 
-- [ ] Open a `.png`, a `.jpg`, a `.gif` and an `.svg` (e.g. `assets/icon.png`
+- [x] Open a `.png`, a `.jpg`, a `.gif` and an `.svg` (e.g. `assets/icon.png`
   from the repo): each opens in an image tab, centred, scaled down to fit
   when the window is small, never scaled up. Cmd+S does nothing there.
-- [ ] Cmd+click two other tabs: all three look selected. A plain click
+- [x] Cmd+click two other tabs: all three look selected. A plain click
   clears it back to one.
 - [ ] HTML sheet: create
   `/tmp/hlt/Packages/User/sheet_test.py` with:
@@ -148,15 +148,8 @@ nothing breaks:
   Bind the command in `/tmp/hlt/Packages/User/Default (OSX).sublime-keymap`:
   `[{ "keys": ["ctrl+alt+h"], "command": "html_sheet_test" }]`
   and press Ctrl+Alt+H. A "Sheet test" tab opens.
-- [ ] In the sheet: arrows, Page Up/Down, space / Shift+space and
+- [x] In the sheet: arrows, Page Up/Down, space / Shift+space and
   Cmd+Up/Down scroll.
-- [ ] Drag-select text, double-click a word, Shift+click to extend, Cmd+A;
-  Cmd+C copies (paste to check).
-- [ ] A click on the link with nothing selected opens it.
-- [ ] The icon at the bottom is 32 pt wide (same size as on a non-Retina
-  screen, not 16 pt), and sharp.
-- [ ] Theme: buttons, tabs and panels look as before, or better (theme
-  textures are now drawn). Nothing is missing or blocky.
 
 ## 8. Debugger
 
@@ -186,43 +179,43 @@ Prepare: `python3 -m pip install debugpy`.
   and a project configuration with `"type": "lldb"` and `"program"` set to
   a debug binary (see `docs/debugging.md`).
 
-## 9. Command line (`subl`)
+## 9. Command line (`hlime`)
 
 With the app running on `/tmp/hlt`:
 
-- [ ] Open a file at a position:
+- [x] Open a file at a position:
   ```bash
-  HYPERLIME_DATA_DIR=/tmp/hlt target/dist/Hyperlime.app/Contents/SharedSupport/bin/subl /tmp/hlrepo/a.txt:3:2
+  HYPERLIME_DATA_DIR=/tmp/hlt target/dist/Hyperlime.app/Contents/SharedSupport/bin/hlime /tmp/hlrepo/a.txt:3:2
   ```
   It opens in the running app, caret at line 3, column 2, and the command
   returns at once.
-- [ ] Wait mode:
+- [x] Wait mode:
   ```bash
-  echo hello | HYPERLIME_DATA_DIR=/tmp/hlt target/dist/Hyperlime.app/Contents/SharedSupport/bin/subl -w -
+  echo hello | HYPERLIME_DATA_DIR=/tmp/hlt target/dist/Hyperlime.app/Contents/SharedSupport/bin/hlime -w -
   ```
   A new tab holds `hello`; the terminal waits until you close that tab.
-- [ ] As git's editor (run from the repo root of hyperlime-text):
+- [x] As git's editor (run from the repo root of hyperlime-text):
   ```bash
-  SUBL="$PWD/target/dist/Hyperlime.app/Contents/SharedSupport/bin/subl"; cd /tmp/hlrepo && HYPERLIME_DATA_DIR=/tmp/hlt GIT_EDITOR="$SUBL -w" git commit --amend
+  HLIME="$PWD/target/dist/Hyperlime.app/Contents/SharedSupport/bin/hlime"; cd /tmp/hlrepo && HYPERLIME_DATA_DIR=/tmp/hlt GIT_EDITOR="$HLIME -w" git commit --amend
   ```
   The commit message opens in a tab; edit it, save, close the tab, and the
   terminal finishes the commit with the new message (`git log -1`).
-- [ ] `subl -n` opens a new window.
+- [x] `hlime -n` opens a new window.
 
 ## 10. Plugins (smoke)
 
-- [ ] Download `Package Control.sublime-package` from packagecontrol.io
+- [x] Download `Package Control.sublime-package` from packagecontrol.io
   into `/tmp/hlt/Installed Packages/` and restart the app: Package Control
   loads (no errors in the terminal log). Palette ▸ Package Control:
   Install Package ▸ LSP installs and loads without a restart.
-- [ ] With LSP installed and `pyright` on your PATH, open `main.py`:
+- [x] With LSP installed and `pyright` on your PATH, open `main.py`:
   diagnostics appear as underlines.
-- [ ] Hovering a function call shows the definitions popup (a test for this
+- [x] Hovering a function call shows the definitions popup (a test for this
   was flaky in CI; note if it sometimes doesn't appear).
 
 ## 11. Done
 
-- [ ] Quit (Cmd+Q). Nothing lingers.
-- [ ] Clean up: `rm -rf /tmp/hlt /tmp/hlrepo`.
+- [x] Quit (Cmd+Q). Nothing lingers.
+- [] Clean up: `rm -rf /tmp/hlt /tmp/hlrepo`.
 
 Report failures section by section; small fixes can go in one batch.

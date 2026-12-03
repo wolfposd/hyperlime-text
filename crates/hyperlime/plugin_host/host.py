@@ -12,6 +12,7 @@ Speaks newline-delimited JSON with the editor on stdin/stdout (see
 
 import io
 import os
+import signal
 import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -129,7 +130,21 @@ class Host(object):
         return {}
 
 
+def _exit_now(*_args):
+    """Leave without interpreter finalization: with daemon threads still
+    running it can abort (and macOS then shows a crash report)."""
+    try:
+        sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(0)
+
+
 def main():
+    # Ctrl+C in the terminal that started the editor reaches the whole
+    # process group, this host included; the editor decides when it ends.
+    # A handler (not SIG_IGN) so child processes keep the default.
+    signal.signal(signal.SIGINT, _exit_now)
     # Keep the real stdout for protocol messages only: move it to a fresh fd,
     # then point fd 1 (and sys.stdout) at stderr so print() in plugins and
     # even C-level writes land in the console log.
@@ -158,4 +173,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BaseException:
+        import traceback
+        traceback.print_exc()
+        _exit_now()

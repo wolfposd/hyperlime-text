@@ -47,17 +47,17 @@ if [ "$UNIVERSAL" = 1 ]; then
   if [ "$BUILD" = 1 ]; then
     for t in aarch64-apple-darwin x86_64-apple-darwin; do
       rustup target add "$t" >/dev/null
-      cargo build --profile dist-release --target "$t" -p hyperlime -p hl-subl
+      cargo build --profile dist-release --target "$t" -p hyperlime -p hl-hlime
     done
   fi
   mkdir -p "$BIN"
-  for b in hyperlime subl; do
+  for b in hyperlime hlime; do
     lipo -create -output "$BIN/$b" \
       "target/aarch64-apple-darwin/dist-release/$b" \
       "target/x86_64-apple-darwin/dist-release/$b"
   done
 elif [ "$BUILD" = 1 ]; then
-  cargo build --profile dist-release -p hyperlime -p hl-subl
+  cargo build --profile dist-release -p hyperlime -p hl-hlime
 fi
 
 VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
@@ -67,8 +67,8 @@ APP="$DIST/Hyperlime.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/SharedSupport/bin"
 cp "$BIN/hyperlime" "$APP/Contents/MacOS/hyperlime"
-# The terminal command, like Sublime's: ln -s "/Applications/Hyperlime.app/Contents/SharedSupport/bin/subl" ~/bin/subl
-cp "$BIN/subl" "$APP/Contents/SharedSupport/bin/subl"
+# The terminal command, like Sublime's: ln -s "/Applications/Hyperlime.app/Contents/SharedSupport/bin/hlime" ~/bin/hlime
+cp "$BIN/hlime" "$APP/Contents/SharedSupport/bin/hlime"
 cp assets/icons/hyperlime.icns "$APP/Contents/Resources/hyperlime.icns"
 cp assets/icons/hyperlime-document.icns "$APP/Contents/Resources/hyperlime-document.icns"
 
@@ -144,7 +144,7 @@ if [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then
 else
   SIGN=(codesign --force --sign -)
 fi
-"${SIGN[@]}" "$APP/Contents/SharedSupport/bin/subl"
+"${SIGN[@]}" "$APP/Contents/SharedSupport/bin/hlime"
 "${SIGN[@]}" "$APP"
 codesign --verify --strict "$APP"
 echo "Built $APP"

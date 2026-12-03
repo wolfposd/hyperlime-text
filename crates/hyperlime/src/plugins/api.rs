@@ -1155,6 +1155,13 @@ fn view(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             let active = ws.session_ref(key).is_some_and(|s| s.active_id() == d);
             if active {
                 ws.run_command(key, &name, &args);
+            } else if let Some(ses) = ws.session(key)
+                && ses.document(d).is_some()
+            {
+                // Through the session, so a plugin's own text command (LSP
+                // fills its panels with one) is queued for the host with
+                // this document as its view.
+                ses.run_command_in(d, &name, &args);
             } else if let Ok(doc) = doc_ref(ws, id) {
                 doc.run_command(&name, &args);
             }

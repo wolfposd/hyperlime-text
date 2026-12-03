@@ -291,9 +291,12 @@ def listener_hooks():
     all (command hooks, ``on_pre_save``).
     """
     out = set()
-    for _, _, inst in _event_listeners:
-        for attr in dir(inst):
-            if attr.startswith("on_") and callable(getattr(inst, attr, None)):
+    # EventListener instances, and ViewEventListener classes (whose
+    # instances are made per view, later): LSP's hover, completions and
+    # context queries live in one.
+    for obj in [inst for _, _, inst in _event_listeners] + [c for _, c in _view_listener_classes]:
+        for attr in dir(obj):
+            if attr.startswith("on_") and callable(getattr(obj, attr, None)):
                 out.add(attr[:-6] if attr.endswith("_async") else attr)
     return sorted(out)
 

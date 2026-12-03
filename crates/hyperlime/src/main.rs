@@ -1,7 +1,7 @@
 //! Hyperlime: `hyperlime [FILE|DIR]...`.
 
 // Release builds on Windows are GUI programs (no console window when
-// started from Explorer); the `subl` launcher (crate `hl-subl`) is the
+// started from Explorer); the `hlime` launcher (crate `hl-hlime`) is the
 // console program for terminals.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -55,7 +55,7 @@ mod wrap;
 
 use std::path::PathBuf;
 
-/// Set by the `subl` launcher (crate `hl-subl`) for the `hyperlime` it runs.
+/// Set by the `hlime` launcher (crate `hl-hlime`) for the `hyperlime` it runs.
 const LAUNCHER_ENV: &str = "HYPERLIME_CLI";
 
 const USAGE: &str = "Usage: hyperlime [OPTIONS] [FILE[:LINE[:COLUMN]]|DIR|-]...
@@ -188,7 +188,7 @@ fn real_main() -> Result<(), String> {
             instance::Sent::Failed(e) => return Err(e),
             instance::Sent::NoInstance => {}
         }
-        // Started by the `subl` launcher, which waits for this process:
+        // Started by the `hlime` launcher, which waits for this process:
         // the app must run beside it, as for --wait.
         let from_launcher = std::env::var_os(LAUNCHER_ENV).is_some();
         if req.wait || from_launcher {

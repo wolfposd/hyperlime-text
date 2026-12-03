@@ -464,8 +464,10 @@ fn tokenize(text: &str, pre: bool) -> Vec<Tok> {
             }
             let mut rest = line;
             while !rest.is_empty() {
-                let spaces = rest.chars().take_while(|c| *c == ' ').count();
-                let word_len = rest[spaces..].chars().take_while(|c| *c != ' ').count();
+                // Byte lengths: the text may hold multi-byte characters.
+                let spaces = rest.len() - rest.trim_start_matches(' ').len();
+                let after = &rest[spaces..];
+                let word_len = after.find(' ').unwrap_or(after.len());
                 if spaces + word_len == 0 {
                     break;
                 }
@@ -801,6 +803,21 @@ mod tests {
     use super::*;
     use hl_style::Rgba;
     use hl_ui::MonoMeasure;
+
+    #[test]
+    fn pre_text_with_multibyte_characters_tokenizes() {
+        // Non-breaking spaces, accents and CJK next to ASCII spaces.
+        let toks = tokenize("a\u{a0}b  \u{e9}x \u{4f60}\u{597d}", true);
+        let words: Vec<String> = toks
+            .into_iter()
+            .filter_map(|t| match t {
+                Tok::Word(w, _) => Some(w),
+                Tok::Newline => None,
+            })
+            .collect();
+        assert_eq!(words, ["a\u{a0}b", "  \u{e9}x", " \u{4f60}\u{597d}"]);
+        let _ = render_str("<pre>\u{a0}x  y\u{a0}</pre>", 200.0);
+    }
 
     fn render_str(src: &str, max_width: f32) -> Layout {
         let opts = RenderOpts {

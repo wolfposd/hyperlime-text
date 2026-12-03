@@ -23,8 +23,8 @@ modules:
     buildsystem: simple
     build-commands:
       - install -Dm755 hyperlime /app/lib/hyperlime/hyperlime
-      - install -Dm755 subl /app/lib/hyperlime/subl
-      - mkdir -p /app/bin && ln -s ../lib/hyperlime/subl /app/bin/hyperlime
+      - install -Dm755 hlime /app/lib/hyperlime/hlime
+      - mkdir -p /app/bin && ln -s ../lib/hyperlime/hlime /app/bin/hyperlime && ln -s ../lib/hyperlime/hlime /app/bin/hlime
       - install -Dm644 share/applications/org.hyperlime.Hyperlime.desktop /app/share/applications/org.hyperlime.Hyperlime.desktop
       - install -Dm644 share/metainfo/org.hyperlime.Hyperlime.metainfo.xml /app/share/metainfo/org.hyperlime.Hyperlime.metainfo.xml
       - install -Dm644 share/icons/hicolor/256x256/apps/org.hyperlime.Hyperlime.png /app/share/icons/hicolor/256x256/apps/org.hyperlime.Hyperlime.png

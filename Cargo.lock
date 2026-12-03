@@ -1351,6 +1351,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hl-hlime"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "hl-ipc"
 version = "0.1.0"
 dependencies = [
@@ -1464,13 +1471,6 @@ dependencies = [
 [[package]]
 name = "hl-style"
 version = "0.1.0"
-
-[[package]]
-name = "hl-subl"
-version = "0.1.0"
-dependencies = [
- "tempfile",
-]
 
 [[package]]
 name = "hl-syntax"

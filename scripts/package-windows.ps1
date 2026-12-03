@@ -14,7 +14,7 @@ $Root = Resolve-Path (Join-Path $PSScriptRoot "..")
 Set-Location $Root
 
 if (-not $NoBuild) {
-    cargo build --profile dist-release -p hyperlime -p hl-subl
+    cargo build --profile dist-release -p hyperlime -p hl-hlime
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 }
 
@@ -38,12 +38,12 @@ function Sign-File($Path) {
 }
 
 Sign-File (Join-Path $Bin "hyperlime.exe")
-Sign-File (Join-Path $Bin "subl.exe")
+Sign-File (Join-Path $Bin "hlime.exe")
 
 # --- zip
 $ZipRoot = Join-Path $Work "hyperlime-$Version"
 New-Item -ItemType Directory -Force $ZipRoot | Out-Null
-Copy-Item (Join-Path $Bin "hyperlime.exe"), (Join-Path $Bin "subl.exe"), LICENSE, README.md $ZipRoot
+Copy-Item (Join-Path $Bin "hyperlime.exe"), (Join-Path $Bin "hlime.exe"), LICENSE, README.md $ZipRoot
 $Zip = Join-Path $Dist "hyperlime-$Version-windows-x86_64.zip"
 Remove-Item $Zip -ErrorAction SilentlyContinue
 Compress-Archive -Path $ZipRoot -DestinationPath $Zip

@@ -1391,6 +1391,117 @@ fn wait_clipboard(host: &mut PluginHost, f: &mut Fx, want: &str) {
     assert_eq!(f.ws.shells[0].session.clipboard_get(), want);
 }
 
+/// A plugin toggles an output panel the way LSP's panel manager does: a
+/// name with spaces, the panel created twice (the second time after
+/// settings and a syntax were assigned), then `show_panel` / `hide_panel`
+/// chosen by `active_panel()`.
+#[test]
+fn real_host_toggles_an_output_panel_by_active_panel() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping");
+        return;
+    }
+    let mut f = fx("abc");
+    let dirs = f.ws.shells[0].session.dirs().clone();
+    let pkg = dirs.packages().join("Toggler");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("toggler.py"),
+        r#"
+import sublime, sublime_plugin
+
+class TogglePanelCommand(sublime_plugin.WindowCommand):
+    def run(self):
+        name = "LSP Log Panel"
+        v = self.window.find_output_panel(name)
+        if not v:
+            v = self.window.create_output_panel(name)
+            v.settings().set("is_widget", True)
+            v.assign_syntax("Packages/Rust/Rust.sublime-syntax")
+            v = self.window.create_output_panel(name)
+            v.set_read_only(True)
+        is_open = self.window.is_valid() and self.window.active_panel() == "output." + name
+        cmd = "hide_panel" if is_open else "show_panel"
+        self.window.run_command(cmd, {"panel": "output." + name})
+        sublime.set_clipboard("%s:%s" % (cmd, self.window.active_panel()))
+"#,
+    )
+    .unwrap();
+    let mut host = PluginHost::new(dirs, "python3".into(), std::sync::Arc::new(|| {}));
+    host.start(&mut f.ws);
+    assert!(host.is_running(), "host failed to start");
+    let (key, doc) = (f.key(), f.ws.shells[0].session.active_id());
+    assert!(host.run_command(&mut f.ws, key, Some(doc), "toggle_panel", &Value::Null));
+    wait_clipboard(&mut host, &mut f, "show_panel:output.LSP Log Panel");
+    assert!(f.ws.shells[0].output_panel_visible(), "panel not shown");
+    assert!(host.run_command(&mut f.ws, key, Some(doc), "toggle_panel", &Value::Null));
+    wait_clipboard(&mut host, &mut f, "hide_panel:None");
+    assert!(!f.ws.shells[0].output_panel_visible(), "panel not hidden");
+}
+
+/// LSP fills its panels with a text command that lifts the panel's
+/// read-only flag, replaces the whole text and clears the selection.
+#[test]
+fn real_host_text_command_fills_a_read_only_panel() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping");
+        return;
+    }
+    let mut f = fx("abc");
+    let dirs = f.ws.shells[0].session.dirs().clone();
+    let pkg = dirs.packages().join("Filler");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("filler.py"),
+        r#"
+import sublime, sublime_plugin
+
+class FillPanelCommand(sublime_plugin.WindowCommand):
+    def run(self):
+        v = self.window.create_output_panel("Fill Panel")
+        v.set_read_only(True)
+        self.window.run_command("show_panel", {"panel": "output.Fill Panel"})
+        v.run_command("fill_text", {"characters": "hello\nworld"})
+
+class FillTextCommand(sublime_plugin.TextCommand):
+    def run(self, edit, characters=""):
+        self.view.unfold(sublime.Region(0, self.view.size()))
+        self.view.set_read_only(False)
+        try:
+            self.view.replace(edit, sublime.Region(0, self.view.size()), characters)
+        finally:
+            self.view.set_read_only(True)
+        self.view.sel().clear()
+"#,
+    )
+    .unwrap();
+    let mut host = PluginHost::new(dirs, "python3".into(), std::sync::Arc::new(|| {}));
+    host.start(&mut f.ws);
+    assert!(host.is_running(), "host failed to start");
+    let (key, doc) = (f.key(), f.ws.shells[0].session.active_id());
+    assert!(host.run_command(&mut f.ws, key, Some(doc), "fill_panel", &Value::Null));
+    let panel_text = |f: &Fx| {
+        let ses = &f.ws.shells[0].session;
+        ses.find_output_panel("Fill Panel")
+            .and_then(|id| ses.document(id))
+            .map(|d| d.view().buffer().text())
+            .unwrap_or_default()
+    };
+    for _ in 0..200 {
+        host.poll(&mut f.ws);
+        // What the app does with commands only plugins know.
+        for (name, args, doc) in f.ws.shells[0].session.take_unknown_commands() {
+            host.run_command(&mut f.ws, key, Some(doc), &name, &args);
+        }
+        host.after_input(&mut f.ws);
+        if panel_text(&f) == "hello\nworld" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(panel_text(&f), "hello\nworld");
+}
+
 /// The real Python host: a plugin opens a quick panel and receives the
 /// highlight / selection callbacks, shows a plugin output panel through
 /// `run_command("show_panel", ...)`, and drives an input panel.

@@ -4,7 +4,7 @@ InstallerType: wix
 Scope: machine
 UpgradeBehavior: install
 Commands:
-  - subl
+  - hlime
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/wolfposd/hyperlime-text/releases/download/v@VERSION@/hyperlime-@VERSION@-windows-x86_64.msi

@@ -102,7 +102,8 @@ release workflow; see [Releasing](docs/releasing.md).
 
 ### From the command line
 
-`hyperlime` works like Sublime's `subl`: while Hyperlime runs, the arguments
+`hyperlime` works like Sublime's `subl` (Hyperlime's own name for it is
+`hlime`, so the two can be installed side by side): while Hyperlime runs, the arguments
 go to the running instance.
 
 ```sh
@@ -113,7 +114,7 @@ git log | hyperlime -           # read stdin into a new tab
 export EDITOR="hyperlime --wait"  # wait until the file is closed
 ```
 
-`hyperlime --help` lists every option. The packages also ship a `subl`
+`hyperlime --help` lists every option. The packages also ship a `hlime`
 launcher, which does the same but never holds the terminal while the editor
 runs (see [Releasing](docs/releasing.md) for where it is installed).
 

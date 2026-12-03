@@ -1,4 +1,4 @@
-//! `subl`: the command-line launcher shipped next to Hyperlime.
+//! `hlime`: the command-line launcher shipped next to Hyperlime.
 //!
 //! It runs the `hyperlime` program it was installed with, passing its
 //! arguments, standard streams and exit code through. `hyperlime` sends
@@ -9,7 +9,7 @@
 //! would not wait for.
 //!
 //! Where `hyperlime` is looked for, in order: next to the launcher; the
-//! macOS bundle layout (`Contents/SharedSupport/bin/subl` →
+//! macOS bundle layout (`Contents/SharedSupport/bin/hlime` →
 //! `Contents/MacOS/hyperlime`); `../lib/hyperlime/` (Linux packages that
 //! put the launcher in `bin/`); then `PATH`. `HYPERLIME_BIN` overrides it.
 
@@ -36,11 +36,11 @@ fn candidates(launcher: &Path) -> Vec<PathBuf> {
     };
     let mut out = vec![dir.join(name)];
     if let Some(contents) = dir.parent().and_then(Path::parent) {
-        // Hyperlime.app/Contents/SharedSupport/bin/subl
+        // Hyperlime.app/Contents/SharedSupport/bin/hlime
         out.push(contents.join("MacOS").join(name));
     }
     if let Some(prefix) = dir.parent() {
-        // /usr/bin/subl -> /usr/lib/hyperlime/hyperlime
+        // /usr/bin/hlime -> /usr/lib/hyperlime/hyperlime
         out.push(prefix.join("lib").join("hyperlime").join(name));
     }
     out
@@ -58,7 +58,7 @@ fn find_hyperlime() -> Option<PathBuf> {
         return Some(PathBuf::from(p));
     }
     let launcher = std::env::current_exe().ok()?;
-    // Follow a symlinked launcher (/usr/local/bin/subl -> the bundle).
+    // Follow a symlinked launcher (/usr/local/bin/hlime -> the bundle).
     let launcher = std::fs::canonicalize(&launcher).unwrap_or(launcher);
     candidates(&launcher)
         .into_iter()
@@ -94,7 +94,7 @@ mod tests {
     #[test]
     fn looks_next_to_itself_then_in_the_bundle_and_lib_layouts() {
         let c = candidates(Path::new(
-            "/A/Hyperlime.app/Contents/SharedSupport/bin/subl",
+            "/A/Hyperlime.app/Contents/SharedSupport/bin/hlime",
         ));
         let n = exe_name();
         assert_eq!(
@@ -102,7 +102,7 @@ mod tests {
             Path::new("/A/Hyperlime.app/Contents/SharedSupport/bin").join(n)
         );
         assert_eq!(c[1], Path::new("/A/Hyperlime.app/Contents/MacOS").join(n));
-        let c = candidates(Path::new("/usr/bin/subl"));
+        let c = candidates(Path::new("/usr/bin/hlime"));
         assert_eq!(c[0], Path::new("/usr/bin").join(n));
         assert!(c.contains(&Path::new("/usr/lib/hyperlime").join(n)));
     }

@@ -1,6 +1,6 @@
 <!-- WiX v4 installer for Hyperlime (scripts/package-windows.ps1 builds it).
      Per-machine install into Program Files\Hyperlime with hyperlime.exe
-     (the GUI) and subl.exe (the terminal command, put on PATH), a Start
+     (the GUI) and hlime.exe (the terminal command, put on PATH), a Start
      menu shortcut, and an "Open with Hyperlime" entry. The UpgradeCode
      must never change: it is how new versions replace old ones. -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
@@ -37,7 +37,7 @@
                        Value="&quot;[INSTALLFOLDER]hyperlime.exe&quot; &quot;%1&quot;" Type="string" />
       </Component>
       <Component Id="SublExe">
-        <File Id="subl.exe" Source="$(var.BinDir)\subl.exe" KeyPath="yes" />
+        <File Id="hlime.exe" Source="$(var.BinDir)\hlime.exe" KeyPath="yes" />
         <Environment Id="PathEntry" Name="PATH" Value="[INSTALLFOLDER]" Permanent="no"
                      Part="last" Action="set" System="yes" />
       </Component>

@@ -1,6 +1,6 @@
 [package]
-name = "hl-subl"
-description = "The `subl` command-line launcher for Hyperlime"
+name = "hl-hlime"
+description = "The `hlime` command-line launcher for Hyperlime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,7 +11,7 @@ publish.workspace = true
 workspace = true
 
 [[bin]]
-name = "subl"
+name = "hlime"
 path = "src/main.rs"
 
 [dependencies]
