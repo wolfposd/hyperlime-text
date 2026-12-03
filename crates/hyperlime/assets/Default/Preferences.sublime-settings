@@ -97,6 +97,21 @@
 	"git_diff_target": "index",
 	// Hyperlime: the git program (a name on PATH, or a full path).
 	"git_binary": "git",
+	// Spell check (per view; F6 toggles it). Hyperlime has no checker of
+	// its own: install a spell check provider addon and name its command
+	// in "spell_check_provider", e.g. ["hl-spell", "--stdio"]. See
+	// docs/spell-check-provider.md.
+	"spell_check": false,
+	"spell_check_provider": [],
+	// Passed to the provider (a path, or "Packages/..." for a dictionary
+	// inside a package).
+	"dictionary": "",
+	// Words that count as correct (add_word appends here).
+	"added_words": [],
+	// Words not checked in this view (ignore_word).
+	"ignored_words": [],
+	// Where words are checked: prose in markup, strings and comments.
+	"spelling_selector": "markup.raw, source string.quoted - punctuation - meta.preprocessor.include, source comment - source comment.block.preprocessor, -(source, constant, keyword, storage, support, variable, markup.underline.link, meta.tag)",
 	// Index the symbols of the open folders (Goto Symbol in Project,
 	// Goto Definition and Goto Reference across files).
 	"index_files": true,

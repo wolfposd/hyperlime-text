@@ -294,6 +294,13 @@ pub const EXT_COMMANDS: &[&str] = &[
     "prev_bookmark",
     "select_all_bookmarks",
     "clear_bookmarks",
+    // session/spell.rs
+    "next_misspelling",
+    "prev_misspelling",
+    "spell_suggestions",
+    "spell_replace",
+    "add_word",
+    "ignore_word",
     // session/history.rs
     "jump_back",
     "jump_forward",

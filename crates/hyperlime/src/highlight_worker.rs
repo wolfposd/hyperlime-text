@@ -101,6 +101,12 @@ enum Request {
         metadata: Box<Metadata>,
         reply: Sender<Answer<Vec<Symbol>>>,
     },
+    /// The scopes of a range of lines (see
+    /// [`Highlighter::scope_ranges`]).
+    ScopeRanges {
+        lines: Range<usize>,
+        reply: Sender<Answer<ScopeRanges>>,
+    },
     /// The index lists: `(definitions, references)`.
     IndexSymbols {
         metadata: Box<Metadata>,
@@ -169,6 +175,13 @@ impl Worker {
             Request::Want(r) => self.want = Some(r),
             Request::Scope { point, reply } => {
                 let value = self.hl.scope_at(&self.snap, point);
+                let _ = reply.send(Answer {
+                    version: self.snap.version(),
+                    value,
+                });
+            }
+            Request::ScopeRanges { lines, reply } => {
+                let value = self.hl.scope_ranges(&self.snap, lines);
                 let _ = reply.send(Answer {
                     version: self.snap.version(),
                     value,
@@ -330,6 +343,8 @@ fn map_spans(spans: &[StyledSpan], e: LineEdit) -> Vec<StyledSpan> {
 type ScopeEntry = ((u64, u64, usize), Option<String>);
 /// Cached symbols: `((epoch, version), symbols)`.
 type SymbolEntry = ((u64, u64), Vec<Symbol>);
+/// Scopes of a range of lines: `(line, char range in the line, scope)`.
+pub type ScopeRanges = Vec<(usize, Range<usize>, String)>;
 /// The project index's lists of a buffer: `(definitions, references)`.
 pub type IndexLists = (Vec<Symbol>, Vec<Symbol>);
 type IndexEntry = ((u64, u64), IndexLists);
@@ -620,6 +635,16 @@ impl Highlights {
         }
         *self.symbol_cache.borrow_mut() = Some((key, answer.value.clone()));
         Some(answer.value)
+    }
+
+    /// The scopes of `lines`: `(line, char range in the line, scope)`, each
+    /// line tiled (see [`Highlighter::scope_ranges`]). Waited for at most
+    /// `timeout`; `None` if the worker is slower or the text changed.
+    pub fn scope_ranges(&self, lines: Range<usize>, timeout: Duration) -> Option<ScopeRanges> {
+        let (reply, rx) = mpsc::channel();
+        self.tx.send(Request::ScopeRanges { lines, reply }).ok()?;
+        let answer = rx.recv_timeout(timeout).ok()?;
+        (answer.version == self.version).then_some(answer.value)
     }
 
     /// The buffer's lists for the project index (`showInIndexedSymbolList`

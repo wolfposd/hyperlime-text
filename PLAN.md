@@ -451,6 +451,12 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
 - Tests: protocol round trip, waits, positions, the shell's request handling, and the real binary against a stand-in instance.
 - Not yet: a `subl`-named launcher installed by the packages (see packaging).
 
+**Wave G6: spell check interface (done; the checker is a separate addon)**
+- No checker or dictionaries in Hyperlime: a spell check *provider* is a separately downloaded program, named by `spell_check_provider`, speaking newline-delimited JSON on stdio (the plugin host's message shape): `initialize` (dictionaries, added words), `check` (batches of words, answered with the misspelled ones), `suggest`, `add_word`. Documented with a minimal example in `docs/spell-check-provider.md`.
+- `crate::spell`: the provider client on a worker thread, a per-window verdict cache (each word asked once), word extraction (letters with inner apostrophes; no digits, underscores, camelCase or all-caps).
+- `session/spell.rs`: words of the visible lines in `spelling_selector` scopes (scopes from the highlight worker), minus `added_words` / `ignored_words`, marked with squiggly underlines (region key `spell`, scope `region.redish invalid.illegal.spelling`); `next_misspelling` / `prev_misspelling` (whole document), `spell_suggestions` (quick panel: replacements, Add to dictionary, Ignore), `add_word` (User Preferences), `ignore_word` (view). F6, Ctrl+F6, Ctrl+Shift+F6 and palette entries, Sublime's settings.
+- Not yet: a provider addon itself (by design, separate); suggestions in the context menu on a misspelled word.
+
 ### Working method
 - Sonnet subagents build crates and features; Haiku does config, docs and small fixes; the lead writes interface-heavy code (`hl-ui`, shared types) and reviews every hand-back with tests, snapshots and spot reads.
 - Independent crates share the main checkout; work touching the same files runs in separate git worktrees and is merged by the lead. Worktrees branch from `origin/main`, so push before starting them.

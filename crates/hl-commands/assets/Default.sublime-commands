@@ -52,6 +52,10 @@
     { "caption": "Goto: Definition", "command": "goto_definition" },
     { "caption": "Goto: Reference", "command": "goto_reference" },
     { "caption": "Index: Rebuild", "command": "rebuild_index" },
+    { "caption": "Spelling: Toggle Spell Check", "command": "toggle_setting", "args": { "setting": "spell_check" } },
+    { "caption": "Spelling: Next Misspelling", "command": "next_misspelling" },
+    { "caption": "Spelling: Previous Misspelling", "command": "prev_misspelling" },
+    { "caption": "Spelling: Suggestions for Word…", "command": "spell_suggestions" },
     { "caption": "Find: Find…", "command": "show_panel", "args": { "panel": "find" } },
     { "caption": "Find: Replace…", "command": "show_panel", "args": { "panel": "replace" } },
 

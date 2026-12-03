@@ -68,6 +68,7 @@ impl Session {
             )),
             other if self.mark_command(other, args) => {}
             other if self.history_command(other, args) => {}
+            other if self.spell_command(other, args) => {}
             other => self.messages.push(format!("unhandled command {other}")),
         }
     }

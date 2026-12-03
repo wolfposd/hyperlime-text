@@ -48,6 +48,7 @@ mod marks;
 mod menus;
 mod panels;
 mod projects;
+mod spell;
 pub(crate) mod symbols;
 mod vcs;
 
@@ -257,6 +258,8 @@ pub struct Session {
     symbol_index: Option<crate::symbol_index::SymbolIndex>,
     /// The folders the index was last configured for.
     index_folders: Option<Vec<PathBuf>>,
+    /// Spell checking (see `session/spell.rs`).
+    spell: spell::Spell,
     /// Git status and diff bases (see `session/vcs.rs`).
     vcs: vcs::Vcs,
     /// The locations the definitions hover popup links to.
@@ -493,6 +496,7 @@ impl Session {
             index_folders: None,
             hover_locations: Vec::new(),
             vcs: vcs::Vcs::default(),
+            spell: spell::Spell::default(),
             history: history::History::default(),
             clip_history: Vec::new(),
             pw: projects::ProjectState::default(),

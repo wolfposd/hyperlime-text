@@ -1283,6 +1283,16 @@ impl Shell {
     /// Lays everything out and returns the display list of the whole window
     /// (the editor is an embed; see [`editor_frame`](Self::editor_frame)).
     pub fn paint(&mut self) -> DisplayList {
+        // Spelling marks for the lines shown last time (the provider answers
+        // asynchronously, so a first frame without them is fine).
+        if let Some((a, b)) = self
+            .frame
+            .as_ref()
+            .and_then(|f| Some((f.lines.first()?.number, f.lines.last()?.number + 1)))
+            && self.session.update_spelling(a..b)
+        {
+            self.frame = None;
+        }
         self.ensure_frame();
         self.sync_popup();
         self.sync_html_popup();
@@ -2636,6 +2646,7 @@ impl Shell {
             "build_select" => self.open_build_select(),
             "paste_from_history" => self.open_paste_history(),
             "show_locations" => self.open_locations(args),
+            "show_suggestions" => self.open_suggestions(args),
             "select_project" => self.open_project_picker(),
             "toggle_minimap" => {
                 let on = !self.session.doc.minimap_on();
@@ -3103,6 +3114,62 @@ impl Shell {
             QuickPanel::new(items),
             "",
             title,
+        );
+    }
+
+    /// `spell_suggestions`: a quick panel of replacements for the word at
+    /// the caret, then "Add to dictionary" and "Ignore".
+    fn open_suggestions(&mut self, args: &Value) {
+        self.hide_overlay();
+        let word = args
+            .get("word")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let (a, b) = (args.get("a").cloned(), args.get("b").cloned());
+        let mut items = Vec::new();
+        let mut targets = Vec::new();
+        for s in args
+            .get("suggestions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            items.push(QuickPanelItem::new(s));
+            targets.push(Target::Command(
+                "spell_replace".into(),
+                json!({"a": a, "b": b, "text": s}),
+            ));
+        }
+        items.push(QuickPanelItem::new(format!(
+            "Add \u{201c}{word}\u{201d} to dictionary"
+        )));
+        targets.push(Target::Command("add_word".into(), json!({ "word": word })));
+        items.push(QuickPanelItem::new(format!(
+            "Ignore \u{201c}{word}\u{201d}"
+        )));
+        targets.push(Target::Command(
+            "ignore_word".into(),
+            json!({ "word": word }),
+        ));
+        self.open_overlay(
+            Overlay {
+                kind: OverlayKind::Palette,
+                panel: self.n.root,
+                targets,
+                query: String::new(),
+                mode: GotoQuery::Files,
+                entries: Vec::new(),
+                picker: None,
+                symbols: None,
+                saved: None,
+                previewed: false,
+                input: None,
+            },
+            QuickPanel::new(items),
+            "",
+            "Spelling",
         );
     }
 

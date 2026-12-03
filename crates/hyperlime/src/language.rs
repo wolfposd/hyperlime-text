@@ -122,6 +122,17 @@ impl Document {
             .unwrap_or_default()
     }
 
+    /// The scopes of `lines` (`(line, char range, scope)`), from the
+    /// highlight worker; `None` if it is slower than `timeout`.
+    pub fn scope_ranges(
+        &mut self,
+        lines: std::ops::Range<usize>,
+        timeout: std::time::Duration,
+    ) -> Option<Vec<(usize, std::ops::Range<usize>, String)>> {
+        self.sync_highlighter();
+        self.highlights.scope_ranges(lines, timeout)
+    }
+
     /// The document's lists for the project index (definitions and
     /// references of the current text, see [`crate::symbol_index`]): a
     /// full parse on the worker, cached per text version; `None` if the
