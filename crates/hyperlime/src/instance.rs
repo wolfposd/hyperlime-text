@@ -119,6 +119,7 @@ pub fn parse_file_arg(arg: &str, cwd: &Path) -> FileArg {
 
 /// The Unix socket path of the instance for `local` (the data `Local`
 /// folder).
+#[cfg(unix)]
 pub fn socket_path(local: &Path) -> PathBuf {
     local.join("instance.sock")
 }
