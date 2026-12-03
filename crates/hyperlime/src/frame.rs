@@ -526,13 +526,15 @@ pub fn region_draw(flags: u32) -> Option<RegionDraw> {
 }
 
 /// The gutter icon named `icon` (`"dot"`, `"circle"`, `"bookmark"`,
-/// `"cross"`); unknown icon paths are ignored.
+/// `"cross"`, and Hyperlime's `"arrow"` for the debugger's current line);
+/// unknown icon paths are ignored.
 pub fn gutter_icon(icon: &str) -> Option<GutterIcon> {
     match icon {
         "dot" => Some(GutterIcon::Dot),
         "circle" => Some(GutterIcon::Circle),
         "bookmark" => Some(GutterIcon::Bookmark),
         "cross" => Some(GutterIcon::Cross),
+        "arrow" => Some(GutterIcon::Arrow),
         _ => None,
     }
 }
@@ -1181,6 +1183,7 @@ mod tests {
         assert_eq!(gutter_icon("dot"), Some(GutterIcon::Dot));
         assert_eq!(gutter_icon("circle"), Some(GutterIcon::Circle));
         assert_eq!(gutter_icon("bookmark"), Some(GutterIcon::Bookmark));
+        assert_eq!(gutter_icon("arrow"), Some(GutterIcon::Arrow));
         assert_eq!(gutter_icon("cross"), Some(GutterIcon::Cross));
         assert_eq!(gutter_icon(""), None);
         assert_eq!(gutter_icon("packages/Default/ bookmark.png"), None);

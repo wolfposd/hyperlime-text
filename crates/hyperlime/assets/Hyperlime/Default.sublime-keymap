@@ -7,5 +7,16 @@
 	// A quote typed at the end of a line inside a string closes it instead
 	// of inserting a pair.
 	{ "keys": ["\""], "command": "insert", "args": {"characters": "\""}, "context": [{"key": "setting.auto_match_enabled", "operand": true}, {"key": "selection_empty", "operand": true, "match_all": true}, {"key": "eol_selector", "operand": "string.quoted.double", "match_all": true}, {"key": "following_text", "operator": "regex_contains", "operand": "^$", "match_all": true}] },
-	{ "keys": ["primary+,"], "command": "edit_settings", "args": {"base_file": "${packages}/Default/Preferences.sublime-settings", "user_file": "${packages}/User/Preferences.sublime-settings"} }
+	{ "keys": ["primary+,"], "command": "edit_settings", "args": {"base_file": "${packages}/Default/Preferences.sublime-settings", "user_file": "${packages}/User/Preferences.sublime-settings"} },
+	// Debugger (docs/debugging.md). F9 toggles a breakpoint on every
+	// platform; on Linux and Windows that replaces Sublime's F9 sort_lines
+	// (Ctrl+F9 still sorts case-sensitively, the palette has both). The
+	// stepping keys apply only while a session runs, so F11 / Shift+F11 keep
+	// their full-screen meaning and macOS's F5 still sorts otherwise.
+	{ "keys": ["f9"], "command": "toggle_breakpoint" },
+	{ "keys": ["f5"], "command": "debug_continue", "context": [{"key": "debugger_stopped", "operand": true}] },
+	{ "keys": ["shift+f5"], "command": "debug_stop", "context": [{"key": "debugger_active", "operand": true}] },
+	{ "keys": ["f10"], "command": "debug_step_over", "context": [{"key": "debugger_stopped", "operand": true}] },
+	{ "keys": ["f11"], "command": "debug_step_into", "context": [{"key": "debugger_stopped", "operand": true}] },
+	{ "keys": ["shift+f11"], "command": "debug_step_out", "context": [{"key": "debugger_stopped", "operand": true}] }
 ]

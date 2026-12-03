@@ -4,5 +4,10 @@
     { "caption": "-", "id": "git" },
     { "caption": "Git: Diff File", "command": "show_git_diff" },
     { "caption": "Git: Blame File", "command": "show_git_blame" },
-    { "caption": "Git: Show Commit of Line", "command": "show_git_commit" }
+    { "caption": "Git: Show Commit of Line", "command": "show_git_commit" },
+    { "caption": "Git: Stage Hunk", "command": "git_stage_hunk" },
+    { "caption": "Git: Unstage Hunk", "command": "git_unstage_hunk" },
+    { "caption": "Git: Revert Hunk", "command": "git_revert_hunk" },
+    { "caption": "Git: Stage File", "command": "git_stage_file" },
+    { "caption": "Git: Unstage File", "command": "git_unstage_file" }
 ]

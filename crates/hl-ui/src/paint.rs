@@ -88,12 +88,17 @@ pub enum DrawCmd {
         rect: Rect,
         /// Resource path, e.g. `Packages/Theme - Hyperlime/tab.png`.
         path: String,
-        /// Nine-patch margins (physical px).
+        /// Nine-patch margins (physical px): the border strips of the
+        /// destination that are not stretched along their length.
         inner_margin: Insets,
-        /// Optional tint.
+        /// Optional tint: multiplies the texture's colour, weighted by the
+        /// tint's alpha.
         tint: Option<Rgba>,
         /// Opacity in `[0, 1]`.
         opacity: f32,
+        /// The UI scale (physical px per logical px) the margins were
+        /// scaled by, so a renderer can map them back to texture pixels.
+        scale: f32,
     },
     /// A raster image scaled to fill `rect` (bilinear), e.g. a minihtml
     /// `<img>`.
@@ -149,12 +154,14 @@ impl DrawCmd {
                 inner_margin,
                 tint,
                 opacity,
+                scale,
             } => DrawCmd::Texture {
                 rect: mv(rect),
                 path: path.clone(),
                 inner_margin: *inner_margin,
                 tint: *tint,
                 opacity: *opacity,
+                scale: *scale,
             },
             DrawCmd::Image {
                 rect,
@@ -230,6 +237,7 @@ impl DisplayList {
                     inner_margin: layer.inner_margin.scaled(scale),
                     tint: layer.tint,
                     opacity: layer.opacity,
+                    scale,
                 });
             } else if let Some(t) = layer.tint {
                 let a = (t.a as f32 * layer.opacity.clamp(0.0, 1.0)).round() as u8;

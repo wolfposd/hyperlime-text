@@ -113,7 +113,8 @@ pub enum Request {
     /// A project command ([`crate::project::COMMANDS`]) with its arguments.
     Project(String, Value),
     /// A command the session carries out in `session/ext.rs`
-    /// ([`EXT_COMMANDS`]) or `session/vcs.rs` ([`GIT_COMMANDS`]).
+    /// ([`EXT_COMMANDS`]), `session/vcs.rs` ([`GIT_COMMANDS`]) or
+    /// `session/debug.rs` ([`DEBUG_COMMANDS`]).
     Ext(String, Value),
 }
 
@@ -133,6 +134,12 @@ pub struct WindowCtx {
     pub git_repo: bool,
     /// The active tab is a blame view (`show_git_commit` shows).
     pub git_blame_view: bool,
+    /// A debugging session runs (see `session/debug.rs`).
+    pub debug_active: bool,
+    /// The debuggee is paused.
+    pub debug_stopped: bool,
+    /// The debuggee runs.
+    pub debug_running: bool,
 }
 
 const MIN_FONT: f32 = 6.0;
@@ -342,14 +349,21 @@ pub const SHELL_COMMANDS: &[&str] = &[
     "sidebar_copy_path",
 ];
 
-/// The git views (`session/vcs.rs`): the active (or `id`) file's diff and
-/// blame, the whole work tree's diff, and the commit of the blame line
-/// under the caret. Shown in menus and the palette only where they apply.
+/// The git commands (`session/vcs.rs`): the active (or `id`) file's diff
+/// and blame, the whole work tree's diff, the commit of the blame line
+/// under the caret, staging and unstaging the file (or `path`) and the
+/// changes at the carets, reverting those changes in the buffer. Shown in
+/// menus and the palette only where they apply.
 pub const GIT_COMMANDS: &[&str] = &[
     "show_git_diff",
     "show_git_diff_all",
     "show_git_blame",
     "show_git_commit",
+    "git_stage_file",
+    "git_unstage_file",
+    "git_stage_hunk",
+    "git_unstage_hunk",
+    "git_revert_hunk",
 ];
 
 /// A [`GIT_COMMANDS`] entry: queues [`Request::Ext`]; visible when the
@@ -368,6 +382,52 @@ impl Command<WindowCtx> for GitCommand {
             "show_git_diff_all" => w.git_repo,
             "show_git_commit" => w.git_blame_view,
             _ => w.git_file,
+        }
+    }
+}
+
+/// The debugger's commands (`session/debug.rs`): breakpoints, starting
+/// and stopping a session, stepping, the call stack and variables.
+pub const DEBUG_COMMANDS: &[&str] = &[
+    "toggle_breakpoint",
+    "debug_clear_breakpoints",
+    "debug_start",
+    "debug_stop",
+    "debug_continue",
+    "debug_step_over",
+    "debug_step_into",
+    "debug_step_out",
+    "debug_pause",
+    "debug_show_stack",
+    "debug_select_frame",
+    "debug_show_variables",
+    "debug_copy_value",
+];
+
+/// A [`DEBUG_COMMANDS`] entry: queues [`Request::Ext`]; enabled when the
+/// session's state allows it (see [`WindowCtx::debug_active`]).
+struct DebugCommand(&'static str);
+
+impl Command<WindowCtx> for DebugCommand {
+    fn run(&mut self, w: &mut WindowCtx, args: &Value) -> CommandOutcome {
+        w.requests
+            .push(Request::Ext(self.0.to_owned(), args.clone()));
+        CommandOutcome::Handled
+    }
+
+    fn is_enabled(&self, w: &WindowCtx, _args: &Value) -> bool {
+        match self.0 {
+            "debug_start" => !w.debug_active,
+            "debug_stop" => w.debug_active,
+            "debug_pause" => w.debug_running,
+            "debug_continue"
+            | "debug_step_over"
+            | "debug_step_into"
+            | "debug_step_out"
+            | "debug_show_stack"
+            | "debug_select_frame"
+            | "debug_show_variables" => w.debug_stopped,
+            _ => true,
         }
     }
 }
@@ -498,6 +558,9 @@ pub fn build_registry() -> Reg {
     }
     for &name in GIT_COMMANDS {
         reg.register_window(name, Box::new(GitCommand(name)));
+    }
+    for &name in DEBUG_COMMANDS {
+        reg.register_window(name, Box::new(DebugCommand(name)));
     }
     for name in SHELL_COMMANDS.iter().chain(DEFAULT_FILE_COMMANDS) {
         request(&mut reg, name, move |a| {

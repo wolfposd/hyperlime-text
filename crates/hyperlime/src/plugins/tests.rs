@@ -3803,6 +3803,255 @@ fn html_sheet_page_scrolls_and_links_run_commands() {
     assert!(!texts.contains(&"second".to_string()), "{texts:?}");
 }
 
+/// Where the text `word` is drawn in `list`.
+fn text_origin(list: &hl_ui::DisplayList, word: &str) -> Option<hl_ui::Point> {
+    list.cmds.iter().find_map(|c| match c {
+        hl_ui::DrawCmd::Text { text, origin, .. } if text == word => Some(*origin),
+        _ => None,
+    })
+}
+
+#[test]
+fn html_sheet_keyboard_scrolls_and_text_selects_and_copies() {
+    use hl_keymap::Modifiers;
+    use hl_ui::MouseButton;
+    let mut f = fx("abc");
+    gfx(&mut f);
+    let k = f.key();
+    let lines: String = (0..80).map(|i| format!("<p>line{i} word{i}</p>")).collect();
+    let html = format!("<p>alpha beta_gamma delta</p>{lines}");
+    f.ok(
+        "window.new_html_sheet",
+        json!({"window_id": k, "name": "Page", "contents": html}),
+    );
+    let y = |f: &mut Fx| text_origin(&f.ws.shells[0].paint(), "alpha").unwrap().y;
+    let y0 = y(&mut f);
+    // Arrows, Page Down, space, Home and End scroll the page.
+    press(&mut f, "down");
+    let y1 = y(&mut f);
+    assert!(
+        (y0 - y1 - crate::html_sheet::LINE_STEP).abs() < 0.5,
+        "{y0} {y1}"
+    );
+    press(&mut f, "up");
+    press(&mut f, "up");
+    assert_eq!(y(&mut f), y0, "clamped at the top");
+    press(&mut f, "pagedown");
+    let y2 = y(&mut f);
+    assert!(y0 - y2 > 200.0, "a page: {y0} {y2}");
+    press(&mut f, "shift+space");
+    assert_eq!(y(&mut f), y0);
+    press(&mut f, "space");
+    assert_eq!(y(&mut f), y2);
+    press(&mut f, "end");
+    let editor = f.ws.shells[0].editor_rect().unwrap();
+    let list = f.ws.shells[0].paint();
+    let last = text_origin(&list, "word79").unwrap();
+    assert!(
+        last.y < editor.bottom() && last.y > editor.y,
+        "{last:?} {editor:?}"
+    );
+    press(&mut f, "home");
+    assert_eq!(y(&mut f), y0);
+    // The keys did not reach the sheet's (empty) buffer.
+    assert_eq!(f.ws.shells[0].session.doc.view().buffer().len(), 0);
+
+    // Drag-select from "alpha" to the middle of "delta", then copy.
+    let list = f.ws.shells[0].paint();
+    let a = text_origin(&list, "alpha").unwrap();
+    let b = text_origin(&list, "beta_gamma").unwrap();
+    let d = text_origin(&list, "delta").unwrap();
+    let cw = (b.x - a.x) / 6.0; // "alpha " is six chars
+    let sh = &mut f.ws.shells[0];
+    sh.pointer_down(a.x + 1.0, a.y + 3.0, MouseButton::Left, Modifiers::NONE);
+    sh.pointer_moved(d.x + 2.0 * cw + 1.0, d.y + 3.0);
+    sh.pointer_up(
+        d.x + 2.0 * cw + 1.0,
+        d.y + 3.0,
+        MouseButton::Left,
+        Modifiers::NONE,
+    );
+    let list = sh.paint();
+    // The selection is highlighted over the words.
+    let sel = sh.session.doc.colors().selection;
+    if let Some(sel) = sel {
+        assert!(list.cmds.iter().any(|c| matches!(c,
+            hl_ui::DrawCmd::Rect { color, rect, .. } if *color == sel && rect.x <= a.x + 1.0)));
+    }
+    press(&mut f, "primary+c");
+    assert_eq!(
+        f.ws.shells[0].session.clipboard_get(),
+        "alpha beta_gamma de"
+    );
+    // A double click selects the word under the pointer.
+    let sh = &mut f.ws.shells[0];
+    for _ in 0..2 {
+        sh.pointer_down(
+            b.x + 2.0 * cw,
+            b.y + 3.0,
+            MouseButton::Left,
+            Modifiers::NONE,
+        );
+        sh.pointer_up(
+            b.x + 2.0 * cw,
+            b.y + 3.0,
+            MouseButton::Left,
+            Modifiers::NONE,
+        );
+    }
+    press(&mut f, "primary+c");
+    assert_eq!(f.ws.shells[0].session.clipboard_get(), "beta_gamma");
+    // Select All takes the whole page.
+    press(&mut f, "primary+a");
+    press(&mut f, "primary+c");
+    let all = f.ws.shells[0].session.clipboard_get();
+    assert!(
+        all.starts_with("alpha beta_gamma delta\nline0 word0\n"),
+        "{all}"
+    );
+    assert!(all.ends_with("line79 word79"), "{all}");
+}
+
+#[test]
+fn multi_selected_sheets_and_promote_sheet() {
+    let mut f = fx("abc");
+    let k = f.key();
+    let v = f.view();
+    let sid = f
+        .ok(
+            "window.new_html_sheet",
+            json!({"window_id": k, "name": "Docs", "contents": "<p>x</p>"}),
+        )
+        .as_u64()
+        .unwrap();
+    let selected = |f: &mut Fx| {
+        f.ok(
+            "window.selected_sheets_in_group",
+            json!({"window_id": k, "group": 0}),
+        )
+    };
+    assert_eq!(selected(&mut f), json!([sid]));
+    f.ok(
+        "window.select_sheets",
+        json!({"window_id": k, "sheet_ids": [sid, v]}),
+    );
+    assert_eq!(selected(&mut f), json!([v, sid]), "tab order");
+    assert_eq!(
+        f.ok("window.active_view", json!({"window_id": k})),
+        json!(v)
+    );
+    for id in [v, sid] {
+        assert_eq!(
+            f.ok("sheet.is_selected", json!({"sheet_id": id})),
+            json!(true)
+        );
+    }
+    assert_eq!(
+        f.ok(
+            "window.selected_sheets_in_group",
+            json!({"window_id": k, "group": 5})
+        ),
+        json!([])
+    );
+    // Focusing one sheet the plain way ends the multi-selection.
+    f.ok("window.focus_view", json!({"window_id": k, "view_id": sid}));
+    assert_eq!(selected(&mut f), json!([sid]));
+    assert_eq!(
+        f.ok("sheet.is_selected", json!({"sheet_id": v})),
+        json!(false)
+    );
+
+    // A transient (preview) sheet is promoted to a permanent one.
+    let p = f.root.join("b.txt");
+    std::fs::write(&p, "b").unwrap();
+    let b = f
+        .ok(
+            "window.open_file",
+            json!({"window_id": k, "path": p.to_string_lossy(), "flags": 2}),
+        )
+        .as_u64()
+        .unwrap();
+    assert_eq!(
+        f.ok("sheet.is_transient", json!({"sheet_id": b})),
+        json!(true)
+    );
+    f.ok(
+        "window.promote_sheet",
+        json!({"window_id": k, "sheet_id": b}),
+    );
+    assert_eq!(
+        f.ok("sheet.is_transient", json!({"sheet_id": b})),
+        json!(false)
+    );
+}
+
+#[test]
+fn open_file_on_an_image_makes_an_image_sheet() {
+    let mut f = fx("abc");
+    gfx(&mut f);
+    let k = f.key();
+    let v = f.view();
+    let p = f.root.join("pic.png");
+    let mut bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut bytes, 4000, 10);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&vec![255; 4000 * 10 * 4]).unwrap();
+    }
+    std::fs::write(&p, &bytes).unwrap();
+    let sid = f
+        .ok(
+            "window.open_file",
+            json!({"window_id": k, "path": p.to_string_lossy()}),
+        )
+        .as_u64()
+        .unwrap();
+    assert_eq!(f.ok("sheet.kind", json!({"sheet_id": sid})), json!("image"));
+    assert_eq!(
+        f.ok("window.image_sheets", json!({"window_id": k})),
+        json!([sid])
+    );
+    assert_eq!(
+        f.ok("window.html_sheets", json!({"window_id": k})),
+        json!([])
+    );
+    assert_eq!(
+        f.ok("sheet.name", json!({"sheet_id": sid})),
+        json!("pic.png")
+    );
+    // Not a view.
+    assert_eq!(f.ok("window.views", json!({"window_id": k})), json!([v]));
+    assert_eq!(
+        f.ok("window.active_view", json!({"window_id": k})),
+        json!(0)
+    );
+    assert_eq!(
+        f.ok(
+            "window.find_open_file",
+            json!({"window_id": k, "path": p.to_string_lossy()})
+        ),
+        json!(sid)
+    );
+    // Drawn scaled down to the view's width (it is 4000 px wide).
+    let list = f.ws.shells[0].paint();
+    let editor = f.ws.shells[0].editor_rect().unwrap();
+    let img = list
+        .cmds
+        .iter()
+        .find_map(|c| match c {
+            hl_ui::DrawCmd::Image { rect, image, .. } if image.width == 4000 => Some(*rect),
+            _ => None,
+        })
+        .expect("drawn");
+    assert!(
+        img.w < editor.w && img.w > editor.w * 0.9,
+        "{img:?} {editor:?}"
+    );
+    assert!((img.h / img.w - 10.0 / 4000.0).abs() < 1e-3, "aspect kept");
+}
+
 impl Fx {
     /// The view id of the first tab that is a text document.
     fn view_of_first_text_tab(&self) -> u64 {

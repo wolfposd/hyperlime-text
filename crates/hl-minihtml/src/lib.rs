@@ -40,9 +40,11 @@ mod css;
 mod html;
 pub mod images;
 mod layout;
+pub mod select;
 
 pub use images::{ResourceLoader, set_resource_loader};
 pub use layout::{Layout, RenderOpts, render};
+pub use select::{TextPos, TextRun};
 
 // Re-exported for callers that build styles or inspect the parsed DOM in
 // tests.

@@ -203,6 +203,9 @@ pub struct Document {
     /// HTML sheet (`window.new_html_sheet`): a read-only tab whose content
     /// area renders the markup instead of text.
     html_sheet: Option<(String, u64)>,
+    /// An image sheet (an image file opened in a tab): the file is shown
+    /// instead of text; the buffer stays empty and is never saved.
+    image_sheet: bool,
     /// Snippets and completions (see [`crate::language`]).
     pub(crate) library: Option<crate::language::LibraryHandle>,
     /// `match_brackets`: outline the bracket pair around the caret.
@@ -291,8 +294,20 @@ impl Document {
         }
     }
 
-    /// Opens `path` with this document's syntaxes and colour scheme.
+    /// Like [`open`](Self::open) with this document's syntaxes and colour
+    /// scheme; an image file (see [`is_image_path`]) opens as an image
+    /// sheet.
     pub fn open_like(&self, path: &Path) -> io::Result<Self> {
+        if is_image_path(path) {
+            if !path.is_file() {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "no such file"));
+            }
+            return Ok(Self::image_sheet(
+                self.syntaxes.clone(),
+                self.scheme.clone(),
+                path,
+            ));
+        }
         Self::open(path, self.syntaxes.clone(), self.scheme.clone())
     }
 
@@ -328,6 +343,7 @@ impl Document {
             show_gutter: true,
             scratch_name: None,
             html_sheet: None,
+            image_sheet: false,
             fold_buttons: true,
             fold_hover: false,
             minimap_setting: true,
@@ -381,6 +397,29 @@ impl Document {
         d.read_only = true;
         d.html_sheet = Some((contents.to_owned(), 0));
         d
+    }
+
+    /// An image sheet showing the picture at `path`: a read-only document
+    /// with an empty buffer and the file's path (so the tab is named after
+    /// the file and found again by path).
+    pub fn image_sheet(syntaxes: Arc<Syntaxes>, scheme: ColorScheme, path: &Path) -> Self {
+        let mut d = Self::from_parts(
+            syntaxes,
+            scheme,
+            Some(path.to_path_buf()),
+            Buffer::from_str(""),
+            FileFormat::default(),
+        );
+        d.view
+            .set_file_path(Some(path.to_string_lossy().into_owned()));
+        d.read_only = true;
+        d.image_sheet = true;
+        d
+    }
+
+    /// Whether this document is an image sheet.
+    pub fn is_image_sheet(&self) -> bool {
+        self.image_sheet
     }
 
     /// Whether this document is an HTML sheet.
@@ -1827,6 +1866,11 @@ impl Document {
         self.diff_base.is_some()
     }
 
+    /// The git diff base the gutter marks compare with, if any.
+    pub fn diff_base(&self) -> Option<std::sync::Arc<String>> {
+        self.diff_base.clone()
+    }
+
     /// The gutter's git marks (`(line, mark)`, sorted), recomputed when
     /// the text or the base changed. Empty without a base or with
     /// `mini_diff: false`.
@@ -1965,8 +2009,12 @@ impl Document {
         }
     }
 
-    /// Save to the current path. Errors if there is none.
+    /// Save to the current path. Errors if there is none. An image sheet
+    /// is never written (its empty buffer is not the file's content).
     pub fn save(&mut self) -> io::Result<()> {
+        if self.image_sheet {
+            return Ok(());
+        }
         match self.path.clone() {
             Some(p) => self.save_as(&p),
             None => Err(io::Error::other("document has no path")),
@@ -1975,6 +2023,9 @@ impl Document {
 
     /// Save to `path` (atomically) and adopt it as the document's path.
     pub fn save_as(&mut self, path: &Path) -> io::Result<()> {
+        if self.image_sheet {
+            return Err(io::Error::other("an image sheet cannot be saved"));
+        }
         let bytes = bio::save_bytes(self.view.buffer(), &self.format);
         atomic_write(path, &bytes)?;
         let renamed = self.path.as_deref() != Some(path);
@@ -2053,6 +2104,18 @@ fn untitled_name(view: &View) -> String {
     } else {
         name.to_string()
     }
+}
+
+/// Whether `path` names an image that opens in an image sheet rather than
+/// as text: a `.png`, `.jpg`/`.jpeg`, `.gif` or `.svg` file (by extension,
+/// like Sublime).
+pub fn is_image_path(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "svg"
+        )
+    })
 }
 
 #[cfg(test)]

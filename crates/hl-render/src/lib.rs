@@ -14,6 +14,7 @@
 
 mod frame;
 pub mod headless;
+pub mod nine_patch;
 mod rects;
 mod renderer;
 pub mod ui;
@@ -26,5 +27,5 @@ pub use frame::{
     RegionDraw, TextViewFrame,
 };
 pub use renderer::{CacheStats, FOLD_COLUMN, TextViewRenderer};
-pub use ui::{UiRenderer, set_embed_viewport};
+pub use ui::{LoadedTexture, TextureLoader, UiRenderer, set_embed_viewport};
 pub use wrap::WrapRows;

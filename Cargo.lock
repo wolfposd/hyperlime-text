@@ -1335,6 +1335,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hl-dap"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "hl-fuzzy"
 version = "0.1.0"
 dependencies = [
@@ -1558,6 +1567,7 @@ dependencies = [
  "hl-buffer",
  "hl-build",
  "hl-commands",
+ "hl-dap",
  "hl-fuzzy",
  "hl-ipc",
  "hl-keymap",

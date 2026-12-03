@@ -232,7 +232,8 @@ impl Ghost {
             config.alpha_mode = mode;
         }
         surface.configure(&device, &config);
-        let ui = UiRenderer::new(&device, &queue, config.format);
+        let mut ui = UiRenderer::new(&device, &queue, config.format);
+        ui.set_texture_loader(Some(crate::theme::texture_loader()));
         Some(Ghost {
             surface,
             config,

@@ -42,6 +42,7 @@ use crate::paths::DataDirs;
 use crate::window::{DocId, Layout, Window};
 
 mod build;
+mod debug;
 mod ext;
 mod history;
 mod marks;
@@ -170,6 +171,8 @@ pub struct SheetInfo {
     pub transient: bool,
     /// The active tab.
     pub selected: bool,
+    /// Selected along with the active tab (multi-select), not active.
+    pub also_selected: bool,
 }
 
 /// The status bar's view of the active document.
@@ -246,6 +249,8 @@ pub struct Session {
     /// panel `exec`); see `session/panels.rs`.
     panels: panels::Panels,
     build: build::BuildState,
+    /// Breakpoints and the debugging session (see `session/debug.rs`).
+    debug: debug::Debugger,
     library: LibraryHandle,
     popup: Option<Popup>,
     /// The last `on_query_completions` round, whose late `CompletionList`s
@@ -501,6 +506,7 @@ impl Session {
             find_target: None,
             panels: panels::Panels::default(),
             build: build::BuildState::default(),
+            debug: debug::Debugger::default(),
             library,
             popup: None,
             completion_query: None,
@@ -862,6 +868,7 @@ impl Session {
             };
             let ctx = DocContext::new(doc, &last)
                 .with_popup(self.popup.is_some())
+                .with_debugger(self.debug.state_name())
                 .with_plugins(&q);
             self.matcher.feed(&self.keymap, press, &ctx)
         };
@@ -1764,6 +1771,7 @@ impl Session {
                     dirty: d.view().is_dirty(),
                     transient: self.window.transient == Some(id),
                     selected: group.active == Some(id),
+                    also_selected: group.active != Some(id) && group.also.contains(&id),
                 })
             })
             .collect()
@@ -2065,6 +2073,7 @@ impl Session {
         if let Some(old) = replaced {
             self.drop_doc(old);
         }
+        self.restore_breakpoints(id);
         self.sync_settings();
         id
     }
@@ -2108,6 +2117,61 @@ impl Session {
     /// Whether `id` is an HTML sheet rather than a text document.
     pub fn is_html_sheet(&self, id: DocId) -> bool {
         self.doc_ref(id).is_some_and(Document::is_html_sheet)
+    }
+
+    /// Whether `id` is an image sheet (an image file opened in a tab).
+    pub fn is_image_sheet(&self, id: DocId) -> bool {
+        self.doc_ref(id).is_some_and(Document::is_image_sheet)
+    }
+
+    /// Whether `id` is a text sheet, i.e. a view for plugins (neither an
+    /// HTML nor an image sheet).
+    pub fn is_text_sheet(&self, id: DocId) -> bool {
+        self.doc_ref(id)
+            .is_some_and(|d| !d.is_html_sheet() && !d.is_image_sheet())
+    }
+
+    /// The selected tabs of group `g`, in tab order (the active one plus
+    /// any multi-selected ones).
+    pub fn selected_sheets_in_group(&self, g: usize) -> Vec<DocId> {
+        self.window
+            .groups
+            .get(g)
+            .map_or_else(Vec::new, |gr| gr.selected())
+    }
+
+    /// Primary+click on tab `id`: adds it to (or removes it from) its
+    /// group's selection; see [`Window::toggle_selected`].
+    pub fn toggle_sheet_selected(&mut self, id: DocId) {
+        let Some(g) = self.window.group_of(id) else {
+            return;
+        };
+        let Some(active) = self.window.toggle_selected(id) else {
+            return;
+        };
+        let also = std::mem::take(&mut self.window.groups[g].also);
+        // `activate` selects the tab the plain way (clearing the others),
+        // so the multi-selection is put back afterwards.
+        self.activate(active);
+        self.window.groups[g].also = also;
+    }
+
+    /// `Window.select_sheets`: see [`Window::select_sheets`].
+    pub fn select_sheets(&mut self, ids: &[DocId]) {
+        let Some(last) = self.window.select_sheets(ids) else {
+            return;
+        };
+        let Some(g) = self.window.group_of(last) else {
+            return;
+        };
+        let also = std::mem::take(&mut self.window.groups[g].also);
+        self.activate(last);
+        self.window.groups[g].also = also;
+    }
+
+    /// `Window.promote_sheet`: a transient (preview) tab becomes permanent.
+    pub fn promote_sheet(&mut self, id: DocId) {
+        self.window.make_permanent(id);
     }
 
     /// Adds `doc` as a *hidden* document: reachable by view id (plugins' output
@@ -2300,6 +2364,7 @@ impl Session {
                 self.messages.push(format!("Saved {}", self.doc.name()));
                 let path = self.doc.path().map(Path::to_path_buf);
                 self.index_saved(path);
+                self.debug_saved(self.active_id);
                 self.refresh_transient();
                 self.window.make_permanent(self.active_id);
                 true
@@ -2352,6 +2417,7 @@ impl Session {
     /// position.
     fn remove_tab_parked(&mut self, id: DocId) -> Option<Parked> {
         let gi = self.window.group_of(id)?;
+        self.remember_breakpoints(id);
         self.history.closed(id);
         let was_active = id == self.active_id;
         let next = self.window.close(id);
@@ -2701,7 +2767,8 @@ impl Session {
     pub fn poll_background(&mut self) -> bool {
         let built = self.poll_build();
         let vcs = self.poll_vcs();
-        self.poll_find() || built || vcs
+        let debugged = self.poll_debug();
+        self.poll_find() || built || vcs || debugged
     }
 
     fn poll_find(&mut self) -> bool {
@@ -2801,6 +2868,9 @@ impl Session {
                 }
                 if let Some(b) = self.git_branch() {
                     st.insert(GIT_STATUS_KEY.into(), format!("\u{2387} {b}"));
+                }
+                if let Some(d) = self.debug_status() {
+                    st.insert(debug::DEBUG_STATUS_KEY.into(), d);
                 }
                 st
             },

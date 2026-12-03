@@ -22,7 +22,9 @@
 //! [`TabBar::set_tabs`] replaces the tabs; at most one is `selected`
 //! (if several arrive selected, the first wins). [`TabBar::select`]
 //! changes the selection programmatically and scrolls the tab into view.
-//! A `transient` tab (a preview) is drawn italic.
+//! A `transient` tab (a preview) is drawn italic. Tabs flagged
+//! `also_selected` (Sublime 4 multi-select) are painted with the selected
+//! background too.
 //!
 //! # Style
 //!
@@ -43,6 +45,9 @@
 //!
 //! - `select_tab {"id"}` — left press on a tab (also updates the widget's
 //!   own selection; a drag that starts on a tab still selects it first).
+//! - `toggle_tab_selection {"id"}` — left press with the primary modifier
+//!   (Cmd on macOS, Ctrl elsewhere): add the tab to the multi-selection or
+//!   remove it. The widget's own selection is left to the app.
 //! - `close_tab {"id"}` — left click on the close area, or middle click.
 //! - `new_file {}` — double click on the empty area right of the tabs.
 //! - `tab_context_menu {"id", "x", "y"}` — right click on a tab (physical px).
@@ -88,6 +93,8 @@ pub struct Tab {
     pub transient: bool,
     /// The selected tab; at most one tab is selected.
     pub selected: bool,
+    /// Selected along with the selected tab (multi-select).
+    pub also_selected: bool,
 }
 
 impl Tab {
@@ -121,6 +128,12 @@ impl Tab {
     /// Set the selected flag.
     pub fn with_selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    /// Set the multi-selection flag.
+    pub fn with_also_selected(mut self, also: bool) -> Self {
+        self.also_selected = also;
         self
     }
 }
@@ -537,7 +550,7 @@ impl Widget for TabBar {
                 continue;
             }
             let dragging = preview.as_ref().is_some_and(|(d, ..)| *d == i);
-            let selected = self.tabs[i].selected || dragging;
+            let selected = self.tabs[i].selected || self.tabs[i].also_selected || dragging;
             let hovered = node_hover && self.hover == Some(i) && preview.is_none();
             if selected || hovered {
                 // Rounded-top rectangle: a rounded rect extended below the
@@ -625,7 +638,7 @@ impl Widget for TabBar {
                 pos,
                 button,
                 clicks,
-                ..
+                mods,
             } => {
                 let hit = self.hit(*pos, content);
                 self.hover = match hit {
@@ -637,6 +650,10 @@ impl Widget for TabBar {
                         match hit {
                             Some(TabHit::Close(i)) => {
                                 self.pending_close = Some(i);
+                            }
+                            Some(TabHit::Tab(i)) if mods.primary() => {
+                                let id = self.tabs[i].id;
+                                cx.emit("toggle_tab_selection", json!({ "id": id }));
                             }
                             Some(TabHit::Tab(i)) => {
                                 self.select_index(i);

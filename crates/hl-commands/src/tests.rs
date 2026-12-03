@@ -665,6 +665,7 @@ fn embedded_defaults_parse() {
                 "view",
                 "goto",
                 "tools",
+                "debug",
                 "preferences",
                 "help"
             ]

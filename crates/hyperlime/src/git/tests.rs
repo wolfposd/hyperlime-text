@@ -249,3 +249,231 @@ fn diff_blame_and_show_from_git() {
     assert!(blame("git", &root, Path::new("/elsewhere/x")).is_err());
     assert!(show_commit("git", &root, "deadbeefdead").is_err());
 }
+
+// ---- staging ----------------------------------------------------------------
+
+use super::stage::{Hunk, hunk_patch, map_to_old};
+
+#[test]
+fn hunks_touch_and_line_mapping() {
+    let base = "a\nb\nc\nd\ne\n";
+    let new = "a\nB\nc\ne\nf\n";
+    let hs = hunks(base, new);
+    assert_eq!(
+        hs,
+        [
+            Hunk {
+                old: 1..2,
+                new: 1..2
+            },
+            Hunk {
+                old: 3..4,
+                new: 3..3
+            },
+            Hunk {
+                old: 5..5,
+                new: 4..5
+            },
+        ]
+    );
+    let n = split_lines(new).len();
+    assert_eq!(hunks_at(&hs, &[(1, 1)], true, n), [0]);
+    assert!(hunks_at(&hs, &[(0, 0)], true, n).is_empty());
+    // A removal is on the line below it.
+    assert_eq!(hunks_at(&hs, &[(3, 3)], true, n), [1]);
+    assert!(hunks_at(&hs, &[(2, 2)], true, n).is_empty());
+    assert_eq!(hunks_at(&hs, &[(4, 4)], true, n), [2]);
+    assert_eq!(hunks_at(&hs, &[(0, 4)], true, n), [0, 1, 2]);
+    // New lines to old ones.
+    assert_eq!(map_to_old(&hs, (0, 0)), (0, 0));
+    assert_eq!(map_to_old(&hs, (1, 1)), (1, 1));
+    assert_eq!(map_to_old(&hs, (2, 2)), (2, 2));
+    assert_eq!(
+        map_to_old(&hs, (3, 3)),
+        (4, 4),
+        "e moved down by the removal"
+    );
+    assert_eq!(map_to_old(&hs, (4, 4)), (4, 5), "an addition: around it");
+}
+
+#[test]
+fn hunk_patches_have_context_and_newline_markers() {
+    let base = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+    let new = "1\nTWO\n3\n4\n5\n6\n7\n8\n9\n10\n11";
+    let hs = hunks(base, new);
+    assert_eq!(hs.len(), 2);
+    assert_eq!(
+        hunk_patch("d/a b.txt", base, new, &hs, &[0]),
+        "diff --git \"a/d/a b.txt\" \"b/d/a b.txt\"\n\
+         --- \"a/d/a b.txt\"\n+++ \"b/d/a b.txt\"\n\
+         @@ -1,5 +1,5 @@\n 1\n-2\n+TWO\n 3\n 4\n 5\n"
+    );
+    assert_eq!(
+        hunk_patch("a.txt", base, new, &hs, &[1]),
+        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n\
+         @@ -8,3 +8,4 @@\n 8\n 9\n 10\n+11\n\\ No newline at end of file\n"
+    );
+    assert_eq!(hunk_patch("a.txt", base, new, &hs, &[]), "");
+}
+
+/// A repository with `base` committed as a.txt; returns its path.
+fn repo_with(base: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let t = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(t.path()).unwrap().join("r");
+    std::fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "core.autocrlf", "false"]);
+    let path = root.join("a.txt");
+    std::fs::write(&path, base).unwrap();
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-q", "-m", "init"]);
+    (t, root, path)
+}
+
+/// Commits `base` as a.txt, stages the changes of `new` on `lines` and
+/// returns the index's a.txt.
+fn staged(base: &str, new: &str, lines: &[(usize, usize)]) -> String {
+    let (_t, root, path) = repo_with(base);
+    let r = stage_hunks("git", &root, &path, new, lines);
+    assert!(r.is_ok(), "{base:?} -> {new:?} at {lines:?}: {r:?}");
+    base_text("git", &root, &path, DiffTarget::Index).unwrap()
+}
+
+#[test]
+fn stage_hunks_at_file_edges_and_without_final_newline() {
+    if !have_git() {
+        eprintln!("git not found; skipping");
+        return;
+    }
+    let cases: &[(&str, &str, (usize, usize))] = &[
+        // Added at the start, removed at the start.
+        ("a\nb\n", "x\na\nb\n", (0, 0)),
+        ("a\nb\nc\n", "b\nc\n", (0, 0)),
+        // Added at the end, removed at the end (caret on the last line or
+        // the empty line after it).
+        ("a\nb\n", "a\nb\nc\n", (2, 2)),
+        ("a\nb\nc\n", "a\nb\n", (1, 1)),
+        ("a\nb\nc\n", "a\nb\n", (2, 2)),
+        // No final newline before, after or both.
+        ("a\nb", "a\nb\nc", (2, 2)),
+        ("a\nb", "a\nb\n", (1, 1)),
+        ("a\nb\n", "a\nB", (1, 1)),
+        ("a\nb", "a\nB", (1, 1)),
+        ("a\nb", "x\na\nb", (0, 0)),
+        // Everything removed; an empty file filled.
+        ("a\nb\n", "", (0, 0)),
+        ("", "a\n", (0, 0)),
+    ];
+    for (base, new, at) in cases {
+        assert_eq!(&staged(base, new, &[*at]), new, "{base:?} -> {new:?}");
+    }
+}
+
+#[test]
+fn stage_and_unstage_single_hunks() {
+    if !have_git() {
+        eprintln!("git not found; skipping");
+        return;
+    }
+    let base: String = (1..=20).map(|i| format!("{i}\n")).collect();
+    // Changed 2, added after 10, removed 18; 4 and 6 changed close
+    // together (their context overlaps).
+    let new = base
+        .replacen("2\n", "two\n", 1)
+        .replacen("\n4\n", "\nfour\n", 1)
+        .replacen("\n6\n", "\nsix\n", 1)
+        .replacen("10\n", "10\nnew\n", 1)
+        .replacen("18\n", "", 1);
+    let lines: Vec<&str> = new.lines().collect();
+    let at = |s: &str| lines.iter().position(|l| *l == s).unwrap();
+
+    // Only the added line.
+    let want = base.replacen("10\n", "10\nnew\n", 1);
+    assert_eq!(staged(&base, &new, &[(at("new"), at("new"))]), want);
+    // Only "six": close to "four", which stays unstaged.
+    let want = base.replacen("\n6\n", "\nsix\n", 1);
+    assert_eq!(staged(&base, &new, &[(at("six"), at("six"))]), want);
+    // Two carets: "two" and the removal (the caret on 19, below it).
+    let want = base.replacen("2\n", "two\n", 1).replacen("18\n", "", 1);
+    assert_eq!(
+        staged(&base, &new, &[(at("two"), at("two")), (at("19"), at("19"))]),
+        want
+    );
+    // A selection over "four" and "six" (one patch hunk), and one over
+    // everything.
+    let want = base
+        .replacen("\n4\n", "\nfour\n", 1)
+        .replacen("\n6\n", "\nsix\n", 1);
+    assert_eq!(staged(&base, &new, &[(at("four"), at("six"))]), want);
+    assert_eq!(staged(&base, &new, &[(0, lines.len())]), new);
+
+    // Unstage: stage everything, then unstage hunks at the buffer's lines.
+    let (_t, root, path) = repo_with(&base);
+    std::fs::write(&path, &new).unwrap();
+    let r = stage_file("git", &root, &path);
+    assert!(
+        r.as_ref().is_ok_and(|m| m.contains("staged a.txt")),
+        "{r:?}"
+    );
+    let index = || base_text("git", &root, &path, DiffTarget::Index).unwrap();
+    assert_eq!(index(), new);
+    // The buffer has one more unstaged line at the top: lines shift by one.
+    let buffer = format!("top\n{new}");
+    let r = unstage_hunks(
+        "git",
+        &root,
+        &path,
+        &buffer,
+        &[(at("four") + 1, at("four") + 1)],
+    );
+    assert!(r.as_ref().is_ok_and(|m| m.contains("1 change")), "{r:?}");
+    assert_eq!(index(), new.replacen("four\n", "4\n", 1));
+    let r = unstage_hunks(
+        "git",
+        &root,
+        &path,
+        &buffer,
+        &[(at("19") + 1, at("19") + 1)],
+    );
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(
+        index(),
+        new.replacen("four\n", "4\n", 1)
+            .replacen("17\n", "17\n18\n", 1)
+    );
+    // Nothing staged on an unchanged line or the unstaged top line;
+    // nothing unstaged on a line the buffer shares with the index.
+    assert!(unstage_hunks("git", &root, &path, &buffer, &[(0, 0)]).is_err());
+    assert!(unstage_hunks("git", &root, &path, &buffer, &[(1, 1)]).is_err());
+    assert!(stage_hunks("git", &root, &path, &new, &[(0, 0)]).is_err());
+    // Unstage the whole file.
+    assert!(unstage_file("git", &root, &path).is_ok());
+    assert_eq!(index(), base);
+    // A new file is not in the index or HEAD: whole-file staging only.
+    let n = root.join("n.txt");
+    std::fs::write(&n, "x\n").unwrap();
+    assert!(stage_hunks("git", &root, &n, "x\n", &[(0, 0)]).is_err());
+    assert!(stage_file("git", &root, &n).is_ok());
+    assert!(unstage_hunks("git", &root, &n, "x\n", &[(0, 0)]).is_err());
+    assert!(unstage_file("git", &root, &n).is_ok());
+    assert_eq!(base_text("git", &root, &n, DiffTarget::Index), None);
+}
+
+#[test]
+fn stage_hunk_in_a_crlf_file() {
+    if !have_git() {
+        eprintln!("git not found; skipping");
+        return;
+    }
+    // The index holds CRLF; the buffer has LF.
+    let (_t, root, path) = repo_with("a\r\nb\r\nc\r\n");
+    let r = stage_hunks("git", &root, &path, "a\nB\nc\n", &[(1, 1)]);
+    assert!(r.is_ok(), "{r:?}");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["show", ":a.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, b"a\r\nB\r\nc\r\n");
+}

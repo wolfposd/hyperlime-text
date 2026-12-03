@@ -29,6 +29,7 @@ hl-theme = { path = "../hl-theme" }
 hl-search = { path = "../hl-search" }
 hl-fuzzy = { path = "../hl-fuzzy" }
 hl-build = { path = "../hl-build" }
+hl-dap = { path = "../hl-dap" }
 hl-snippets = { path = "../hl-snippets" }
 hl-minihtml = { path = "../hl-minihtml" }
 ignore = "0.4"

@@ -879,6 +879,8 @@ impl App {
             &queue,
             config.format,
         )));
+        ui.borrow_mut()
+            .set_texture_loader(Some(crate::theme::texture_loader()));
         let editor = Rc::new(RefCell::new(TextViewRenderer::new(
             &device,
             &queue,

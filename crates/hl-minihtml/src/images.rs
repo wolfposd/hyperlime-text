@@ -217,6 +217,13 @@ fn trim_start_ascii(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+/// Decodes the bytes of an image file (PNG, JPEG, GIF or SVG, sniffed from
+/// the content) into an image source; `None` when they are none of those
+/// or do not decode. Not cached.
+pub fn decode_bytes(bytes: &[u8]) -> Option<ImageSource> {
+    decode(bytes)
+}
+
 /// Decodes `bytes` into an image source, sniffing the format.
 fn decode(bytes: &[u8]) -> Option<ImageSource> {
     match sniff(bytes)? {

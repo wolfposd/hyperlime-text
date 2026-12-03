@@ -21,7 +21,8 @@ const TEXT_CAP: usize = 65_536;
 /// `num_selections`, `setting.*`, `last_command`, `has_next_field`,
 /// `has_prev_field`, `auto_complete_visible` (see
 /// [`with_popup`](Self::with_popup)), `selector` / `eol_selector` and the
-/// Hyperlime key `snippet_trigger`; `panel_visible` and `overlay_visible`
+/// Hyperlime keys `snippet_trigger`, `debugger_active` and
+/// `debugger_stopped` (see [`with_debugger`](Self::with_debugger)); `panel_visible` and `overlay_visible`
 /// are always false.
 ///
 /// `selector` asks the highlight worker for the scope at the selection's
@@ -37,6 +38,7 @@ pub struct DocContext<'a> {
     plugins: Option<PluginQuery<'a>>,
     last_command: &'a str,
     popup: bool,
+    debugger: Option<&'static str>,
     base: OnceCell<StandardContext<'static>>,
     with_text: OnceCell<StandardContext<'static>>,
 }
@@ -49,6 +51,7 @@ impl<'a> DocContext<'a> {
             plugins: None,
             last_command,
             popup: false,
+            debugger: None,
             base: OnceCell::new(),
             with_text: OnceCell::new(),
         }
@@ -64,6 +67,14 @@ impl<'a> DocContext<'a> {
     /// (`auto_complete_visible`).
     pub fn with_popup(mut self, visible: bool) -> Self {
         self.popup = visible;
+        self
+    }
+
+    /// Declares the debugger's state (`"starting"`, `"running"`,
+    /// `"stopped"`; `None` without a session) for the `debugger_active` and
+    /// `debugger_stopped` keys.
+    pub fn with_debugger(mut self, state: Option<&'static str>) -> Self {
+        self.debugger = state;
         self
     }
 
@@ -135,6 +146,16 @@ impl ContextQuery for DocContext<'_> {
     fn query(&self, key: &str, op: Operator, operand: &Value, match_all: bool) -> Option<bool> {
         match key {
             "selector" | "eol_selector" => return self.selector_query(key, op, operand, match_all),
+            "debugger_active" | "debugger_stopped" => {
+                let on = match key {
+                    "debugger_active" => self.debugger.is_some(),
+                    _ => self.debugger == Some("stopped"),
+                };
+                return Some(match operand {
+                    Value::Bool(b) => (on == *b) != op.is_negated(),
+                    _ => false,
+                });
+            }
             "snippet_trigger" => {
                 let has = self.doc.tab_trigger().is_some();
                 return Some(match operand {

@@ -621,3 +621,48 @@ fn a_reorder_drag_shows_the_tab_under_the_pointer_and_opens_a_gap() {
         [("a".into(), 10.0), ("b".into(), 90.0), ("c".into(), 170.0)]
     );
 }
+
+#[test]
+fn primary_click_toggles_multi_selection_and_paints_it() {
+    let (mut ui, id) = setup(vec![
+        Tab::new(1, "a").with_selected(true),
+        Tab::new(2, "b").with_also_selected(true),
+        Tab::new(3, "c"),
+    ]);
+    let primary = if cfg!(target_os = "macos") {
+        Mods {
+            super_: true,
+            ..Mods::default()
+        }
+    } else {
+        Mods {
+            ctrl: true,
+            ..Mods::default()
+        }
+    };
+    ui.dispatch(&Event::PointerDown {
+        pos: Point::new(2.0 * MIN_W + 10.0, Y),
+        button: MouseButton::Left,
+        clicks: 1,
+        mods: primary,
+    });
+    assert_eq!(
+        cmds(&ui.take_actions()),
+        [("toggle_tab_selection".to_string(), json!({"id": 3}))]
+    );
+    assert_eq!(bar(&ui, id).selected(), Some(1), "the app decides");
+    ui.dispatch(&Event::PointerUp {
+        pos: Point::new(2.0 * MIN_W + 10.0, Y),
+        button: MouseButton::Left,
+        mods: primary,
+    });
+    // Both the selected and the also-selected tab get the selected bg.
+    let red = Rgba::rgb(255, 0, 0);
+    let bgs: Vec<Rect> = rects(&mut ui)
+        .into_iter()
+        .filter(|(_, c)| *c == red)
+        .map(|(r, _)| r)
+        .collect();
+    assert_eq!(bgs.len(), 2, "{bgs:?}");
+    assert!(bgs.iter().any(|r| r.x < MIN_W) && bgs.iter().any(|r| r.x >= MIN_W));
+}

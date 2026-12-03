@@ -29,5 +29,22 @@
 	{ "caption": "Git: Diff File", "command": "show_git_diff" },
 	{ "caption": "Git: Diff All", "command": "show_git_diff_all" },
 	{ "caption": "Git: Blame File", "command": "show_git_blame" },
-	{ "caption": "Git: Show Commit of Line", "command": "show_git_commit" }
+	{ "caption": "Git: Show Commit of Line", "command": "show_git_commit" },
+	{ "caption": "Git: Stage File", "command": "git_stage_file" },
+	{ "caption": "Git: Unstage File", "command": "git_unstage_file" },
+	{ "caption": "Git: Stage Hunk", "command": "git_stage_hunk" },
+	{ "caption": "Git: Unstage Hunk", "command": "git_unstage_hunk" },
+	{ "caption": "Git: Revert Hunk", "command": "git_revert_hunk" },
+	{ "caption": "Debug: Start Debugging…", "command": "debug_start" },
+	{ "caption": "Debug: Stop", "command": "debug_stop" },
+	{ "caption": "Debug: Continue", "command": "debug_continue" },
+	{ "caption": "Debug: Pause", "command": "debug_pause" },
+	{ "caption": "Debug: Step Over", "command": "debug_step_over" },
+	{ "caption": "Debug: Step Into", "command": "debug_step_into" },
+	{ "caption": "Debug: Step Out", "command": "debug_step_out" },
+	{ "caption": "Debug: Toggle Breakpoint", "command": "toggle_breakpoint" },
+	{ "caption": "Debug: Clear All Breakpoints", "command": "debug_clear_breakpoints" },
+	{ "caption": "Debug: Show Call Stack", "command": "debug_show_stack" },
+	{ "caption": "Debug: Show Variables", "command": "debug_show_variables" },
+	{ "caption": "Debug: Show Debug Panel", "command": "show_panel", "args": {"panel": "output.debug"} }
 ]

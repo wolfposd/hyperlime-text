@@ -128,6 +128,26 @@
         ]
     },
     {
+        "id": "debug", "caption": "&Debug",
+        "children": [
+            { "caption": "&Start Debugging…", "command": "debug_start" },
+            { "caption": "S&top", "command": "debug_stop" },
+            { "caption": "-" },
+            { "caption": "&Continue", "command": "debug_continue" },
+            { "caption": "&Pause", "command": "debug_pause" },
+            { "caption": "Step &Over", "command": "debug_step_over" },
+            { "caption": "Step &Into", "command": "debug_step_into" },
+            { "caption": "Step O&ut", "command": "debug_step_out" },
+            { "caption": "-" },
+            { "caption": "Toggle &Breakpoint", "command": "toggle_breakpoint" },
+            { "caption": "Clear &All Breakpoints", "command": "debug_clear_breakpoints" },
+            { "caption": "-" },
+            { "caption": "Call Stac&k…", "command": "debug_show_stack" },
+            { "caption": "&Variables…", "command": "debug_show_variables" },
+            { "caption": "Debug Pa&nel", "command": "show_panel", "args": { "panel": "output.debug" } }
+        ]
+    },
+    {
         "id": "preferences", "caption": "&Preferences",
         "children": [
             { "caption": "&Settings", "command": "open_file", "args": { "file": "${packages}/User/Preferences.sublime-settings" } },

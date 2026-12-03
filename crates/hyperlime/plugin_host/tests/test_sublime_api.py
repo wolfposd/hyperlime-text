@@ -445,6 +445,38 @@ class F3ApiTests(HostTestCase):
         w.focus_sheet(w.sheets()[0])
         self.assertEqual(w.active_sheet().id(), w.sheets()[0].id())
 
+    def test_multi_selected_sheets(self):
+        w = self.win
+        sh = w.new_html_sheet("Docs", "<p>hi</p>")
+        text = w.sheets()[0]
+        w.select_sheets([text, sh])
+        self.assertEqual(w.selected_sheets_in_group(0), [text, sh])
+        self.assertEqual(w.selected_sheets(), [text, sh])
+        self.assertEqual([type(s).__name__ for s in w.selected_sheets()],
+                         ["TextSheet", "HtmlSheet"])
+        self.assertTrue(text.is_selected())
+        self.assertTrue(sh.is_selected())
+        self.assertEqual(w.active_sheet(), sh)
+        # A plain focus selects only that sheet.
+        w.focus_sheet(text)
+        self.assertEqual(w.selected_sheets(), [text])
+        self.assertFalse(sh.is_selected())
+
+    def test_open_file_on_an_image_gives_an_image_sheet(self):
+        w = self.win
+        img = w.open_file("/tmp/pic.PNG", sublime.TRANSIENT)
+        self.assertIsInstance(img, sublime.ImageSheet)
+        self.assertIsNone(img.view())
+        self.assertTrue(img.is_transient())
+        self.assertEqual(img.name(), "pic.PNG")
+        self.assertIn(img, w.sheets())
+        self.assertIsInstance(w.sheets()[-1], sublime.ImageSheet)
+        w.promote_sheet(img)
+        self.assertFalse(img.is_transient())
+        w.promote_sheet(None)
+        view = w.open_file("/tmp/notes.txt")
+        self.assertIsInstance(view, sublime.View)
+
     def test_sublime_api_shim(self):
         import sublime_api
         sid = sublime_api.window_new_html_sheet(self.win.id(), "Tree", "", 0, -1)

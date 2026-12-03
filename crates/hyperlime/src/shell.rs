@@ -1306,25 +1306,32 @@ impl Shell {
     /// editor view, which keeps showing the sheet's empty read-only buffer
     /// underneath.
     fn sync_html_sheets(&mut self) {
-        use crate::html_sheet::{HtmlSheetView, SHEET_PAD, render_sheet};
+        use crate::html_sheet::{HtmlSheetView, SHEET_PAD, render_image, render_sheet};
         let n = self.groups.len();
         self.sheet_nodes.resize(n, None);
         self.sheet_sigs.resize(n, None);
         for g in 0..n {
             let nodes = self.groups[g];
             let node = self.sheet_nodes[g].filter(|n| self.ui.contains(*n));
+            // An HTML sheet's markup, or an image sheet's file.
             let want = self.session.group_active(g).and_then(|d| {
                 let doc = self.session.document(d)?;
-                let (c, v) = doc.html_contents()?;
+                let (content, v) = match doc.html_contents() {
+                    Some((c, v)) => (Ok(c.to_owned()), v),
+                    None if doc.is_image_sheet() => (Err(doc.path()?.to_path_buf()), 0),
+                    None => return None,
+                };
+                let colors = doc.colors();
                 Some((
                     d,
-                    c.to_owned(),
+                    content,
                     v,
-                    doc.colors().background,
+                    colors.background,
+                    colors.selection,
                     doc.scheme().minihtml_vars(),
                 ))
             });
-            let Some((d, content, version, bg, vars)) = want else {
+            let Some((d, content, version, bg, sel_color, vars)) = want else {
                 if let Some(node) = node {
                     self.ui.set_hidden(node, true);
                 }
@@ -1387,14 +1394,58 @@ impl Shell {
                     }
                     None => &mut MonoMeasure,
                 };
-                let layout = render_sheet(&content, er.w - 2.0 * pad, UI_FONT_SIZE * s, s, vars, m);
+                let (iw, ih) = (er.w - 2.0 * pad, er.h - 2.0 * pad);
+                let layout = match &content {
+                    Ok(html) => render_sheet(html, iw, UI_FONT_SIZE * s, s, vars, m),
+                    Err(path) => render_image(path, iw, ih, UI_FONT_SIZE * s, s, vars, m),
+                };
                 if let Some(w) = self.ui.widget_mut::<HtmlSheetView>(node) {
                     w.set_layout(layout, bg, pad);
+                    if let Some(c) = sel_color {
+                        w.set_selection_color(c);
+                    }
                 }
                 self.sheet_sigs[g] = Some(sig);
             }
             if relayout {
                 self.ensure_layout();
+            }
+        }
+    }
+
+    /// Keys for the page of the active group's HTML or image sheet:
+    /// scrolling, select all and copy (see [`HtmlSheetView::key`]). True
+    /// when the sheet used the key.
+    ///
+    /// [`HtmlSheetView::key`]: crate::html_sheet::HtmlSheetView::key
+    fn html_sheet_key(&mut self, press: &KeyPress) -> bool {
+        use crate::html_sheet::{HtmlSheetView, SheetKey};
+        let g = self.session.window().active_group;
+        let Some(node) = self.sheet_nodes.get(g).copied().flatten() else {
+            return false;
+        };
+        let is_sheet = self
+            .session
+            .group_active(g)
+            .is_some_and(|d| !self.session.is_text_sheet(d));
+        if !is_sheet || !self.ui.contains(node) || self.ui.is_hidden(node) {
+            return false;
+        }
+        let Some(h) = self.ui.rect(node).map(|r| r.h) else {
+            return false;
+        };
+        let k = ui_key(press);
+        let Some(w) = self.ui.widget_mut::<HtmlSheetView>(node) else {
+            return false;
+        };
+        match w.key(k, h) {
+            SheetKey::Ignored => false,
+            SheetKey::Handled => true,
+            SheetKey::Copy(text) => {
+                if !text.is_empty() {
+                    self.session.clipboard_set(text);
+                }
+                true
             }
         }
     }
@@ -2111,7 +2162,8 @@ impl Shell {
                     let t = Tab::new(i.id, i.title)
                         .with_dirty(i.dirty)
                         .with_transient(i.transient)
-                        .with_selected(i.selected);
+                        .with_selected(i.selected)
+                        .with_also_selected(i.also_selected);
                     match i.path {
                         Some(p) => t.with_tooltip(p.display().to_string()),
                         None => t,
@@ -2526,6 +2578,11 @@ impl Shell {
             let attr = self.session.vcs_attribute(&path, is_dir);
             changed |= t.set_attributes(id, "vcs_", attr.as_slice());
         }
+        // The OPEN FILES rows.
+        for (doc, _, _) in &self.tree.open_files {
+            let attr = self.session.doc_vcs_attribute(*doc);
+            changed |= t.set_attributes(OPEN_FILES + doc, "vcs_", attr.as_slice());
+        }
         if changed {
             self.side_dirty = true;
         }
@@ -2571,7 +2628,12 @@ impl Shell {
             .iter()
             .map(|(doc, title, dirty)| {
                 let e = Entry::file(OPEN_FILES + doc, title);
-                if *dirty { e.with_attr("dirty") } else { e }
+                let e = if *dirty { e.with_attr("dirty") } else { e };
+                // The file's git badge, as in the folders.
+                match self.session.doc_vcs_attribute(*doc) {
+                    Some(a) => e.with_attr(a),
+                    None => e,
+                }
             })
             .collect()
     }
@@ -2655,6 +2717,7 @@ impl Shell {
             "paste_from_history" => self.open_paste_history(),
             "show_locations" => self.open_locations(args),
             "show_suggestions" => self.open_suggestions(args),
+            "show_choices" => self.open_choices(args),
             "select_project" => self.open_project_picker(),
             "toggle_minimap" => {
                 let on = !self.session.doc.minimap_on();
@@ -2721,6 +2784,21 @@ impl Shell {
                         .and_then(|p| p.navigate_token)
                 {
                     self.queue_plugin_callback(tok, json!([href]));
+                }
+            }
+            // Primary+click on a tab: multi-select (Sublime 4).
+            "toggle_tab_selection" => {
+                if let Some(id) = a.args.get("id").and_then(Value::as_u64) {
+                    self.session.toggle_sheet_selected(id);
+                    self.drain_session();
+                }
+            }
+            // Text selected on an HTML sheet page is copied (primary+C).
+            "html_sheet_copy" => {
+                if let Some(t) = a.args.get("text").and_then(Value::as_str)
+                    && !t.is_empty()
+                {
+                    self.session.clipboard_set(t.to_owned());
                 }
             }
             // A link click on an HTML sheet page: `subl:` runs a command,
@@ -3178,6 +3256,61 @@ impl Shell {
             QuickPanel::new(items),
             "",
             "Spelling",
+        );
+    }
+
+    /// The `show_choices` shell request (the debugger's configuration,
+    /// call stack and variables pickers): `{"title", "items": [{"label",
+    /// "detail"?, "command", "args"?}]}`; choosing a row runs its command.
+    fn open_choices(&mut self, args: &Value) {
+        self.hide_overlay();
+        let title = args.get("title").and_then(Value::as_str).unwrap_or("");
+        let mut items = Vec::new();
+        let mut targets = Vec::new();
+        for v in args
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let label = v.get("label").and_then(Value::as_str).unwrap_or("");
+            let mut item = QuickPanelItem::new(label);
+            if let Some(d) = v
+                .get("detail")
+                .and_then(Value::as_str)
+                .filter(|d| !d.is_empty())
+            {
+                item = item.with_details([d.to_owned()]);
+            }
+            items.push(item);
+            targets.push(Target::Command(
+                v.get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+                v.get("args").cloned().unwrap_or(Value::Null),
+            ));
+        }
+        if items.is_empty() {
+            return;
+        }
+        self.open_overlay(
+            Overlay {
+                kind: OverlayKind::Palette,
+                panel: self.n.root,
+                targets,
+                query: String::new(),
+                mode: GotoQuery::Files,
+                entries: Vec::new(),
+                picker: None,
+                symbols: None,
+                saved: None,
+                previewed: false,
+                input: None,
+            },
+            QuickPanel::new(items),
+            "",
+            title,
         );
     }
 
@@ -5224,6 +5357,9 @@ impl Shell {
             self.hide_panel();
             return true;
         }
+        if self.editor_focused() && self.html_sheet_key(&press) {
+            return true;
+        }
         if self.editor_focused()
             && press.mods == Modifiers::NONE
             && self.session.popup().is_some()
@@ -6630,13 +6766,38 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
         std::fs::write(root.join("b.txt"), "changed\n").unwrap();
         std::fs::write(root.join("new.txt"), "n\n").unwrap();
         f.s.session.sync_settings();
+        // b.txt is open in a tab, by a path that need not be canonical.
+        let b_doc =
+            f.s.session
+                .doc_ids()
+                .into_iter()
+                .find(|&id| {
+                    f.s.session
+                        .document(id)
+                        .and_then(|d| d.path())
+                        .is_some_and(|p| p.ends_with("b.txt"))
+                })
+                .expect("b.txt is open");
         let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while f.s.session.repo_state(&root).is_none() && std::time::Instant::now() < end {
             f.s.poll_background();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        // The OPEN FILES row gets its badge from the state change alone
+        // (no rebuild).
+        f.s.paint();
+        let open_attrs = |f: &Fx| -> Vec<String> {
+            let t = f.s.ui.widget::<TreeView>(f.s.n.tree).unwrap();
+            t.node(OPEN_FILES + b_doc).unwrap().entry.attributes.clone()
+        };
+        assert!(
+            open_attrs(&f).contains(&"vcs_modified".to_owned()),
+            "{:?}",
+            open_attrs(&f)
+        );
         f.s.rebuild_tree();
         f.s.paint();
+        assert!(open_attrs(&f).contains(&"vcs_modified".to_owned()));
         let attrs_of = |f: &Fx, name: &str| -> Vec<String> {
             let id =
                 f.s.tree
@@ -6656,13 +6817,16 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
         let v = f.s.session.vcs_version();
         f.s.session.refresh_vcs();
         let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while f.s.session.vcs_version() == v && std::time::Instant::now() < end {
+        while (f.s.session.vcs_version() == v || f.s.session.doc_vcs_attribute(b_doc).is_some())
+            && std::time::Instant::now() < end
+        {
             f.s.poll_background();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(f.s.session.repo_state(&root).is_some());
         f.s.paint();
         assert!(!attrs_of(&f, "b.txt").iter().any(|a| a.starts_with("vcs_")));
+        assert!(!open_attrs(&f).iter().any(|a| a.starts_with("vcs_")));
     }
 
     #[test]
@@ -7675,5 +7839,96 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
             after.saturating_sub(before) as f64 / src.len() as f64,
             opened,
         );
+    }
+
+    #[test]
+    fn primary_click_on_tabs_multi_selects() {
+        let mut f = fx(FILES, false);
+        let c = f.t.path().join("proj/c.txt");
+        f.s.session.open_path(&c);
+        f.s.session
+            .run_command("select_by_index", &json!({"index": 0}));
+        f.s.paint();
+        let primary = Modifiers {
+            super_: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Modifiers::NONE
+        };
+        let tab_mid = |s: &Shell, i: usize| {
+            let r = s.ui.rect(s.n.tabs).unwrap();
+            let t =
+                s.ui.widget::<TabBar>(s.n.tabs)
+                    .unwrap()
+                    .tab_rect(i, r)
+                    .unwrap();
+            (t.x + t.w * 0.4, t.y + t.h / 2.0)
+        };
+        let click = |s: &mut Shell, (x, y): (f32, f32), m: Modifiers| {
+            s.pointer_down(x, y, MouseButton::Left, m);
+            s.pointer_up(x, y, MouseButton::Left, m);
+            s.paint();
+        };
+        let first = f.s.session.active_id();
+        let p = tab_mid(&f.s, 2);
+        click(&mut f.s, p, primary);
+        let sel = f.s.session.selected_sheets_in_group(0);
+        assert_eq!(sel.len(), 2, "{sel:?}");
+        assert!(sel.contains(&first));
+        assert_ne!(f.s.session.active_id(), first, "the clicked tab is active");
+        let bar = f.s.ui.widget::<TabBar>(f.s.n.tabs).unwrap();
+        assert_eq!(bar.tabs().iter().filter(|t| t.selected).count(), 1);
+        assert_eq!(bar.tabs().iter().filter(|t| t.also_selected).count(), 1);
+        // Primary+click on a selected tab removes it again.
+        let p = tab_mid(&f.s, 0);
+        click(&mut f.s, p, primary);
+        assert_eq!(f.s.session.selected_sheets_in_group(0).len(), 1);
+        // Add it back, then a plain click selects one tab only.
+        click(&mut f.s, p, primary);
+        assert_eq!(f.s.session.selected_sheets_in_group(0).len(), 2);
+        let p = tab_mid(&f.s, 1);
+        click(&mut f.s, p, Modifiers::NONE);
+        assert_eq!(f.s.session.selected_sheets_in_group(0).len(), 1);
+    }
+
+    #[test]
+    fn image_file_opens_in_a_centred_image_sheet() {
+        let mut f = fx(FILES, false);
+        let path = f.t.path().join("proj/pic.png");
+        let mut png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png, 30, 20);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[255; 30 * 20 * 4]).unwrap();
+        }
+        std::fs::write(&path, &png).unwrap();
+        f.s.session.open_path(&path);
+        let d = f.s.session.active_id();
+        assert!(f.s.session.is_image_sheet(d));
+        assert!(!f.s.session.is_text_sheet(d));
+        assert_eq!(f.s.session.doc.name(), "pic.png");
+        let list = f.s.paint();
+        let r = f.s.editor_rect().unwrap();
+        let img = list
+            .cmds
+            .iter()
+            .find_map(|c| match c {
+                hl_ui::DrawCmd::Image { rect, image, .. } if image.width == 30 => Some(*rect),
+                _ => None,
+            })
+            .expect("the image is drawn");
+        assert_eq!((img.w, img.h), (30.0, 20.0), "not scaled up");
+        let (cx, cy) = (img.x + img.w / 2.0, img.y + img.h / 2.0);
+        assert!((cx - (r.x + r.w / 2.0)).abs() <= 1.0, "{img:?} in {r:?}");
+        assert!((cy - (r.y + r.h / 2.0)).abs() <= 1.0, "{img:?} in {r:?}");
+        // Saving never writes the empty buffer over the picture.
+        f.s.session.run_command("save", &json!({}));
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+        // Opening it again selects the same tab.
+        f.s.session
+            .run_command("select_by_index", &json!({"index": 0}));
+        f.s.session.open_path(&path);
+        assert_eq!(f.s.session.active_id(), d);
     }
 }

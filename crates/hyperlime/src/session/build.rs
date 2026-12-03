@@ -210,7 +210,7 @@ impl Session {
     }
 
     /// The context variables for the active document.
-    fn build_context(&self) -> BuildContext {
+    pub(super) fn build_context(&self) -> BuildContext {
         let mut ctx = BuildContext::new();
         let file = self.doc.path().map(Path::to_path_buf);
         let folders = &self.window.folders;

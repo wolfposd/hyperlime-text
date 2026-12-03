@@ -95,7 +95,7 @@ pub fn split_view_id(id: u64) -> (u64, DocId) {
 pub fn view_ids(s: &Session) -> Vec<u64> {
     s.doc_ids()
         .into_iter()
-        .filter(|&d| !s.is_html_sheet(d))
+        .filter(|&d| s.is_text_sheet(d))
         .map(|d| view_id(s.key(), d))
         .collect()
 }

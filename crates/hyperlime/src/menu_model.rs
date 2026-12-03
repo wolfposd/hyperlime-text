@@ -267,13 +267,28 @@ pub fn tab_menu(
 }
 
 /// The git entries appended to the context menu of tab `id` when its file
-/// is in a git work tree: a separator, Diff File and Blame File.
+/// is in a git work tree: a separator, Diff File, Blame File, Stage File
+/// and Unstage File.
 pub fn git_tab_entries(id: DocId) -> Vec<Entry> {
     let by_id = json!({ "id": id });
     vec![
         Entry::separator(),
         Entry::item("Git: Diff File", "show_git_diff", by_id.clone()),
-        Entry::item("Git: Blame File", "show_git_blame", by_id),
+        Entry::item("Git: Blame File", "show_git_blame", by_id.clone()),
+        Entry::item("Git: Stage File", "git_stage_file", by_id.clone()),
+        Entry::item("Git: Unstage File", "git_unstage_file", by_id),
+    ]
+}
+
+/// The git entries appended to the sidebar context menu of file `path`
+/// when it is in a git work tree: a separator, Stage File and Unstage
+/// File.
+pub fn git_sidebar_entries(path: &Path) -> Vec<Entry> {
+    let by_path = json!({ "path": path.to_string_lossy() });
+    vec![
+        Entry::separator(),
+        Entry::item("Git: Stage File", "git_stage_file", by_path.clone()),
+        Entry::item("Git: Unstage File", "git_unstage_file", by_path),
     ]
 }
 
@@ -632,6 +647,13 @@ mod tests {
         assert_eq!(dir[0].args, json!({"dir": "/p/src"}));
         let root = sidebar_menu(Path::new("/p"), true, true);
         assert!(!root[3].enabled && !root[4].enabled && root[0].enabled);
+        let vcs = git_sidebar_entries(Path::new("/p/src/a.rs"));
+        assert_eq!(
+            captions(&vcs),
+            ["-", "Git: Stage File", "Git: Unstage File"]
+        );
+        assert_eq!(vcs[1].command.as_deref(), Some("git_stage_file"));
+        assert_eq!(vcs[2].args, json!({"path": "/p/src/a.rs"}));
     }
 
     fn state() -> StatusMenuState {

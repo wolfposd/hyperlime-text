@@ -37,10 +37,19 @@ fn main_menu_has_the_top_level_menus_with_shortcuts() {
             "View",
             "Goto",
             "Tools",
+            "Debug",
             "Preferences",
             "Help"
         ]
     );
+    // The Debug menu shows the shortcuts and enables by session state.
+    let debug = find(&m, "Debug");
+    let toggle = find(&debug.children, "Toggle Breakpoint");
+    assert!(toggle.enabled);
+    assert_eq!(toggle.shortcut.as_deref(), Some("F9"));
+    assert!(find(&debug.children, "Start Debugging…").enabled);
+    assert!(!find(&debug.children, "Continue").enabled);
+    assert!(!find(&debug.children, "Stop").enabled);
     let file = find(&m, "File");
     let save = find(&file.children, "Save");
     assert_eq!(save.command.as_deref(), Some("save"));

@@ -62,6 +62,10 @@ pub struct Style {
     pub width: Option<f32>,
     /// `height` of the content box.
     pub height: Option<f32>,
+    /// `[width, height]` were given in absolute units (`px`, `pt`, a bare
+    /// number) rather than relative ones (`em`, `rem`, `%`): an `<img>`
+    /// scales those by the display scale, like its intrinsic size.
+    pub size_abs: [bool; 2],
     /// `max-width` of the content box.
     pub max_width: Option<f32>,
     /// `white-space: pre` (preserve newlines/spaces).
@@ -102,6 +106,7 @@ impl Style {
             line_height: None,
             width: None,
             height: None,
+            size_abs: [false; 2],
             max_width: None,
             pre: false,
             wrap: true,
@@ -121,6 +126,7 @@ impl Style {
             border_radius: 0.0,
             width: None,
             height: None,
+            size_abs: [false; 2],
             max_width: None,
             ..self.clone()
         }
@@ -541,6 +547,13 @@ pub fn length(v: &str, em: f32, root: f32, pct_base: Option<f32>) -> Option<f32>
     })
 }
 
+/// Whether `v` is a length in absolute units: `px`, `pt` or a bare number
+/// (not `em`, `rem` or `%`, which follow the font size or the container).
+pub fn is_absolute_length(v: &str) -> bool {
+    let v = v.trim();
+    !(v.ends_with("em") || v.ends_with('%'))
+}
+
 /// Parses a colour with `hl_syntax::parse_color` (hex, named, rgb/hsl,
 /// `color()` mod, ...).
 pub fn color(v: &str) -> Option<Rgba> {
@@ -702,8 +715,14 @@ pub fn apply(style: &mut Style, name: &str, value: &str, cx: &ApplyCtx) {
                 length(v, em, cx.root_font, Some(em))
             };
         }
-        "width" => style.width = length(v, em, cx.root_font, cx.contain_w),
-        "height" => style.height = length(v, em, cx.root_font, None),
+        "width" => {
+            style.width = length(v, em, cx.root_font, cx.contain_w);
+            style.size_abs[0] = is_absolute_length(v);
+        }
+        "height" => {
+            style.height = length(v, em, cx.root_font, None);
+            style.size_abs[1] = is_absolute_length(v);
+        }
         "max-width" => style.max_width = length(v, em, cx.root_font, cx.contain_w),
         "white-space" => match v {
             "pre" => {

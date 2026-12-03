@@ -23,6 +23,23 @@ pub struct Group {
     pub sheets: Vec<DocId>,
     /// The selected tab.
     pub active: Option<DocId>,
+    /// Tabs selected together with `active` (Sublime 4 multi-select:
+    /// primary+click on a tab). Selecting a tab the plain way clears it.
+    pub also: Vec<DocId>,
+}
+
+impl Group {
+    /// The selected tabs, in tab order: the active one plus [`also`]
+    /// (entries no longer in the group are ignored).
+    ///
+    /// [`also`]: Group::also
+    pub fn selected(&self) -> Vec<DocId> {
+        self.sheets
+            .iter()
+            .copied()
+            .filter(|&s| self.active == Some(s) || self.also.contains(&s))
+            .collect()
+    }
 }
 
 /// A grid layout of editor groups, in Sublime's `set_layout` shape: `cols`
@@ -332,7 +349,60 @@ impl Window {
         };
         self.active_group = gi;
         self.groups[gi].active = Some(id);
+        self.groups[gi].also.clear();
         true
+    }
+
+    /// Primary+click on a tab: adds `id` to its group's selection (and makes
+    /// it the active tab), or removes it when it is selected along with
+    /// others (the last remaining selected tab becomes active). Returns the
+    /// tab to activate, or `None` when `id` is not open or is the only
+    /// selected tab.
+    pub fn toggle_selected(&mut self, id: DocId) -> Option<DocId> {
+        let gi = self.group_of(id)?;
+        let mut sel = self.groups[gi].selected();
+        let active = if sel.contains(&id) {
+            if sel.len() == 1 {
+                return None;
+            }
+            sel.retain(|&s| s != id);
+            match self.groups[gi].active {
+                Some(a) if a != id => a,
+                _ => *sel.last()?,
+            }
+        } else {
+            sel.push(id);
+            id
+        };
+        self.active_group = gi;
+        let g = &mut self.groups[gi];
+        g.active = Some(active);
+        g.also = sel.into_iter().filter(|&s| s != active).collect();
+        Some(active)
+    }
+
+    /// `Window.select_sheets`: each group with listed tabs selects exactly
+    /// those (the last listed one active); other groups keep their active
+    /// tab only. Returns the tab to activate (the last open one listed).
+    pub fn select_sheets(&mut self, ids: &[DocId]) -> Option<DocId> {
+        let ids: Vec<DocId> = ids.iter().copied().filter(|&d| self.contains(d)).collect();
+        let last = *ids.last()?;
+        for gi in 0..self.groups.len() {
+            let mine: Vec<DocId> = ids
+                .iter()
+                .copied()
+                .filter(|d| self.groups[gi].sheets.contains(d))
+                .collect();
+            let g = &mut self.groups[gi];
+            if let Some(&a) = mine.last() {
+                g.active = Some(a);
+                g.also = mine.into_iter().filter(|&d| d != a).collect();
+            } else {
+                g.also.clear();
+            }
+        }
+        self.active_group = self.group_of(last)?;
+        Some(last)
     }
 
     /// Make the preview tab permanent (if `id` is it).
@@ -352,6 +422,7 @@ impl Window {
         for g in &mut self.groups {
             if let Some(i) = g.sheets.iter().position(|&s| s == id) {
                 g.sheets.remove(i);
+                g.also.retain(|&s| s != id);
                 if g.active == Some(id) {
                     g.active = g
                         .sheets
@@ -538,6 +609,48 @@ mod tests {
         assert_eq!(w.sheets(), [ids[1], ids[2], ids[0]]);
         assert_eq!(w.at(1), Some(ids[2]));
         assert!(!w.move_sheet(99, 0));
+    }
+
+    #[test]
+    fn primary_click_multi_selects_and_focus_clears_it() {
+        let mut w = Window::new();
+        let ids: Vec<_> = (0..4).map(|_| w.alloc_id()).collect();
+        for &i in &ids {
+            w.add_sheet(i, false);
+        }
+        w.focus(ids[0]);
+        assert_eq!(w.toggle_selected(ids[2]), Some(ids[2]));
+        assert_eq!(w.toggle_selected(ids[1]), Some(ids[1]));
+        assert_eq!(w.group().selected(), [ids[0], ids[1], ids[2]], "tab order");
+        assert_eq!(w.active(), Some(ids[1]));
+        // Removing the active one hands activity to another selected tab.
+        assert_eq!(w.toggle_selected(ids[1]), Some(ids[2]));
+        assert_eq!(w.group().selected(), [ids[0], ids[2]]);
+        // Closing a selected tab drops it from the selection.
+        w.close(ids[0]);
+        assert_eq!(w.group().selected(), [ids[2]]);
+        // The only selected tab stays selected.
+        assert_eq!(w.toggle_selected(ids[2]), None);
+        w.toggle_selected(ids[3]);
+        assert_eq!(w.group().selected().len(), 2);
+        w.focus(ids[3]);
+        assert_eq!(w.group().selected(), [ids[3]], "plain select clears");
+        assert_eq!(w.toggle_selected(99), None);
+    }
+
+    #[test]
+    fn select_sheets_sets_each_groups_selection() {
+        let mut w = Window::new();
+        let ids: Vec<_> = (0..3).map(|_| w.alloc_id()).collect();
+        for &i in &ids {
+            w.add_sheet(i, false);
+        }
+        assert_eq!(w.select_sheets(&[ids[2], ids[0], 77]), Some(ids[0]));
+        assert_eq!(w.group().selected(), [ids[0], ids[2]]);
+        assert_eq!(w.active(), Some(ids[0]));
+        assert_eq!(w.select_sheets(&[ids[1]]), Some(ids[1]));
+        assert_eq!(w.group().selected(), [ids[1]]);
+        assert_eq!(w.select_sheets(&[]), None);
     }
 
     #[test]

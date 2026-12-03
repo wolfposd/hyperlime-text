@@ -1059,7 +1059,7 @@ fn marker_box(
 
 /// A plugin region's gutter icon, centred on `(cx, cy)` with half-size
 /// `half = 3 * scale`: a filled dot, a ring, a bookmark ribbon (a filled box
-/// with a notch at the bottom) or a cross (a plus sign).
+/// with a notch at the bottom), a cross (a plus sign) or an arrow.
 fn gutter_icon(
     out: &mut Vec<RectInstance>,
     raw: &Push<'_>,
@@ -1091,6 +1091,20 @@ fn gutter_icon(
         GutterIcon::Cross => {
             raw(out, cx - t / 2.0, y0, cx + t / 2.0 + 1.0, y1, c);
             raw(out, x0, cy - t / 2.0, x1, cy + t / 2.0 + 1.0, c);
+        }
+        GutterIcon::Arrow => {
+            // A right-pointing triangle from horizontal strips, widest in
+            // the middle row.
+            let half_h = (y1 - y0) / 2.0;
+            let mut ya = y0;
+            while ya < y1 {
+                let yb = (ya + t).min(y1);
+                let off = ((ya + yb) / 2.0 - (y0 + half_h)).abs();
+                let frac = (1.0 - off / half_h).clamp(0.0, 1.0);
+                let xb = (x0 + (x1 - x0) * frac).max(x0 + t);
+                raw(out, x0, ya, xb, yb, c);
+                ya = yb;
+            }
         }
     }
 }

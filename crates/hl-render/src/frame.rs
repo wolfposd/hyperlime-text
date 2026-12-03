@@ -88,6 +88,8 @@ pub enum GutterIcon {
     Bookmark,
     /// A cross (`"cross"`).
     Cross,
+    /// A right-pointing arrow (`"arrow"`, the debugger's current line).
+    Arrow,
 }
 
 /// One plugin region decoration on a row: a character range of the buffer

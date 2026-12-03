@@ -26,7 +26,7 @@ fn snap_session(s: &Session) -> BTreeMap<u64, ViewSnap> {
     // on_new / on_modified / on_selection_modified / on_close too.
     s.doc_ids()
         .into_iter()
-        .filter(|&d| !s.is_html_sheet(d))
+        .filter(|&d| s.is_text_sheet(d))
         .chain(s.hidden_doc_ids())
         .filter_map(|d| {
             let doc = s.document(d)?;
@@ -120,7 +120,7 @@ fn look(ws: &dyn Workspace) -> (Vec<u64>, Views, Option<u64>) {
     let active = keys
         .first()
         .and_then(|&k| ws.session_ref(k))
-        .filter(|s| !s.is_html_sheet(s.active_id()))
+        .filter(|s| s.is_text_sheet(s.active_id()))
         .map(|s| view_id(s.key(), s.active_id()));
     (keys, views, active)
 }

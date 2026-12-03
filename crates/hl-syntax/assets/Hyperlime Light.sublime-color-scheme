@@ -340,6 +340,46 @@
             "foreground": "var(project_constants)",
             "font_style": "bold",
             "font_size": 1.4
+        },
+        {
+            "name": "Region red",
+            "scope": "region.redish",
+            "foreground": "#C4302B"
+        },
+        {
+            "name": "Region orange",
+            "scope": "region.orangeish",
+            "foreground": "#C86A00"
+        },
+        {
+            "name": "Region yellow",
+            "scope": "region.yellowish",
+            "foreground": "#B08800"
+        },
+        {
+            "name": "Region green",
+            "scope": "region.greenish",
+            "foreground": "#2E8B2E"
+        },
+        {
+            "name": "Region cyan",
+            "scope": "region.cyanish",
+            "foreground": "#1B8A8F"
+        },
+        {
+            "name": "Region blue",
+            "scope": "region.blueish",
+            "foreground": "#0433FF"
+        },
+        {
+            "name": "Region purple",
+            "scope": "region.purplish",
+            "foreground": "#7A3DC4"
+        },
+        {
+            "name": "Region pink",
+            "scope": "region.pinkish",
+            "foreground": "#C2368A"
         }
     ]
 }

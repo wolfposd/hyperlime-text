@@ -117,5 +117,15 @@
           "foreground": "var(coral)" },
         { "name": "Markup changed", "scope": "markup.changed",
           "foreground": "var(amber)" },
+
+        // Region colours for plugins and the debugger's marks.
+        { "name": "Region red", "scope": "region.redish", "foreground": "var(coral)" },
+        { "name": "Region orange", "scope": "region.orangish", "foreground": "var(amber)" },
+        { "name": "Region yellow", "scope": "region.yellowish", "foreground": "var(gold)" },
+        { "name": "Region green", "scope": "region.greenish", "foreground": "var(lime)" },
+        { "name": "Region cyan", "scope": "region.cyanish", "foreground": "var(teal)" },
+        { "name": "Region blue", "scope": "region.bluish", "foreground": "var(sky)" },
+        { "name": "Region purple", "scope": "region.purplish", "foreground": "var(iris)" },
+        { "name": "Region pink", "scope": "region.pinkish", "foreground": "var(rose)" },
     ],
 }

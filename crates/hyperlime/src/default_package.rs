@@ -73,6 +73,14 @@ pub fn register(set: &mut PackageSet) {
                 include_bytes!("../assets/Hyperlime/Default.sublime-keymap"),
             ),
             (
+                "Default (Linux).sublime-keymap",
+                include_bytes!("../assets/Hyperlime/Default (Linux).sublime-keymap"),
+            ),
+            (
+                "Default (Windows).sublime-keymap",
+                include_bytes!("../assets/Hyperlime/Default (Windows).sublime-keymap"),
+            ),
+            (
                 "Rust.sublime-build",
                 include_bytes!("../../hl-build/assets/Rust.sublime-build"),
             ),

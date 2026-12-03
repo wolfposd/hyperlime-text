@@ -22,8 +22,9 @@ pub struct RenderOpts {
     pub max_width: f32,
     /// The root font size in px (`1rem`; also the default `font-size`).
     pub font_size: f32,
-    /// Device pixels per DIP: scales the intrinsic size of `<img>` and its
-    /// `width` / `height` attributes (CSS lengths are not scaled).
+    /// Device pixels per DIP: scales the intrinsic size of `<img>`, its
+    /// `width` / `height` attributes and its CSS `width` / `height` given
+    /// in absolute units (`px`, `pt`); other CSS lengths are not scaled.
     pub scale: f32,
     /// Initial CSS variables (keys include the leading `--`, values are raw
     /// CSS), merged over the built-in defaults. A colour scheme passes its
@@ -52,6 +53,9 @@ pub struct Layout {
     pub cmds: Vec<DrawCmd>,
     /// Link rectangles (local) and their `href`s.
     pub links: Vec<(Rect, String)>,
+    /// The drawn words, in document order, for text selection (see
+    /// [`crate::select`]).
+    pub texts: Vec<crate::select::TextRun>,
 }
 
 impl Layout {
@@ -77,10 +81,12 @@ pub fn render(src: &str, opts: &RenderOpts, m: &mut dyn TextMeasure) -> Layout {
     let mut cmds = Vec::new();
     let mut links = Vec::new();
     let (w, h) = layout_node(&root, 0.0, 0.0, avail, m, &mut cmds, &mut links);
+    let texts = crate::select::text_runs(&cmds, m);
     Layout {
         size: Size::new(w.min(opts.max_width), h),
         cmds,
         links,
+        texts,
     }
 }
 
@@ -107,8 +113,11 @@ fn size_images(node: &mut SNode, opts: &RenderOpts) {
         let k = opts.scale * img.density;
         let (iw, ih) = img.image.intrinsic_size();
         let (iw, ih) = (iw * k, ih * k);
-        let w = node.style.width.or_else(|| attr(&img.attr_width));
-        let h = node.style.height.or_else(|| attr(&img.attr_height));
+        // CSS px lengths follow the display scale like the attributes; `em`
+        // and `%` already derive from scaled sizes.
+        let css = |v: Option<f32>, abs: bool| v.map(|v| if abs { v * opts.scale } else { v });
+        let w = css(node.style.width, node.style.size_abs[0]).or_else(|| attr(&img.attr_width));
+        let h = css(node.style.height, node.style.size_abs[1]).or_else(|| attr(&img.attr_height));
         let (w, h) = match (w, h) {
             (Some(w), Some(h)) => (w, h),
             (Some(w), None) => (w, w * ih / iw),
@@ -1192,6 +1201,28 @@ mod tests {
             &mut MonoMeasure,
         );
         assert_eq!(images(&l)[0].0.w, 20.0);
+        // CSS px lengths follow the scale too; `em` does not (the font
+        // size is already in device px).
+        let l = render(
+            &format!("<img src=\"{uri}\" style=\"width: 32px\">"),
+            &opts,
+            &mut MonoMeasure,
+        );
+        assert_eq!((images(&l)[0].0.w, images(&l)[0].0.h), (64.0, 32.0));
+        let l = render(
+            &format!("<img src=\"{uri}\" style=\"width: 8px; height: 5pt\">"),
+            &opts,
+            &mut MonoMeasure,
+        );
+        let r = images(&l)[0].0;
+        assert_eq!(r.w, 16.0);
+        assert!((r.h - 5.0 * 96.0 / 72.0 * 2.0).abs() < 1e-3);
+        let l = render(
+            &format!("<img src=\"{uri}\" style=\"width: 2em\">"),
+            &opts,
+            &mut MonoMeasure,
+        );
+        assert_eq!(images(&l)[0].0.w, 28.0, "2em of the 14px root font");
     }
 
     #[test]

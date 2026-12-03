@@ -1,0 +1,7 @@
+// Windows key bindings for Hyperlime's own commands, loaded after the
+// package's Default.sublime-keymap.
+[
+	// F5 starts debugging when no session runs (while paused it continues,
+	// see Default.sublime-keymap). On macOS F5 stays Sublime's sort_lines.
+	{ "keys": ["f5"], "command": "debug_start", "context": [{"key": "debugger_active", "operand": false}] }
+]

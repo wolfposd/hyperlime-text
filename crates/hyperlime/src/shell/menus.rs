@@ -359,7 +359,11 @@ impl Shell {
             return;
         };
         let is_root = id <= OPEN_FILES && self.tree.folders.contains(&path);
-        let entries = crate::menu_model::sidebar_menu(&path, path.is_dir(), is_root);
+        let is_dir = path.is_dir();
+        let mut entries = crate::menu_model::sidebar_menu(&path, is_dir, is_root);
+        if !is_dir && crate::git::find_repo(&path).is_some() {
+            entries.extend(crate::menu_model::git_sidebar_entries(&path));
+        }
         self.open_menu(entries, x, y);
     }
 

@@ -235,3 +235,98 @@ fn image_is_scaled_clipped_and_cached() {
     assert_eq!(img.pixel(30, 50), [0, 0, 0, 255], "clipped away");
     assert_eq!(h.ui().cached_images(), 1, "same image uploads once");
 }
+
+/// A 3x3 texture: a red border around one green pixel.
+fn bordered_texture() -> std::sync::Arc<hl_ui::Image> {
+    let mut px = Vec::new();
+    for i in 0..9 {
+        px.extend_from_slice(if i == 4 {
+            &[0, 255, 0, 255]
+        } else {
+            &[255, 0, 0, 255]
+        });
+    }
+    std::sync::Arc::new(hl_ui::Image::new(3, 3, px).unwrap())
+}
+
+fn texture_cmd(rect: Rect, margin: f32, scale: f32, tint: Option<Rgba>) -> DrawCmd {
+    DrawCmd::Texture {
+        rect,
+        path: "Packages/T/box.png".into(),
+        inner_margin: hl_ui::Insets::all(margin * scale),
+        tint,
+        opacity: 1.0,
+        scale,
+    }
+}
+
+#[test]
+fn texture_is_drawn_as_a_nine_patch() {
+    let Some(mut h) = head() else { return };
+    let tex = bordered_texture();
+    h.ui()
+        .set_texture_loader(Some(Box::new(move |path: &str, _scale: f32| {
+            (path == "Packages/T/box.png").then(|| hl_render::LoadedTexture {
+                image: tex.clone(),
+                density: 1.0,
+            })
+        })));
+    let mut list = DisplayList::default();
+    // Margin 1 texture px drawn at scale 10: 10 px red border, green centre.
+    list.push(texture_cmd(
+        Rect::new(0.0, 0.0, 60.0, 40.0),
+        1.0,
+        10.0,
+        None,
+    ));
+    let img = h.render(&list, (60, 40), Rgba::BLACK);
+    // Bilinear sampling blends a little across slice seams.
+    let near = |x: u32, y: u32, want: [u8; 4], what: &str| {
+        let got = img.pixel(x, y);
+        assert!(
+            got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 16),
+            "{what}: got {got:?}, want {want:?}"
+        );
+    };
+    near(5, 5, [255, 0, 0, 255], "corner keeps its colour");
+    near(30, 4, [255, 0, 0, 255], "top edge");
+    near(55, 20, [255, 0, 0, 255], "right edge");
+    near(30, 20, [0, 255, 0, 255], "stretched centre");
+    let p = img.pixel(15, 20);
+    assert!(p[1] > p[0], "inside the left margin the centre wins: {p:?}");
+}
+
+#[test]
+fn texture_tint_multiplies_and_missing_texture_draws_tint() {
+    let Some(mut h) = head() else { return };
+    let white = std::sync::Arc::new(hl_ui::Image::new(1, 1, vec![255; 4]).unwrap());
+    h.ui()
+        .set_texture_loader(Some(Box::new(move |path: &str, _| {
+            (path == "Packages/T/box.png").then(|| hl_render::LoadedTexture {
+                image: white.clone(),
+                density: 1.0,
+            })
+        })));
+    let mut list = DisplayList::default();
+    list.push(texture_cmd(
+        Rect::new(0.0, 0.0, 20.0, 20.0),
+        0.0,
+        1.0,
+        Some(BLUE),
+    ));
+    list.push(DrawCmd::Texture {
+        rect: Rect::new(20.0, 0.0, 20.0, 20.0),
+        path: "Packages/T/missing.png".into(),
+        inner_margin: hl_ui::Insets::default(),
+        tint: Some(RED),
+        opacity: 1.0,
+        scale: 1.0,
+    });
+    let img = h.render(&list, (40, 20), Rgba::BLACK);
+    assert_eq!(
+        img.pixel(10, 10),
+        [0, 0, 255, 255],
+        "white texture tinted blue"
+    );
+    assert_eq!(img.pixel(30, 10), [255, 0, 0, 255], "fallback: the tint");
+}

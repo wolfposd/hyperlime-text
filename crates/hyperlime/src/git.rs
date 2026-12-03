@@ -24,6 +24,8 @@
 //!   the same base (files as saved, not unsaved edits), `git blame
 //!   --line-porcelain` laid out in columns ([`format_blame`]) and `git
 //!   show`. They run on a thread of their own (`session/vcs.rs`).
+//! * Staging (files and single changes) is in [`stage`]: `git add`, `git
+//!   reset` and patches applied with `git apply --cached`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -141,6 +143,10 @@ fn run(git: &str, root: &Path, args: &[&str]) -> Option<Vec<u8>> {
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
+        // Reading in the background must not take the index lock (`git
+        // status` refreshes the index when it may), which would make the
+        // user's own git commands and staging fail.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .output()
         .ok()?;
     out.status.success().then_some(out.stdout)
@@ -496,6 +502,11 @@ pub fn blame_line_commit(line: &str) -> Option<&str> {
     (id.len() >= 7 && id.bytes().all(|b| b.is_ascii_hexdigit()) && !id.bytes().all(|b| b == b'0'))
         .then_some(id)
 }
+
+mod stage;
+pub use stage::{
+    hunks, hunks_at, split_lines, stage_file, stage_hunks, unstage_file, unstage_hunks,
+};
 
 #[cfg(test)]
 mod tests;

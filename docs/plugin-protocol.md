@@ -264,7 +264,7 @@ Syntaxes of a newly installed package are only picked up on the next start.
 | `window.focus_view` | `view_id` | `null` |
 | `window.focus_group` | `group` | `null` |
 | `window.new_file` | `syntax`? | `view_id` |
-| `window.open_file` | `path`, `flags` | `view_id` (`path` may end in `:row:col` with `ENCODED_POSITION`) |
+| `window.open_file` | `path`, `flags` | `view_id` (`path` may end in `:row:col` with `ENCODED_POSITION`); an image file (`.png`, `.jpg`/`.jpeg`, `.gif`, `.svg`) opens in an image sheet and its `sheet_id` is returned (the host returns an `ImageSheet` when `sheet.kind` says `"image"`) |
 | `window.find_open_file` | `path` | `view_id` or 0 |
 | `window.run_command` | `name`, `args` | `null` |
 | `window.folders` | — | `[str]` |
@@ -275,15 +275,18 @@ Syntaxes of a newly installed package are only picked up on the next start.
 | `window.set_layout` | `layout` | `null` (validated like the native `set_layout`; tabs of removed groups move to the last group) |
 | `window.sheets` | — | `[sheet_id]` (every tab, group by group, HTML sheets included; a text sheet is identified by its view handle) |
 | `window.html_sheets` | — | `[sheet_id]` (the sheets that are HTML sheets; the host builds `HtmlSheet` objects from it) |
+| `window.image_sheets` | — | `[sheet_id]` (the image sheets; the host builds `ImageSheet` objects from it) |
+| `window.selected_sheets_in_group` | `group` | `[sheet_id]` in tab order: the active sheet plus the multi-selected ones (primary+click on tabs, `select_sheets`) |
+| `window.promote_sheet` | `sheet_id` | `null` (a transient preview sheet becomes permanent) |
 | `window.sheets_in_group` / `window.active_sheet_in_group` | `group` | `[sheet_id]` / `sheet_id` or `0` |
 | `window.new_html_sheet` | `name`, `contents`, `flags`?, `group`? (`-1` = active group) | `sheet_id` (a new tab, selected; only `TRANSIENT` is honoured) |
-| `sheet.kind` | `sheet_id` | `"text"`, `"html"` or `null` (closed/unknown sheet) |
+| `sheet.kind` | `sheet_id` | `"text"`, `"html"`, `"image"` or `null` (closed/unknown sheet) |
 | `sheet.window` / `sheet.group` | `sheet_id` | window id or `0` / group index or `null` |
 | `sheet.name` / `sheet.set_name` | `sheet_id` / + `name` | str or `null` / `null` |
 | `sheet.set_contents` | `sheet_id`, `contents` | `null` (HTML sheets only, else an error) |
-| `sheet.is_transient` / `sheet.is_selected` | `sheet_id` | bool |
+| `sheet.is_transient` / `sheet.is_selected` | `sheet_id` | bool (`is_selected`: part of its group's selection, multi-selection included) |
 | `sheet.close` | `sheet_id` | bool |
-| `window.select_sheets` | `sheet_ids` | `null` (each sheet's group selects it; the last one becomes the active sheet) |
+| `window.select_sheets` | `sheet_ids` | `null` (each group with listed sheets selects exactly those, the last listed one active; other groups keep only their active sheet; the last listed sheet becomes the active sheet) |
 | `window.lookup_symbol_in_index` | `symbol` | `[{path, display_name, row, col, syntax, type, kind}]`: definitions from the project symbol index (files as last saved). `type` is 1 (definition) or 2 (reference); `kind` is `[id, letter, name]` or null |
 | `window.lookup_symbol_in_open_files` | `symbol` | same, from the open files' current text |
 | `window.lookup_references_in_index` | `symbol` | references (`showInIndexedReferenceList`, by default calls: `variable.function`) from the index |
@@ -505,14 +508,32 @@ page over the empty editor view. Python: `sublime.HtmlSheet` (a `Sheet`;
 `TextSheet` / `HtmlSheet` objects, `sheets_in_group`, `active_sheet_in_group`,
 `get_sheet_index`, `Sheet.set_name/group/close/is_selected/...`. Link clicks
 on the page: `subl:command_name {json args}` runs the command in the window,
-`http(s)` links open the browser; there is no `on_navigate` for sheets.
+`http(s)` links open the browser; there is no `on_navigate` for sheets. While
+the sheet is the active tab the keyboard scrolls it (arrows, Page Up/Down,
+space / shift+space, Home/End); text is selected with a drag, a double click
+(word) or primary+A, and primary+C copies it.
+
+An image file opened with `window.open_file` (or from the sidebar / File >
+Open) becomes an **image sheet**: like an HTML sheet it is a tab but not a
+view (`sheet.kind` is `"image"`, listed by `window.image_sheets`), its page
+shows the picture centred and scaled down to fit, and it is never saved.
+Python: `sublime.ImageSheet`.
+
+Multi-select: primary+click (Cmd on macOS, Ctrl elsewhere) on a tab adds it
+to its group's selection (or removes it); `Window.selected_sheets()` /
+`selected_sheets_in_group()` return every selected sheet, `Sheet.is_selected()`
+is true for each, `Window.select_sheets()` sets the selection and
+`Window.promote_sheet()` makes a transient sheet permanent.
 
 `<img src>` in any minihtml (popups, phantoms, annotations, sheets): `src` is
 `res://Packages/...` (read through the package set) or
-`data:image/png;base64,...`. Only **PNG** is decoded. `width` / `height`
+`data:image/...;base64,...`. PNG, JPEG, GIF (first frame) and SVG are
+decoded, recognised by their content rather than the extension or media
+type; SVG is rasterised at the used size. `width` / `height`
 attributes (px or `%`) or CSS `width` / `height` size it (one dimension keeps
-the aspect ratio); otherwise the intrinsic size in DIPs (`name@2x.png` counts
-half). Images are inline-blocks (they wrap and can sit in `<a>`). The renderer
+the aspect ratio; CSS lengths in `px`/`pt` follow the display scale like the
+attributes, `em`/`%` do not); otherwise the intrinsic size in DIPs
+(`name@2x.png` counts half). Images are inline-blocks (they wrap and can sit in `<a>`). The renderer
 draws a new `DrawCmd::Image` (RGBA, bilinear), caching textures by pixel hash.
 
 ## Edit tokens

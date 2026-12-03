@@ -21,6 +21,7 @@ class FakeEditor(object):
         self.input_panels = []
         self.popups = []
         self.html_sheets = {}
+        self.image_sheets = {}  # sheet_id -> {"window", "path", "transient"}
         self.output_panels = {}
         self.resources = {}     # "Packages/Name/file" -> text
         self.host = None
@@ -34,7 +35,7 @@ class FakeEditor(object):
 
     def add_window(self):
         wid = next(self._ids)
-        self.windows[wid] = {"views": [], "active": 0,
+        self.windows[wid] = {"views": [], "active": 0, "selected": [],
                              "layout": {"cols": [0.0, 1.0], "rows": [0.0, 1.0],
                                         "cells": [[0, 0, 1, 1]]}}
         return wid
@@ -244,7 +245,37 @@ class FakeEditor(object):
 
     def api_window_sheets(self, window_id):
         html = [i for i, h in self.html_sheets.items() if h["window"] == window_id]
-        return list(self.windows[window_id]["views"]) + html
+        images = self.api_window_image_sheets(window_id)
+        return list(self.windows[window_id]["views"]) + html + images
+
+    def api_window_image_sheets(self, window_id):
+        return [i for i, h in self.image_sheets.items() if h["window"] == window_id]
+
+    def api_window_open_file(self, window_id, path, flags=0):
+        if path.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".svg")):
+            for sid, h in self.image_sheets.items():
+                if h["path"] == path:
+                    return sid
+            sid = next(self._ids)
+            self.image_sheets[sid] = {"window": window_id, "path": path,
+                                      "transient": bool(flags & 2)}
+            self.windows[window_id]["active"] = sid
+            return sid
+        vid = self.add_view("", window=window_id)
+        self.views[vid]["path"] = path
+        return vid
+
+    def api_window_selected_sheets_in_group(self, window_id, group):
+        w = self.windows[window_id]
+        if group != 0:
+            return []
+        if w["active"] in w["selected"]:
+            return [s for s in self.api_window_sheets(window_id) if s in w["selected"]]
+        return [w["active"]] if w["active"] else []
+
+    def api_window_promote_sheet(self, window_id, sheet_id):
+        if sheet_id in self.image_sheets:
+            self.image_sheets[sheet_id]["transient"] = False
 
     def api_window_sheets_in_group(self, window_id, group):
         return self.api_window_sheets(window_id) if group == 0 else []
@@ -258,6 +289,7 @@ class FakeEditor(object):
 
     def api_window_focus_view(self, window_id, view_id):
         self.windows[window_id]["active"] = view_id
+        self.windows[window_id]["selected"] = []
 
     def api_window_active_sheet_in_group(self, window_id, group):
         return self.windows[window_id]["active"]
@@ -273,15 +305,21 @@ class FakeEditor(object):
         return sid
 
     def api_sheet_kind(self, sheet_id):
+        if sheet_id in self.image_sheets:
+            return "image"
         return "html" if sheet_id in self.html_sheets else "text"
 
     def api_sheet_window(self, sheet_id):
+        if sheet_id in self.image_sheets:
+            return self.image_sheets[sheet_id]["window"]
         if sheet_id in self.html_sheets:
             h = self.html_sheets[sheet_id]
             return h["window"] if h["open"] else 0
         return self.views[sheet_id]["window"] if sheet_id in self.views else 0
 
     def api_sheet_name(self, sheet_id):
+        if sheet_id in self.image_sheets:
+            return self.image_sheets[sheet_id]["path"].rsplit("/", 1)[-1]
         if sheet_id in self.html_sheets:
             return self.html_sheets[sheet_id]["name"]
         return self.views[sheet_id]["name"]
@@ -299,10 +337,11 @@ class FakeEditor(object):
         return 0
 
     def api_sheet_is_transient(self, sheet_id):
-        return False
+        return self.image_sheets.get(sheet_id, {}).get("transient", False)
 
     def api_sheet_is_selected(self, sheet_id):
-        return any(w["active"] == sheet_id for w in self.windows.values())
+        return any(sheet_id in self.api_window_selected_sheets_in_group(wid, 0)
+                   for wid in self.windows)
 
     def api_sheet_close(self, sheet_id):
         if sheet_id in self.html_sheets:
@@ -311,9 +350,10 @@ class FakeEditor(object):
         return False
 
     def api_window_select_sheets(self, window_id, sheet_ids):
-        for vid in sheet_ids:
-            if vid in self.windows[window_id]["views"]:
-                self.windows[window_id]["active"] = vid
+        ids = [i for i in sheet_ids if i in self.api_window_sheets(window_id)]
+        if ids:
+            self.windows[window_id]["active"] = ids[-1]
+            self.windows[window_id]["selected"] = ids
 
     def api_window_lookup_symbol_in_index(self, window_id, symbol):
         return self._symbols(window_id, symbol)

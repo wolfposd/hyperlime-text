@@ -20,6 +20,9 @@ import typing
 
 import _hl_ipc
 
+# File extensions that open in an ImageSheet rather than a text view.
+_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg")
+
 # ---------------------------------------------------------------------------
 # Constants. Where the public docs give no numeric value, the values below are
 # Hyperlime's own and form part of the editor/host protocol.
@@ -724,22 +727,6 @@ class Sheet(object):
         return "%s(%d)" % (type(self).__name__, self._id)
 
 
-class TextSheet(Sheet):
-    """A sheet showing a text view."""
-
-
-class ImageSheet(Sheet):
-    """A sheet showing an image (not produced by Hyperlime yet)."""
-
-
-class HtmlSheet(Sheet):
-    """A sheet whose content is a minihtml document."""
-
-    def set_contents(self, contents):
-        """Set the sheet's HTML content."""
-        self._c("set_contents", contents=contents)
-
-
 HistoricPosition = collections.namedtuple(
     "HistoricPosition", ["pt", "row", "col", "col_utf16", "col_utf8"])
 TextChange = collections.namedtuple("TextChange", ["a", "b", "len_utf16", "len_utf8", "str"])
@@ -787,7 +774,8 @@ class TextSheet(Sheet):
 
 
 class ImageSheet(Sheet):
-    """A sheet displaying an image file."""
+    """A sheet displaying an image file (``Window.open_file`` on a PNG, JPEG,
+    GIF or SVG file)."""
 
 
 class HtmlSheet(Sheet):
@@ -2020,13 +2008,13 @@ class Window(object):
         return View(self._c("window.new_file", **params))
 
     def open_file(self, fname, flags=0, group=-1):
-        return View(self._c("window.open_file", path=fname, flags=flags))
-
-    def new_html_sheet(self, name, contents, flags=0, group=-1):
-        """Open an HTML sheet (needs editor support)."""
-        sid = self._c("window.new_html_sheet", name=str(name), contents=str(contents),
-                      flags=int(flags), group=group)
-        return HtmlSheet(sid)
+        """Open ``fname`` (or select its tab). Text files give a
+        :class:`View`; image files open in an :class:`ImageSheet`."""
+        vid = self._c("window.open_file", path=fname, flags=flags)
+        if vid and str(fname).lower().endswith(_IMAGE_EXTENSIONS) \
+                and _hl_ipc.call("sheet.kind", sheet_id=vid) == "image":
+            return ImageSheet(vid)
+        return View(vid)
 
     def find_open_file(self, fname, group=-1):
         return _view_or_none(self._c("window.find_open_file", path=fname))
@@ -2129,7 +2117,9 @@ class Window(object):
 
     def _sheets(self, ids):
         html = set(self._c("window.html_sheets") or []) if ids else ()
-        return [HtmlSheet(i) if i in html else TextSheet(i) for i in ids]
+        image = set(self._c("window.image_sheets") or []) if ids else ()
+        return [HtmlSheet(i) if i in html else ImageSheet(i) if i in image
+                else TextSheet(i) for i in ids]
 
     def sheets_in_group(self, group):
         """All sheets of ``group``."""
@@ -2158,9 +2148,14 @@ class Window(object):
         return self._sheets([sid])[0] if sid else None
 
     def selected_sheets_in_group(self, group):
-        """The selected sheets of ``group`` (one: no multi-selection yet)."""
-        sheet = self.active_sheet_in_group(group)
-        return [sheet] if sheet is not None else []
+        """The selected sheets of ``group``, in tab order (several after a
+        primary+click on tabs or ``select_sheets``)."""
+        return self._sheets(self._c("window.selected_sheets_in_group", group=group) or [])
+
+    def promote_sheet(self, sheet):
+        """Make ``sheet`` permanent if it is a transient (preview) sheet."""
+        if sheet is not None:
+            self._c("window.promote_sheet", sheet_id=sheet.id())
 
     def selected_sheets(self):
         """The selected sheets of every group."""

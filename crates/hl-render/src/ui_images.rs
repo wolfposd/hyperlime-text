@@ -1,9 +1,11 @@
-//! The textured-quad pipeline behind `DrawCmd::Image` in
-//! [`UiRenderer`](crate::UiRenderer).
+//! The textured-quad pipeline behind `DrawCmd::Image` and `DrawCmd::Texture`
+//! in [`UiRenderer`](crate::UiRenderer).
 //!
 //! Decoded images are uploaded once into an `Rgba8Unorm(Srgb)` texture and
-//! cached by [`hl_ui::Image::key`]; each draw is one instanced quad sampling
-//! its image bilinearly. Entries not used for a while are evicted.
+//! cached by [`hl_ui::Image::key`]; each quad samples a sub-rect (`uv`) of
+//! its image bilinearly, optionally tinted. Consecutive quads of one image
+//! (the slices of a nine-patch) are one instanced draw. Entries not used for
+//! a while are evicted.
 
 use std::collections::HashMap;
 
@@ -17,6 +19,11 @@ use wgpu::util::DeviceExt;
 pub(crate) struct ImageInstance {
     pub pos: [f32; 2],
     pub size: [f32; 2],
+    /// Texture rect `[u0, v0, u1, v1]`.
+    pub uv: [f32; 4],
+    /// Tint colour (target colour space); its alpha is the tint weight, 0 =
+    /// untinted.
+    pub tint: [f32; 4],
     pub opacity: f32,
 }
 
@@ -122,7 +129,7 @@ impl UiImagePipeline {
                     array_stride: std::mem::size_of::<ImageInstance>() as u64,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x2, 1 => Float32x2, 2 => Float32
+                        0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Float32
                     ],
                 })],
             },
@@ -274,8 +281,8 @@ impl UiImagePipeline {
         }
     }
 
-    /// Draw quad `index` with the texture of `key`.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, key: u64, index: u32) {
+    /// Draw quads `range` with the texture of `key`.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, key: u64, range: std::ops::Range<u32>) {
         let Some(g) = self.cache.get(&key) else {
             return;
         };
@@ -283,6 +290,6 @@ impl UiImagePipeline {
         pass.set_bind_group(0, &self.globals, &[]);
         pass.set_bind_group(1, &g.bind_group, &[]);
         pass.set_vertex_buffer(0, self.instances.slice(..));
-        pass.draw(0..4, index..index + 1);
+        pass.draw(0..4, range);
     }
 }

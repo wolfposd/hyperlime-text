@@ -3,8 +3,10 @@
 //! and the diff bases of the open files, applies its results (repository
 //! states for the sidebar and status bar, bases for the gutter marks), and
 //! answers the shell's questions about them. It also carries out the git
-//! view commands ([`GIT_COMMANDS`](crate::commands::GIT_COMMANDS)): diff,
-//! blame and commit views in read-only scratch tabs.
+//! commands ([`GIT_COMMANDS`](crate::commands::GIT_COMMANDS)): diff,
+//! blame and commit views in read-only scratch tabs, staging and
+//! unstaging files and the changes at the carets, reverting those changes
+//! in the buffer.
 //!
 //! Settings: `show_git_status` (sidebar badges and the branch, default
 //! on), `mini_diff` (gutter marks, default on), `git_diff_target`
@@ -36,8 +38,8 @@ pub(super) struct Vcs {
     version: u64,
     /// `show_git_status`, as of the last sync.
     show_status: bool,
-    /// Diff / blame / commit views being made off the UI thread.
-    jobs: Vec<std::sync::mpsc::Receiver<Result<GitView, String>>>,
+    /// Views being made and staging being done off the UI thread.
+    jobs: Vec<std::sync::mpsc::Receiver<Result<GitDone, String>>>,
     /// Open blame views and the work tree each blames in.
     blame_views: HashMap<DocId, PathBuf>,
     /// `(what was probed, file in a repository, any in one)`: the last
@@ -47,6 +49,15 @@ pub(super) struct Vcs {
 
 /// The active file and the folders, as probed for repositories.
 type ProbeKey = (Option<PathBuf>, Vec<PathBuf>);
+
+/// A finished git job.
+#[derive(Debug)]
+enum GitDone {
+    /// A view to open.
+    View(GitView),
+    /// The index changed (staging): the message for the status bar.
+    Index(String),
+}
 
 /// A finished git view, ready to open as a read-only scratch tab.
 #[derive(Debug)]
@@ -241,6 +252,23 @@ impl Session {
         (is_dir && st.folder_has_changes(path)).then_some("vcs_folder")
     }
 
+    /// The sidebar attribute of tab `id`'s file (the OPEN FILES section),
+    /// like [`vcs_attribute`](Self::vcs_attribute). A file opened by a
+    /// path through a symbolic link is also looked up by its canonical
+    /// path (the folders' repositories are known by theirs).
+    pub fn doc_vcs_attribute(&self, id: DocId) -> Option<&'static str> {
+        if !self.vcs.show_status {
+            return None;
+        }
+        let path = self.doc_ref(id)?.path()?;
+        self.vcs_attribute(path, false).or_else(|| {
+            let canon = std::fs::canonicalize(path).ok()?;
+            (canon != path)
+                .then(|| self.vcs_attribute(&canon, false))
+                .flatten()
+        })
+    }
+
     /// The branch for the status bar: of the active file's repository,
     /// else of the first folder's. `None` with `show_git_status` off.
     pub fn git_branch(&self) -> Option<String> {
@@ -287,6 +315,11 @@ impl Session {
             "show_git_blame" => self.git_file_view(true, args),
             "show_git_diff_all" => self.git_diff_all(),
             "show_git_commit" => self.git_line_commit(),
+            "git_stage_file" => self.git_stage_file(true, args),
+            "git_unstage_file" => self.git_stage_file(false, args),
+            "git_stage_hunk" => self.git_stage_hunk(true),
+            "git_unstage_hunk" => self.git_stage_hunk(false),
+            "git_revert_hunk" => self.git_revert_hunk(),
             _ => return false,
         }
         true
@@ -407,9 +440,159 @@ impl Session {
         });
     }
 
+    /// The file a staging command acts on: `args.path` (the sidebar),
+    /// else tab `args.id`'s, else the active tab's; with its work tree.
+    /// `None` (and a status message) if there is none.
+    fn git_target(&mut self, args: &Value) -> Option<(PathBuf, PathBuf)> {
+        let path = match args.get("path").and_then(Value::as_str) {
+            Some(p) => Some(PathBuf::from(p)),
+            None => {
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .filter(|id| self.window.contains(*id))
+                    .unwrap_or(self.active_id);
+                self.doc_ref(id)
+                    .and_then(|d| d.path().map(Path::to_path_buf))
+            }
+        };
+        let Some(path) = path else {
+            self.messages
+                .push("Git: the file has not been saved yet".into());
+            return None;
+        };
+        match git::find_repo(&path) {
+            Some(root) => Some((path, root)),
+            None => {
+                let file = path.file_name().map_or_else(
+                    || path.display().to_string(),
+                    |n| n.to_string_lossy().into(),
+                );
+                self.messages
+                    .push(format!("Git: {file} is not in a git repository"));
+                None
+            }
+        }
+    }
+
+    /// `git_stage_file` / `git_unstage_file` (`stage` false) of
+    /// `args.path`, tab `args.id` or the active tab: the file as saved.
+    fn git_stage_file(&mut self, stage: bool, args: &Value) {
+        let Some((path, root)) = self.git_target(args) else {
+            return;
+        };
+        let dirty = self.window.all_docs().into_iter().any(|id| {
+            self.doc_ref(id)
+                .is_some_and(|d| d.path() == Some(path.as_path()) && d.view().is_dirty())
+        });
+        let (_, _, git_bin, _) = self.git_settings();
+        self.spawn_git_job(move || {
+            let msg = if stage {
+                git::stage_file(&git_bin, &root, &path)?
+            } else {
+                git::unstage_file(&git_bin, &root, &path)?
+            };
+            Ok(GitDone::Index(if stage && dirty {
+                format!("{msg} as saved (the tab has unsaved changes)")
+            } else {
+                msg
+            }))
+        });
+    }
+
+    /// The lines of the active tab's selections: inclusive 0-based ranges.
+    fn caret_lines(&self) -> Vec<(usize, usize)> {
+        let view = self.doc.view();
+        let buf = view.buffer();
+        view.selection()
+            .iter()
+            .map(|r| (buf.line_of(r.begin()), buf.line_of(r.end())))
+            .collect()
+    }
+
+    /// `git_stage_hunk` / `git_unstage_hunk` (`stage` false): the changes
+    /// at the carets of the active tab, its buffer as it is (unsaved edits
+    /// included) against the index.
+    fn git_stage_hunk(&mut self, stage: bool) {
+        let Some((path, root)) = self.git_target(&Value::Null) else {
+            return;
+        };
+        let text = self.doc.view().buffer().text();
+        let lines = self.caret_lines();
+        let (_, _, git_bin, _) = self.git_settings();
+        self.spawn_git_job(move || {
+            let msg = if stage {
+                git::stage_hunks(&git_bin, &root, &path, &text, &lines)?
+            } else {
+                git::unstage_hunks(&git_bin, &root, &path, &text, &lines)?
+            };
+            Ok(GitDone::Index(msg))
+        });
+    }
+
+    /// `git_revert_hunk`: replaces the changes at the carets with the
+    /// gutter's base text (one undo step). The file on disk and the index
+    /// are not touched.
+    fn git_revert_hunk(&mut self) {
+        if self.doc.is_read_only() {
+            self.messages.push("Git: the tab is read-only".into());
+            return;
+        }
+        let Some(base) = self.doc.diff_base() else {
+            self.messages
+                .push("Git: no base to revert to (not tracked by git)".into());
+            return;
+        };
+        let lines = self.caret_lines();
+        let text = self.doc.view().buffer().text();
+        let hunks = git::hunks(&base, &text);
+        let chosen = git::hunks_at(&hunks, &lines, true, git::split_lines(&text).len());
+        if chosen.is_empty() {
+            self.messages.push("Git: no change at the caret".into());
+            return;
+        }
+        let old = git::split_lines(&base);
+        let view = self.doc.view_mut();
+        // Line starts as character offsets, before any edit.
+        let start = |view: &hl_view::View, l: usize| {
+            let buf = view.buffer();
+            if l >= buf.line_count() {
+                buf.len()
+            } else {
+                buf.full_line_region(l).a
+            }
+        };
+        let edits: Vec<(hl_text::Region, String)> = chosen
+            .iter()
+            .map(|&i| {
+                let h = &hunks[i];
+                let r = hl_text::Region::new(start(view, h.new.start), start(view, h.new.end));
+                (r, old[h.old.clone()].concat())
+            })
+            .collect();
+        view.begin_edit("git_revert_hunk");
+        // Bottom up, so the earlier offsets stay valid.
+        for (r, t) in edits.into_iter().rev() {
+            view.edit_replace(r, &t);
+        }
+        view.end_edit();
+        let n = chosen.len();
+        self.messages.push(if n == 1 {
+            "Git: reverted 1 change".to_owned()
+        } else {
+            format!("Git: reverted {n} changes")
+        });
+    }
+
     /// Runs `make` on its own thread; [`poll_git_views`](Self::poll_git_views)
     /// opens the result.
     fn spawn_git_view(&mut self, make: impl FnOnce() -> Result<GitView, String> + Send + 'static) {
+        self.spawn_git_job(move || make().map(GitDone::View));
+    }
+
+    /// Runs git job `make` on its own thread;
+    /// [`poll_git_views`](Self::poll_git_views) takes the result.
+    fn spawn_git_job(&mut self, make: impl FnOnce() -> Result<GitDone, String> + Send + 'static) {
         let (tx, rx) = std::sync::mpsc::channel();
         let wake = self.wake.clone();
         let spawned = std::thread::Builder::new()
@@ -427,7 +610,8 @@ impl Session {
     }
 
     /// Opens the git views that are ready, each in a read-only scratch tab;
-    /// errors and empty results become status messages. True if a tab
+    /// errors, empty results and staging results become status messages
+    /// (staging also refreshes statuses and diff bases). True if a tab
     /// opened.
     fn poll_git_views(&mut self) -> bool {
         use std::sync::mpsc::TryRecvError;
@@ -446,8 +630,15 @@ impl Session {
         let mut opened = false;
         for r in done {
             let v = match r {
-                Ok(v) if v.text.is_empty() => Err(v.empty),
-                other => other,
+                Ok(GitDone::Index(msg)) => {
+                    // Status and gutter marks follow the new index.
+                    self.messages.push(msg);
+                    self.refresh_vcs();
+                    continue;
+                }
+                Ok(GitDone::View(v)) if v.text.is_empty() => Err(v.empty),
+                Ok(GitDone::View(v)) => Ok(v),
+                Err(e) => Err(e),
             };
             match v {
                 Ok(v) => {
@@ -621,7 +812,17 @@ mod tests {
 
     /// Waits for a status message containing `want`.
     fn message(s: &mut Session, want: &str) -> bool {
-        until(s, |s| s.take_messages().iter().any(|m| m.contains(want)))
+        let mut seen = Vec::new();
+        let found = until(s, |s| {
+            let m = s.take_messages();
+            let hit = m.iter().any(|m| m.contains(want));
+            seen.extend(m);
+            hit
+        });
+        if !found {
+            eprintln!("no message {want:?} in {seen:?}");
+        }
+        found
     }
 
     fn captions(s: &mut Session) -> Vec<String> {
@@ -742,5 +943,121 @@ mod tests {
         s.run_command("show_git_diff", &json!({ "id": a_id }));
         assert!(message(&mut s, "no changes in a.txt"));
         assert_eq!(s.doc_ids().len(), tabs);
+    }
+
+    /// Puts the caret at the start of 0-based line `line`.
+    fn caret_to(s: &mut Session, line: usize) {
+        s.run_command("move_to", &json!({"to": "bof"}));
+        for _ in 0..line {
+            s.run_command("move", &json!({"by": "lines", "forward": true}));
+        }
+    }
+
+    #[test]
+    fn stage_unstage_and_revert() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap().join("r");
+        std::fs::create_dir_all(&root).unwrap();
+        if !git(&root, &["init", "-q", "-b", "main"]) {
+            eprintln!("git not available; skipping");
+            return;
+        }
+        let a = root.join("a.txt");
+        std::fs::write(&a, "one\ntwo\nthree\n").unwrap();
+        assert!(git(&root, &["add", "-A"]));
+        assert!(git(&root, &["commit", "-q", "-m", "init"]));
+        let mut s = Session::with_args(
+            DataDirs::at(t.path().join("data")),
+            std::slice::from_ref(&a),
+            std::slice::from_ref(&root),
+            false,
+        )
+        .unwrap();
+        s.sync_settings();
+        assert!(until(&mut s, |s| s.doc.has_diff_base()));
+
+        // Palette, editor and tab context menus.
+        let caps = captions(&mut s);
+        for c in [
+            "Git: Stage File",
+            "Git: Unstage File",
+            "Git: Stage Hunk",
+            "Git: Unstage Hunk",
+            "Git: Revert Hunk",
+        ] {
+            assert!(caps.iter().any(|x| x == c), "{c} in {caps:?}");
+        }
+        let cm = s.context_menu_entries();
+        assert!(cm.iter().any(|e| e.caption == "Git: Stage Hunk"));
+        assert!(cm.iter().any(|e| e.caption == "Git: Revert Hunk"));
+        let tm = s.tab_menu_entries(s.active_id());
+        assert!(tm.iter().any(|e| e.caption == "Git: Stage File"));
+
+        // Two unsaved changes: two → TWO, and four added at the end.
+        caret_to(&mut s, 1);
+        s.run_command("move_to", &json!({"to": "eol"}));
+        s.run_command("left_delete", &json!({}));
+        s.run_command("left_delete", &json!({}));
+        s.run_command("left_delete", &json!({}));
+        s.run_command("insert", &json!({"characters": "TWO"}));
+        s.run_command("move_to", &json!({"to": "eof"}));
+        s.run_command("insert", &json!({"characters": "four\n"}));
+        assert_eq!(s.doc.view().buffer().text(), "one\nTWO\nthree\nfour\n");
+        assert_eq!(
+            s.doc.diff_marks().as_slice(),
+            &[(1, DiffMark::Modified), (3, DiffMark::Added)]
+        );
+
+        // Stage the change at the caret: its mark goes (the gutter diffs
+        // against the index), the file becomes modified.
+        caret_to(&mut s, 1);
+        s.run_command("git_stage_hunk", &json!({}));
+        assert!(message(&mut s, "staged 1 change in a.txt"));
+        assert!(until(&mut s, |s| s.doc.diff_marks().as_slice()
+            == [(3, DiffMark::Added)]));
+        assert!(until(&mut s, |s| s.vcs_attribute(&a, false)
+            == Some("vcs_modified")));
+        // Nothing left to stage there; unstaging brings the mark back.
+        s.run_command("git_stage_hunk", &json!({}));
+        assert!(message(&mut s, "no unstaged change at the caret"));
+        s.run_command("git_unstage_hunk", &json!({}));
+        assert!(message(&mut s, "unstaged 1 change in a.txt"));
+        assert!(until(&mut s, |s| s.doc.diff_marks().len() == 2));
+
+        // Revert the added line: one undo step, disk untouched.
+        caret_to(&mut s, 3);
+        s.run_command("git_revert_hunk", &json!({}));
+        assert!(
+            s.take_messages()
+                .iter()
+                .any(|m| m == "Git: reverted 1 change")
+        );
+        assert_eq!(s.doc.view().buffer().text(), "one\nTWO\nthree\n");
+        s.run_command("undo", &json!({}));
+        assert_eq!(s.doc.view().buffer().text(), "one\nTWO\nthree\nfour\n");
+        // Both at once with a selection over everything.
+        s.run_command("select_all", &json!({}));
+        s.run_command("git_revert_hunk", &json!({}));
+        assert_eq!(s.doc.view().buffer().text(), "one\ntwo\nthree\n");
+        s.run_command("undo", &json!({}));
+        assert_eq!(s.doc.view().buffer().text(), "one\nTWO\nthree\nfour\n");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "one\ntwo\nthree\n");
+        caret_to(&mut s, 0);
+        s.run_command("git_revert_hunk", &json!({}));
+        assert!(
+            s.take_messages()
+                .iter()
+                .any(|m| m.contains("no change at the caret"))
+        );
+
+        // Stage File stages the file as saved; Unstage File (by path, as
+        // the sidebar does) undoes it.
+        assert!(s.save());
+        s.run_command("git_stage_file", &json!({}));
+        assert!(message(&mut s, "staged a.txt"));
+        assert!(until(&mut s, |s| s.doc.diff_marks().is_empty()));
+        s.run_command("git_unstage_file", &json!({ "path": a.to_string_lossy() }));
+        assert!(message(&mut s, "unstaged a.txt"));
+        assert!(until(&mut s, |s| s.doc.diff_marks().len() == 2));
     }
 }

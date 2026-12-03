@@ -57,9 +57,17 @@
 //! out when images stop being drawn (see
 //! [`cached_images`](UiRenderer::cached_images)).
 //!
-//! `DrawCmd::Texture` (theme nine-patches) is not supported yet: its tint
-//! (times opacity) is drawn as a plain rect and a one-time message is printed
-//! to stderr.
+//! `DrawCmd::Texture` (theme `layer*.texture` nine-patches) loads its PNG
+//! through the [`TextureLoader`] installed with
+//! [`set_texture_loader`](UiRenderer::set_texture_loader) (results, misses
+//! included, are cached by path until the loader is replaced). The texture
+//! is sliced by its `inner_margin` (see [`nine_patch`](crate::nine_patch)):
+//! the margins are physical px in the destination and
+//! `margin / scale × density` texture pixels in the source, where `density`
+//! is the texture's pixels per logical px (2 for a `@2x` file). The tint
+//! multiplies the texture colour weighted by its alpha; opacity multiplies
+//! alpha. Without a loader, or when the texture cannot be loaded, the tint
+//! (times opacity) is drawn as a plain rect instead.
 //!
 //! # Fonts and measurement
 //!
@@ -72,6 +80,7 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
+use std::sync::Arc;
 
 use glyphon::{
     Attrs, Buffer, Cache, Color, ColorMode, Family, FontSystem, Metrics, Resolution, Shaping,
@@ -79,7 +88,7 @@ use glyphon::{
     Wrap,
 };
 use hl_style::Rgba;
-use hl_ui::{DisplayList, DrawCmd, NodeId, Rect, Size, TextMeasure, TextStyle};
+use hl_ui::{DisplayList, DrawCmd, Image, Insets, NodeId, Rect, Size, TextMeasure, TextStyle};
 
 use crate::ui_images::{ImageInstance, UiImagePipeline};
 use crate::ui_rects::{UiRectInstance, UiRectPipeline};
@@ -98,6 +107,20 @@ const PREFERRED_UI: &[&str] = &[
 
 /// Line height as a multiple of the font size.
 const LINE_HEIGHT: f32 = 1.25;
+
+/// A theme texture as loaded by a [`TextureLoader`].
+#[derive(Clone, Debug)]
+pub struct LoadedTexture {
+    /// The decoded pixels.
+    pub image: Arc<Image>,
+    /// Texture pixels per logical px: 1 for `name.png`, 2 for `name@2x.png`.
+    pub density: f32,
+}
+
+/// Loads a `DrawCmd::Texture` resource: `(path, ui_scale)` to the texture,
+/// e.g. preferring `name@2x.png` when `ui_scale` is 2. `None` when missing or
+/// undecodable.
+pub type TextureLoader = Box<dyn FnMut(&str, f32) -> Option<LoadedTexture>>;
 
 struct Shaped {
     buffer: Buffer,
@@ -122,10 +145,11 @@ enum Op {
         scissor: Scissor,
     },
     Text(usize),
-    /// One `DrawCmd::Image`: the cache key of its texture and its quad index.
+    /// Quads of one image (a `DrawCmd::Image`, or the slices of a
+    /// `DrawCmd::Texture`): the cache key of its texture and the quads.
     Image {
         key: u64,
-        index: u32,
+        range: Range<u32>,
         scissor: Scissor,
     },
     Embed(usize),
@@ -147,7 +171,9 @@ pub struct UiRenderer {
     ops: Vec<Op>,
     embeds: Vec<(NodeId, Rect)>,
     size: (u32, u32),
-    warned_texture: bool,
+    texture_loader: Option<TextureLoader>,
+    /// Loaded theme textures by `(path, @2x wanted)`; `None` = load failed.
+    textures: HashMap<(String, bool), Option<LoadedTexture>>,
 }
 
 impl std::fmt::Debug for UiRenderer {
@@ -195,8 +221,26 @@ impl UiRenderer {
             ops: Vec::new(),
             embeds: Vec::new(),
             size: (1, 1),
-            warned_texture: false,
+            texture_loader: None,
+            textures: HashMap::new(),
         }
+    }
+
+    /// Install the loader for `DrawCmd::Texture` resources (`None` removes
+    /// it). Drops the cached textures, so changed files are re-read.
+    pub fn set_texture_loader(&mut self, loader: Option<TextureLoader>) {
+        self.texture_loader = loader;
+        self.textures.clear();
+    }
+
+    /// The texture for `path` at `scale`, loading it on first use.
+    fn texture(&mut self, path: &str, scale: f32) -> Option<LoadedTexture> {
+        let loader = self.texture_loader.as_mut()?;
+        let key = (path.to_owned(), scale > 1.5);
+        self.textures
+            .entry(key)
+            .or_insert_with(|| loader(path, scale))
+            .clone()
     }
 
     /// The embed regions of the last [`prepare`](Self::prepare), in list order.
@@ -258,49 +302,55 @@ impl UiRenderer {
                 } => self.add_rect(&mut instances, clip, *rect, *color, *radius),
                 DrawCmd::Texture {
                     rect,
+                    path,
+                    inner_margin,
                     tint,
                     opacity,
-                    path,
-                    ..
+                    scale,
                 } => {
-                    if !self.warned_texture {
-                        self.warned_texture = true;
-                        eprintln!(
-                            "hl-render: textures are not supported yet ({path}); drawing the tint only"
-                        );
-                    }
-                    if let Some(t) = tint {
-                        let a = (t.a as f32 * opacity.clamp(0.0, 1.0)).round() as u8;
-                        self.add_rect(&mut instances, clip, *rect, t.with_alpha(a), 0.0);
-                    }
+                    let opacity = opacity.clamp(0.0, 1.0);
+                    let Some(tex) = self.texture(path, *scale) else {
+                        if let Some(t) = tint {
+                            let a = (t.a as f32 * opacity).round() as u8;
+                            self.add_rect(&mut instances, clip, *rect, t.with_alpha(a), 0.0);
+                        }
+                        continue;
+                    };
+                    let tint = match tint {
+                        Some(t) => {
+                            let c = self.target_color(*t);
+                            [c[0], c[1], c[2], t.a as f32 / 255.0]
+                        }
+                        None => [1.0, 1.0, 1.0, 0.0],
+                    };
+                    let src = inner_margin.scaled(tex.density / scale.max(f32::EPSILON));
+                    self.add_image(
+                        device,
+                        queue,
+                        &mut quads,
+                        clip,
+                        *rect,
+                        &tex.image,
+                        (src, *inner_margin),
+                        tint,
+                        opacity,
+                    );
                 }
                 DrawCmd::Image {
                     rect,
                     image,
                     opacity,
-                } => {
-                    let Some(clip) = clip else { continue };
-                    if rect.w <= 0.0 || rect.h <= 0.0 || rect.intersect(&clip).is_none() {
-                        continue;
-                    }
-                    let Some(scissor) = scissor(clip, self.size) else {
-                        continue;
-                    };
-                    if !self.images.ensure(device, queue, image) {
-                        continue;
-                    }
-                    let index = quads.len() as u32;
-                    quads.push(ImageInstance {
-                        pos: [rect.x, rect.y],
-                        size: [rect.w, rect.h],
-                        opacity: opacity.clamp(0.0, 1.0),
-                    });
-                    self.ops.push(Op::Image {
-                        key: image.key,
-                        index,
-                        scissor,
-                    });
-                }
+                } => self.add_image(
+                    device,
+                    queue,
+                    &mut quads,
+                    clip,
+                    *rect,
+                    image,
+                    (Insets::default(), Insets::default()),
+                    [1.0, 1.0, 1.0, 0.0],
+                    opacity.clamp(0.0, 1.0),
+                ),
                 DrawCmd::Text {
                     origin,
                     text,
@@ -418,11 +468,11 @@ impl UiRenderer {
                 }
                 Op::Image {
                     key,
-                    index,
+                    range,
                     scissor,
                 } => {
                     pass.set_scissor_rect(scissor[0], scissor[1], scissor[2], scissor[3]);
-                    self.images.draw(pass, *key, *index);
+                    self.images.draw(pass, *key, range.clone());
                 }
                 Op::Text(i) => {
                     pass.set_scissor_rect(0, 0, w, h);
@@ -447,6 +497,65 @@ impl UiRenderer {
     }
 
     // ---- internals ----
+
+    /// Queue `image` drawn into `rect`, nine-patch sliced by `margins`
+    /// (`(source texture px, destination px)`), with a tint
+    /// (`[r, g, b, weight]` in the target colour space) and opacity.
+    #[allow(clippy::too_many_arguments)]
+    fn add_image(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        quads: &mut Vec<ImageInstance>,
+        clip: Option<Rect>,
+        rect: Rect,
+        image: &Arc<Image>,
+        margins: (Insets, Insets),
+        tint: [f32; 4],
+        opacity: f32,
+    ) {
+        let Some(clip) = clip else { return };
+        if rect.w <= 0.0 || rect.h <= 0.0 || rect.intersect(&clip).is_none() {
+            return;
+        }
+        let Some(scissor) = scissor(clip, self.size) else {
+            return;
+        };
+        if !self.images.ensure(device, queue, image) {
+            return;
+        }
+        let slices = crate::nine_patch::slices(
+            rect,
+            image.width as f32,
+            image.height as f32,
+            margins.0,
+            margins.1,
+        );
+        let start = quads.len() as u32;
+        quads.extend(slices.iter().map(|s| ImageInstance {
+            pos: [s.dst.x, s.dst.y],
+            size: [s.dst.w, s.dst.h],
+            uv: s.uv,
+            tint,
+            opacity,
+        }));
+        let end = quads.len() as u32;
+        if end == start {
+            return;
+        }
+        match self.ops.last_mut() {
+            Some(Op::Image {
+                key,
+                range,
+                scissor: s,
+            }) if *key == image.key && *s == scissor && range.end == start => range.end = end,
+            _ => self.ops.push(Op::Image {
+                key: image.key,
+                range: start..end,
+                scissor,
+            }),
+        }
+    }
 
     fn add_rect(
         &mut self,

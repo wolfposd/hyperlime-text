@@ -106,6 +106,16 @@
 	"update_check_url": "https://api.github.com/repos/wolfposd/hyperlime-text/releases/latest",
 	// Hyperlime: the git program (a name on PATH, or a full path).
 	"git_binary": "git",
+	// Hyperlime: debug adapters by configuration "type" (docs/debugging.md).
+	// An adapter has a "command" (the program and its arguments, speaking
+	// the Debug Adapter Protocol on stdio), or "connect": {"host", "port"}
+	// for one listening on TCP (with a "command" too, it is started first).
+	// Built in: "python" (python3 -m debugpy.adapter; "python" on Windows)
+	// and "lldb" (lldb-dap). Entries here add to or replace those.
+	"debug_adapters": {},
+	// Hyperlime: debugger configurations for windows whose project has no
+	// "debugger_configurations" (each: name, type, request, program, ...).
+	"debugger_configurations": [],
 	// Spell check (per view; F6 toggles it). Hyperlime has no checker of
 	// its own: install a spell check provider addon and name its command
 	// in "spell_check_provider", e.g. ["hl-spell", "--stdio"]. See

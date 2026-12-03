@@ -215,6 +215,58 @@ impl UiTheme {
     }
 }
 
+/// The package resource path of a theme `layer*.texture`: themes name
+/// textures relative to `Packages/` (`Theme - X/tab.png`); a path that
+/// already starts with `Packages/` is kept.
+pub fn texture_resource(path: &str) -> String {
+    let path = path.trim_start_matches('/');
+    if path.starts_with("Packages/") {
+        path.to_owned()
+    } else {
+        format!("Packages/{path}")
+    }
+}
+
+/// `name@2x.ext` for `name.ext` (`name@2x` without an extension).
+fn hidpi_variant(path: &str) -> String {
+    let (dir, file) = path.rsplit_once('/').map_or(("", path), |(d, f)| (d, f));
+    let file = match file.rsplit_once('.') {
+        Some((stem, ext)) => format!("{stem}@2x.{ext}"),
+        None => format!("{file}@2x"),
+    };
+    if dir.is_empty() {
+        file
+    } else {
+        format!("{dir}/{file}")
+    }
+}
+
+/// Loads a theme texture for the UI renderer from the package resources
+/// (through minihtml's resource loader, installed by the session): at a UI
+/// scale above 1.5 the `@2x` file is preferred when it exists, with
+/// density 2.
+pub fn load_texture(path: &str, scale: f32) -> Option<hl_render::LoadedTexture> {
+    let res = texture_resource(path);
+    let mut candidates = Vec::new();
+    if scale > 1.5 && !res.contains("@2x.") {
+        candidates.push(hidpi_variant(&res));
+    }
+    candidates.push(res);
+    candidates.into_iter().find_map(|p| {
+        let (source, css_per_px) = hl_minihtml::images::load(&format!("res://{p}"))?;
+        let image = source.pixels()?.clone();
+        Some(hl_render::LoadedTexture {
+            image,
+            density: 1.0 / css_per_px,
+        })
+    })
+}
+
+/// The [`hl_render::TextureLoader`] backed by [`load_texture`].
+pub fn texture_loader() -> hl_render::TextureLoader {
+    Box::new(load_texture)
+}
+
 impl StyleResolver for UiTheme {
     fn resolve(&self, path: &[ElementRef<'_>]) -> ElementStyle {
         self.style.resolve(path)
@@ -698,5 +750,38 @@ mod tests {
             &HashMap::from([("fancy".to_string(), json!(true))]),
         );
         assert_eq!(on.window_bg(), Rgba::WHITE);
+    }
+
+    #[test]
+    fn theme_textures_load_from_packages_preferring_hidpi() {
+        use std::rc::Rc;
+        let png = |n: u32| {
+            let mut out = Vec::new();
+            let mut enc = png::Encoder::new(&mut out, n, n);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&vec![255; (n * n * 4) as usize])
+                .unwrap();
+            w.finish().unwrap();
+            out
+        };
+        let (one, two) = (png(2), png(4));
+        hl_minihtml::set_resource_loader(Some(Rc::new(move |p: &str| match p {
+            "Packages/T/tab.png" => Some(one.clone()),
+            "Packages/T/tab@2x.png" => Some(two.clone()),
+            "Packages/T/only.png" => Some(one.clone()),
+            _ => None,
+        })));
+        let lo = load_texture("T/tab.png", 1.0).unwrap();
+        assert_eq!((lo.image.width, lo.density), (2, 1.0));
+        let hi = load_texture("T/tab.png", 2.0).unwrap();
+        assert_eq!((hi.image.width, hi.density), (4, 2.0));
+        let fallback = load_texture("Packages/T/only.png", 2.0).unwrap();
+        assert_eq!((fallback.image.width, fallback.density), (2, 1.0));
+        assert!(load_texture("T/missing.png", 1.0).is_none());
+        hl_minihtml::set_resource_loader(None);
+        assert_eq!(hidpi_variant("Packages/A/b.png"), "Packages/A/b@2x.png");
+        assert_eq!(texture_resource("/A/b.png"), "Packages/A/b.png");
     }
 }

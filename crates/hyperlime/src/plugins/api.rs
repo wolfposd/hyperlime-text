@@ -445,13 +445,22 @@ fn sheet(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
     }
     let ses = ses_of(ws, key)?;
     match m {
-        "sheet.kind" => Ok(json!(if ses.is_html_sheet(d) { "html" } else { "text" })),
+        "sheet.kind" => Ok(json!(if ses.is_html_sheet(d) {
+            "html"
+        } else if ses.is_image_sheet(d) {
+            "image"
+        } else {
+            "text"
+        })),
         "sheet.window" => Ok(json!(key)),
         "sheet.group" => Ok(json!(ses.window().group_of(d))),
         "sheet.name" => Ok(ses.document(d).map_or(Value::Null, |x| json!(x.name()))),
         "sheet.is_transient" => Ok(json!(ses.window().transient == Some(d))),
         "sheet.is_selected" => Ok(json!(
-            ses.window().groups.iter().any(|g| g.active == Some(d))
+            ses.window()
+                .groups
+                .iter()
+                .any(|g| g.selected().contains(&d))
         )),
         "sheet.set_name" => {
             let name = s(p, "name")?.to_owned();
@@ -489,7 +498,7 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
         "window.active_view" => {
             let ses = ses_of(ws, key)?;
             let d = ses.active_id();
-            Ok(json!(if ses.is_html_sheet(d) { 0 } else { vid(d) }))
+            Ok(json!(if ses.is_text_sheet(d) { vid(d) } else { 0 }))
         }
         "window.views" => Ok(json!(view_ids(ses_of(ws, key)?))),
         "window.num_groups" => Ok(json!(ses_of(ws, key)?.window().groups.len())),
@@ -499,7 +508,7 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             let ses = ses_of(ws, key)?;
             Ok(or_zero(
                 ses.group_active(g)
-                    .filter(|&d| !ses.is_html_sheet(d))
+                    .filter(|&d| ses.is_text_sheet(d))
                     .map(vid),
             ))
         }
@@ -518,7 +527,7 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
                 .map(|gr| {
                     gr.sheets
                         .iter()
-                        .filter(|&&d| all || !ses.is_html_sheet(d))
+                        .filter(|&&d| all || ses.is_text_sheet(d))
                         .map(|&d| vid(d))
                         .collect()
                 })
@@ -540,6 +549,34 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             );
             st.touched.insert(key);
             Ok(json!(vid(d)))
+        }
+        // The image sheets (image files opened in tabs), by handle.
+        "window.image_sheets" => {
+            let ses = ses_of(ws, key)?;
+            let ids: Vec<u64> = ses
+                .window()
+                .all_docs()
+                .into_iter()
+                .filter(|&d| ses.is_image_sheet(d))
+                .map(vid)
+                .collect();
+            Ok(json!(ids))
+        }
+        "window.selected_sheets_in_group" => {
+            let g = u(p, "group")? as usize;
+            let ses = ses_of(ws, key)?;
+            Ok(json!(
+                ses.selected_sheets_in_group(g)
+                    .into_iter()
+                    .map(vid)
+                    .collect::<Vec<_>>()
+            ))
+        }
+        "window.promote_sheet" => {
+            let (_, d) = split_view_id(u(p, "sheet_id")?);
+            ses_of(ws, key)?.promote_sheet(d);
+            st.touched.insert(key);
+            Ok(Value::Null)
         }
         // The sheets that are not text views (HTML sheets), by handle.
         "window.html_sheets" => {
@@ -677,18 +714,8 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_u64).collect())
                 .unwrap_or_default();
-            let ses = ses_of(ws, key)?;
-            for id in &ids {
-                let (_, d) = split_view_id(*id);
-                if let Some(g) = ses.window().group_of(d) {
-                    ses.window_mut().groups[g].active = Some(d);
-                    ses.window_mut().active_group = g;
-                }
-            }
-            if let Some(last) = ids.last() {
-                let (_, d) = split_view_id(*last);
-                ses.activate(d);
-            }
+            let docs: Vec<_> = ids.iter().map(|&id| split_view_id(id).1).collect();
+            ses_of(ws, key)?.select_sheets(&docs);
             st.touched.insert(key);
             Ok(Value::Null)
         }
