@@ -9,7 +9,7 @@ publish.workspace = true
 
 # Not `workspace = true`: the workspace forbids `unsafe_code`, and `forbid`
 # cannot be overridden. These are the workspace lints with `unsafe_code`
-# lowered to `deny`; only `src/apple_events.rs` and
+# lowered to `deny`; only `src/apple_events.rs`, `src/defaults.rs` and
 # `src/window.rs` opt back in.
 [lints.rust]
 unsafe_code = "deny"

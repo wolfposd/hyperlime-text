@@ -9,7 +9,18 @@ use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 mod apple_events;
 #[cfg(target_os = "macos")]
+mod defaults;
+#[cfg(target_os = "macos")]
 mod window;
+
+/// Turns off AppKit's AutoFill heuristics for this process, so macOS does
+/// not start an "AutoFill (hyperlime)" helper for the editor's text input
+/// (see `defaults.rs`). Call it on the main thread before creating the
+/// event loop. No-op on other platforms.
+pub fn disable_autofill() {
+    #[cfg(target_os = "macos")]
+    defaults::disable_autofill_heuristics();
+}
 
 /// Registers `callback` to receive the files macOS asks the app to open
 /// (Finder double-click, "Open With", Dock drops, `open -a App file`).

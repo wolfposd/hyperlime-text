@@ -43,7 +43,6 @@
     { "caption": "Indentation: Toggle Tabs/Spaces", "command": "toggle_setting", "args": { "setting": "translate_tabs_to_spaces" } },
     { "caption": "Settings: Toggle Auto Indent", "command": "toggle_setting", "args": { "setting": "auto_indent" } },
 
-    { "caption": "Set Syntax: Plain Text", "command": "set_file_type", "args": { "syntax": "Packages/Text/Plain text.tmLanguage" } },
     { "caption": "Set Syntax: Open all with current extension as…", "command": "prompt_select_syntax" },
 
     { "caption": "Goto: Anything…", "command": "show_overlay", "args": { "overlay": "goto", "show_files": true } },

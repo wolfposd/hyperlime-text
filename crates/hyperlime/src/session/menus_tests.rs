@@ -144,7 +144,10 @@ fn tab_and_status_entries_reflect_the_document() {
     assert!(syn.len() > 20);
     let rust = find(&syn, "Rust");
     assert!(rust.checked);
-    assert_eq!(rust.args, json!({"syntax": "source.rust"}));
+    assert_eq!(
+        rust.args,
+        json!({"syntax": "Packages/Rust/Rust.sublime-syntax"})
+    );
     let le = s.status_menu_entries("line_endings");
     assert!(find(&le, "Unix").checked);
     let enc = s.status_menu_entries("encoding");
@@ -170,4 +173,60 @@ fn context_menu_entries_come_from_the_context_file() {
     assert_eq!(caps, ["Cut", "Copy", "Paste", "Select All"]);
     assert!(cm.iter().any(|e| e.separator));
     assert!(find(&cm, "Copy").shortcut.is_some());
+}
+
+#[test]
+fn palette_lists_every_visible_syntax_and_each_one_applies() {
+    let (_t, mut s) = session();
+    let entries = s.palette_entries();
+    let set: Vec<_> = entries
+        .iter()
+        .filter(|e| e.caption.starts_with("Set Syntax: ") && e.command == "set_file_type")
+        .collect();
+    let names: Vec<&str> = set
+        .iter()
+        .map(|e| e.caption.trim_start_matches("Set Syntax: "))
+        .collect();
+    for want in [
+        "Plain Text",
+        "Rust",
+        "Python",
+        "JavaScript",
+        "Markdown",
+        "JSON",
+    ] {
+        assert!(names.contains(&want), "no Set Syntax: {want} in {names:?}");
+    }
+    // Hidden syntaxes stay out, as in Sublime.
+    let hidden: Vec<String> = s
+        .syntaxes
+        .ids()
+        .filter(|&id| s.syntaxes.hidden(id))
+        .map(|id| s.syntaxes.name(id).to_string())
+        .collect();
+    assert!(!hidden.is_empty());
+    let visible: std::collections::HashSet<&str> = s
+        .syntaxes
+        .ids()
+        .filter(|&id| !s.syntaxes.hidden(id))
+        .map(|id| s.syntaxes.name(id))
+        .collect();
+    assert!(
+        names.iter().all(|n| visible.contains(n)),
+        "a hidden syntax is listed"
+    );
+    // Every entry's argument selects the syntax its caption names.
+    for e in set {
+        let arg = e.args["syntax"].as_str().unwrap();
+        let id = s
+            .resolve_syntax(arg)
+            .unwrap_or_else(|| panic!("{arg} does not resolve"));
+        assert_eq!(
+            format!("Set Syntax: {}", s.syntaxes.name(id)),
+            e.caption,
+            "{arg}"
+        );
+    }
+    s.run_command("set_file_type", &json!({ "syntax": "Python" }));
+    assert_eq!(s.status_info().syntax, "Python");
 }

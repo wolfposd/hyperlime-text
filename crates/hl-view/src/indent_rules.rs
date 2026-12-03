@@ -36,8 +36,14 @@ pub(crate) fn indent_unit(settings: &ViewSettings, tab: usize) -> String {
     }
 }
 
-/// Compile `pattern`, treating invalid patterns as "never matches".
+/// Compile `pattern`, treating invalid patterns as "never matches". An
+/// empty (or all white space) pattern also never matches: tmPreferences use
+/// `<string></string>` to switch an inherited rule off (Markdown clears
+/// HTML's), while the empty regex would match every line.
 fn compile(pattern: &str) -> Option<Regex> {
+    if pattern.trim().is_empty() {
+        return None;
+    }
     Regex::new(pattern).ok()
 }
 
@@ -312,6 +318,23 @@ mod tests {
         assert_view(&v, "if (x) {\n|");
         insert(&mut v, "}");
         assert_view(&v, "if (x) {\n}|");
+    }
+
+    #[test]
+    fn empty_pattern_disables_the_rule() {
+        // Markdown clears HTML's rules with empty strings: Enter must not
+        // indent, and typing must not dedent.
+        let mut v = view("text|");
+        v.settings_mut().increase_indent_pattern = Some(String::new());
+        v.settings_mut().decrease_indent_pattern = Some(String::new());
+        insert(&mut v, "\n");
+        assert_view(&v, "text\n|");
+        insert(&mut v, "a");
+        assert_view(&v, "text\na|");
+        let mut v = view("    |");
+        v.settings_mut().decrease_indent_pattern = Some(" ".into());
+        insert(&mut v, "x");
+        assert_view(&v, "    x|");
     }
 
     // ---- decrease rule ----------------------------------------------------

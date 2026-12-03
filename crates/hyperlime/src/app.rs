@@ -234,6 +234,8 @@ pub fn run(
     launch: crate::startup::Launch,
     first: Option<crate::instance::Request>,
 ) {
+    // Before AppKit starts: no password / contact AutoFill in an editor.
+    hl_macos::disable_autofill();
     let el = EventLoop::<AppEvent>::with_user_event()
         .build()
         .expect("event loop");

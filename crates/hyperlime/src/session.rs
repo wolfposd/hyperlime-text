@@ -617,6 +617,21 @@ impl Session {
             }
             out.push(entry);
         }
+        // Sublime lists every visible syntax as "Set Syntax: <Name>".
+        let at = out
+            .iter()
+            .position(|e| e.caption.starts_with("Set Syntax:"))
+            .unwrap_or(out.len());
+        let set_syntax =
+            self.syntax_choices()
+                .into_iter()
+                .map(|(name, arg)| hl_commands::PaletteEntry {
+                    caption: format!("Set Syntax: {name}"),
+                    command: "set_file_type".into(),
+                    args: json!({ "syntax": arg }),
+                    source: "Hyperlime/syntaxes".into(),
+                });
+        out.splice(at..at, set_syntax);
         out
     }
 

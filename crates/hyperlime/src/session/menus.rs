@@ -102,15 +102,38 @@ impl Session {
         )
     }
 
+    /// The syntaxes a user can pick (Set Syntax), as `(name, argument)`
+    /// pairs sorted by name; hidden syntaxes are left out. The argument is
+    /// what `set_file_type` takes: the syntax's packages path when it
+    /// resolves back to the same syntax, else its name.
+    pub(crate) fn syntax_choices(&self) -> Vec<(String, String)> {
+        let syn = &self.syntaxes;
+        let mut out: Vec<(String, String)> = syn
+            .ids()
+            .filter(|&id| !syn.hidden(id))
+            .map(|id| {
+                let name = syn.name(id).to_string();
+                let path = syn.path(id);
+                let arg = if !path.is_empty() && self.resolve_syntax(&path) == Some(id) {
+                    path
+                } else {
+                    name.clone()
+                };
+                (name, arg)
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.0.to_lowercase()
+                .cmp(&b.0.to_lowercase())
+                .then(a.0.cmp(&b.0))
+        });
+        out
+    }
+
     /// The context menu of a status bar segment.
     pub fn status_menu_entries(&self, segment: &str) -> Vec<Entry> {
         let s = self.doc.view().settings();
-        let mut syntaxes: Vec<(String, String)> = self
-            .syntaxes
-            .ids()
-            .map(|id| (self.syntaxes.name(id).to_string(), self.syntaxes.scope(id)))
-            .collect();
-        syntaxes.sort_by_key(|(n, _)| n.to_lowercase());
+        let syntaxes = self.syntax_choices();
         let state = StatusMenuState {
             translate_tabs: s.translate_tabs_to_spaces,
             tab_size: s.tab_size.max(1),

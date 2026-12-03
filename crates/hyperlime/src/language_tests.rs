@@ -98,6 +98,27 @@ fn indent_rules_on_enter_and_closing_brace() {
 }
 
 #[test]
+fn markdown_enter_does_not_indent() {
+    // Markdown clears HTML's indent rules with empty patterns; those used to
+    // match every line (Enter indented, the next key dedented again).
+    let mut f = fx("a.txt", "");
+    f.run("set_file_type", json!({"syntax": "Markdown"}));
+    assert_eq!(f.s.status_info().syntax, "Markdown");
+    f.typ("text");
+    f.key("enter");
+    assert_eq!(f.text(), "text\n");
+    f.typ("more");
+    f.key("enter");
+    f.typ("}");
+    assert_eq!(f.text(), "text\nmore\n}");
+
+    let mut f = fx("a.md", "# Title");
+    f.end();
+    f.key("enter");
+    assert_eq!(f.text(), "# Title\n");
+}
+
+#[test]
 fn selector_context_asks_the_worker() {
     let mut f = fx("a.rs", "let s = \"abc\"; // note\n");
     let q = |f: &Fx, key: &str, sel: &str, op| {
