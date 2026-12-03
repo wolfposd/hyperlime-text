@@ -39,7 +39,10 @@ fn file_positions() {
     assert_eq!(f("odd:3").line, None);
     // Not numbers: a plain (new) file.
     assert_eq!(f("new:x").path, cwd.join("new:x"));
-    assert_eq!(f("/abs/b.rs:7").path, Path::new("/abs/b.rs"));
+    // An absolute path (with its drive on Windows) is kept as is.
+    let abs = cwd.join("abs").join("b.rs");
+    let g = f(&format!("{}:7", abs.display()));
+    assert_eq!((g.path, g.line), (abs, Some(7)));
     // Zero is not a position.
     assert_eq!(f("a.rs:0").path, cwd.join("a.rs:0"));
 }
