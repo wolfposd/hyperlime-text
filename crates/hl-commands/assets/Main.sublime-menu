@@ -137,6 +137,8 @@
     {
         "id": "help", "caption": "&Help",
         "children": [
+            { "caption": "Check for &Updates…", "command": "check_for_updates" },
+            { "caption": "-" },
             { "caption": "&About Hyperlime", "command": "about" }
         ]
     }

@@ -1,0 +1,34 @@
+# Flatpak manifest. Builds from the release tarball (see
+# scripts/package-linux.sh); scripts/package-linux.sh --flatpak updates the
+# url and sha256 below for a release. Build locally with
+#   flatpak-builder --user --install build packaging/linux/org.hyperlime.Hyperlime.yml
+app-id: org.hyperlime.Hyperlime
+runtime: org.freedesktop.Platform
+runtime-version: "24.08"
+sdk: org.freedesktop.Sdk
+command: hyperlime
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # An editor edits files anywhere the user points it at.
+  - --filesystem=host
+  # Update checks, Package Control and plugins reach the network.
+  - --share=network
+  # Build systems and git run host programs.
+  - --talk-name=org.freedesktop.Flatpak
+modules:
+  - name: hyperlime
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 hyperlime /app/lib/hyperlime/hyperlime
+      - install -Dm755 subl /app/lib/hyperlime/subl
+      - mkdir -p /app/bin && ln -s ../lib/hyperlime/subl /app/bin/hyperlime
+      - install -Dm644 share/applications/org.hyperlime.Hyperlime.desktop /app/share/applications/org.hyperlime.Hyperlime.desktop
+      - install -Dm644 share/metainfo/org.hyperlime.Hyperlime.metainfo.xml /app/share/metainfo/org.hyperlime.Hyperlime.metainfo.xml
+      - install -Dm644 share/icons/hicolor/256x256/apps/org.hyperlime.Hyperlime.png /app/share/icons/hicolor/256x256/apps/org.hyperlime.Hyperlime.png
+    sources:
+      - type: archive
+        url: https://github.com/wolfposd/hyperlime-text/releases/download/v@VERSION@/hyperlime-@VERSION@-linux-x86_64.tar.gz
+        sha256: "@SHA256@"

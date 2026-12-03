@@ -450,7 +450,7 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
 - `crate::instance`: one app per data folder listens on a local endpoint in `Local` (a Unix socket, mode 0600; on Windows TCP on 127.0.0.1 with a random token in `instance.json`). A later `hyperlime ARGS` sends a JSON request there and exits; with `--wait` it blocks until every tab it opened (or its window) is closed, so it works as `$EDITOR`. Without an instance it becomes the app (with `--wait` it starts the app as a separate process and then waits).
 - Options: `-n` / `--new-window`, `-a` / `--add`, `-w` / `--wait`, `-b` / `--background`, `--project`, `--command 'name {args}'`, `-` (stdin into a new tab), `FILE:LINE[:COLUMN]`; `-s` and `--launch-or-new-window` are accepted.
 - Tests: protocol round trip, waits, positions, the shell's request handling, and the real binary against a stand-in instance.
-- Not yet: a `subl`-named launcher installed by the packages (see packaging).
+- The `subl` launcher ships with the packages (Wave G8).
 
 **Wave G6: spell check interface (done; the checker is a separate addon)**
 - No checker or dictionaries in Hyperlime: a spell check *provider* is a separately downloaded program, named by `spell_check_provider`, speaking newline-delimited JSON on stdio (the plugin host's message shape): `initialize` (dictionaries, added words), `check` (batches of words, answered with the misspelled ones), `suggest`, `add_word`. Documented with a minimal example in `docs/spell-check-provider.md`.
@@ -464,6 +464,14 @@ Five Mistral Vibe agents worked in parallel worktrees. Phantoms was built on top
 - Typing: the highlight worker looks at its inbox every 64 lines instead of every 1000 (a scope lookup, made on every keystroke for completions, waited behind a ~75 ms parse chunk); scope lookups keep the parse states they need; while a lookup that timed out is still being worked on, new ones don't wait (no 20 ms stall per key after jumping into a large unparsed file). 50k-line file: p99 152 → 18 ms; p50 ≈ 5 ms (two scope lookups, ≤ 31 lines replayed each).
 - Memory: a loaded file's buffer is used as is (it was copied into a string and a second rope, leaving the first rope's freed chunks resident): 12.7 MB file 2.4× → 1.28× resident after opening.
 - Not yet: real-window measurements (first frame, shaping per keystroke); the first lookup after jumping deep into a large file still waits for the parse to get there (answered as the base scope meanwhile).
+
+**Wave G8: packaging and update checks (done; signing needs the owner's certificates)**
+- `dist-release` Cargo profile (stripped: 114 → 29 MB binary, 9.7 MB `.deb`).
+- `hl-subl`: the `subl` launcher, which runs the `hyperlime` it was installed with (next to it, the macOS bundle layout, `../lib/hyperlime/`, `PATH`, or `HYPERLIME_BIN`) and passes arguments, streams and exit code through. `hyperlime` started by it (`HYPERLIME_CLI`) starts the app beside itself, in its own process group, like `--wait`. Windows release builds of `hyperlime.exe` are GUI programs.
+- Scripts: `scripts/bundle-macos.sh` (universal binary, `subl` in `Contents/SharedSupport/bin`, Developer ID signing with hardened runtime, notarization, `.dmg`), `scripts/package-windows.ps1` (zip, WiX v4 MSI with PATH entry, Start menu and "Open with", signtool), `scripts/package-linux.sh` (tarball, `.deb`, `.rpm`, AppImage, Flatpak manifest; desktop entry and AppStream metadata). winget manifest templates.
+- `.github/workflows/release.yml`: on `v*` tags, checks the tag matches `Cargo.toml`, builds Linux x86_64 / aarch64, macOS universal and Windows x86_64 packages, runs a `subl --version` smoke test on each, and drafts a GitHub release with `SHA256SUMS.txt`. Signing secrets are optional (see `docs/releasing.md`).
+- `crate::update`: `update_check` (default on) asks `update_check_url` (GitHub's latest-release API) once a day through `curl`; a newer version is announced; Help ▸ Check for Updates checks now and opens the release page. No silent self-update (needs signed update archives).
+- Not yet: verified on real macOS / Windows runners (the scripts are written but only the Linux one ran here); in-place updates; Flathub / winget submissions.
 
 ### Working method
 - Sonnet subagents build crates and features; Haiku does config, docs and small fixes; the lead writes interface-heavy code (`hl-ui`, shared types) and reviews every hand-back with tests, snapshots and spot reads.

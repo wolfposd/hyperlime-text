@@ -1,0 +1,53 @@
+<!-- WiX v4 installer for Hyperlime (scripts/package-windows.ps1 builds it).
+     Per-machine install into Program Files\Hyperlime with hyperlime.exe
+     (the GUI) and subl.exe (the terminal command, put on PATH), a Start
+     menu shortcut, and an "Open with Hyperlime" entry. The UpgradeCode
+     must never change: it is how new versions replace old ones. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Hyperlime"
+           Manufacturer="Hyperlime contributors"
+           Version="$(var.Version)"
+           UpgradeCode="ae7cce08-3019-490b-88aa-1de5e13a85e2"
+           Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Hyperlime is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="hyperlime.ico" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="hyperlime.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/wolfposd/hyperlime-text" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Hyperlime" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <ComponentGroup Id="Program" Directory="INSTALLFOLDER">
+      <Component Id="HyperlimeExe">
+        <File Id="hyperlime.exe" Source="$(var.BinDir)\hyperlime.exe" KeyPath="yes">
+          <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="Hyperlime"
+                    WorkingDirectory="INSTALLFOLDER" Icon="hyperlime.ico" Advertise="yes" />
+        </File>
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\hyperlime.exe"
+                       Value="[INSTALLFOLDER]hyperlime.exe" Type="string" />
+        <!-- "Open with Hyperlime" on every file's context menu. -->
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\*\shell\Hyperlime"
+                       Value="Open with Hyperlime" Type="string" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\*\shell\Hyperlime" Name="Icon"
+                       Value="[INSTALLFOLDER]hyperlime.exe" Type="string" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Classes\*\shell\Hyperlime\command"
+                       Value="&quot;[INSTALLFOLDER]hyperlime.exe&quot; &quot;%1&quot;" Type="string" />
+      </Component>
+      <Component Id="SublExe">
+        <File Id="subl.exe" Source="$(var.BinDir)\subl.exe" KeyPath="yes" />
+        <Environment Id="PathEntry" Name="PATH" Value="[INSTALLFOLDER]" Permanent="no"
+                     Part="last" Action="set" System="yes" />
+      </Component>
+      <Component Id="License">
+        <File Id="LICENSE" Source="$(var.SourceDir)\LICENSE" Name="LICENSE.txt" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="Main" Title="Hyperlime">
+      <ComponentGroupRef Id="Program" />
+    </Feature>
+  </Package>
+</Wix>

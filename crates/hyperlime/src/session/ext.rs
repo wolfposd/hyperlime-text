@@ -62,6 +62,7 @@ impl Session {
                 }
                 self.app_requests.push(AppRequest::ToggleFullScreen);
             }
+            "check_for_updates" => self.app_requests.push(AppRequest::CheckForUpdates),
             "about" => self.messages.push(format!(
                 "Hyperlime {} - an open-source, Sublime-compatible editor",
                 env!("CARGO_PKG_VERSION")

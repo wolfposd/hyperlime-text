@@ -65,7 +65,7 @@ newer on `PATH`.
 cargo build
 cargo test --workspace
 cargo run -p hyperlime --release -- path/to/file   # open the editor
-scripts/bundle-macos.sh                           # build target/release/Hyperlime.app
+scripts/bundle-macos.sh                           # build target/dist/Hyperlime.app (see docs/releasing.md)
 ```
 
 Before sending a change:

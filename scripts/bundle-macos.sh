@@ -1,9 +1,34 @@
 #!/usr/bin/env bash
-# Build Hyperlime and assemble target/release/Hyperlime.app (macOS).
+# Build Hyperlime and assemble Hyperlime.app (macOS) in target/dist/.
+#
+# Options:
+#   --universal   build for arm64 and x86_64 and join them with lipo
+#   --dmg         also make target/dist/Hyperlime-VERSION-macos.dmg
+#   --no-build    use the binaries already in target/dist-release
+#
+# Signing and notarization happen only when the environment provides them
+# (the release workflow passes repository secrets):
+#   MACOS_SIGN_IDENTITY   e.g. "Developer ID Application: Name (TEAMID)";
+#                         without it the app is ad-hoc signed
+#   MACOS_NOTARY_PROFILE  a `xcrun notarytool store-credentials` profile, or
+#   MACOS_NOTARY_APPLE_ID, MACOS_NOTARY_TEAM_ID, MACOS_NOTARY_PASSWORD
+#                         (an app-specific password)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+
+UNIVERSAL=0
+DMG=0
+BUILD=1
+for a in "$@"; do
+  case "$a" in
+    --universal) UNIVERSAL=1 ;;
+    --dmg) DMG=1 ;;
+    --no-build) BUILD=0 ;;
+    *) echo "unknown option $a" >&2; exit 2 ;;
+  esac
+done
 
 # Homebrew's rustup and the standard rustup installer don't always put cargo on PATH.
 if ! command -v cargo >/dev/null 2>&1; then
@@ -16,14 +41,34 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 command -v cargo >/dev/null 2>&1 || { echo "error: cargo not found; install Rust via rustup" >&2; exit 1; }
 
-cargo build -p hyperlime --release
+BIN="$ROOT/target/dist-release"
+if [ "$UNIVERSAL" = 1 ]; then
+  BIN="$ROOT/target/universal"
+  if [ "$BUILD" = 1 ]; then
+    for t in aarch64-apple-darwin x86_64-apple-darwin; do
+      rustup target add "$t" >/dev/null
+      cargo build --profile dist-release --target "$t" -p hyperlime -p hl-subl
+    done
+  fi
+  mkdir -p "$BIN"
+  for b in hyperlime subl; do
+    lipo -create -output "$BIN/$b" \
+      "target/aarch64-apple-darwin/dist-release/$b" \
+      "target/x86_64-apple-darwin/dist-release/$b"
+  done
+elif [ "$BUILD" = 1 ]; then
+  cargo build --profile dist-release -p hyperlime -p hl-subl
+fi
 
 VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
-APP="$ROOT/target/release/Hyperlime.app"
+DIST="$ROOT/target/dist"
+APP="$DIST/Hyperlime.app"
 
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/hyperlime "$APP/Contents/MacOS/hyperlime"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/SharedSupport/bin"
+cp "$BIN/hyperlime" "$APP/Contents/MacOS/hyperlime"
+# The terminal command, like Sublime's: ln -s "/Applications/Hyperlime.app/Contents/SharedSupport/bin/subl" ~/bin/subl
+cp "$BIN/subl" "$APP/Contents/SharedSupport/bin/subl"
 cp assets/icons/hyperlime.icns "$APP/Contents/Resources/hyperlime.icns"
 cp assets/icons/hyperlime-document.icns "$APP/Contents/Resources/hyperlime-document.icns"
 
@@ -91,4 +136,49 @@ PLIST
 } > "$APP/Contents/Info.plist"
 
 plutil -lint "$APP/Contents/Info.plist"
+
+# --- signing (inside out: the launcher, then the app)
+ENTITLEMENTS="$ROOT/packaging/macos/entitlements.plist"
+if [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then
+  SIGN=(codesign --force --timestamp --options runtime --entitlements "$ENTITLEMENTS" --sign "$MACOS_SIGN_IDENTITY")
+else
+  SIGN=(codesign --force --sign -)
+fi
+"${SIGN[@]}" "$APP/Contents/SharedSupport/bin/subl"
+"${SIGN[@]}" "$APP"
+codesign --verify --strict "$APP"
 echo "Built $APP"
+
+notarize() {
+  local file="$1"
+  if [ -z "${MACOS_SIGN_IDENTITY:-}" ]; then
+    return
+  fi
+  if [ -n "${MACOS_NOTARY_PROFILE:-}" ]; then
+    xcrun notarytool submit "$file" --keychain-profile "$MACOS_NOTARY_PROFILE" --wait
+  elif [ -n "${MACOS_NOTARY_APPLE_ID:-}" ]; then
+    xcrun notarytool submit "$file" --apple-id "$MACOS_NOTARY_APPLE_ID" \
+      --team-id "$MACOS_NOTARY_TEAM_ID" --password "$MACOS_NOTARY_PASSWORD" --wait
+  else
+    echo "no notarization credentials: $file is signed but not notarized"
+    return
+  fi
+  xcrun stapler staple "$file"
+}
+
+if [ "$DMG" = 1 ]; then
+  SUFFIX="macos"
+  [ "$UNIVERSAL" = 1 ] && SUFFIX="macos-universal"
+  DMGFILE="$DIST/Hyperlime-$VERSION-$SUFFIX.dmg"
+  STAGE="$(mktemp -d)"
+  cp -R "$APP" "$STAGE/"
+  ln -s /Applications "$STAGE/Applications"
+  rm -f "$DMGFILE"
+  hdiutil create -volname "Hyperlime $VERSION" -srcfolder "$STAGE" -fs HFS+ -format UDZO "$DMGFILE"
+  rm -rf "$STAGE"
+  if [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then
+    codesign --force --timestamp --sign "$MACOS_SIGN_IDENTITY" "$DMGFILE"
+  fi
+  notarize "$DMGFILE"
+  echo "Built $DMGFILE"
+fi

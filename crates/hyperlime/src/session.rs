@@ -132,6 +132,8 @@ pub enum AppRequest {
     OpenIn(PathBuf),
     /// Toggle full screen for the window.
     ToggleFullScreen,
+    /// Help ▸ Check for Updates (see [`crate::update`]).
+    CheckForUpdates,
 }
 
 /// What [`Session::move_doc_to_group`] did.
@@ -1602,6 +1604,18 @@ impl Session {
     }
 
     /// The settings store (plugins' `load_settings`).
+    /// `update_check` and `update_check_url` (see [`crate::update`]).
+    pub fn update_settings(&self) -> (bool, String) {
+        let vs = self.store.view_settings(None);
+        let url = vs.get_str("update_check_url", crate::update::DEFAULT_URL);
+        let url = if url.trim().is_empty() {
+            crate::update::DEFAULT_URL.to_owned()
+        } else {
+            url
+        };
+        (vs.get_bool("update_check", true), url)
+    }
+
     pub fn settings_store(&self) -> &SettingsStore {
         &self.store
     }

@@ -1,0 +1,20 @@
+[package]
+name = "hl-subl"
+description = "The `subl` command-line launcher for Hyperlime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "subl"
+path = "src/main.rs"
+
+[dependencies]
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -22,6 +22,11 @@ pub enum AppEvent {
     /// The command line of another process (`subl`-style, see
     /// [`crate::instance`]).
     Remote(crate::instance::Incoming),
+    /// An update check finished (`manual`: asked for from the menu).
+    UpdateChecked {
+        outcome: crate::update::Outcome,
+        manual: bool,
+    },
 }
 
 impl From<HighlightsReady> for AppEvent {

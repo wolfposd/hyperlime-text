@@ -1,0 +1,13 @@
+PackageIdentifier: Hyperlime.Hyperlime
+PackageVersion: "@VERSION@"
+InstallerType: wix
+Scope: machine
+UpgradeBehavior: install
+Commands:
+  - subl
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/wolfposd/hyperlime-text/releases/download/v@VERSION@/hyperlime-@VERSION@-windows-x86_64.msi
+    InstallerSha256: "@SHA256@"
+ManifestType: installer
+ManifestVersion: 1.6.0

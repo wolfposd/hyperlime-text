@@ -1,0 +1,15 @@
+PackageIdentifier: Hyperlime.Hyperlime
+PackageVersion: "@VERSION@"
+PackageLocale: en-US
+Publisher: Hyperlime contributors
+PackageName: Hyperlime
+License: MIT
+LicenseUrl: https://github.com/wolfposd/hyperlime-text/blob/main/LICENSE
+PackageUrl: https://github.com/wolfposd/hyperlime-text
+ShortDescription: Open-source, Sublime-compatible text editor
+Tags:
+  - editor
+  - text-editor
+  - sublime
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

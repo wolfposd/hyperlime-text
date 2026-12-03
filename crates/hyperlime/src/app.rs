@@ -146,6 +146,17 @@ struct App {
     pending_remote: Vec<crate::instance::Incoming>,
     /// `--wait` requests waiting for their tabs to close.
     waits: crate::instance::Waits,
+    /// Update checks (see [`crate::update`]).
+    updates: Updates,
+}
+
+/// The state of update checks.
+#[derive(Default)]
+struct Updates {
+    /// A check is running.
+    running: bool,
+    /// A newer release found by an earlier check.
+    available: Option<crate::update::Release>,
 }
 
 /// The windows as the plugin API sees them, most recently focused first.
@@ -254,6 +265,11 @@ pub fn run(
         })
         .into_iter()
         .collect();
+    let updates_due = {
+        let (on, url) = session.update_settings();
+        let state = crate::update::state_path(&dirs.local());
+        (on && crate::update::due(&state, std::time::SystemTime::now())).then_some((url, state))
+    };
     let mut app = App {
         windows: Vec::new(),
         initial: Some(session),
@@ -272,7 +288,12 @@ pub fn run(
         _server: server,
         pending_remote,
         waits: crate::instance::Waits::default(),
+        updates: Updates::default(),
     };
+    if let Some((url, state)) = updates_due {
+        crate::update::record(&state, std::time::SystemTime::now());
+        app.start_update_check(url, false);
+    }
     el.run_app(&mut app).expect("run");
 }
 
@@ -540,6 +561,40 @@ impl App {
     }
 
     /// The window Finder-opened files go to: the most recently focused one.
+    /// Runs an update check against `url` on a thread; the answer arrives
+    /// as [`AppEvent::UpdateChecked`].
+    fn start_update_check(&mut self, url: String, manual: bool) {
+        if self.updates.running {
+            return;
+        }
+        self.updates.running = true;
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new()
+            .name("update-check".into())
+            .spawn(move || {
+                let outcome = crate::update::check(&url, env!("CARGO_PKG_VERSION"));
+                let _ = proxy.send_event(AppEvent::UpdateChecked { outcome, manual });
+            });
+        if spawned.is_err() {
+            self.updates.running = false;
+        }
+    }
+
+    /// Opens `release`'s page in the browser and says so in window `idx`.
+    fn open_release_page(&mut self, idx: usize, release: &crate::update::Release) {
+        let session = &mut self.windows[idx].shell.session;
+        match crate::sidebar_ops::open_url(&release.url) {
+            Ok(()) => session.push_message(format!(
+                "Hyperlime {} is available: opening the download page",
+                release.version
+            )),
+            Err(e) => session.push_message(format!(
+                "Hyperlime {} is available at {} ({e})",
+                release.version, release.url
+            )),
+        }
+    }
+
     fn target_window(&self) -> Option<usize> {
         self.last_focused
             .and_then(|id| self.index_of(id))
@@ -862,6 +917,18 @@ impl App {
         let reqs = self.windows[idx].shell.take_app_requests();
         for r in reqs {
             match r {
+                AppRequest::CheckForUpdates => match &self.updates.available {
+                    // Known already: straight to the download page.
+                    Some(r) => self.open_release_page(idx, &r.clone()),
+                    None => {
+                        let (_, url) = self.windows[idx].shell.session.update_settings();
+                        self.start_update_check(url, true);
+                        self.windows[idx]
+                            .shell
+                            .session
+                            .push_message("Checking for updates\u{2026}".into());
+                    }
+                },
                 AppRequest::ToggleFullScreen => {
                     let w = &self.windows[idx].gfx.window;
                     let on = w.fullscreen().is_none();
@@ -1094,6 +1161,27 @@ impl ApplicationHandler<AppEvent> for App {
                     self.pending_remote.push(inc);
                 } else {
                     self.handle_remote(el, inc);
+                }
+            }
+            AppEvent::UpdateChecked { outcome, manual } => {
+                self.updates.running = false;
+                app_event::log(&format!("update check: {outcome:?}"));
+                if let crate::update::Outcome::Available(r) = &outcome {
+                    self.updates.available = Some(r.clone());
+                }
+                if let Some(i) = self.target_window() {
+                    match (&outcome, manual) {
+                        (crate::update::Outcome::Available(r), true) => {
+                            self.open_release_page(i, &r.clone());
+                        }
+                        _ => {
+                            if let Some(m) = crate::update::message(&outcome, manual) {
+                                self.windows[i].shell.session.push_message(m);
+                            }
+                        }
+                    }
+                    self.windows[i].shell.invalidate();
+                    self.windows[i].request_redraw();
                 }
             }
             AppEvent::SettingsChanged => {

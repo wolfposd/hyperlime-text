@@ -33,6 +33,12 @@ lto = "thin"
 codegen-units = 1
 debug = "line-tables-only"
 
+# What the packages ship (scripts/package-*): no debug info, symbols stripped.
+[profile.dist-release]
+inherits = "release"
+debug = false
+strip = "symbols"
+
 # Build scripts run optimised: hl-syntax compiles its bundled syntaxes in one.
 [profile.dev.build-override]
 opt-level = 3

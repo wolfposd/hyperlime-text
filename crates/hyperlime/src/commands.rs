@@ -282,6 +282,7 @@ pub const EXT_COMMANDS: &[&str] = &[
     "toggle_full_screen",
     "toggle_distraction_free",
     "about",
+    "check_for_updates",
     // session/marks.rs
     "set_mark",
     "swap_with_mark",

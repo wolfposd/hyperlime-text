@@ -95,7 +95,10 @@ cd hyperlime-text
 cargo run -p hyperlime --release -- path/to/file
 ```
 
-On macOS, `scripts/bundle-macos.sh` builds `target/release/Hyperlime.app`.
+Packages for macOS (`.dmg`), Windows (`.msi`, `.zip`) and Linux (`.deb`,
+`.rpm`, AppImage, tarball, Flatpak) are built by `scripts/bundle-macos.sh`,
+`scripts/package-windows.ps1` and `scripts/package-linux.sh`, and by the
+release workflow; see [Releasing](docs/releasing.md).
 
 ### From the command line
 
@@ -110,7 +113,9 @@ git log | hyperlime -           # read stdin into a new tab
 export EDITOR="hyperlime --wait"  # wait until the file is closed
 ```
 
-`hyperlime --help` lists every option.
+`hyperlime --help` lists every option. The packages also ship a `subl`
+launcher, which does the same but never holds the terminal while the editor
+runs (see [Releasing](docs/releasing.md) for where it is installed).
 
 ## Learn more
 
@@ -118,6 +123,7 @@ export EDITOR="hyperlime --wait"  # wait until the file is closed
   tests, known gaps
 - [Plugin protocol](docs/plugin-protocol.md): how the editor and the plugin
   host talk
+- [Releasing](docs/releasing.md): packages, signing, update checks
 - [Roadmap and progress](PLAN.md)
 - [Contributing](CONTRIBUTING.md), including the clean-room policy
 

@@ -98,6 +98,12 @@
 	"mini_diff": true,
 	// What the gutter marks compare with: "index" (staged) or "head".
 	"git_diff_target": "index",
+	// Hyperlime: look for a newer release once a day (through the curl
+	// program; nothing is downloaded or installed, the release page opens
+	// from Help > Check for Updates).
+	"update_check": true,
+	// Hyperlime: the release feed asked (GitHub's latest-release JSON).
+	"update_check_url": "https://api.github.com/repos/wolfposd/hyperlime-text/releases/latest",
 	// Hyperlime: the git program (a name on PATH, or a full path).
 	"git_binary": "git",
 	// Spell check (per view; F6 toggles it). Hyperlime has no checker of

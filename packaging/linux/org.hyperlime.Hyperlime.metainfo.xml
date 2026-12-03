@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.hyperlime.Hyperlime</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Hyperlime</name>
+  <summary>Open-source, Sublime-compatible text editor</summary>
+  <description>
+    <p>
+      Hyperlime is a fast, GPU-rendered text editor that reads Sublime Text
+      packages: syntaxes, colour schemes, themes, key bindings, snippets,
+      build systems and Python plugins.
+    </p>
+  </description>
+  <launchable type="desktop-id">org.hyperlime.Hyperlime.desktop</launchable>
+  <url type="homepage">https://github.com/wolfposd/hyperlime-text</url>
+  <url type="bugtracker">https://github.com/wolfposd/hyperlime-text/issues</url>
+  <provides>
+    <binary>hyperlime</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" date="@DATE@"/>
+  </releases>
+</component>

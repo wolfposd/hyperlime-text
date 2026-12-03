@@ -1431,6 +1431,13 @@ name = "hl-style"
 version = "0.1.0"
 
 [[package]]
+name = "hl-subl"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "hl-syntax"
 version = "0.1.0"
 dependencies = [

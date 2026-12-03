@@ -1,5 +1,10 @@
 //! Hyperlime: `hyperlime [FILE|DIR]...`.
 
+// Release builds on Windows are GUI programs (no console window when
+// started from Explorer); the `subl` launcher (crate `hl-subl`) is the
+// console program for terminals.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod app_event;
 mod commands;
@@ -41,11 +46,15 @@ mod startup;
 mod symbol_index;
 mod tab_drag;
 mod theme;
+mod update;
 mod window;
 mod workspace;
 mod wrap;
 
 use std::path::PathBuf;
+
+/// Set by the `subl` launcher (crate `hl-subl`) for the `hyperlime` it runs.
+const LAUNCHER_ENV: &str = "HYPERLIME_CLI";
 
 const USAGE: &str = "Usage: hyperlime [OPTIONS] [FILE[:LINE[:COLUMN]]|DIR|-]...
 
@@ -177,13 +186,22 @@ fn real_main() -> Result<(), String> {
             instance::Sent::Failed(e) => return Err(e),
             instance::Sent::NoInstance => {}
         }
-        if req.wait {
+        // Started by the `subl` launcher, which waits for this process:
+        // the app must run beside it, as for --wait.
+        let from_launcher = std::env::var_os(LAUNCHER_ENV).is_some();
+        if req.wait || from_launcher {
             // Waiting needs this process free: start the app beside it.
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            std::process::Command::new(exe)
-                .arg("--new-instance")
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("--new-instance")
+                .env_remove(LAUNCHER_ENV)
                 .stdin(std::process::Stdio::null())
-                .spawn()
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            // Its own process group: closing the terminal leaves it running.
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+            cmd.spawn()
                 .map_err(|e| format!("starting hyperlime: {e}"))?;
             if !instance::wait_for_instance(&local, std::time::Duration::from_secs(20)) {
                 return Err("hyperlime did not start".into());
