@@ -136,6 +136,7 @@ pub enum AppRequest {
     EditSettings {
         base_file: Option<String>,
         user_file: Option<String>,
+        default: Option<String>,
     },
     /// Download Package Control into `Installed Packages`.
     InstallPackageControl,
@@ -1442,9 +1443,11 @@ impl Session {
             Request::EditSettings {
                 base_file,
                 user_file,
+                default,
             } => self.app_requests.push(AppRequest::EditSettings {
                 base_file,
                 user_file,
+                default,
             }),
             Request::Ext(name, args) => self.ext_command(&name, &args),
         }
@@ -1513,24 +1516,51 @@ impl Session {
 
     /// Preferences / Key Bindings: the package defaults, read-only, in the
     /// left column and the user's file in the right one (as in Sublime).
-    /// With only `user_file`, that file alone opens; with neither, the
-    /// user's Preferences beside Hyperlime's defaults.
-    pub fn edit_settings_here(&mut self, base_file: Option<String>, user_file: Option<String>) {
+    /// With only `base_file`, the user's file of the same name opens alone
+    /// (LSP settings); with only `user_file`, that file alone; with
+    /// neither, the user's Preferences beside Hyperlime's defaults.
+    /// `default` is the snippet a missing user file starts with.
+    /// `${packages}` and `${platform}` are expanded.
+    pub fn edit_settings_here(
+        &mut self,
+        base_file: Option<String>,
+        user_file: Option<String>,
+        default: Option<String>,
+    ) {
         let packages = self.dirs.packages();
-        let expand =
-            |f: String| PathBuf::from(f.replace("${packages}", &packages.to_string_lossy()));
-        let base = match (base_file, &user_file) {
-            (Some(b), _) => Some(expand(b)),
-            (None, None) => Some(
-                packages
-                    .join("Default")
-                    .join("Preferences.sublime-settings"),
-            ),
-            (None, Some(_)) => None,
+        let platform = if cfg!(target_os = "macos") {
+            "OSX"
+        } else if cfg!(windows) {
+            "Windows"
+        } else {
+            "Linux"
         };
-        let path = user_file
-            .map(expand)
-            .unwrap_or_else(|| self.dirs.user_preferences());
+        let expand = |f: &str| {
+            PathBuf::from(
+                f.replace("${packages}", &packages.to_string_lossy())
+                    .replace("${platform}", platform),
+            )
+        };
+        let (base, path) = match (base_file, user_file) {
+            (Some(b), Some(u)) => (Some(expand(&b)), expand(&u)),
+            (Some(b), None) => {
+                let b = expand(&b);
+                let name = b.file_name().map(|n| n.to_owned()).unwrap_or_default();
+                (None, packages.join("User").join(name))
+            }
+            (None, Some(u)) => (None, expand(&u)),
+            (None, None) => (
+                Some(
+                    packages
+                        .join("Default")
+                        .join("Preferences.sublime-settings"),
+                ),
+                self.dirs.user_preferences(),
+            ),
+        };
+        // A new window starts with an empty untitled tab; it must not stay.
+        let blank =
+            (self.window.sheets().len() == 1 && self.doc.is_pristine()).then_some(self.active_id);
         if let Some(base) = base
             && self.show_defaults(&base)
         {
@@ -1539,11 +1569,20 @@ impl Session {
         }
         let missing = !path.exists();
         self.open_path(&path);
+        if let Some(b) = blank
+            && b != self.active_id
+            && self.window.contains(b)
+            && self.doc_ref(b).is_some_and(|d| d.is_pristine())
+        {
+            self.remove_tab(b);
+        }
         if missing && self.doc.path() == Some(path.as_path()) {
-            let _ = self.doc.run_command(
-                "insert_snippet",
-                &json!({"contents": "// Hyperlime user preferences. Keys here override Packages/Default/Preferences.sublime-settings.\n{\n\t$0\n}\n"}),
-            );
+            let contents = default.unwrap_or_else(|| {
+                "// Hyperlime user preferences. Keys here override Packages/Default/Preferences.sublime-settings.\n{\n\t$0\n}\n".to_string()
+            });
+            let _ = self
+                .doc
+                .run_command("insert_snippet", &json!({ "contents": contents }));
         }
     }
 
@@ -3776,6 +3815,7 @@ mod tests {
         f.s.edit_settings_here(
             None,
             Some("${packages}/User/Preferences.sublime-settings".into()),
+            None,
         );
         assert_eq!(
             f.s.doc.path(),
@@ -3794,7 +3834,7 @@ mod tests {
         let mut f = fx();
         let base = || Some("${packages}/Default/Preferences.sublime-settings".to_string());
         let user = || Some("${packages}/User/Preferences.sublime-settings".to_string());
-        f.s.edit_settings_here(base(), user());
+        f.s.edit_settings_here(base(), user(), None);
         // Two columns; the user's file is active in the right one.
         assert_eq!(f.s.window().groups.len(), 2);
         assert_eq!(f.s.window().active_group, 1);
@@ -3814,7 +3854,7 @@ mod tests {
             "same syntax as the user file"
         );
         // Again: no second defaults tab, no third column.
-        f.s.edit_settings_here(base(), user());
+        f.s.edit_settings_here(base(), user(), None);
         assert_eq!(f.s.window().groups.len(), 2);
         let tabs = f.s.window().groups[0].sheets.len();
         assert!(tabs <= 2, "one defaults tab, not one per call: {tabs}");
@@ -3832,7 +3872,7 @@ mod tests {
         assert_eq!(defaults, 1);
         // Without arguments: the same pair.
         let mut g = fx();
-        g.s.edit_settings_here(None, None);
+        g.s.edit_settings_here(None, None, None);
         assert_eq!(g.s.window().groups.len(), 2);
         assert_eq!(
             g.s.doc.path(),
@@ -3840,8 +3880,49 @@ mod tests {
         );
         // Only a user file: it opens alone.
         let mut h = fx();
-        h.s.edit_settings_here(None, Some("${packages}/User/Other.sublime-settings".into()));
+        h.s.edit_settings_here(
+            None,
+            Some("${packages}/User/Other.sublime-settings".into()),
+            None,
+        );
         assert_eq!(h.s.window().groups.len(), 1);
+        // Only a base file (LSP settings): the user's file of that name, alone.
+        let mut l = fx();
+        l.s.edit_settings_here(
+            Some("${packages}/LSP/LSP.sublime-settings".into()),
+            None,
+            Some("{\n\t$0\n}\n".into()),
+        );
+        assert_eq!(l.s.window().groups.len(), 1);
+        assert_eq!(
+            l.s.doc.path(),
+            Some(
+                l.s.dirs()
+                    .packages()
+                    .join("User")
+                    .join("LSP.sublime-settings")
+                    .as_path()
+            )
+        );
+        assert_eq!(l.text(), "{\n\t\n}\n");
+    }
+
+    #[test]
+    fn key_bindings_open_default_keymap_left_and_user_keymap_right() {
+        let mut f = fx();
+        f.s.edit_settings_here(
+            Some("${packages}/Default/Default (${platform}).sublime-keymap".into()),
+            Some("${packages}/User/Default (${platform}).sublime-keymap".into()),
+            Some("[\n\t$0\n]\n".into()),
+        );
+        assert_eq!(f.s.window().groups.len(), 2);
+        assert_eq!(f.s.window().all_docs().len(), 2, "no untitled tab left");
+        let left = f.s.window().groups[0].active.expect("left tab");
+        let d = f.s.document(left).unwrap();
+        assert!(d.is_read_only(), "{}", d.name());
+        assert!(d.view().buffer().text().contains("\"keys\""));
+        let user = f.s.doc.path().unwrap().to_string_lossy().into_owned();
+        assert!(user.contains("User") && !user.contains("${"), "{user}");
     }
 
     #[test]
@@ -3852,7 +3933,8 @@ mod tests {
             f.s.take_app_requests(),
             [AppRequest::EditSettings {
                 base_file: None,
-                user_file: None
+                user_file: None,
+                default: None
             }]
         );
         // This window is untouched.

@@ -2391,7 +2391,11 @@ impl Shell {
                         .is_some_and(|pt| self.session.show_definitions_popup(pt))
                 };
         }
-        if let Some((_, _, deadline)) = self.hover_pending {
+        // Only while it is still to come: a deadline in the past (already
+        // fired) would make the event loop wake up again at once, forever.
+        if let Some((pos, zone, deadline)) = self.hover_pending
+            && self.hover_fired != Some((pos, zone))
+        {
             next = Some(next.map_or(deadline, |n: Instant| n.min(deadline)));
         }
         Tick { redraw, next }
@@ -7272,6 +7276,21 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
         f.s.pointer_up(x, r.y + 1.0, MouseButton::Left, Modifiers::NONE);
         f.s.paint();
         assert_eq!(f.s.session.scroll.1, 0.0);
+    }
+
+    #[test]
+    fn a_fired_hover_does_not_keep_the_event_loop_awake() {
+        let mut f = fx(&[("a.txt", "hello world\n"), ("b.txt", "x")], false);
+        f.s.paint();
+        let r = f.s.editor_rect().unwrap();
+        f.s.pointer_moved(r.x + 60.0, r.y + 10.0);
+        let (_, _, deadline) = f.s.hover_pending.expect("pending hover");
+        // Due: it fires; afterwards nothing is scheduled for the same
+        // (past) deadline, or the loop would spin at full CPU.
+        let t = f.s.tick(deadline + Duration::from_millis(1));
+        assert_ne!(t.next, Some(deadline), "a past deadline is rescheduled");
+        let t = f.s.tick(deadline + Duration::from_secs(5));
+        assert_eq!(t.next, None, "idle once fired");
     }
 
     #[test]

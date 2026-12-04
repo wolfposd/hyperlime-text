@@ -974,9 +974,10 @@ impl App {
                 AppRequest::EditSettings {
                     base_file,
                     user_file,
+                    default,
                 } => match self.windows[idx].shell.session.new_window_session() {
                     Ok(mut s) => {
-                        s.edit_settings_here(base_file, user_file);
+                        s.edit_settings_here(base_file, user_file, default);
                         self.create_window(el, s, Some(id), None);
                     }
                     Err(e) => app_event::log(&format!("new window: {e}")),

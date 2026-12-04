@@ -115,6 +115,8 @@ pub enum Request {
         base_file: Option<String>,
         /// The user's file (default: the user's Preferences).
         user_file: Option<String>,
+        /// Snippet a missing user file starts with.
+        default: Option<String>,
     },
     /// A project command ([`crate::project::COMMANDS`]) with its arguments.
     Project(String, Value),
@@ -604,6 +606,7 @@ pub fn build_registry() -> Reg {
         Ok(Request::EditSettings {
             base_file: str_arg(a, "base_file"),
             user_file: str_arg(a, "user_file"),
+            default: str_arg(a, "default"),
         })
     });
 
