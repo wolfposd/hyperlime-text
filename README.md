@@ -67,8 +67,8 @@ it and ship it.
 
 ### Look and feel
 - Hyperlime's Adaptive UI theme, or any `.sublime-theme`
-- Colour schemes in `.sublime-color-scheme` and `.tmTheme` format, with the
-  Xcode Colors schemes bundled
+- Colour schemes in `.sublime-color-scheme` and `.tmTheme` format, with
+  Hyperlime Light and Hyperlime Dark bundled
 - Distraction-free mode
 - Settings hot-reload: save a `.sublime-settings` file and see the change
   immediately
@@ -147,6 +147,7 @@ Bundled third-party files:
   are MIT).
 - `crates/hl-syntect/`: a fork of [syntect](https://github.com/trishume/syntect),
   MIT. See `LICENSE` and `NOTICE.md` in that folder.
-- `crates/hyperlime/assets/Xcode Colors/`: the Xcode Colors colour schemes by
-  Koen Lageveen ([braver/XcodeColors](https://github.com/braver/XcodeColors)),
-  MIT. See the `LICENSE` file in that folder.
+- `crates/hl-syntax/assets/Hyperlime Light.sublime-color-scheme` is based on
+  Xcode Basic from the Xcode Colors schemes by Koen Lageveen
+  ([braver/XcodeColors](https://github.com/braver/XcodeColors)), MIT. See
+  `crates/hl-syntax/assets/LICENSE-XcodeColors`.

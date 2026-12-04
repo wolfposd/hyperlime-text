@@ -9,9 +9,6 @@
 //!
 //! * `Hyperlime Snippets`: the bundled snippets of `hl-snippets`.
 //!
-//! * `Xcode Colors`: third-party Xcode-inspired colour schemes (MIT, by
-//!   Koen Lageveen), bundled unchanged with their LICENSE.
-//!
 //! All are registered with the lowest precedence (see
 //! [`PackageSet::add_embedded`]): a loose or zipped file with the same path
 //! overrides them.
@@ -103,49 +100,7 @@ pub fn register(set: &mut PackageSet) {
         ],
     );
     set.add_embedded("Hyperlime Snippets", hl_snippets::builtin_files());
-    // Xcode-inspired colour schemes by Koen Lageveen (MIT, see the LICENSE
-    // next to them), bundled unchanged.
-    set.add_embedded(
-        "Xcode Colors",
-        &[
-            (
-                "Xcode Basic.sublime-color-scheme",
-                include_bytes!("../assets/Xcode Colors/Xcode Basic.sublime-color-scheme"),
-            ),
-            (
-                "Xcode Civic.sublime-color-scheme",
-                include_bytes!("../assets/Xcode Colors/Xcode Civic.sublime-color-scheme"),
-            ),
-            (
-                "Xcode Default.sublime-color-scheme",
-                include_bytes!("../assets/Xcode Colors/Xcode Default.sublime-color-scheme"),
-            ),
-            (
-                "Xcode Dusk.sublime-color-scheme",
-                include_bytes!("../assets/Xcode Colors/Xcode Dusk.sublime-color-scheme"),
-            ),
-            (
-                "Xcode Low Key.sublime-color-scheme",
-                include_bytes!("../assets/Xcode Colors/Xcode Low Key.sublime-color-scheme"),
-            ),
-            (
-                "Xcode Midnight.sublime-color-scheme",
-                include_bytes!("../assets/Xcode Colors/Xcode Midnight.sublime-color-scheme"),
-            ),
-            (
-                "Xcode Sunset.sublime-color-scheme",
-                include_bytes!("../assets/Xcode Colors/Xcode Sunset.sublime-color-scheme"),
-            ),
-            ("LICENSE", include_bytes!("../assets/Xcode Colors/LICENSE")),
-        ],
-    );
 }
-
-/// The colour schemes of the bundled `Xcode Colors` package.
-#[cfg(test)]
-const XCODE_SCHEMES: &[&str] = &[
-    "Basic", "Civic", "Default", "Dusk", "Low Key", "Midnight", "Sunset",
-];
 
 #[cfg(test)]
 mod tests {
@@ -178,20 +133,8 @@ mod tests {
         }
         assert_eq!(
             s.package_names().collect::<Vec<_>>(),
-            ["Default", "Hyperlime", "Hyperlime Snippets", "Xcode Colors"]
+            ["Default", "Hyperlime", "Hyperlime Snippets"]
         );
-    }
-
-    #[test]
-    fn xcode_schemes_resolve_and_parse() {
-        let s = set();
-        for n in XCODE_SCHEMES {
-            let r = format!("Packages/Xcode Colors/Xcode {n}.sublime-color-scheme");
-            let text = s.load_resource(&r).unwrap();
-            let scheme = hl_syntax::ColorScheme::from_sublime_color_scheme(&text)
-                .unwrap_or_else(|e| panic!("{r}: {e}"));
-            assert!(scheme.warnings().is_empty(), "{r}: {:?}", scheme.warnings());
-        }
     }
 
     #[test]

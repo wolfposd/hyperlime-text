@@ -1,6 +1,6 @@
 {
     "name": "Hyperlime Light",
-    "author": "Hyperlime, based on Xcode Basic by Koen Lageveen (MIT, see LICENSE in Xcode Colors)",
+    "author": "Hyperlime, based on Xcode Basic by Koen Lageveen (MIT, see LICENSE-XcodeColors)",
     "variables":
     {
         "plain_text"                    : "#000",     // black
