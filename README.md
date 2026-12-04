@@ -29,7 +29,9 @@ it and ship it.
   million-line files.
 - **Sublime-compatible.** Over 200 languages out of the box, highlighted by a
   sublime-syntax engine that passes 246 of the 247 syntax test files of
-  Sublime's own packages. Reads `.sublime-syntax`, `.sublime-keymap`,
+  Sublime's own packages (we disagree with Sublime on whether the newline 
+  after an unclosed Markdown link definition still counts as `meta.link.reference.def` 😉).
+  Reads `.sublime-syntax`, `.sublime-keymap`,
   `.sublime-settings`, `.sublime-theme`, `.sublime-color-scheme`,
   `.sublime-build`, `.sublime-snippet`, `.sublime-project` and more.
 - **Runs real Sublime plugins.** A Python plugin host implements the
