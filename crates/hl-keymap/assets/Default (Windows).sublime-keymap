@@ -127,7 +127,7 @@
 	{ "keys": ["ctrl+v"], "command": "paste" },
 	{ "keys": ["ctrl+z"], "command": "undo" },
 	{ "keys": ["ctrl+shift+z"], "command": "redo" },
-	{ "keys": ["ctrl+y"], "command": "redo" },
+	{ "keys": ["ctrl+y"], "command": "redo_or_repeat" },
 	{ "keys": ["ctrl+u"], "command": "soft_undo" },
 	{ "keys": ["ctrl+shift+u"], "command": "soft_redo" },
 
@@ -239,4 +239,18 @@
 	{ "keys": ["ctrl+shift+="], "command": "increase_font_size" },
 	{ "keys": ["ctrl+-"], "command": "decrease_font_size" },
 	{ "keys": ["ctrl+0"], "command": "reset_font_size" },
+
+	// ---- Sublime Text extras (sub-words, overwrite, scrolling, switch file) ----
+	{ "keys": ["alt+left"], "command": "move", "args": {"by": "subwords", "forward": false} },
+	{ "keys": ["alt+right"], "command": "move", "args": {"by": "subword_ends", "forward": true} },
+	{ "keys": ["alt+shift+left"], "command": "move", "args": {"by": "subwords", "forward": false, "extend": true} },
+	{ "keys": ["alt+shift+right"], "command": "move", "args": {"by": "subword_ends", "forward": true, "extend": true} },
+	{ "keys": ["ctrl+up"], "command": "scroll_lines", "args": {"amount": 1.0} },
+	{ "keys": ["ctrl+down"], "command": "scroll_lines", "args": {"amount": -1.0} },
+	{ "keys": ["insert"], "command": "toggle_overwrite" },
+	{ "keys": ["ctrl+k", "ctrl+c"], "command": "show_at_center" },
+	{ "keys": ["ctrl+shift+e"], "command": "slurp_replace_string" },
+	{ "keys": ["ctrl+k", "ctrl+]"], "command": "reindent", "args": {"single_line": true} },
+	{ "keys": ["alt+o"], "command": "switch_file", "args": {"extensions": ["cpp", "cxx", "cc", "c", "hpp", "hxx", "hh", "h", "ipp", "inl", "m", "mm"]} },
+	{ "keys": ["alt+shift+o"], "command": "switch_file", "args": {"extensions": ["cpp", "cxx", "cc", "c", "hpp", "hxx", "hh", "h", "ipp", "inl", "m", "mm"], "side_by_side": true} },
 ]

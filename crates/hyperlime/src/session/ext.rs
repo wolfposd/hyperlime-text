@@ -74,6 +74,14 @@ impl Session {
                     self.app_requests.push(AppRequest::InstallPackageControl);
                 }
             }
+            "redo_or_repeat" => self.redo_or_repeat(),
+            "toggle_overwrite" => {
+                let on = !self.doc.view().overwrite();
+                self.doc.view_mut().set_overwrite(on);
+                self.messages
+                    .push(format!("Overwrite mode {}", if on { "on" } else { "off" }));
+            }
+            "switch_file" => self.switch_file(args),
             "about" => self.messages.push(format!(
                 "Hyperlime {} - an open-source, Sublime-compatible editor",
                 env!("CARGO_PKG_VERSION")
@@ -85,6 +93,62 @@ impl Session {
             other if self.debug_command(other, args) => {}
             other => self.messages.push(format!("unhandled command {other}")),
         }
+    }
+
+    /// `redo_or_repeat`: redoes when there is something to redo, else runs
+    /// the view's last text command again (not for movement or history).
+    fn redo_or_repeat(&mut self) {
+        if self.doc.view().history().can_redo() {
+            self.run_command("redo", &Value::Null);
+            return;
+        }
+        let Some((name, args)) = self
+            .reg
+            .last_command(self.active_id)
+            .map(|(n, a)| (n.to_owned(), a.clone()))
+        else {
+            return;
+        };
+        if matches!(
+            name.as_str(),
+            "move"
+                | "move_to"
+                | "undo"
+                | "redo"
+                | "soft_undo"
+                | "soft_redo"
+                | "copy"
+                | "select_all"
+        ) {
+            return;
+        }
+        self.run_command(&name, &args);
+    }
+
+    /// `switch_file`: opens the file next to the current one with the same
+    /// name and another of `args.extensions` (header/implementation),
+    /// cycling from the current extension.
+    fn switch_file(&mut self, args: &Value) {
+        let Some(path) = self.doc.path().map(Path::to_path_buf) else {
+            return;
+        };
+        let exts: Vec<&str> = args
+            .get("extensions")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let cur = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let Some(at) = exts.iter().position(|e| e.eq_ignore_ascii_case(cur)) else {
+            return;
+        };
+        for i in 1..exts.len() {
+            let cand = path.with_extension(exts[(at + i) % exts.len()]);
+            if cand != path && cand.is_file() {
+                self.open_files(&[cand]);
+                return;
+            }
+        }
+        self.messages.push("No file to switch to".to_owned());
     }
 
     /// The tab at `args.group` (default 0) / `args.index` (Sublime's

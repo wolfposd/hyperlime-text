@@ -311,6 +311,7 @@ pub const COMMAND_NAMES: &[&str] = &[
     "unfold_all",
     "fold_by_level",
     "toggle_fold",
+    "reindent",
 ];
 
 /// Outcome of [`View::run_command`].
@@ -355,6 +356,8 @@ pub struct View {
     /// Inline gaps (inline phantoms' space), sorted; set by the app before
     /// layout, see [`View::set_inline_gaps`].
     pub(crate) inline_gaps: Vec<Gap>,
+    /// Overwrite mode: typing a character replaces the one after the caret.
+    pub(crate) overwrite: bool,
 }
 
 impl fmt::Debug for View {
@@ -374,6 +377,16 @@ impl Default for View {
 }
 
 impl View {
+    /// Whether typing overwrites the character after the caret.
+    pub fn overwrite(&self) -> bool {
+        self.overwrite
+    }
+
+    /// Turns overwrite mode on or off (`toggle_overwrite`).
+    pub fn set_overwrite(&mut self, on: bool) {
+        self.overwrite = on;
+    }
+
     /// An empty view with the cursor at 0.
     pub fn new() -> Self {
         Self::with_text("")
@@ -405,6 +418,7 @@ impl View {
             folds: Folds::new(),
             folds_seen: taken,
             inline_gaps: Vec::new(),
+            overwrite: false,
         }
     }
 

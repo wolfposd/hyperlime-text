@@ -265,7 +265,10 @@ impl View {
                 CommandResult::Handled
             }
             "delete_word" => {
-                self.cmd_delete_word(arg_bool(args, "forward", true));
+                self.cmd_delete_word(
+                    arg_bool(args, "forward", true),
+                    arg_bool(args, "sub_words", false),
+                );
                 CommandResult::Handled
             }
             "move" => self.cmd_move(args, layout),
@@ -535,7 +538,19 @@ impl View {
                 }
             }
             insert_idx.push(specs.len());
-            specs.push((*r, text));
+            // Overwrite mode: a single typed character at an empty caret
+            // replaces the character after it (never a line break).
+            let target = if self.overwrite && single && r.is_empty() && r.a < self.buffer.len() {
+                let next = self.buffer.substr(Region::new(r.a, r.a + 1));
+                if next == "\n" || next == "\r" {
+                    *r
+                } else {
+                    Region::new(r.a, r.a + 1)
+                }
+            } else {
+                *r
+            };
+            specs.push((target, text));
         }
         self.edit("insert", specs, |ap, _| {
             insert_idx
@@ -593,7 +608,7 @@ impl View {
         });
     }
 
-    fn cmd_delete_word(&mut self, forward: bool) {
+    fn cmd_delete_word(&mut self, forward: bool, sub_words: bool) {
         let regs = self.regions();
         let specs: Vec<(Region, String)> = regs
             .iter()
@@ -602,10 +617,19 @@ impl View {
                     return (*r, String::new());
                 }
                 let p = r.a;
-                let del = if forward {
-                    Region::new(p, motion::word_end_forward(&self.buffer, self.seps(), p))
-                } else {
-                    Region::new(motion::words_backward(&self.buffer, self.seps(), p), p)
+                let del = match (forward, sub_words) {
+                    (true, false) => {
+                        Region::new(p, motion::word_end_forward(&self.buffer, self.seps(), p))
+                    }
+                    (true, true) => {
+                        Region::new(p, motion::subword_end_forward(&self.buffer, self.seps(), p))
+                    }
+                    (false, false) => {
+                        Region::new(motion::words_backward(&self.buffer, self.seps(), p), p)
+                    }
+                    (false, true) => {
+                        Region::new(motion::subwords_backward(&self.buffer, self.seps(), p), p)
+                    }
                 };
                 (del, String::new())
             })
@@ -627,7 +651,7 @@ impl View {
         for s in sels {
             let r = s.region;
             let item = match by {
-                "characters" | "words" | "word_ends" => {
+                "characters" | "words" | "word_ends" | "subwords" | "subword_ends" => {
                     if !extend && !r.is_empty() && by == "characters" {
                         caret(if forward { r.end() } else { r.begin() })
                     } else {
@@ -638,6 +662,12 @@ impl View {
                             ("words", true) => motion::words_forward(&self.buffer, self.seps(), p),
                             ("word_ends", true) => {
                                 motion::word_end_forward(&self.buffer, self.seps(), p)
+                            }
+                            ("subword_ends" | "subwords", true) => {
+                                motion::subword_end_forward(&self.buffer, self.seps(), p)
+                            }
+                            ("subwords" | "subword_ends", false) => {
+                                motion::subwords_backward(&self.buffer, self.seps(), p)
                             }
                             _ => motion::words_backward(&self.buffer, self.seps(), p),
                         };

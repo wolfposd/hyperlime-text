@@ -158,6 +158,94 @@ pub(crate) fn word_end_forward(buf: &Buffer, seps: &str, mut p: Point) -> Point 
     p
 }
 
+/// Finer classes for sub-word motion (`subwords`, `subword_ends`): the
+/// pieces of `camelCase`, `snake_case` and `abc123` identifiers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sub {
+    Lower,
+    Upper,
+    Digit,
+    Under,
+    Other(Class),
+}
+
+fn sub_at(buf: &Buffer, seps: &str, p: Point) -> Option<Sub> {
+    let c = buf.char_at(p)?;
+    Some(match class_of(c, seps) {
+        Class::Word if c == '_' => Sub::Under,
+        Class::Word if c.is_uppercase() => Sub::Upper,
+        Class::Word if c.is_ascii_digit() => Sub::Digit,
+        Class::Word => Sub::Lower,
+        other => Sub::Other(other),
+    })
+}
+
+/// Next sub-word end (`subword_ends`, forward): stops inside `camelCase`
+/// (`fooBar` → `foo`, `Bar`), before `_` and between letters and digits.
+pub(crate) fn subword_end_forward(buf: &Buffer, seps: &str, mut p: Point) -> Point {
+    if sub_at(buf, seps, p) == Some(Sub::Other(Class::Newline)) {
+        return p + 1;
+    }
+    while matches!(
+        sub_at(buf, seps, p),
+        Some(Sub::Under | Sub::Other(Class::Space))
+    ) {
+        p += 1;
+    }
+    let Some(kind) = sub_at(buf, seps, p) else {
+        return p;
+    };
+    if kind == Sub::Other(Class::Newline) {
+        return p;
+    }
+    let start = p;
+    while sub_at(buf, seps, p) == Some(kind) {
+        p += 1;
+    }
+    match kind {
+        // `Bar`: one capital followed by lower-case letters.
+        Sub::Upper if p == start + 1 && sub_at(buf, seps, p) == Some(Sub::Lower) => {
+            while sub_at(buf, seps, p) == Some(Sub::Lower) {
+                p += 1;
+            }
+        }
+        // `HTTPServer`: the last capital starts the next sub-word.
+        Sub::Upper if p > start + 1 && sub_at(buf, seps, p) == Some(Sub::Lower) => p -= 1,
+        _ => {}
+    }
+    p
+}
+
+/// Previous sub-word start (`subwords`, backward).
+pub(crate) fn subwords_backward(buf: &Buffer, seps: &str, mut p: Point) -> Point {
+    if p == 0 {
+        return 0;
+    }
+    if sub_at(buf, seps, p - 1) == Some(Sub::Other(Class::Newline)) {
+        return p - 1;
+    }
+    while p > 0
+        && matches!(
+            sub_at(buf, seps, p - 1),
+            Some(Sub::Under | Sub::Other(Class::Space))
+        )
+    {
+        p -= 1;
+    }
+    if p == 0 || sub_at(buf, seps, p - 1) == Some(Sub::Other(Class::Newline)) {
+        return p;
+    }
+    let kind = sub_at(buf, seps, p - 1);
+    while p > 0 && sub_at(buf, seps, p - 1) == kind {
+        p -= 1;
+    }
+    // `Bar`: a lower-case run takes the capital in front of it.
+    if kind == Some(Sub::Lower) && p > 0 && sub_at(buf, seps, p - 1) == Some(Sub::Upper) {
+        p -= 1;
+    }
+    p
+}
+
 /// The word (run of word chars) touching `p`, if any: the word containing
 /// `p`, or the one just before it at a boundary.
 pub fn word_at(buf: &Buffer, seps: &str, p: Point) -> Option<Region> {

@@ -39,7 +39,7 @@
 //!
 //! All options are JSON booleans named like the fields of
 //! `hl_search::FindOptions`: `regex`, `case_sensitive`, `whole_word`, `wrap`,
-//! `in_selection`, `highlight_matches`.
+//! `in_selection`, `highlight_matches`, `preserve_case`.
 //!
 //! - `find_next {pattern, <options>}`, `find_prev`, `find_all`
 //! - `replace_next {pattern, replacement, <options>}`, `replace_all`
@@ -61,7 +61,7 @@
 //! | Primary+Alt+Enter | `replace_all` (Replace mode; otherwise like Alt+Enter) |
 //! | Escape | `hide_panel` |
 //! | Up / Down in the find field | previous / next pattern from the history |
-//! | Alt+R, Alt+C, Alt+W, Alt+A, Alt+S, Alt+H | toggle regex, case sensitive, whole word, wrap around, in selection, highlight matches |
+//! | Alt+R, Alt+C, Alt+W, Alt+P, Alt+S, Alt+H, Alt+A | toggle regex, case sensitive, whole word, wrap around, in selection, highlight matches, preserve case (Sublime's Alt+A) |
 //!
 //! Enter and the option keys take effect on the next `sync`.
 //!
@@ -110,17 +110,20 @@ pub enum FindOption {
     InSelection,
     /// Highlight matches.
     HighlightMatches,
+    /// Preserve the case of the matched text when replacing.
+    PreserveCase,
 }
 
 impl FindOption {
     /// All options in display order.
-    pub const ALL: [FindOption; 6] = [
+    pub const ALL: [FindOption; 7] = [
         FindOption::Regex,
         FindOption::CaseSensitive,
         FindOption::WholeWord,
         FindOption::Wrap,
         FindOption::InSelection,
         FindOption::HighlightMatches,
+        FindOption::PreserveCase,
     ];
 
     /// The JSON argument name (same as `hl_search::FindOptions`).
@@ -132,6 +135,7 @@ impl FindOption {
             FindOption::Wrap => "wrap",
             FindOption::InSelection => "in_selection",
             FindOption::HighlightMatches => "highlight_matches",
+            FindOption::PreserveCase => "preserve_case",
         }
     }
 
@@ -144,6 +148,7 @@ impl FindOption {
             FindOption::Wrap => "\u{27f2}",
             FindOption::InSelection => "\u{2261}",
             FindOption::HighlightMatches => "\u{2726}",
+            FindOption::PreserveCase => "AB",
         }
     }
 
@@ -153,9 +158,10 @@ impl FindOption {
             FindOption::Regex => 'r',
             FindOption::CaseSensitive => 'c',
             FindOption::WholeWord => 'w',
-            FindOption::Wrap => 'a',
+            FindOption::Wrap => 'p',
             FindOption::InSelection => 's',
             FindOption::HighlightMatches => 'h',
+            FindOption::PreserveCase => 'a',
         }
     }
 
@@ -184,6 +190,8 @@ pub struct FindPanelOptions {
     pub in_selection: bool,
     /// Highlight all matches.
     pub highlight_matches: bool,
+    /// Preserve the case of the match when replacing.
+    pub preserve_case: bool,
 }
 
 impl Default for FindPanelOptions {
@@ -196,6 +204,7 @@ impl Default for FindPanelOptions {
             wrap: true,
             in_selection: false,
             highlight_matches: true,
+            preserve_case: false,
         }
     }
 }
@@ -210,6 +219,7 @@ impl FindPanelOptions {
             FindOption::Wrap => self.wrap,
             FindOption::InSelection => self.in_selection,
             FindOption::HighlightMatches => self.highlight_matches,
+            FindOption::PreserveCase => self.preserve_case,
         }
     }
 
@@ -222,6 +232,7 @@ impl FindPanelOptions {
             FindOption::Wrap => self.wrap = on,
             FindOption::InSelection => self.in_selection = on,
             FindOption::HighlightMatches => self.highlight_matches = on,
+            FindOption::PreserveCase => self.preserve_case = on,
         }
     }
 }

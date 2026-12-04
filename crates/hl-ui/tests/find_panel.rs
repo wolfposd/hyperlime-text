@@ -105,6 +105,7 @@ fn opts_json(o: FindPanelOptions) -> Value {
     json!({
         "regex": o.regex, "case_sensitive": o.case_sensitive, "whole_word": o.whole_word,
         "wrap": o.wrap, "in_selection": o.in_selection, "highlight_matches": o.highlight_matches,
+        "preserve_case": o.preserve_case,
     })
 }
 

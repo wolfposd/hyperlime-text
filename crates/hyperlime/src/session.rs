@@ -2682,6 +2682,11 @@ impl Session {
         self.find_scope = None;
     }
 
+    /// Sets the replacement text (Cmd+Shift+E).
+    pub fn set_find_replacement(&mut self, replacement: &str) {
+        self.find.replacement = replacement.to_string();
+    }
+
     /// Points the find commands at document `id` (the shown output panel
     /// while it has focus); `None` is the active document.
     pub fn set_find_target(&mut self, id: Option<DocId>) {
@@ -3952,6 +3957,50 @@ mod tests {
         f.s.run_command("move_to", &json!({"to": "eof"}));
         f.s.run_command("paste", &Value::Null);
         assert_eq!(f.text(), "abcabc");
+    }
+
+    #[test]
+    fn redo_or_repeat_redoes_then_repeats() {
+        let mut f = fx();
+        f.s.run_command("insert", &json!({"characters": "a"}));
+        f.s.run_command("undo", &Value::Null);
+        assert_eq!(f.text(), "");
+        // Something to redo: redo.
+        f.s.run_command("redo_or_repeat", &Value::Null);
+        assert_eq!(f.text(), "a");
+        // Nothing to redo: repeat the last command.
+        f.s.run_command("insert", &json!({"characters": "b"}));
+        f.s.run_command("redo_or_repeat", &Value::Null);
+        assert_eq!(f.text(), "abb");
+    }
+
+    #[test]
+    fn toggle_overwrite_replaces_typed_over_text() {
+        let mut f = fx();
+        f.s.run_command("insert", &json!({"characters": "abc"}));
+        f.s.run_command("move_to", &json!({"to": "bof"}));
+        f.s.run_command("toggle_overwrite", &Value::Null);
+        f.s.run_command("insert", &json!({"characters": "X"}));
+        assert_eq!(f.text(), "Xbc");
+        f.s.run_command("toggle_overwrite", &Value::Null);
+        f.s.run_command("insert", &json!({"characters": "Y"}));
+        assert_eq!(f.text(), "XYbc");
+    }
+
+    #[test]
+    fn switch_file_opens_the_counterpart() {
+        let mut f = fx();
+        let dir = f.t.path().to_path_buf();
+        let (c, h) = (dir.join("foo.cpp"), dir.join("foo.h"));
+        std::fs::write(&c, "c\n").unwrap();
+        std::fs::write(&h, "h\n").unwrap();
+        f.s.open_files(&[c]);
+        assert_eq!(f.s.doc.name(), "foo.cpp");
+        let args = json!({"extensions": ["cpp", "c", "hpp", "h"]});
+        f.s.run_command("switch_file", &args);
+        assert_eq!(f.s.doc.name(), "foo.h");
+        f.s.run_command("switch_file", &args);
+        assert_eq!(f.s.doc.name(), "foo.cpp");
     }
 
     #[test]

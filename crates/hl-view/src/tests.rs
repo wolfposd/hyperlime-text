@@ -266,6 +266,58 @@ fn move_word_ends() {
 }
 
 #[test]
+fn move_subwords() {
+    let mut v = view("|fooBar_baz9 HTTPServer");
+    let mut stops = Vec::new();
+    for _ in 0..7 {
+        mv(&mut v, "subword_ends", true, false);
+        stops.push(v.selection().last().unwrap().b);
+    }
+    // foo | Bar | _baz | 9 | HTTP | Server
+    assert_eq!(stops, [3, 6, 10, 11, 16, 22, 22]);
+    let mut back = Vec::new();
+    for _ in 0..6 {
+        mv(&mut v, "subwords", false, false);
+        back.push(v.selection().last().unwrap().b);
+    }
+    assert_eq!(back, [16, 12, 10, 7, 3, 0]);
+    mv(&mut v, "subword_ends", true, true);
+    assert_eq!(v.selection().last().map(|r| (r.a, r.b)), Some((0, 3)));
+}
+
+#[test]
+fn delete_sub_words() {
+    let mut v = view("fooBar|Baz");
+    run(
+        &mut v,
+        "delete_word",
+        json!({"forward": false, "sub_words": true}),
+    );
+    assert_view(&v, "foo|Baz");
+    run(
+        &mut v,
+        "delete_word",
+        json!({"forward": true, "sub_words": true}),
+    );
+    assert_view(&v, "foo|");
+}
+
+#[test]
+fn overwrite_mode_replaces_the_next_character() {
+    let mut v = view("|abc\nd");
+    v.set_overwrite(true);
+    run(&mut v, "insert", json!({"characters": "X"}));
+    assert_view(&v, "X|bc\nd");
+    run(&mut v, "move_to", json!({"to": "eol"}));
+    run(&mut v, "insert", json!({"characters": "Y"}));
+    assert_view(&v, "XbcY|\nd");
+    v.set_overwrite(false);
+    run(&mut v, "move_to", json!({"to": "bol"}));
+    run(&mut v, "insert", json!({"characters": "Z"}));
+    assert_view(&v, "Z|XbcY\nd");
+}
+
+#[test]
 fn move_words_stop_at_newlines() {
     let mut v = view("foo|\nbar");
     mv(&mut v, "words", true, false);

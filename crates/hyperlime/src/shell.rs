@@ -2968,6 +2968,37 @@ impl Shell {
                     FindPanel::set_pattern(&mut self.ui, self.n.find, &t);
                 }
             }
+            "slurp_replace_string" => {
+                let t = self.session.slurp_selection();
+                if !t.is_empty() {
+                    self.session.set_find_replacement(&t);
+                    FindPanel::set_replacement(&mut self.ui, self.n.find, &t);
+                }
+            }
+            "show_at_center" => {
+                let doc = self.session.active_id();
+                let region = self
+                    .session
+                    .document(doc)
+                    .and_then(|d| d.view().selection().last());
+                if let Some(region) = region {
+                    self.plugin_show_at_center(doc, region);
+                }
+            }
+            "scroll_lines" => {
+                // Positive `amount` scrolls the text down (towards the top
+                // of the file), like Sublime's `scroll_lines`.
+                let amount = args.get("amount").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                let doc = self.session.active_id();
+                if let Some(g) = self.view_geom(doc) {
+                    let g_idx = self.session.window().active_group;
+                    self.session
+                        .scroll_group(g_idx, 0.0, amount * g.line_height_px());
+                    self.follow = false;
+                    self.frame = None;
+                    self.side_dirty = true;
+                }
+            }
             "load_folder" => {
                 if let Some(id) = args.get("id").and_then(Value::as_u64) {
                     self.load_folder(id);

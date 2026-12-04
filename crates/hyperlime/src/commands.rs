@@ -290,6 +290,9 @@ pub const LANGUAGE_COMMANDS: &[&str] = &[
 /// and full screen; and in `session/marks.rs`: the mark, the kill ring and
 /// bookmarks.
 pub const EXT_COMMANDS: &[&str] = &[
+    "redo_or_repeat",
+    "toggle_overwrite",
+    "switch_file",
     "close_others",
     "close_to_right",
     "close_others_by_index",
@@ -341,6 +344,9 @@ pub const SHELL_COMMANDS: &[&str] = &[
     "toggle_side_bar",
     "toggle_minimap",
     "slurp_find_string",
+    "slurp_replace_string",
+    "show_at_center",
+    "scroll_lines",
     "load_folder",
     "select_ui_theme",
     "select_color_scheme",
