@@ -116,7 +116,11 @@ mod tests {
         let (lines, _) = since(before);
         let text = lines.join("\n");
         assert!(text.contains("startup, version:"));
-        assert!(text.contains("packages path: /x/y/Packages"));
+        let packages = DataDirs::at("/x/y").packages();
+        assert!(
+            text.contains(&format!("packages path: {}", packages.display())),
+            "{text}"
+        );
         assert!(text.contains("ignored_packages: []"));
     }
 }

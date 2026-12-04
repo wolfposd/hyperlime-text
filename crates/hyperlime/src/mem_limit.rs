@@ -228,8 +228,14 @@ mod tests {
 
     #[test]
     fn the_default_is_half_the_ram() {
-        let ram = hl_macos::total_ram().expect("readable on the dev platforms");
-        assert_eq!(default_cap(), Some(ram / 2));
+        // RAM is readable on macOS and Linux only; elsewhere there is no
+        // default cap.
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            let ram = hl_macos::total_ram().expect("readable on macOS and Linux");
+            assert_eq!(default_cap(), Some(ram / 2));
+        } else {
+            assert_eq!(default_cap(), None);
+        }
     }
 
     #[test]
