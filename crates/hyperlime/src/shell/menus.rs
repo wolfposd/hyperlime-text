@@ -82,6 +82,27 @@ fn row_text(e: &Entry) -> String {
 }
 
 impl Shell {
+    /// The menu bar's menus with the entries that depend on the window's
+    /// panels adjusted: "Show Console" reads "Hide Console" while the
+    /// console is shown.
+    pub fn main_menu_entries(&mut self) -> Vec<Entry> {
+        let mut entries = self.session.main_menu_entries();
+        if self.output_panel_visible() && self.active_panel.as_deref() == Some("output.console") {
+            fn rename(es: &mut [Entry]) {
+                for e in es {
+                    let console = e.command.as_deref() == Some("show_panel")
+                        && e.args.get("panel").and_then(Value::as_str) == Some("console");
+                    if console {
+                        e.caption = "Hide Console".into();
+                    }
+                    rename(&mut e.children);
+                }
+            }
+            rename(&mut entries);
+        }
+        entries
+    }
+
     // ---- popup menus -----------------------------------------------------
 
     /// Shows `entries` as a popup menu with its top-left corner near the

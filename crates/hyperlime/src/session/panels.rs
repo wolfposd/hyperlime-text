@@ -197,6 +197,41 @@ impl Session {
         doc.sync_highlighter();
     }
 
+    /// Brings the console panel (created on first use, read-only, no gutter)
+    /// up to date with the console log. True if lines were added.
+    pub fn sync_console(&mut self) -> bool {
+        let id = match self.find_output_panel("console") {
+            Some(id) => id,
+            None => {
+                let id = self.create_output_panel("console", true);
+                if let Some(doc) = self.document_mut(id) {
+                    doc.set_read_only(true);
+                    if let Some(vs) = doc.settings().cloned() {
+                        vs.set("gutter", json!(false));
+                        vs.set("line_numbers", json!(false));
+                        vs.set("word_wrap", json!(false));
+                    }
+                    doc.apply_settings();
+                }
+                id
+            }
+        };
+        let (lines, total) = crate::console::since(self.console_synced);
+        self.console_synced = total;
+        for l in &lines {
+            self.append_panel_line(id, l);
+        }
+        if !lines.is_empty()
+            && let Some(doc) = self.document_mut(id)
+        {
+            // The caret at the end: the panel shows the newest lines.
+            let end = doc.view().buffer().len();
+            doc.view_mut()
+                .set_selection(hl_selection::Selection::from_regions([Region::point(end)]));
+        }
+        !lines.is_empty()
+    }
+
     /// Clears the build panel's document and sets its view settings from
     /// the running build system: `result_file_regex` / `result_line_regex` /
     /// `result_base_dir` drive result navigation, and output panels show no

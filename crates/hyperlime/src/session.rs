@@ -257,6 +257,8 @@ pub struct Session {
     /// The output panels by name (`window.create_output_panel`, the build
     /// panel `exec`); see `session/panels.rs`.
     panels: panels::Panels,
+    /// How many console lines the console panel has shown.
+    console_synced: usize,
     build: build::BuildState,
     /// Breakpoints and the debugging session (see `session/debug.rs`).
     debug: debug::Debugger,
@@ -514,6 +516,7 @@ impl Session {
             find_job: None,
             find_target: None,
             panels: panels::Panels::default(),
+            console_synced: 0,
             build: build::BuildState::default(),
             debug: debug::Debugger::default(),
             library,

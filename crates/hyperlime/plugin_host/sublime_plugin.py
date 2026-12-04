@@ -435,6 +435,7 @@ def _ensure_package(pkg, roots, errors):
 
 
 def _import_plugin(modname, errors):
+    _hl_ipc.log("reloading plugin %s" % modname)
     try:
         mod = importlib.import_module(modname)
     except Exception as exc:

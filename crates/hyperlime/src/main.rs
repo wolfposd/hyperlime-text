@@ -9,6 +9,7 @@ mod app;
 mod app_event;
 mod commands;
 mod completion_popup;
+mod console;
 mod context;
 mod default_package;
 mod document;
@@ -79,6 +80,7 @@ fn main() {
 }
 
 fn real_main() -> Result<(), String> {
+    console::mark_start();
     let mut args = std::env::args().skip(1);
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut folders: Vec<PathBuf> = Vec::new();

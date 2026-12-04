@@ -149,6 +149,9 @@ type PanelSig = (Option<DocId>, Option<(u32, u32)>, u32, u64);
 const GROUP_GAP: f32 = 1.0;
 /// How near (logical px) the pointer must be to a splitter to grab it.
 const SPLITTER_GRAB: f32 = 3.0;
+/// Thickness of the line above the output panel (logical px); dragging it
+/// resizes the panel.
+const PANEL_DIVIDER: f32 = 3.0;
 
 /// The node ids of the permanent parts of the window.
 #[derive(Clone, Copy, Debug)]
@@ -167,6 +170,8 @@ struct Nodes {
     output: NodeId,
     /// The embed showing the shown panel's document.
     panel_embed: NodeId,
+    /// The grabbable line on top of the output panel.
+    panel_divider: NodeId,
     status: NodeId,
 }
 
@@ -468,6 +473,11 @@ pub struct Shell {
     seen_group: usize,
     /// A splitter drag: (vertical?, grid line index).
     splitter: Option<(bool, usize)>,
+    /// The output panel's height (logical px) once the user dragged it;
+    /// else 30% of the window.
+    panel_height: Option<f32>,
+    /// The panel divider is being dragged.
+    panel_drag: bool,
     /// The visible lines of the interior splitters.
     dividers: Vec<DividerNode>,
     /// The rectangle (logical px, relative to the area) of each divider.
@@ -535,6 +545,8 @@ pub struct Shell {
     panel_dirty: bool,
     /// Scroll the panel to its caret (new output) until the user scrolls up.
     panel_follow: bool,
+    /// The panel was scrolled to its end: new console lines keep it there.
+    panel_tail: bool,
     /// The last path `sidebar_reveal` was asked for (tests do not spawn the
     /// file manager).
     #[cfg(test)]
@@ -707,6 +719,7 @@ impl Shell {
                 column,
                 "output_panel",
                 LayoutStyle {
+                    axis: Axis::Vertical,
                     width: Length::Fill(1.0),
                     height: Length::Fixed(200.0),
                     clip: true,
@@ -715,6 +728,20 @@ impl Shell {
                 Container,
             )
             .expect("column");
+        // A line between the text view and the panel (themed like the
+        // splitters).
+        let panel_divider = ui
+            .add(
+                output,
+                "splitter_control",
+                LayoutStyle {
+                    width: Length::Fill(1.0),
+                    height: Length::Fixed(PANEL_DIVIDER),
+                    ..LayoutStyle::default()
+                },
+                Splitter,
+            )
+            .expect("output panel");
         // The shown output panel's document, as a real editor view.
         let panel_embed = ui
             .add(
@@ -737,6 +764,7 @@ impl Shell {
             find,
             output,
             panel_embed,
+            panel_divider,
             status,
         };
         let colors = session.doc.colors();
@@ -780,6 +808,8 @@ impl Shell {
             side_dirty: true,
             seen_group: 0,
             splitter: None,
+            panel_height: None,
+            panel_drag: false,
             dividers: Vec::new(),
             divider_rects: Vec::new(),
             tab_drag: None,
@@ -810,6 +840,7 @@ impl Shell {
             panel_sig: None,
             panel_dirty: true,
             panel_follow: true,
+            panel_tail: true,
             vcs_seen: u64::MAX,
             folder_watch: None,
             #[cfg(test)]
@@ -2326,6 +2357,16 @@ impl Shell {
     pub fn tick(&mut self, now: Instant) -> Tick {
         let mut redraw = false;
         let mut next = None;
+        // New console lines while the console is shown.
+        if self.output_panel_visible()
+            && self.active_panel.as_deref() == Some("output.console")
+            && self.session.sync_console()
+        {
+            self.panel_dirty = true;
+            self.panel_follow = self.panel_tail;
+            self.frame = None;
+            redraw = true;
+        }
         if self.message_deadline.is_some_and(|d| now >= d) {
             self.message_deadline = None;
             if let Some(s) = self.ui.widget_mut::<StatusBar>(self.n.status) {
@@ -3157,6 +3198,10 @@ impl Shell {
             self.show_output_panel(name, args);
             return;
         }
+        if panel == "console" {
+            self.show_output_panel("console", args);
+            return;
+        }
         let (mode, incremental) = match panel {
             "find" => (FindMode::Find, false),
             "replace" => (FindMode::Replace, false),
@@ -3224,7 +3269,11 @@ impl Shell {
 
     /// The panel takes about 30% of the window height.
     fn size_output_panel(&mut self) {
-        let h = (self.size_px.1 as f32 / self.scale * 0.3).round().max(80.0);
+        let win = self.size_px.1 as f32 / self.scale;
+        let h = self
+            .panel_height
+            .map_or((win * 0.3).round(), |h| h.min(win * 0.85))
+            .max(80.0);
         if let Some(l) = self.ui.layout_mut(self.n.output) {
             l.height = Length::Fixed(h);
         }
@@ -3244,6 +3293,13 @@ impl Shell {
         let id = match self.session.find_output_panel(name) {
             Some(id) => id,
             None if name == "exec" => self.session.create_output_panel("exec", true),
+            None if name == "console" => {
+                self.session.sync_console();
+                match self.session.find_output_panel("console") {
+                    Some(id) => id,
+                    None => return,
+                }
+            }
             None => {
                 app_event::log(&format!("panel output.{name} is not implemented yet"));
                 return;
@@ -3258,6 +3314,7 @@ impl Shell {
         self.session.set_find_target(Some(id));
         self.panel_dirty = true;
         self.panel_follow = true;
+        self.panel_tail = true;
         self.ui.set_focus(Some(self.n.panel_embed));
         self.frame = None;
     }
@@ -4740,8 +4797,35 @@ impl Shell {
     /// The mouse cursor the splitter under `(x, y)` wants: `Some(true)` for
     /// a column splitter (resize left / right).
     pub fn splitter_cursor(&self, x: f32, y: f32) -> Option<bool> {
+        if self.panel_drag || self.panel_divider_at(x, y) {
+            return Some(false);
+        }
         let hit = self.splitter.or_else(|| self.splitter_at(x, y));
         hit.map(|(vertical, _)| vertical)
+    }
+
+    /// True over the line on top of the shown output panel (a little
+    /// generous so it is easy to grab).
+    fn panel_divider_at(&self, x: f32, y: f32) -> bool {
+        if !self.output_panel_visible() {
+            return false;
+        }
+        let Some(r) = self.ui.rect(self.n.output) else {
+            return false;
+        };
+        let tol = SPLITTER_GRAB * self.scale;
+        x >= r.x && x <= r.right() && y >= r.y - tol && y <= r.y + PANEL_DIVIDER * self.scale + tol
+    }
+
+    /// Drags the panel's top edge to the window point `y`.
+    fn drag_panel_divider(&mut self, y: f32) {
+        let Some(r) = self.ui.rect(self.n.output) else {
+            return;
+        };
+        self.panel_height = Some(((r.bottom() - y) / self.scale).max(80.0));
+        self.size_output_panel();
+        self.panel_dirty = true;
+        self.frame = None;
     }
 
     /// Moves the dragged splitter to the window point.
@@ -4776,6 +4860,16 @@ impl Shell {
         self.update_hover_pending(x, y);
         let hot = self.splitter.or_else(|| self.splitter_at(x, y));
         self.update_divider_state(hot);
+        let over = self.panel_divider_at(x, y);
+        self.ui.set_attr(
+            self.n.panel_divider,
+            "hover",
+            !self.panel_drag && over && hot.is_none(),
+        );
+        if self.panel_drag {
+            self.drag_panel_divider(y);
+            return;
+        }
         if self.splitter.is_some() {
             self.drag_splitter(x, y);
             return;
@@ -4848,6 +4942,11 @@ impl Shell {
         }
         if self.input_outside(pos) {
             self.close_input();
+            return;
+        }
+        if button == MouseButton::Left && self.panel_divider_at(x, y) {
+            self.panel_drag = true;
+            self.ui.set_attr(self.n.panel_divider, "pressed", true);
             return;
         }
         if button == MouseButton::Left
@@ -4933,6 +5032,8 @@ impl Shell {
             self.finish_tab_drag();
             self.tab_drag_abandoned = false;
             self.splitter = None;
+            self.panel_drag = false;
+            self.ui.set_attr(self.n.panel_divider, "pressed", false);
             let hot = self.splitter_at(x, y);
             self.update_divider_state(hot);
             self.end_drag();
@@ -5021,7 +5122,8 @@ impl Shell {
         sc.1 = sc.1.clamp(0.0, max);
         sc.0 = sc.0.max(0.0);
         self.session.set_scroll_of(doc, sc);
-        self.panel_follow = sc.1 >= max - 1.0;
+        self.panel_tail = sc.1 >= max - 1.0;
+        self.panel_follow = self.panel_tail;
         self.panel_dirty = true;
     }
 
@@ -7276,6 +7378,103 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
         f.s.pointer_up(x, r.y + 1.0, MouseButton::Left, Modifiers::NONE);
         f.s.paint();
         assert_eq!(f.s.session.scroll.1, 0.0);
+    }
+
+    #[test]
+    fn the_console_panel_shows_the_log_and_follows_it() {
+        let mut f = fx(&[("a.txt", "x")], false);
+        crate::console::push("startup, version: test");
+        f.run("show_panel", json!({"panel": "console", "toggle": true}));
+        assert!(f.s.output_panel_visible());
+        let id = f.s.session.find_output_panel("console").unwrap();
+        let text = |f: &Fx| {
+            f.s.session
+                .document(id)
+                .unwrap()
+                .view()
+                .buffer()
+                .text()
+                .to_string()
+        };
+        assert!(text(&f).contains("startup, version: test"));
+        // New lines arrive on the next tick.
+        crate::console::push("reloading plugin Default.block");
+        assert!(f.s.tick(Instant::now()).redraw);
+        assert!(text(&f).contains("reloading plugin Default.block"));
+        assert!(!f.s.tick(Instant::now()).redraw, "nothing new, no redraw");
+        // Toggled off again.
+        f.run("show_panel", json!({"panel": "console", "toggle": true}));
+        assert!(!f.s.output_panel_visible());
+    }
+
+    #[test]
+    fn the_panel_divider_is_three_pixels_and_resizes_the_panel() {
+        let mut f = fx(&[("a.txt", "x")], false);
+        f.run("show_panel", json!({"panel": "console"}));
+        f.s.paint();
+        let d = f.s.ui.rect(f.s.n.panel_divider).unwrap();
+        assert_eq!(d.h, 3.0 * f.s.scale);
+        let before = f.s.ui.rect(f.s.n.output).unwrap().h;
+        let (x, y) = (d.x + 100.0, d.y + 1.0);
+        assert_eq!(f.s.splitter_cursor(x, y), Some(false), "row resize cursor");
+        // Drag it up by 100 px: the panel grows by as much.
+        f.s.pointer_down(x, y, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_moved(x, y - 100.0);
+        f.s.pointer_up(x, y - 100.0, MouseButton::Left, Modifiers::NONE);
+        f.s.paint();
+        let after = f.s.ui.rect(f.s.n.output).unwrap().h;
+        assert!((after - before - 100.0).abs() <= 2.0, "{before} -> {after}");
+        // The size sticks when the panel is shown again.
+        f.run("show_panel", json!({"panel": "console", "toggle": true}));
+        f.run("show_panel", json!({"panel": "console"}));
+        f.s.paint();
+        assert_eq!(f.s.ui.rect(f.s.n.output).unwrap().h, after);
+        // Not over the divider: no resize cursor.
+        assert_eq!(f.s.splitter_cursor(x, d.y - 40.0), None);
+    }
+
+    #[test]
+    fn the_view_menu_offers_to_hide_the_console_while_it_is_shown() {
+        fn console_item(f: &mut Fx) -> String {
+            let menus = f.s.main_menu_entries();
+            let view = menus.iter().find(|m| m.caption == "View").unwrap();
+            view.children
+                .iter()
+                .find(|e| e.caption.ends_with("Console"))
+                .unwrap()
+                .caption
+                .clone()
+        }
+        let mut f = fx(&[("a.txt", "x")], false);
+        assert_eq!(console_item(&mut f), "Show Console");
+        f.run("show_panel", json!({"panel": "console", "toggle": true}));
+        assert_eq!(console_item(&mut f), "Hide Console");
+        f.run("show_panel", json!({"panel": "output.exec"}));
+        assert_eq!(console_item(&mut f), "Show Console");
+        f.run("hide_panel", json!({}));
+        assert_eq!(console_item(&mut f), "Show Console");
+    }
+
+    #[test]
+    fn the_console_panel_scrolls() {
+        let mut f = fx(&[("a.txt", "x")], false);
+        for i in 0..3000 {
+            crate::console::push(&format!("console line {i}"));
+        }
+        f.run("show_panel", json!({"panel": "console"}));
+        f.s.paint();
+        let id = f.s.shown_doc().unwrap();
+        let end = f.s.session.scroll_of(id).1;
+        assert!(end > 0.0, "starts at the newest line: {end}");
+        let p = f.s.ui.rect(f.s.n.output).unwrap();
+        f.s.scroll(p.x + 50.0, p.y + 30.0, 0.0, 200.0);
+        f.s.paint();
+        let up = f.s.session.scroll_of(id).1;
+        assert!(up < end, "wheel up scrolls up: {up} < {end}");
+        // A tick without new lines leaves it there.
+        f.s.tick(Instant::now());
+        f.s.paint();
+        assert_eq!(f.s.session.scroll_of(id).1, up);
     }
 
     #[test]

@@ -108,6 +108,12 @@ impl Drop for Slow {
 
 /// Appends a line to the `HL_LOG` destination, if enabled.
 pub fn log(msg: &str) {
+    crate::console::push(msg);
+    log_target(msg);
+}
+
+/// [`log`] without the console: only the `HL_LOG` destination.
+pub fn log_target(msg: &str) {
     match parse_log_target(std::env::var("HL_LOG").ok().as_deref()) {
         LogTarget::Off => {}
         LogTarget::Stderr => eprintln!("hyperlime: {msg}"),

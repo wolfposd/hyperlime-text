@@ -226,6 +226,9 @@ impl crate::plugins::Workspace for AppWorkspace<'_> {
     }
 }
 
+static GPU_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PAINTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Run the editor on `session`; `restore` is the hot exit session of the
 /// last run (its first window is restored into `session`).
 pub fn run(
@@ -236,6 +239,12 @@ pub fn run(
 ) {
     // Before AppKit starts: no password / contact AutoFill in an editor.
     hl_macos::disable_autofill();
+    let ignored = session
+        .settings_store()
+        .load_settings("Preferences")
+        .get("ignored_packages")
+        .map_or_else(|| "[]".to_owned(), |v| v.to_string());
+    crate::console::startup_banner(session.dirs(), &ignored);
     let el = EventLoop::<AppEvent>::with_user_event()
         .build()
         .expect("event loop");
@@ -876,6 +885,13 @@ impl App {
             ..Default::default()
         }))
         .expect("adapter");
+        if !GPU_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let i = adapter.get_info();
+            crate::console::push(&format!(
+                "GPU: {} ({:?}, {:?})",
+                i.name, i.backend, i.device_type
+            ));
+        }
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .expect("device");
@@ -1031,7 +1047,7 @@ impl App {
         let Some(bar) = self.menubar.as_mut() else {
             return;
         };
-        let entries = self.windows[i].shell.session.main_menu_entries();
+        let entries = self.windows[i].shell.main_menu_entries();
         bar.sync(&entries);
     }
 
@@ -1317,6 +1333,7 @@ impl ApplicationHandler<AppEvent> for App {
             let restore = self.restore.take();
             let launch = std::mem::take(&mut self.launch);
             self.open_initial_windows(el, session, restore, &launch);
+            crate::console::push(&format!("startup time: {:.4}", crate::console::elapsed()));
             self.start_plugins();
             for inc in std::mem::take(&mut self.pending_remote) {
                 self.handle_remote(el, inc);
@@ -1369,6 +1386,12 @@ impl ApplicationHandler<AppEvent> for App {
             }
             WindowEvent::RedrawRequested => {
                 self.windows[idx].redraw();
+                if !PAINTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    crate::console::push(&format!(
+                        "first paint time: {:.4}",
+                        crate::console::elapsed()
+                    ));
+                }
                 return;
             }
             _ => {}

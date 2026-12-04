@@ -353,8 +353,11 @@ impl PluginHost {
             .map_err(|e| format!("installing host files: {e}"))?;
         let mut cmd = Command::new(&self.interpreter);
         cmd.arg("-u").arg(dir.join("host.py")).current_dir(&dir);
-        let log: Arc<dyn Fn(&str) + Send + Sync> =
-            Arc::new(|l: &str| app_event::log(&format!("plugin: {l}")));
+        let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|l: &str| {
+            // The console shows plugin output as it is (like Sublime's).
+            crate::console::push(l);
+            app_event::log_target(&format!("plugin: {l}"));
+        });
         let proc = HostProcess::spawn(cmd, self.wake.clone(), log)
             .map_err(|e| format!("starting {}: {e}", self.interpreter))?;
         app_event::log(&format!("plugin host started (pid {})", proc.pid()));
