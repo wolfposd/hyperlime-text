@@ -166,6 +166,8 @@ pub fn ghost_list(
 pub struct Ghost {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    /// Consecutive frames without a surface texture.
+    surface_failures: u32,
     device: wgpu::Device,
     queue: wgpu::Queue,
     ui: UiRenderer,
@@ -237,6 +239,7 @@ impl Ghost {
         Some(Ghost {
             surface,
             config,
+            surface_failures: 0,
             device,
             queue,
             ui,
@@ -302,12 +305,19 @@ impl Ghost {
         let size = (self.config.width, self.config.height);
         let list = ghost_list(&content, size, scale, &mut self.ui);
         self.ui.prepare(&self.device, &self.queue, &list, size);
-        let tex = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            _ => {
-                self.surface.configure(&self.device, &self.config);
-                self.window.request_redraw();
+        let tex = match crate::surface::acquire(
+            &self.surface,
+            &self.device,
+            &self.config,
+            &mut self.surface_failures,
+        ) {
+            crate::surface::Acquired::Frame(t) => t,
+            // The ghost follows the mouse, which redraws it anyway; only a
+            // reconfigured surface is tried again at once.
+            crate::surface::Acquired::Skip { retry } => {
+                if retry.is_some_and(|d| d.is_zero()) {
+                    self.window.request_redraw();
+                }
                 return;
             }
         };

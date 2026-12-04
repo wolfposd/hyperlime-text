@@ -10,6 +10,12 @@
 //! sorted by key like Sublime's `view.set_status`), and the caret *position*
 //! text ([`StatusBar::set_position`], e.g. `"Line 12, Column 5"`).
 //!
+//! The **centre** shows an optional *warning* ([`StatusBar::set_warning`],
+//! e.g. the app's memory warning), bold in the `warning_fg` `extra` colour
+//! (fallback: red). It is centred in the bar and moved, if needed, into the
+//! free space between the left and right items; it is hidden when it does
+//! not fit there.
+//!
 //! The **right side** shows four clickable segments — indentation, line
 //! endings, encoding, syntax — set with [`StatusBar::set_indentation`],
 //! [`StatusBar::set_line_endings`], [`StatusBar::set_encoding`] and
@@ -52,7 +58,7 @@ use serde_json::json;
 
 use crate::event::{Button as MouseButton, Event, Handled};
 use crate::geom::{Point, Rect, Size};
-use crate::paint::DrawCmd;
+use crate::paint::{DrawCmd, TextStyle};
 use crate::tree::{EventCx, LayoutStyle, Length, MeasureCx, NodeId, PaintCx, Ui, Widget};
 use crate::widget_any;
 
@@ -61,6 +67,9 @@ const DEFAULT_SEGMENT_GAP: f32 = 16.0;
 
 /// Alpha of the fallback hover background (the text colour at this alpha).
 const HOVER_BG_ALPHA: u8 = 24;
+
+/// The warning colour when the theme sets no `warning_fg`.
+const WARNING_FG: hl_style::Rgba = hl_style::Rgba::rgb(0xe5, 0x48, 0x4d);
 
 /// A clickable right-side segment of the status bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -155,6 +164,28 @@ struct Placed {
 struct CachedLayout {
     line_h: f32,
     items: Vec<Placed>,
+    /// The warning and its `x` (relative to the content box), if it fits.
+    warning: Option<(String, f32)>,
+}
+
+/// Where a warning `w` px wide goes in a bar `avail_w` px wide: centred,
+/// then moved into the free space between the placed left items and the
+/// placed right segments (keeping `gap` to each). `None` if it does not fit.
+fn place_warning(placed: &[Placed], avail_w: f32, gap: f32, w: f32) -> Option<f32> {
+    let left_end = placed
+        .iter()
+        .filter(|p| p.seg.is_none())
+        .map(|p| p.x + p.w + gap)
+        .fold(0.0, f32::max);
+    let right_start = placed
+        .iter()
+        .filter(|p| p.seg.is_some())
+        .map(|p| p.x - gap)
+        .fold(avail_w, f32::min);
+    if right_start - left_end < w {
+        return None;
+    }
+    Some(((avail_w - w) / 2.0).clamp(left_end, right_start - w))
 }
 
 /// Lay out `items` within `avail_w` px: right segments right-aligned, left
@@ -253,6 +284,7 @@ pub struct StatusBar {
     line_endings: String,
     encoding: String,
     syntax: String,
+    warning: String,
     hover: Option<Segment>,
     pressed: Option<Segment>,
     layout: RefCell<CachedLayout>,
@@ -275,6 +307,7 @@ impl StatusBar {
             line_endings: String::new(),
             encoding: String::new(),
             syntax: String::new(),
+            warning: String::new(),
             hover: None,
             pressed: None,
             layout: RefCell::new(CachedLayout::default()),
@@ -447,6 +480,18 @@ impl StatusBar {
         &self.syntax
     }
 
+    // ---- centre warning ----
+
+    /// Set the warning shown in the centre (in red). Empty hides it.
+    pub fn set_warning(&mut self, text: impl Into<String>) {
+        self.warning = text.into();
+    }
+
+    /// The warning text (empty when none shows).
+    pub fn warning(&self) -> &str {
+        &self.warning
+    }
+
     // ---- geometry ----
 
     /// The right segment under `pos` (physical px), given the node's content
@@ -528,9 +573,20 @@ impl Widget for StatusBar {
         let avail = max.w.max(0.0);
         let line_h = text.measure("Ag", &ts).h;
         let placed = place(items, avail, gap, &mut |t| text.measure(t, &ts).w);
+        let warning = (!self.warning.is_empty())
+            .then(|| {
+                let bold = TextStyle {
+                    bold: true,
+                    ..ts.clone()
+                };
+                let w = text.measure(&self.warning, &bold).w;
+                place_warning(&placed, avail, gap, w).map(|x| (self.warning.clone(), x))
+            })
+            .flatten();
         *self.layout.borrow_mut() = CachedLayout {
             line_h,
             items: placed,
+            warning,
         };
         Size::new(natural.min(avail), line_h)
     }
@@ -558,6 +614,15 @@ impl Widget for StatusBar {
             }
             cx.list
                 .text(Point::new(x, y), item.text.clone(), ts.clone());
+        }
+        if let Some((text, x)) = &layout.warning {
+            let style = TextStyle {
+                color: cx.style.extra_color("warning_fg").unwrap_or(WARNING_FG),
+                bold: true,
+                ..ts.clone()
+            };
+            cx.list
+                .text(Point::new(content.x + x, y), text.clone(), style);
         }
         cx.list.push(DrawCmd::PopClip);
     }
@@ -657,6 +722,46 @@ mod tests {
         one.insert("aa".to_string(), "only".to_string());
         b.set_status_entries(&one);
         assert_eq!(b.statuses().collect::<Vec<_>>(), [("aa", "only")]);
+    }
+
+    fn placed(x: f32, w: f32, right: bool) -> Placed {
+        Placed {
+            text: String::new(),
+            seg: right.then_some(Segment::Syntax),
+            x,
+            w,
+        }
+    }
+
+    #[test]
+    fn the_warning_is_centred_when_there_is_room() {
+        // Left item 0..100, right item 900..1000, warning 200 wide.
+        let items = [placed(0.0, 100.0, false), placed(900.0, 100.0, true)];
+        assert_eq!(place_warning(&items, 1000.0, 10.0, 200.0), Some(400.0));
+        assert_eq!(place_warning(&[], 1000.0, 10.0, 200.0), Some(400.0));
+    }
+
+    #[test]
+    fn the_warning_moves_aside_for_long_left_text_or_hides() {
+        // Left text up to 550: the warning starts after it and the gap.
+        let items = [placed(0.0, 550.0, false), placed(900.0, 100.0, true)];
+        assert_eq!(place_warning(&items, 1000.0, 10.0, 200.0), Some(560.0));
+        // Right segments from 300: it ends before them.
+        let items = [placed(300.0, 700.0, true)];
+        assert_eq!(place_warning(&items, 1000.0, 10.0, 200.0), Some(90.0));
+        // No room between them: hidden.
+        let items = [placed(0.0, 500.0, false), placed(600.0, 400.0, true)];
+        assert_eq!(place_warning(&items, 1000.0, 10.0, 200.0), None);
+    }
+
+    #[test]
+    fn the_warning_is_set_and_cleared() {
+        let mut b = StatusBar::new();
+        assert_eq!(b.warning(), "");
+        b.set_warning("Memory high");
+        assert_eq!(b.warning(), "Memory high");
+        b.set_warning("");
+        assert_eq!(b.warning(), "");
     }
 
     #[test]

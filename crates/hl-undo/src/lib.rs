@@ -144,7 +144,7 @@ pub struct Config {
     /// Longest pause between merged transactions.
     pub coalesce_gap: Duration,
     /// Maximum number of edit transactions kept (oldest dropped); `None` for
-    /// unlimited.
+    /// unlimited, `Some(0)` to keep none (no undo at all).
     pub max_transactions: Option<usize>,
     /// Maximum number of consecutive selection-only entries kept.
     pub max_selection_entries: usize,
@@ -220,6 +220,12 @@ impl UndoHistory {
             broken: false,
             pending: None,
         }
+    }
+
+    /// Sets [`Config::max_transactions`] and drops what is over it now.
+    pub fn set_max_transactions(&mut self, max: Option<usize>) {
+        self.config.max_transactions = max;
+        self.enforce_cap();
     }
 
     /// The current configuration.
@@ -472,7 +478,6 @@ impl UndoHistory {
         let Some(max) = self.config.max_transactions else {
             return;
         };
-        let max = max.max(1);
         while self.transaction_count() > max {
             // Drop the oldest edit and any selection entries before it.
             let upto = self

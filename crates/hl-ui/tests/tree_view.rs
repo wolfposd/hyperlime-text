@@ -510,10 +510,11 @@ fn paint_draws_selection_hover_triangles_and_dims_ignored() {
     tv(&mut ui, t).select(Some(3));
     ui.dispatch(&Event::PointerMove(Point::new(60.0, row_y(1))));
     let cmds = ui.paint().cmds;
+    // Row backgrounds span the tree's width (icons are rects too).
     let rects: Vec<&Rect> = cmds
         .iter()
         .filter_map(|c| match c {
-            DrawCmd::Rect { rect, .. } => Some(rect),
+            DrawCmd::Rect { rect, .. } if rect.w == 200.0 => Some(rect),
             _ => None,
         })
         .collect();
@@ -529,7 +530,7 @@ fn paint_draws_selection_hover_triangles_and_dims_ignored() {
         .paint()
         .cmds
         .iter()
-        .filter(|c| matches!(c, DrawCmd::Rect { .. }))
+        .filter(|c| matches!(c, DrawCmd::Rect { rect, .. } if rect.w == 200.0))
         .count();
     assert_eq!(n, 1);
     // Triangles for folders, dimmed colour for "ignored".
@@ -596,7 +597,7 @@ fn style_extras_control_geometry_and_colours() {
     let row_h = 12.5 + 20.0;
     let cmds = ui.paint().cmds;
     let sel = cmds.iter().find_map(|c| match c {
-        DrawCmd::Rect { rect, color, .. } => Some((*rect, *color)),
+        DrawCmd::Rect { rect, color, .. } if rect.w == 200.0 => Some((*rect, *color)),
         _ => None,
     });
     let (rect, color) = sel.unwrap();
@@ -654,4 +655,261 @@ fn set_roots_keeps_expansion_and_selection_for_surviving_ids() {
     tv(&mut ui, t).set_roots(vec![Entry::folder(99, "new")]);
     assert_eq!(tv(&mut ui, t).selected(), None);
     assert_eq!(ids(&ui, t), [99]);
+}
+
+/// The icon rects painted in the row starting at `y` (narrower than the
+/// tree, inside the row).
+fn icon_rects(cmds: &[DrawCmd], y: f32) -> Vec<Rect> {
+    cmds.iter()
+        .filter_map(|c| match c {
+            DrawCmd::Rect { rect, .. } if rect.w < 50.0 && rect.y >= y && rect.y < y + ROW => {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn rows_show_folder_and_file_icons_before_the_label() {
+    let (mut ui, t) = setup(300.0, sample());
+    tv(&mut ui, t).expand(1);
+    let cmds = ui.paint().cmds;
+    // Row 0: the open folder "proj"; row 1: a folder; then files.
+    let open = icon_rects(&cmds, 0.0);
+    let closed = icon_rects(&cmds, ROW);
+    assert!(!open.is_empty() && !closed.is_empty());
+    assert_ne!(open.len(), closed.len(), "open and closed folders differ");
+    let x_of = |name: &str| {
+        cmds.iter().find_map(|c| match c {
+            DrawCmd::Text { text, origin, .. } if text == name => Some(origin.x),
+            _ => None,
+        })
+    };
+    let file_row = (0..6)
+        .map(|r| r as f32 * ROW)
+        .find(|&y| {
+            cmds.iter().any(|c| {
+                matches!(c, DrawCmd::Text { text, origin, .. }
+                    if text == "a.rs" && (origin.y - y).abs() < ROW)
+            })
+        })
+        .unwrap();
+    let file = icon_rects(&cmds, file_row);
+    assert!(file.len() > closed.len(), "a page with text lines");
+    // Icons sit left of their labels, inside the row.
+    for r in open.iter().chain(&closed).chain(&file) {
+        assert!(r.h <= ROW);
+    }
+    let file_right = file.iter().map(|r| r.x + r.w).fold(0.0, f32::max);
+    assert!(file_right < x_of("a.rs").unwrap(), "icon before the label");
+}
+
+#[test]
+fn icons_can_be_turned_off_by_the_theme() {
+    struct NoIcons;
+    impl StyleResolver for NoIcons {
+        fn resolve(&self, _p: &[ElementRef<'_>]) -> ElementStyle {
+            let mut s = ElementStyle {
+                fg: Some(Rgba::WHITE),
+                ..ElementStyle::default()
+            };
+            s.extra.insert("icons".into(), json!(false));
+            s
+        }
+    }
+    let mut ui = Ui::new("window", Container);
+    let root = ui.root();
+    let t = ui
+        .add(
+            root,
+            "sidebar_tree",
+            LayoutStyle {
+                width: Length::Fixed(200.0),
+                height: Length::Fixed(200.0),
+                clip: true,
+                ..LayoutStyle::default()
+            },
+            TreeView::new(),
+        )
+        .unwrap();
+    tv(&mut ui, t).set_roots(sample());
+    tv(&mut ui, t).expand(1);
+    ui.set_viewport(Size::new(400.0, 400.0), 1.0, 10.0);
+    let mut text = MonoMeasure;
+    ui.layout(&mut LayoutEnv {
+        styles: &NoIcons,
+        text: &mut text,
+    });
+    let n = ui
+        .paint()
+        .cmds
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::Rect { .. }))
+        .count();
+    assert_eq!(n, 0, "no selection, no hover, no icons");
+}
+
+#[test]
+fn a_header_with_icon_class_none_has_no_icon() {
+    let roots = vec![
+        Entry::folder(1, "OPEN FILES")
+            .with_icon_class("none")
+            .with_children(vec![]),
+        Entry::folder(2, "proj").with_children(vec![]),
+    ];
+    let (mut ui, _t) = setup(300.0, roots);
+    let cmds = ui.paint().cmds;
+    assert!(icon_rects(&cmds, 0.0).is_empty(), "header: no icon");
+    assert!(!icon_rects(&cmds, ROW).is_empty(), "folder: icon");
+    let x_of = |name: &str| {
+        cmds.iter().find_map(|c| match c {
+            DrawCmd::Text { text, origin, .. } if text == name => Some(origin.x),
+            _ => None,
+        })
+    };
+    assert!(
+        x_of("OPEN FILES").unwrap() < x_of("proj").unwrap(),
+        "no gap for an icon"
+    );
+}
+
+fn many(n: u64) -> Vec<Entry> {
+    vec![
+        Entry::folder(1, "proj").with_children(
+            (0..n)
+                .map(|i| Entry::file(100 + i, format!("file_{i}.rs")))
+                .collect(),
+        ),
+    ]
+}
+
+fn scroll(ui: &mut Ui, dx: f32, dy: f32) {
+    ui.dispatch(&Event::Scroll {
+        pos: Point::new(50.0, 50.0),
+        delta: Point::new(dx, dy),
+    });
+}
+
+/// Thumb rects in a 200×100 tree: rounded, 7 px thick, 2 px from the
+/// right or bottom edge.
+fn thumbs(cmds: &[DrawCmd]) -> Vec<Rect> {
+    cmds.iter()
+        .filter_map(|c| match c {
+            DrawCmd::Rect { rect, radius, .. }
+                if *radius > 0.0
+                    && ((rect.w == 7.0 && rect.x == 191.0)
+                        || (rect.h == 7.0 && rect.y == 91.0)) =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn scroll_bars_show_while_scrolling_then_fade() {
+    let (mut ui, t) = setup(100.0, many(50));
+    tv(&mut ui, t).expand(1);
+    relayout(&mut ui);
+    assert_eq!(tv(&mut ui, t).scrollbar_alpha(), 0, "hidden until used");
+    assert!(thumbs(&ui.paint().cmds).is_empty());
+    scroll(&mut ui, 0.0, 40.0);
+    let tree = ui.widget::<TreeView>(t).unwrap();
+    assert_eq!(tree.scroll_offset(), 40.0);
+    assert_eq!(tree.scrollbar_alpha(), scrollbar::ALPHA);
+    let v = thumbs(&ui.paint().cmds);
+    assert_eq!(v.len(), 1, "only the vertical bar: {v:?}");
+    assert!(v[0].x + v[0].w <= 200.0 && v[0].h < 100.0, "{v:?}");
+    // The app's timer fades it out like the editor's.
+    let tree = ui.widget::<TreeView>(t).unwrap();
+    let now = std::time::Instant::now();
+    let (_, next) = tree.tick_scrollbars(now);
+    assert!(next.is_some());
+    let end = now + scrollbar::HOLD + scrollbar::FADE;
+    assert_eq!(tree.tick_scrollbars(end), (true, None));
+    assert_eq!(tree.scrollbar_alpha(), 0);
+    assert!(thumbs(&ui.paint().cmds).is_empty());
+}
+
+#[test]
+fn long_names_scroll_sideways_with_a_horizontal_bar() {
+    let long = "a_really_long_file_name_that_does_not_fit_the_sidebar.rs";
+    let roots = vec![Entry::folder(1, "proj").with_children(vec![Entry::file(2, long)])];
+    let (mut ui, t) = setup(100.0, roots);
+    tv(&mut ui, t).expand(1);
+    relayout(&mut ui);
+    let w = ui.widget::<TreeView>(t).unwrap().content_width();
+    assert!(w > 200.0, "{w}");
+    let x_of = |cmds: &[DrawCmd]| {
+        cmds.iter().find_map(|c| match c {
+            DrawCmd::Text { text, origin, .. } if text == long => Some(origin.x),
+            _ => None,
+        })
+    };
+    let x0 = x_of(&ui.paint().cmds).unwrap();
+    scroll(&mut ui, 1e6, 0.0);
+    let tree = ui.widget::<TreeView>(t).unwrap();
+    assert_eq!(
+        tree.scroll_offset_x(),
+        w - 200.0,
+        "clamped to the widest row"
+    );
+    let cmds = ui.paint().cmds;
+    assert_eq!(x_of(&cmds).unwrap(), x0 - (w - 200.0));
+    let h = thumbs(&cmds);
+    assert_eq!(h.len(), 1, "only the horizontal bar: {h:?}");
+    assert!(h[0].y + h[0].h <= 100.0 && h[0].w < 200.0);
+    assert!(
+        (h[0].x + h[0].w - 200.0).abs() < 1.0,
+        "thumb at the right end: {h:?}"
+    );
+}
+
+#[test]
+fn expanding_a_folder_measures_the_new_rows() {
+    let long = "a_really_long_file_name_that_does_not_fit_the_sidebar.rs";
+    let roots = vec![Entry::folder(1, "proj").with_children(vec![Entry::file(2, long)])];
+    let (mut ui, t) = setup(100.0, roots);
+    let narrow = ui.widget::<TreeView>(t).unwrap().content_width();
+    click(&mut ui, 20.0, 5.0, 1, MouseButton::Left);
+    assert!(ui.needs_layout(), "rows changed");
+    relayout(&mut ui);
+    assert!(ui.widget::<TreeView>(t).unwrap().content_width() > narrow);
+}
+
+#[test]
+fn dragging_the_thumb_scrolls_and_does_not_select() {
+    let (mut ui, t) = setup(100.0, many(50));
+    tv(&mut ui, t).expand(1);
+    relayout(&mut ui);
+    tv(&mut ui, t).select(None);
+    let down = Point::new(196.0, 5.0);
+    ui.dispatch(&Event::PointerMove(down));
+    assert_eq!(
+        ui.widget::<TreeView>(t).unwrap().scrollbar_alpha(),
+        scrollbar::ALPHA,
+        "shows under the pointer"
+    );
+    ui.dispatch(&Event::PointerDown {
+        pos: down,
+        button: MouseButton::Left,
+        clicks: 1,
+        mods: Mods::default(),
+    });
+    ui.dispatch(&Event::PointerMove(Point::new(196.0, 500.0)));
+    let tree = ui.widget::<TreeView>(t).unwrap();
+    assert_eq!(
+        tree.scroll_offset(),
+        tree.content_height() - 100.0,
+        "at the end"
+    );
+    assert_eq!(tree.selected(), None, "no row picked");
+    ui.dispatch(&Event::PointerUp {
+        pos: Point::new(196.0, 500.0),
+        button: MouseButton::Left,
+        mods: Mods::default(),
+    });
+    assert!(ui.take_actions().is_empty());
 }

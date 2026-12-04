@@ -8,7 +8,6 @@ use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event_loop::ActiveEventLoop;
 
 use super::{App, WindowState};
-use crate::app_event;
 use crate::hot_exit::SessionFile;
 use crate::session::Session;
 use crate::startup::{self, Launch};
@@ -91,9 +90,7 @@ impl App {
             return;
         }
         let file = self.snapshot_all();
-        if self.autosave.save_if_changed(&file, now) {
-            app_event::log("session saved");
-        }
+        self.autosave.save_if_changed(&file, now);
     }
 
     /// Opens the windows of the last session and then what the command line

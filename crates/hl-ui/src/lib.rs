@@ -32,6 +32,7 @@
 pub mod event;
 pub mod geom;
 pub mod paint;
+pub mod scrollbar;
 pub mod style;
 pub mod tree;
 pub mod widgets;

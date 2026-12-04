@@ -404,13 +404,18 @@ pub fn horizontal_scroll_for_caret(
 /// Clamp horizontal scroll so the widest visible line can just reach the
 /// right edge.
 pub fn clamp_scroll_x(frame: &TextViewFrame, sx: f32, metrics: &mut dyn Metrics) -> f32 {
+    sx.clamp(0.0, max_scroll_x(frame, metrics))
+}
+
+/// The largest horizontal scroll: the widest visible line just reaches the
+/// right edge.
+pub fn max_scroll_x(frame: &TextViewFrame, metrics: &mut dyn Metrics) -> f32 {
     let mut widest = 0.0f32;
     for l in &frame.lines {
         let end = metrics.x_for_col(frame, l, usize::MAX) + frame.scroll_px.0;
         widest = widest.max(end);
     }
-    let max = (widest - (frame.size_px.0 as f32 - RIGHT_MARGIN * frame.scale_factor)).max(0.0);
-    sx.clamp(0.0, max)
+    (widest - (frame.size_px.0 as f32 - RIGHT_MARGIN * frame.scale_factor)).max(0.0)
 }
 
 /// Lines searched above and below the visible ones for match outlines, so
@@ -780,6 +785,7 @@ pub fn build_frame(
         fold_hover: false,
         minimap: None,
         scrollbar: None,
+        hscrollbar: None,
     };
     if vp.fold_buttons {
         apply_fold_buttons(view, &mut frame, vp.fold_hover);

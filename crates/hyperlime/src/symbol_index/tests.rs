@@ -362,3 +362,34 @@ fn single_paths_follow_the_scan_filter() {
     assert!(!f.lists(&root, &root.join("logo.png")), "binary pattern");
     assert!(!f.lists(&root, Path::new("/elsewhere/a.rs")));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_cache_inside_the_watched_folder_does_not_feed_itself() {
+    // The data folder opened as a project: the cache is written into a
+    // watched folder. Its own writes must not be indexed and must not
+    // trigger new writes (that loop kept a CPU core 20-30% busy at idle).
+    let (t, root) = project(&[("src/lib.rs", LIB_RS)]);
+    // Reached through a symlink, as `/tmp/...` is on macOS (`/tmp` ->
+    // `/private/tmp`): the watcher reports the real path.
+    let alias = t.path().join("alias");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    let cache = cache_file_for(&alias.join("Cache"), std::slice::from_ref(&root));
+    let mut ix = SymbolIndex::new(Syntaxes::with_defaults(), None);
+    ix.configure(config(&root, Some(cache.clone())));
+    assert!(ix.wait_idle(WAIT));
+    assert!(eventually(|| cache.exists()), "cache written");
+    // Let the watcher's events for that write arrive and be handled.
+    std::thread::sleep(CHANGE_DEBOUNCE * 5);
+    let stamp = || std::fs::metadata(&cache).unwrap().modified().unwrap();
+    let before = stamp();
+    std::thread::sleep(CHANGE_DEBOUNCE * 10);
+    assert_eq!(stamp(), before, "the cache is not rewritten at idle");
+    assert_eq!(ix.file_count(), 1, "only src/lib.rs, not the cache");
+    // Real edits next to it still count.
+    std::fs::write(root.join("src/lib.rs"), "fn still_seen() {}\n").unwrap();
+    assert!(eventually(|| ix
+        .lookup("still_seen", Which::Definitions)
+        .len()
+        == 1));
+}

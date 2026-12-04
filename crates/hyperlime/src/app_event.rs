@@ -22,10 +22,13 @@ pub enum AppEvent {
     /// The command line of another process (`subl`-style, see
     /// [`crate::instance`]).
     Remote(crate::instance::Incoming),
-    /// An update check finished (`manual`: asked for from the menu).
+    /// The memory warning for the status bar changed (see
+    /// [`crate::mem_limit`]).
+    MemoryWarning,
     /// The Package Control download finished (the saved package, or why
     /// not).
     PackageControlInstalled(Result<PathBuf, String>),
+    /// An update check finished (`manual`: asked for from the menu).
     UpdateChecked {
         outcome: crate::update::Outcome,
         manual: bool,
@@ -101,7 +104,9 @@ impl Drop for Slow {
                 }
                 w.truncate(cut);
             }
-            log(&format!("slow: {} ms in {w}", took.as_millis()));
+            // Not the console: a slow frame would log a line, the console
+            // would redraw for it, and that frame would be slow again.
+            log_target(&format!("slow: {} ms in {w}", took.as_millis()));
         }
     }
 }

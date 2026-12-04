@@ -59,6 +59,7 @@ use crate::keymap::{self, press_from_event};
 use crate::menus::MenuBar;
 use crate::session::{AppRequest, Session};
 use crate::shell::Shell;
+use crate::surface;
 use crate::tab_drag::{self, Outcome, WinGeom};
 
 mod persist;
@@ -96,6 +97,10 @@ struct WindowState {
     mouse_pos: (f32, f32),
     last_title: String,
     cursor: CursorIcon,
+    /// Consecutive frames without a surface texture (see [`surface`]).
+    surface_failures: u32,
+    /// When to try drawing again after a frame without a surface texture.
+    retry_redraw: Option<Instant>,
 }
 
 /// Two distinct elements of a slice, mutably.
@@ -251,6 +256,10 @@ pub fn run(
     el.set_control_flow(ControlFlow::Wait);
     let proxy = el.create_proxy();
     watch_settings(&session, &proxy);
+    let memory_proxy = el.create_proxy();
+    crate::mem_limit::set_waker(move || {
+        let _ = memory_proxy.send_event(AppEvent::MemoryWarning);
+    });
     // Must be registered before the loop starts: the launch-time open event
     // arrives early.
     let open_proxy = el.create_proxy();
@@ -410,6 +419,7 @@ impl WindowState {
     }
 
     fn redraw(&mut self) {
+        self.retry_redraw = None;
         let title = self.shell.title();
         let colors = self.shell.session.doc.colors();
         let g = &mut self.gfx;
@@ -417,6 +427,23 @@ impl WindowState {
             g.window.set_title(&title);
             self.last_title = title;
         }
+        // The texture first: without one, the frame is not built at all.
+        let acquired = {
+            let _s = app_event::Slow::start(|| "redraw: acquire surface texture".to_owned());
+            surface::acquire(&g.surface, &g.device, &g.config, &mut self.surface_failures)
+        };
+        let tex = match acquired {
+            surface::Acquired::Frame(t) => t,
+            surface::Acquired::Skip { retry } => {
+                match retry {
+                    Some(d) if d.is_zero() => g.window.request_redraw(),
+                    Some(d) => self.retry_redraw = Some(Instant::now() + d),
+                    // Occluded: `WindowEvent::Occluded(false)` redraws.
+                    None => {}
+                }
+                return;
+            }
+        };
         let list = {
             let _s = app_event::Slow::start(|| "redraw: paint (frame building)".to_owned());
             self.shell.paint()
@@ -436,17 +463,6 @@ impl WindowState {
         }
         let embeds: Vec<NodeId> = frames.iter().map(|(n, _)| *n).collect();
         let clear = g.editor.borrow().clear_color(&colors);
-        let _s = app_event::Slow::start(|| "redraw: acquire surface texture".to_owned());
-        let tex = match g.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            _ => {
-                g.surface.configure(&g.device, &g.config);
-                g.window.request_redraw();
-                return;
-            }
-        };
-        drop(_s);
         let view = tex.texture.create_view(&Default::default());
         let mut enc = g.device.create_command_encoder(&Default::default());
         {
@@ -930,6 +946,8 @@ impl App {
             mouse_pos: (0.0, 0.0),
             last_title: String::new(),
             cursor: CursorIcon::Default,
+            surface_failures: 0,
+            retry_redraw: None,
         };
         ws.request_redraw();
         self.windows.push(ws);
@@ -1275,6 +1293,12 @@ impl ApplicationHandler<AppEvent> for App {
                     self.windows[i].request_redraw();
                 }
             }
+            AppEvent::MemoryWarning => {
+                for w in &mut self.windows {
+                    w.shell.invalidate();
+                    w.request_redraw();
+                }
+            }
             AppEvent::SettingsChanged => {
                 for w in &mut self.windows {
                     if w.shell.reload_settings() {
@@ -1303,10 +1327,17 @@ impl ApplicationHandler<AppEvent> for App {
         let mut next: Option<Instant> = None;
         for w in &mut self.windows {
             let t = w.shell.tick(now);
-            if t.redraw {
+            // A frame that got no surface texture is tried again.
+            let retry = w.retry_redraw.filter(|&at| at > now);
+            if t.redraw || (w.retry_redraw.is_some() && retry.is_none()) {
+                w.retry_redraw = None;
                 w.request_redraw();
             }
-            next = match (next, t.next) {
+            let t_next = match (t.next, retry) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            next = match (next, t_next) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
@@ -1403,6 +1434,9 @@ impl ApplicationHandler<AppEvent> for App {
                 self.autosave.mark_changed(Instant::now());
             }
             WindowEvent::Moved(_) => self.autosave.mark_changed(Instant::now()),
+            // Frames are skipped while the window cannot be seen (see
+            // `surface`); show the current state once it can.
+            WindowEvent::Occluded(false) => w.request_redraw(),
             WindowEvent::ScaleFactorChanged { .. } => {
                 let size = w.gfx.window.inner_size();
                 w.resize(size);

@@ -539,6 +539,20 @@ fn memory_cap_drops_oldest() {
 }
 
 #[test]
+fn a_cap_of_zero_keeps_nothing() {
+    let mut d = Doc::new();
+    d.edit("a", 0, 0, "1", 1);
+    d.h.set_max_transactions(Some(0));
+    assert_eq!(d.h.transaction_count(), 0);
+    for i in 0..1000 {
+        d.edit("b", i + 1, 0, "2", i + 2);
+    }
+    assert_eq!(d.h.transaction_count(), 0);
+    assert!(!d.h.can_undo());
+    assert_eq!(d.s().len(), 1001);
+}
+
+#[test]
 fn memory_cap_dirty_tracking() {
     let mut d = Doc::new();
     d.h.config_mut().max_transactions = Some(2);

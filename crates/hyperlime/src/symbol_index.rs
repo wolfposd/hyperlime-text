@@ -276,6 +276,24 @@ impl Config {
     fn signature(&self) -> String {
         format!("{self:?}")
     }
+
+    /// The index's own folder (where the cache file goes), as given and
+    /// with symlinks resolved: the watcher reports real paths, and the data
+    /// folder may be reached through a link (`/tmp` -> `/private/tmp` on
+    /// macOS). Created if missing, so it can be resolved.
+    fn own_dirs(&self) -> Vec<PathBuf> {
+        let Some(dir) = self.cache_file.as_deref().and_then(Path::parent) else {
+            return Vec::new();
+        };
+        let _ = std::fs::create_dir_all(dir);
+        let mut dirs = vec![dir.to_path_buf()];
+        if let Ok(real) = std::fs::canonicalize(dir)
+            && real != dir
+        {
+            dirs.push(real);
+        }
+        dirs
+    }
 }
 
 /// The cache file for `roots` under `cache_dir`: one per folder set.
@@ -357,6 +375,7 @@ impl SymbolIndex {
             config: None,
             dirty: false,
             queue: Vec::new(),
+            own_dirs: Vec::new(),
         };
         let spawned = std::thread::Builder::new()
             .name("hl-symbol-index".into())
@@ -487,6 +506,8 @@ struct Worker {
     dirty: bool,
     /// Messages taken from the channel during a scan, handled next.
     queue: Vec<Msg>,
+    /// The cache folder ([`Config::own_dirs`]): never indexed.
+    own_dirs: Vec<PathBuf>,
 }
 
 impl Worker {
@@ -579,6 +600,9 @@ impl Worker {
         };
         let mut rescan = false;
         for p in paths {
+            if self.is_own(&p) {
+                continue;
+            }
             let Some(i) = cfg.roots.iter().position(|r| p.starts_with(r)) else {
                 continue;
             };
@@ -646,6 +670,7 @@ impl Worker {
                     self.change_deadline = None;
                     self.watch(&c.roots);
                 }
+                self.own_dirs = c.own_dirs();
                 self.config = Some(c);
                 self.scan();
             }
@@ -663,12 +688,20 @@ impl Worker {
             Msg::Changed(_) | Msg::Shutdown => {}
             Msg::Saved(p) => {
                 let Some(cfg) = &self.config else { return };
-                if !cfg.roots.iter().any(|r| p.starts_with(r)) {
+                if !cfg.roots.iter().any(|r| p.starts_with(r)) || self.is_own(&p) {
                     return;
                 }
                 self.update(&p);
             }
         }
+    }
+
+    /// True for the index's own files (the cache folder and the temporary
+    /// files written there). They are never indexed: with the cache inside
+    /// a watched folder (the data folder opened as a project), each cache
+    /// write would be indexed and make the next one, forever.
+    fn is_own(&self, path: &Path) -> bool {
+        self.own_dirs.iter().any(|d| path.starts_with(d))
     }
 
     /// True when `Configure` or `Shutdown` is waiting: the scan in
@@ -692,6 +725,7 @@ impl Worker {
             let left = MAX_FILES.saturating_sub(files.len());
             files.extend(list_files(std::slice::from_ref(root), left, &cfg.filter(i)));
         }
+        files.retain(|p| !self.is_own(p));
         let mut seen: HashSet<PathBuf> = HashSet::with_capacity(files.len());
         // First the cheap part: which files changed.
         let mut todo: Vec<(PathBuf, (u128, u64))> = Vec::new();

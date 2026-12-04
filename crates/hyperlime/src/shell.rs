@@ -426,6 +426,9 @@ struct EditorInput {
     minimap_drag: bool,
     /// Dragging the scroll bar's thumb, grabbed this far below its top.
     scrollbar_grab: Option<f32>,
+    /// Dragging the horizontal scroll bar's thumb, grabbed this far right
+    /// of its left edge.
+    hscrollbar_grab: Option<f32>,
 }
 
 /// The window shell. See the [module docs](self).
@@ -543,7 +546,9 @@ pub struct Shell {
     panel_sig: Option<PanelSig>,
     /// The panel frame must be rebuilt.
     panel_dirty: bool,
-    /// Scroll the panel to its caret (new output) until the user scrolls up.
+    /// Scroll the panel to its end (new output) until the user scrolls up.
+    /// Not to its caret: a caret the user put on an earlier line must not
+    /// pull the view back there.
     panel_follow: bool,
     /// The panel was scrolled to its end: new console lines keep it there.
     panel_tail: bool,
@@ -795,6 +800,7 @@ impl Shell {
                 last_ime: None,
                 minimap_drag: false,
                 scrollbar_grab: None,
+                hscrollbar_grab: None,
             },
             frame: None,
             follow: true,
@@ -1278,11 +1284,15 @@ impl Shell {
                 scale: self.scale,
             }),
         );
-        let follow = std::mem::take(&mut self.panel_follow);
+        if std::mem::take(&mut self.panel_follow) {
+            // To the end; the layout clamps it to the last line.
+            let (x, _) = self.session.scroll_of(doc);
+            self.session.set_scroll_of(doc, (x, 1e12));
+        }
         let mut m = metrics.borrow_mut();
         self.panel_frame = self
             .session
-            .layout_doc(doc, size, self.scale, follow, &mut *m);
+            .layout_doc(doc, size, self.scale, false, &mut *m);
         drop(m);
         self.panel_sig = Some(key);
         self.panel_dirty = false;
@@ -1352,7 +1362,7 @@ impl Shell {
 
     /// How visible the scroll bars are at `now` (0 hidden, 1 shown).
     fn scrollbar_visibility(&self, now: Instant) -> f32 {
-        if self.ed.scrollbar_grab.is_some() {
+        if self.ed.scrollbar_grab.is_some() || self.ed.hscrollbar_grab.is_some() {
             return 1.0;
         }
         let Some(at) = self.scrollbar_active else {
@@ -1377,6 +1387,9 @@ impl Shell {
             .chain(self.panel_frame.iter_mut());
         for f in frames {
             if let Some(sb) = &mut f.scrollbar {
+                sb.color = sb.color.with_alpha(a);
+            }
+            if let Some(sb) = &mut f.hscrollbar {
                 sb.color = sb.color.with_alpha(a);
             }
         }
@@ -2149,6 +2162,12 @@ impl Shell {
                 || s.syntax() != info.syntax
                 || s.status_entries() != &info.statuses
         });
+        let warning = crate::mem_limit::warning().unwrap_or_default();
+        if let Some(s) = self.ui.widget_mut::<StatusBar>(self.n.status)
+            && s.warning() != warning
+        {
+            s.set_warning(warning);
+        }
         if stale && let Some(s) = self.ui.widget_mut::<StatusBar>(self.n.status) {
             s.set_position(info.position);
             s.set_indentation(info.indentation);
@@ -2383,6 +2402,14 @@ impl Shell {
             // Appearing under the pointer needs a redraw too.
             redraw |= self.scrollbar_visibility(now) < 1.0;
             self.scrollbar_active = Some(now);
+        }
+        // The sidebar tree fades its own bars.
+        if let Some(t) = self.ui.widget::<TreeView>(self.n.tree) {
+            let (r, n) = t.tick_scrollbars(now);
+            redraw |= r;
+            if let Some(n) = n {
+                next = Some(next.map_or(n, |m: Instant| m.min(n)));
+            }
         }
         if let Some(at) = self.scrollbar_active {
             let fade_from = at + SCROLLBAR_HOLD;
@@ -2791,6 +2818,7 @@ impl Shell {
         let mut roots = vec![
             Entry::folder(OPEN_FILES, "OPEN FILES")
                 .with_attr("open_files")
+                .with_icon_class("none")
                 .with_children(self.open_file_entries()),
         ];
         let mut root_ids = vec![OPEN_FILES];
@@ -4888,6 +4916,10 @@ impl Shell {
             let (_, ly) = self.local((x, y));
             self.scrollbar_scroll(ly, grab);
         }
+        if let Some(grab) = self.ed.hscrollbar_grab {
+            let (lx, _) = self.local((x, y));
+            self.hscrollbar_scroll(lx, grab);
+        }
         if self.ed.drag.is_some() {
             self.mouse_drag();
         }
@@ -4909,7 +4941,8 @@ impl Shell {
             return false;
         }
         let (lx, ly) = self.local((x, y));
-        self.session.doc.scrollbar_hit(lx, ly).is_some()
+        let d = &self.session.doc;
+        d.scrollbar_hit(lx, ly).is_some() || d.hscrollbar_hit(lx, ly).is_some()
     }
 
     pub fn over_editor(&self, x: f32, y: f32) -> bool {
@@ -4996,6 +5029,9 @@ impl Shell {
             if let Some(grab) = self.session.doc.scrollbar_hit(lx, ly) {
                 self.ed.scrollbar_grab = Some(grab);
                 self.scrollbar_scroll(ly, grab);
+            } else if let Some(grab) = self.session.doc.hscrollbar_hit(lx, ly) {
+                self.ed.hscrollbar_grab = Some(grab);
+                self.hscrollbar_scroll(lx, grab);
             } else if self.minimap_left().is_some_and(|l| lx >= l) {
                 self.ed.minimap_drag = true;
                 self.minimap_scroll(ly);
@@ -5047,7 +5083,8 @@ impl Shell {
         self.ed.drag = None;
         self.ed.drag_panel = false;
         self.ed.minimap_drag = false;
-        if self.ed.scrollbar_grab.take().is_some() {
+        let h = self.ed.hscrollbar_grab.take().is_some();
+        if self.ed.scrollbar_grab.take().is_some() || h {
             // The fade starts when the drag ends.
             self.touch_scrollbars();
         }
@@ -5074,7 +5111,7 @@ impl Shell {
             self.session.scroll_group(g, dx, dy);
             self.frame = None;
             self.side_dirty = true;
-            if dy != 0.0 {
+            if dx != 0.0 || dy != 0.0 {
                 self.touch_scrollbars();
             }
         }
@@ -5267,6 +5304,17 @@ impl Shell {
         if let Some(top) = self.session.doc.scrollbar_target(y, grab) {
             let s = &mut self.session;
             s.doc.scroll_to_visible(top, lh, &mut s.scroll);
+            self.frame = None;
+        }
+    }
+
+    /// Scroll the editor sideways so the horizontal scroll bar's thumb,
+    /// grabbed `grab` right of its left edge, is at editor-local `x`.
+    fn hscrollbar_scroll(&mut self, x: f32, grab: f32) {
+        self.touch_scrollbars();
+        self.ensure_frame();
+        if let Some(sx) = self.session.doc.hscrollbar_target(x, grab) {
+            self.session.scroll.0 = sx;
             self.frame = None;
         }
     }
@@ -5532,8 +5580,16 @@ impl Shell {
         }
     }
 
-    /// `(dx, dy)`: how far the pointer is outside the text area.
+    /// `(dx, dy)`: how far the pointer is outside the text area being
+    /// drag-selected in (the output panel's, for a drag that started there).
     fn pointer_overshoot(&mut self) -> (f32, f32) {
+        if self.ed.drag_panel {
+            let Some(r) = self.panel_embed_rect() else {
+                return (0.0, 0.0);
+            };
+            let (x, y) = self.panel_local(self.ed.mouse_pos);
+            return (overshoot(x, 0.0, r.w), overshoot(y, 0.0, r.h));
+        }
         let gutter = self.gutter_width();
         let (w, h) = self.editor_size();
         let (x, y) = self.local(self.ed.mouse_pos);
@@ -5552,6 +5608,12 @@ impl Shell {
             autoscroll_delta(dy, self.scale, dt),
         );
         if sx == 0.0 && sy == 0.0 {
+            return;
+        }
+        if self.ed.drag_panel {
+            // The panel scrolls, not the editor above it.
+            self.scroll_panel(-sx, -sy);
+            self.panel_mouse_drag();
             return;
         }
         self.session.scroll.0 += sx;
@@ -5727,12 +5789,13 @@ impl Shell {
     }
 }
 
-/// How long the scroll bars stay fully shown after use.
-const SCROLLBAR_HOLD: Duration = Duration::from_millis(1000);
+/// How long the scroll bars stay fully shown after use (the sidebar's
+/// bars use the same timing).
+const SCROLLBAR_HOLD: Duration = hl_ui::scrollbar::HOLD;
 /// How long they take to fade out.
-const SCROLLBAR_FADE: Duration = Duration::from_millis(300);
+const SCROLLBAR_FADE: Duration = hl_ui::scrollbar::FADE;
 /// Redraw interval while fading.
-const FADE_STEP: Duration = Duration::from_millis(16);
+const FADE_STEP: Duration = hl_ui::scrollbar::FADE_STEP;
 
 /// What [`Shell::tick`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5754,8 +5817,8 @@ mod tests {
     /// Fixed-pitch metrics: 8 px per column after a 40 px gutter, 20 px lines.
     struct Fake;
     impl Metrics for Fake {
-        fn x_for_col(&mut self, f: &TextViewFrame, _l: &FrameLine, col: usize) -> f32 {
-            40.0 + col as f32 * 8.0 - f.scroll_px.0
+        fn x_for_col(&mut self, f: &TextViewFrame, l: &FrameLine, col: usize) -> f32 {
+            40.0 + col.min(l.text.chars().count()) as f32 * 8.0 - f.scroll_px.0
         }
         fn gutter_width_px(&mut self, _f: &TextViewFrame) -> f32 {
             40.0
@@ -7344,6 +7407,32 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
     }
 
     #[test]
+    fn a_long_line_gets_a_horizontal_scrollbar_that_drags() {
+        let mut f = fx(&[("a.txt", "short\n"), ("b.txt", "x")], false);
+        f.s.paint();
+        assert!(f.s.editor_frame().unwrap().1.hscrollbar.is_none(), "fits");
+        let text = format!("{}\nshort\n", "word ".repeat(400));
+        let mut f = fx(&[("a.txt", &text), ("b.txt", "x")], false);
+        f.s.paint();
+        let r = f.s.editor_rect().unwrap();
+        let sb = f.s.editor_frame().unwrap().1.hscrollbar.expect("bar");
+        assert!(sb.y + sb.height <= r.h && sb.y > r.h - 20.0, "{sb:?} {r:?}");
+        let (left, w) = sb.thumb;
+        assert!(w < r.w / 2.0, "{sb:?}");
+        // Drag the thumb to the right end: the line's end comes into view.
+        let y = r.y + sb.y + sb.height / 2.0;
+        f.s.pointer_down(r.x + left + w / 2.0, y, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_moved(r.x + r.w + 100.0, y);
+        f.s.pointer_up(r.x + r.w + 100.0, y, MouseButton::Left, Modifiers::NONE);
+        f.s.paint();
+        assert!(f.s.session.scroll.0 > 1000.0, "{:?}", f.s.session.scroll);
+        assert_eq!(f.s.session.doc.caret(), (0, 0), "the caret stays");
+        let sb = f.s.editor_frame().unwrap().1.hscrollbar.unwrap();
+        assert!(sb.thumb.0 > left, "{sb:?}");
+        assert!(sb.color.a > 0, "shown after the drag");
+    }
+
+    #[test]
     fn scrollbar_shows_and_drags() {
         let mut f = fx(&[("a.txt", "short\n"), ("b.txt", "x")], false);
         f.s.paint();
@@ -7382,6 +7471,7 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
 
     #[test]
     fn the_console_panel_shows_the_log_and_follows_it() {
+        let _lock = crate::console::test_lock();
         let mut f = fx(&[("a.txt", "x")], false);
         crate::console::push("startup, version: test");
         f.run("show_panel", json!({"panel": "console", "toggle": true}));
@@ -7456,7 +7546,45 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
     }
 
     #[test]
+    fn the_console_panel_stays_as_small_as_the_log() {
+        let _lock = crate::console::test_lock();
+        let mut f = fx(&[("a.txt", "x")], false);
+        f.run("show_panel", json!({"panel": "console"}));
+        for i in 0..crate::console::MAX_LINES + 500 {
+            crate::console::push(&format!("flood {i}"));
+        }
+        let started = Instant::now();
+        assert!(f.s.tick(Instant::now()).redraw);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "one batched edit"
+        );
+        let id = f.s.session.find_output_panel("console").unwrap();
+        let lines =
+            f.s.session
+                .document(id)
+                .unwrap()
+                .view()
+                .buffer()
+                .line_count();
+        assert!(lines <= crate::console::MAX_LINES + 1, "{lines}");
+        let text =
+            f.s.session
+                .document(id)
+                .unwrap()
+                .view()
+                .buffer()
+                .text()
+                .to_string();
+        assert!(text.contains(&format!("flood {}", crate::console::MAX_LINES + 499)));
+        // Neither the lines nor the trimmed-off text stay in the undo history.
+        let history = f.s.session.document(id).unwrap().view().history();
+        assert_eq!(history.transaction_count(), 0);
+    }
+
+    #[test]
     fn the_console_panel_scrolls() {
+        let _lock = crate::console::test_lock();
         let mut f = fx(&[("a.txt", "x")], false);
         for i in 0..3000 {
             crate::console::push(&format!("console line {i}"));
@@ -7475,6 +7603,100 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
         f.s.tick(Instant::now());
         f.s.paint();
         assert_eq!(f.s.session.scroll_of(id).1, up);
+    }
+
+    #[test]
+    fn scrolling_the_console_does_not_jump_back_to_its_caret() {
+        let _lock = crate::console::test_lock();
+        let mut f = fx(&[("a.txt", "x")], false);
+        for i in 0..300 {
+            crate::console::push(&format!("console line {i}"));
+        }
+        f.run("show_panel", json!({"panel": "console"}));
+        f.s.paint();
+        let id = f.s.shown_doc().unwrap();
+        let end = f.s.session.scroll_of(id).1;
+        let p = f.s.ui.rect(f.s.n.output).unwrap();
+        // Scroll to the top and put the caret in the first visible row.
+        f.s.scroll(p.x + 50.0, p.y + 30.0, 0.0, 1e6);
+        f.s.paint();
+        assert_eq!(f.s.session.scroll_of(id).1, 0.0);
+        f.s.pointer_down(p.x + 60.0, p.y + 15.0, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_up(p.x + 60.0, p.y + 15.0, MouseButton::Left, Modifiers::NONE);
+        f.s.paint();
+        let caret = f.s.session.document(id).unwrap().caret();
+        assert!(caret.0 < 5, "{caret:?}");
+        // Scrolling down a bit, then all the way: no jump back to the caret.
+        for dy in [-100.0, -1e6] {
+            f.s.scroll(p.x + 50.0, p.y + 30.0, 0.0, dy);
+            f.s.paint();
+            f.s.tick(Instant::now());
+            f.s.paint();
+            let y = f.s.session.scroll_of(id).1;
+            assert!(y >= 100.0 - 1.0, "scrolled by {dy}: at {y}");
+        }
+        let at = f.s.session.scroll_of(id).1;
+        // Other tests may log meanwhile: the end can only grow.
+        assert!(at >= end - 1.0, "at the end: {at} vs {end}");
+        // New lines while at the end keep it at the (new) end.
+        crate::console::push("one more line");
+        f.s.tick(Instant::now());
+        f.s.paint();
+        assert!(f.s.session.scroll_of(id).1 > end, "follows the new line");
+        assert_eq!(
+            f.s.session.document(id).unwrap().caret(),
+            caret,
+            "caret stays"
+        );
+    }
+
+    #[test]
+    fn drag_selecting_in_the_console_autoscrolls_it_not_the_editor() {
+        let _lock = crate::console::test_lock();
+        let text: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        let mut f = fx(&[("a.txt", &text)], false);
+        for i in 0..300 {
+            crate::console::push(&format!("console line {i}"));
+        }
+        f.run("show_panel", json!({"panel": "console"}));
+        f.s.paint();
+        let id = f.s.shown_doc().unwrap();
+        let p = f.s.ui.rect(f.s.n.panel_embed).unwrap();
+        f.s.scroll(p.x + 50.0, p.y + 30.0, 0.0, 1e6);
+        f.s.paint();
+        assert_eq!(f.s.session.scroll_of(id).1, 0.0, "console at the top");
+        assert_eq!(f.s.session.scroll.1, 0.0, "editor at the top");
+        // Press on a console row, then drag below the console and hold.
+        f.s.pointer_down(p.x + 40.0, p.y + 10.0, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_moved(p.x + 40.0, p.y + p.h + 40.0);
+        let t0 = Instant::now();
+        for i in 1..=20 {
+            f.s.tick(t0 + AUTOSCROLL_TICK * i);
+            f.s.paint();
+        }
+        assert_eq!(f.s.session.scroll.1, 0.0, "the editor does not move");
+        assert!(f.s.session.scroll_of(id).1 > 0.0, "the console scrolls");
+        let sel =
+            f.s.session
+                .document(id)
+                .unwrap()
+                .view()
+                .selection()
+                .iter()
+                .next()
+                .unwrap();
+        assert!(sel.b > sel.a + 100, "the selection grows with it: {sel:?}");
+        f.s.pointer_up(
+            p.x + 40.0,
+            p.y + p.h + 40.0,
+            MouseButton::Left,
+            Modifiers::NONE,
+        );
+        assert_eq!(
+            f.s.session.doc.caret(),
+            (0, 0),
+            "editor selection untouched"
+        );
     }
 
     #[test]

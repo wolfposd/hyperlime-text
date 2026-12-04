@@ -36,7 +36,10 @@ impl Session {
         if let Some(e) = self.panels.get(name) {
             return e.id;
         }
-        let doc = self.new_scratch_doc(name, "");
+        let mut doc = self.new_scratch_doc(name, "");
+        // Output panels are written by code, often a line at a time (the
+        // console, build output); undo steps for that would only pile up.
+        doc.view_mut().set_undo_limit(Some(0));
         let id = self.add_hidden_doc(doc);
         self.panels
             .insert(name.to_owned(), PanelEntry { id, unlisted });
@@ -218,18 +221,33 @@ impl Session {
         };
         let (lines, total) = crate::console::since(self.console_synced);
         self.console_synced = total;
-        for l in &lines {
-            self.append_panel_line(id, l);
+        if lines.is_empty() {
+            return false;
         }
-        if !lines.is_empty()
-            && let Some(doc) = self.document_mut(id)
-        {
-            // The caret at the end: the panel shows the newest lines.
-            let end = doc.view().buffer().len();
-            doc.view_mut()
-                .set_selection(hl_selection::Selection::from_regions([Region::point(end)]));
+        let Some(doc) = self.document_mut(id) else {
+            return false;
+        };
+        // One edit for all new lines (not one per line), then trim the top
+        // so the panel never holds more than the log does.
+        let mut text = lines.join("\n");
+        text.push('\n');
+        let len = doc.view().buffer().len();
+        doc.view_mut().begin_edit("console");
+        doc.view_mut().edit_replace(Region::new(len, len), &text);
+        let count = doc.view().buffer().line_count();
+        if count > crate::console::MAX_LINES + 1 {
+            let cut = doc
+                .view()
+                .buffer()
+                .line_region(count - 1 - crate::console::MAX_LINES)
+                .a;
+            doc.view_mut().edit_replace(Region::new(0, cut), "");
         }
-        !lines.is_empty()
+        doc.view_mut().end_edit();
+        doc.sync_highlighter();
+        // The caret stays where the user put it: the shell keeps the view at
+        // the end while it is there (see `Shell::panel_follow`).
+        true
     }
 
     /// Clears the build panel's document and sets its view settings from

@@ -222,6 +222,11 @@ pub struct Document {
     minimap_layout: Option<minimap::Layout>,
     /// The last frame's scroll bar (for clicks and drags), if shown.
     scrollbar: Option<Scrollbar>,
+    /// The text area's horizontal extent in the last layout: `(left,
+    /// right, max scroll x)` (`None`: word wrap, nothing to scroll).
+    hspan: Option<(f32, f32, f32)>,
+    /// The last frame's horizontal scroll bar and scroll, if shown.
+    hscrollbar: Option<(hl_ui::scrollbar::Bar, f32)>,
     /// `view.set_status` entries, shown in the status bar sorted by key.
     plugin_statuses: BTreeMap<String, String>,
     /// `view.add_regions` sets by key, mapped forward lazily.
@@ -352,6 +357,8 @@ impl Document {
             minimap_override: None,
             minimap_layout: None,
             scrollbar: None,
+            hspan: None,
+            hscrollbar: None,
             plugin_statuses: BTreeMap::new(),
             plugin_regions: BTreeMap::new(),
             plugin_phantoms: BTreeMap::new(),
@@ -1074,6 +1081,7 @@ impl Document {
             self.minimap_layout = None;
         }
         self.attach_scrollbar(&mut f, colors, scale_factor);
+        self.attach_hscrollbar(&mut f, colors, scale_factor, area != size_px);
         f
     }
 
@@ -1121,6 +1129,51 @@ impl Document {
             color: colors.foreground.with_alpha(SCROLLBAR_ALPHA),
         });
         self.scrollbar = Some(sb);
+    }
+
+    /// Adds the horizontal overlay scroll bar (bottom of the text area)
+    /// when a visible line is wider than the view. `minimap`: the text area
+    /// ends at the minimap (no corner shared with the vertical bar).
+    fn attach_hscrollbar(
+        &mut self,
+        f: &mut TextViewFrame,
+        colors: &ViewColors,
+        scale: f32,
+        minimap: bool,
+    ) {
+        use hl_ui::scrollbar::Bar;
+        let bar = self.hspan.and_then(|(left, right, max_x)| {
+            let view = hl_ui::Rect::new(left, 0.0, (right - left).max(0.0), f.size_px.1 as f32);
+            let gap = if self.scrollbar.is_some() && !minimap {
+                Bar::thickness(scale)
+            } else {
+                0.0
+            };
+            Bar::new(false, view, view.w + max_x, gap, scale)
+        });
+        self.hscrollbar = bar.map(|b| (b, f.scroll_px.0));
+        f.hscrollbar = bar.map(|b| {
+            let t = b.thumb(f.scroll_px.0);
+            hl_render::HScrollbarFrame {
+                y: t.y,
+                height: t.h,
+                thumb: (t.x, t.w),
+                color: colors.foreground.with_alpha(SCROLLBAR_ALPHA),
+            }
+        });
+    }
+
+    /// What view `(x, y)` hits on the last frame's horizontal scroll bar:
+    /// `Some(grab)` with the grab offset into the thumb, `None` off it.
+    pub fn hscrollbar_hit(&self, x: f32, y: f32) -> Option<f32> {
+        let (b, sx) = self.hscrollbar?;
+        b.hit(x, y).then(|| b.grab(sx, x))
+    }
+
+    /// The horizontal scroll for the thumb dragged to view `x` with grab
+    /// offset `grab`.
+    pub fn hscrollbar_target(&self, x: f32, grab: f32) -> Option<f32> {
+        self.hscrollbar.map(|(b, _)| b.offset_for(x, grab))
     }
 
     /// What view `(x, y)` hits on the last frame's scroll bar: `Some(grab)`
@@ -1210,6 +1263,7 @@ impl Document {
     ) -> TextViewFrame {
         let lh = frame::line_height(font, scale_factor);
         let h = size_px.1 as f32;
+        self.hspan = None;
         self.view.settings_mut().viewport_lines = ((h / lh).floor() as usize).max(1);
         // Phantom space reserved below lines, rendered at the text width.
         let mut extras = self.compute_phantom_extras(size_px.0 as f32, font, scale_factor);
@@ -1273,6 +1327,10 @@ impl Document {
         if sx != scroll.0 {
             scroll.0 = sx;
             f.scroll_px.0 = sx;
+        }
+        let max_x = frame::max_scroll_x(&f, metrics);
+        if max_x > 0.0 {
+            self.hspan = Some((metrics.gutter_width_px(&f), f.size_px.0 as f32, max_x));
         }
         self.apply_line_highlight(&mut f);
         f
@@ -2272,7 +2330,7 @@ mod tests {
 }
 
 /// The scroll bar thumb's opacity when fully shown.
-pub const SCROLLBAR_ALPHA: u8 = 0x55;
+pub const SCROLLBAR_ALPHA: u8 = hl_ui::scrollbar::ALPHA;
 
 /// The geometry of an overlay scroll bar (physical px, view coordinates).
 #[derive(Clone, Copy, Debug, PartialEq)]

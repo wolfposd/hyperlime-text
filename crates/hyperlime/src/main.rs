@@ -29,6 +29,7 @@ mod input_panel;
 mod instance;
 mod keymap;
 mod language;
+mod mem_limit;
 mod menu_model;
 mod menus;
 mod minimap;
@@ -46,6 +47,7 @@ mod sidebar_ops;
 mod snapshot;
 mod spell;
 mod startup;
+mod surface;
 mod symbol_index;
 mod tab_drag;
 mod theme;
@@ -68,6 +70,8 @@ With an instance running, the arguments go to it (like `subl`).
   -b, --background   do not bring the window to the front
   --project FILE     open a .sublime-project file
   --command 'CMD'    run a command, e.g. --command 'goto_line {\"line\": 3}'
+  --max-memory SIZE  abort if the app uses more than SIZE (e.g. 8G, or off);
+                     default HL_MAX_MEMORY, else half the RAM
   -                  read stdin into a new tab
   --version, --help
        hyperlime --snapshot OUT.png [--size WxH] [--scale N] [--folder DIR] [--commands JSON] [--settings JSON] [--type TEXT] [FILE...]";
@@ -96,6 +100,7 @@ fn real_main() -> Result<(), String> {
     let mut headless_edit = None;
     let mut req = instance::Request::default();
     let mut new_instance = false;
+    let mut max_memory = None;
     let cwd = std::env::current_dir().unwrap_or_default();
     while let Some(a) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("{name} needs a value"));
@@ -121,6 +126,11 @@ fn real_main() -> Result<(), String> {
             // Accepted for `subl` compatibility.
             "-s" | "--stay" | "--launch-or-new-window" => {}
             "--command" => req.command = Some(value("--command")?),
+            "--max-memory" => {
+                let v = value("--max-memory")?;
+                mem_limit::parse_cap(&v)?;
+                max_memory = Some(v);
+            }
             // Hidden: start an app even when one is running (also what
             // `--wait` starts when none is).
             "--new-instance" => new_instance = true,
@@ -197,8 +207,11 @@ fn real_main() -> Result<(), String> {
             // Waiting needs this process free: start the app beside it.
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let mut cmd = std::process::Command::new(exe);
-            cmd.arg("--new-instance")
-                .env_remove(LAUNCHER_ENV)
+            cmd.arg("--new-instance");
+            if let Some(max) = &max_memory {
+                cmd.arg("--max-memory").arg(max);
+            }
+            cmd.env_remove(LAUNCHER_ENV)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
@@ -215,6 +228,10 @@ fn real_main() -> Result<(), String> {
                 _ => Ok(()),
             };
         }
+    }
+    // This process is the app from here on: the cap applies to it.
+    if let Some(max) = mem_limit::resolve(max_memory.as_deref())? {
+        mem_limit::start(max);
     }
     let launch = startup::Launch::classify(&paths, &folders, &projects);
     // The last session always comes back (hot exit); the arguments are

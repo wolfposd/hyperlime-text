@@ -23,8 +23,8 @@ mod ui_rects;
 pub mod wrap;
 
 pub use frame::{
-    Decoration, DiffMark, FoldButton, FontConfig, FrameLine, GutterIcon, MinimapFrame, MinimapRow,
-    RegionDraw, ScrollbarFrame, TextViewFrame,
+    Decoration, DiffMark, FoldButton, FontConfig, FrameLine, GutterIcon, HScrollbarFrame,
+    MinimapFrame, MinimapRow, RegionDraw, ScrollbarFrame, TextViewFrame,
 };
 pub use renderer::{CacheStats, FOLD_COLUMN, TextViewRenderer};
 pub use ui::{LoadedTexture, TextureLoader, UiRenderer, set_embed_viewport};

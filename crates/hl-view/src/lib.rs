@@ -428,6 +428,12 @@ impl View {
         &self.history
     }
 
+    /// Caps the undo history at `max` edit steps (`None`: unlimited,
+    /// `Some(0)`: no undo), dropping the oldest steps now.
+    pub fn set_undo_limit(&mut self, max: Option<usize>) {
+        self.history.set_max_transactions(max);
+    }
+
     /// The view settings.
     pub fn settings(&self) -> &ViewSettings {
         &self.settings

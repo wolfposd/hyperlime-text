@@ -265,6 +265,23 @@ pub struct TextViewFrame {
     /// An overlay scroll bar at the right edge (over the minimap), or `None`
     /// when everything fits.
     pub scrollbar: Option<ScrollbarFrame>,
+    /// An overlay scroll bar at the bottom edge of the text area, or `None`
+    /// when every visible line fits.
+    pub hscrollbar: Option<HScrollbarFrame>,
+}
+
+/// A horizontal overlay scroll bar's thumb. Physical pixels, view
+/// coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HScrollbarFrame {
+    /// Top edge of the thumb.
+    pub y: f32,
+    /// Height of the thumb.
+    pub height: f32,
+    /// `(left, width)` of the thumb.
+    pub thumb: (f32, f32),
+    /// Fill of the thumb.
+    pub color: hl_style::Rgba,
 }
 
 /// An overlay scroll bar's thumb. Physical pixels, view coordinates.
@@ -362,6 +379,7 @@ mod tests {
             fold_hover: false,
             minimap: None,
             scrollbar: None,
+            hscrollbar: None,
         };
         let lh = TextViewRenderer::line_height_px(&font, 1.0);
         assert_eq!(f.row_tops(), vec![0.0, lh, 2.0 * lh]);

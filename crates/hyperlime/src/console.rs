@@ -11,7 +11,7 @@ use std::time::Instant;
 use crate::paths::DataDirs;
 
 /// Lines kept; older ones are dropped.
-const MAX_LINES: usize = 20_000;
+pub const MAX_LINES: usize = 20_000;
 
 struct Log {
     lines: Vec<String>,
@@ -59,6 +59,14 @@ pub fn since(seen: usize) -> (Vec<String>, usize) {
     (log.lines[from.min(log.lines.len())..].to_vec(), total)
 }
 
+/// Serializes tests that push to the console or check that nothing new
+/// arrived: the log is process-wide and tests run in parallel.
+#[cfg(test)]
+pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The first lines of a Sublime console: version, paths, settings.
 pub fn startup_banner(dirs: &DataDirs, ignored_packages: &str) {
     let exe = std::env::current_exe()
@@ -87,6 +95,7 @@ mod tests {
 
     #[test]
     fn lines_are_read_once_and_in_order() {
+        let _lock = test_lock();
         let (_, mark) = since(usize::MAX / 2);
         let (_, base) = since(0);
         assert!(base >= mark.min(base));
@@ -101,6 +110,7 @@ mod tests {
 
     #[test]
     fn the_banner_names_the_paths() {
+        let _lock = test_lock();
         let (_, before) = since(0);
         startup_banner(&DataDirs::at("/x/y"), "[]");
         let (lines, _) = since(before);

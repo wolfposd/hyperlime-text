@@ -21,10 +21,22 @@
 //! string or an `[r, g, b, a]` array). Without them they are derived from
 //! `fg`. Other `extra` keys (logical px): `row_padding` (a number, or
 //! `[h, v]`; vertical padding above and below the text, default 4) and
-//! `indent` (per nesting level, default 12). Rows are as tall as the UI
+//! `indent` (per nesting level, default 12). Every row shows an icon before
+//! its label: a folder (closed or open) or a document, drawn in `icon_fg`
+//! (default: `fg` at reduced opacity); `icons: false` hides them, and an
+//! entry with the icon class `"none"` (a section header) has none. Rows are as tall as the UI
 //! font's text height plus the vertical padding, so the text height is taken
 //! from the measure pass; before the first layout a `1.25 × font size`
 //! estimate is used.
+//!
+//! # Scrolling
+//!
+//! The tree scrolls both ways (wheel or trackpad, or by dragging a thumb).
+//! Overlay scroll bars (see [`crate::scrollbar`]) show at the right and
+//! bottom edges while scrolling or while the pointer is over one, then fade
+//! out; the app drives the fade with [`TreeView::tick_scrollbars`]. Their
+//! colour is `scrollbar_fg` (default `fg`). The content width is the widest
+//! visible row, measured in the measure pass.
 //!
 //! # Actions
 //!
@@ -36,6 +48,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use hl_style::Rgba;
 use serde_json::{Value, json};
@@ -43,6 +56,7 @@ use serde_json::{Value, json};
 use crate::event::{Button as MouseButton, Event, Handled, KeyCode};
 use crate::geom::{Point, Rect, Size};
 use crate::paint::DrawCmd;
+use crate::scrollbar::{self, Bar, Fade};
 use crate::style::ElementStyle;
 use crate::tree::{EventCx, MeasureCx, PaintCx, Widget};
 use crate::widget_any;
@@ -178,6 +192,8 @@ struct Metrics {
     indent: f32,
     tri_w: f32,
     pad_x: f32,
+    /// Icon box width (0 without icons).
+    icon_w: f32,
 }
 
 impl Metrics {
@@ -189,12 +205,60 @@ impl Metrics {
         }
         .unwrap_or(4.0) as f32;
         let indent = style.extra_f32("indent").unwrap_or(12.0);
+        let icons = style.extra.get("icons").and_then(Value::as_bool) != Some(false);
         Self {
             row_h: text_h + 2.0 * pad_v * scale,
             indent: indent * scale,
             tri_w: text_h,
             pad_x: 4.0 * scale,
+            icon_w: if icons { (text_h * 0.8).round() } else { 0.0 },
         }
+    }
+
+    /// Left edge of the label, relative to the row's indented start
+    /// (`icon`: whether this row shows one).
+    fn label_x(&self, icon: bool) -> f32 {
+        let icon = if icon && self.icon_w > 0.0 {
+            self.icon_w + self.pad_x * 1.5
+        } else {
+            0.0
+        };
+        self.tri_w + self.pad_x + icon
+    }
+}
+
+/// The rectangles of an entry's icon in an `s`×`s` box at `at`: each with
+/// its opacity (a share of the icon colour's) and corner radius.
+///
+/// - Folder: a tab and a body; open, the body is lighter with a front
+///   flap.
+/// - File: a page with three text lines.
+fn icon_shapes(kind: EntryKind, open: bool, at: Point, s: f32) -> Vec<(Rect, f32, f32)> {
+    let r = |x: f32, y: f32, w: f32, h: f32| {
+        Rect::new(
+            (at.x + x * s).round(),
+            (at.y + y * s).round(),
+            (w * s).round().max(1.0),
+            (h * s).round().max(1.0),
+        )
+    };
+    let corner = (s * 0.12).max(1.0);
+    match kind {
+        EntryKind::Folder if open => vec![
+            (r(0.0, 0.12, 0.42, 0.2), 0.4, corner),
+            (r(0.0, 0.22, 1.0, 0.7), 0.4, corner),
+            (r(0.12, 0.5, 0.88, 0.42), 1.0, corner),
+        ],
+        EntryKind::Folder => vec![
+            (r(0.0, 0.12, 0.42, 0.2), 1.0, corner),
+            (r(0.0, 0.22, 1.0, 0.7), 1.0, corner),
+        ],
+        EntryKind::File => vec![
+            (r(0.14, 0.0, 0.72, 1.0), 0.5, corner),
+            (r(0.26, 0.28, 0.48, 0.08), 1.0, 0.0),
+            (r(0.26, 0.48, 0.48, 0.08), 1.0, 0.0),
+            (r(0.26, 0.68, 0.34, 0.08), 1.0, 0.0),
+        ],
     }
 }
 
@@ -224,10 +288,27 @@ pub struct TreeView {
     visible: Vec<(u64, usize)>,
     scroll: Cell<f32>,
     viewport_h: Cell<f32>,
+    /// Horizontal scroll offset in physical px.
+    scroll_x: Cell<f32>,
+    viewport_w: Cell<f32>,
+    /// Width of the widest visible row (from the measure pass).
+    content_w: f32,
+    /// Measured label widths, for the text size in `widths_px`.
+    widths: HashMap<String, f32>,
+    widths_px: f32,
+    /// Bumped whenever the visible rows change.
+    rows_gen: u64,
     text_h: Cell<f32>,
     metrics: Cell<Metrics>,
     pending_reveal: Cell<Option<u64>>,
     hover_row: Option<usize>,
+    /// The scroll bars' fade, and their opacity as of the last tick.
+    fade: Cell<Fade>,
+    bar_alpha: Cell<u8>,
+    /// The pointer is over a scroll bar (it stays shown).
+    over_bar: Cell<bool>,
+    /// A thumb being dragged: vertical or not, and the grab offset into it.
+    drag: Option<(bool, f32)>,
 }
 
 impl Default for TreeView {
@@ -247,15 +328,26 @@ impl TreeView {
             visible: Vec::new(),
             scroll: Cell::new(0.0),
             viewport_h: Cell::new(0.0),
+            scroll_x: Cell::new(0.0),
+            viewport_w: Cell::new(0.0),
+            content_w: 0.0,
+            widths: HashMap::new(),
+            widths_px: 0.0,
+            rows_gen: 0,
             text_h: Cell::new(0.0),
             metrics: Cell::new(Metrics {
                 row_h: 20.0,
                 indent: 12.0,
                 tri_w: 12.0,
                 pad_x: 4.0,
+                icon_w: 0.0,
             }),
             pending_reveal: Cell::new(None),
             hover_row: None,
+            fade: Cell::new(Fade::default()),
+            bar_alpha: Cell::new(0),
+            over_bar: Cell::new(false),
+            drag: None,
         }
     }
 
@@ -407,6 +499,7 @@ impl TreeView {
         }
         // Row indices shifted; the next pointer move recomputes hover.
         self.hover_row = None;
+        self.rows_gen += 1;
     }
 
     /// The stored entry with `id`.
@@ -519,6 +612,91 @@ impl TreeView {
     /// Set the scroll offset (clamped to the content).
     pub fn set_scroll_offset(&mut self, y: f32) {
         self.scroll.set(y.clamp(0.0, self.max_scroll()));
+    }
+
+    /// Width of the widest visible row in physical px (as of the last
+    /// layout).
+    pub fn content_width(&self) -> f32 {
+        self.content_w
+    }
+
+    fn max_scroll_x(&self) -> f32 {
+        (self.content_w - self.viewport_w.get()).max(0.0)
+    }
+
+    /// Current horizontal scroll offset in physical px, clamped.
+    pub fn scroll_offset_x(&self) -> f32 {
+        self.scroll_x.get().clamp(0.0, self.max_scroll_x())
+    }
+
+    /// Set the horizontal scroll offset (clamped to the content).
+    pub fn set_scroll_offset_x(&mut self, x: f32) {
+        self.scroll_x.set(x.clamp(0.0, self.max_scroll_x()));
+    }
+
+    // ---- scroll bars ----
+
+    /// The vertical and horizontal scroll bars for the content rect
+    /// `content`, where the content does not fit.
+    fn bars(&self, content: Rect, scale: f32) -> (Option<Bar>, Option<Bar>) {
+        let (ch, cw) = (self.content_height(), self.content_w);
+        let has_v = ch - content.h > 0.5;
+        let has_h = cw - content.w > 0.5;
+        let gap = |other: bool| if other { Bar::thickness(scale) } else { 0.0 };
+        (
+            Bar::new(true, content, ch, gap(has_h), scale),
+            Bar::new(false, content, cw, gap(has_v), scale),
+        )
+    }
+
+    /// The bar under `p`, if any.
+    fn bar_at(&self, p: Point, content: Rect, scale: f32) -> Option<Bar> {
+        let (v, h) = self.bars(content, scale);
+        [v, h].into_iter().flatten().find(|b| b.hit(p.x, p.y))
+    }
+
+    fn offset_of(&self, vertical: bool) -> f32 {
+        if vertical {
+            self.scroll_offset()
+        } else {
+            self.scroll_offset_x()
+        }
+    }
+
+    /// Show the scroll bars from `now`.
+    fn touch_bars(&self, now: Instant) {
+        let mut f = self.fade.get();
+        f.touch(now);
+        self.fade.set(f);
+        self.bar_alpha.set(f.alpha(now));
+    }
+
+    fn hold_bars(&self, on: bool, now: Instant) {
+        let mut f = self.fade.get();
+        f.hold(on, now);
+        self.fade.set(f);
+        self.bar_alpha.set(f.alpha(now));
+    }
+
+    /// The scroll bars' opacity in the next paint (0: hidden).
+    pub fn scrollbar_alpha(&self) -> u8 {
+        self.bar_alpha.get()
+    }
+
+    /// Advances the scroll bars' fade to `now`: whether the tree needs a
+    /// repaint, and when to call again (`None`: nothing pending). Call it
+    /// from the app's timer, like the editor's own bars.
+    pub fn tick_scrollbars(&self, now: Instant) -> (bool, Option<Instant>) {
+        if self.over_bar.get() {
+            let shown = self.bar_alpha.get() == scrollbar::ALPHA;
+            self.touch_bars(now);
+            return (!shown, Some(now + scrollbar::HOLD));
+        }
+        let mut f = self.fade.get();
+        let (redraw, next) = f.tick(now);
+        self.fade.set(f);
+        self.bar_alpha.set(f.alpha(now));
+        (redraw, next)
     }
 
     fn apply_pending_scroll(&self) {
@@ -665,7 +843,36 @@ impl Widget for TreeView {
         let st = cx.text_style();
         let h = cx.text.measure("Ag", &st).h;
         self.text_h.set(h);
-        self.metrics.set(Metrics::new(cx.style, cx.scale, h));
+        let m = Metrics::new(cx.style, cx.scale, h);
+        self.metrics.set(m);
+        // The widest visible row, with label widths cached per text size.
+        if self.widths_px != st.size_px || self.widths.len() > 200_000 {
+            self.widths.clear();
+            self.widths_px = st.size_px;
+        }
+        let mut widest = 0.0f32;
+        for &(id, depth) in &self.visible {
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            let e = &node.entry;
+            let w = match self.widths.get(&e.label) {
+                Some(&w) => w,
+                None => {
+                    let w = cx.text.measure(&e.label, &st).w;
+                    self.widths.insert(e.label.clone(), w);
+                    w
+                }
+            };
+            let icon = e.icon_class.as_deref() != Some("none");
+            let badge = if vcs_badge(e).is_some() { h } else { 0.0 };
+            widest = widest.max(depth as f32 * m.indent + m.label_x(icon) + w + badge);
+        }
+        self.content_w = if widest > 0.0 {
+            widest + m.pad_x * 2.0
+        } else {
+            0.0
+        };
         // The tree fills its container; it has no intrinsic size.
         Size::default()
     }
@@ -679,6 +886,7 @@ impl Widget for TreeView {
         let m = Metrics::new(cx.style, cx.scale, text_h);
         self.metrics.set(m);
         self.viewport_h.set(cx.content.h);
+        self.viewport_w.set(cx.content.w);
         self.apply_pending_scroll();
         let fg = cx.style.fg.unwrap_or(Rgba::WHITE);
         let sel_bg = extra_color(cx.style, "selected_bg")
@@ -687,6 +895,7 @@ impl Widget for TreeView {
         let content = cx.content;
         cx.list.push(DrawCmd::PushClip(content));
         let scroll = self.scroll_offset();
+        let sx = self.scroll_offset_x();
         for row in self.visible_range(content.h) {
             let (id, depth) = self.visible[row];
             let Some(node) = self.nodes.get(&id) else {
@@ -703,14 +912,31 @@ impl Widget for TreeView {
             if node.entry.has_attr("ignored") || node.entry.has_attr("vcs_ignored") {
                 ts.color = ts.color.with_alpha(ts.color.a / 2);
             }
-            let x0 = content.x + depth as f32 * m.indent;
+            let x0 = content.x + depth as f32 * m.indent - sx;
             let ty = y + (m.row_h - text_h) / 2.0;
             if node.entry.kind == EntryKind::Folder {
                 let glyph = if self.is_expanded(id) { "▾" } else { "▸" };
                 cx.list.text(Point::new(x0, ty), glyph, ts.clone());
             }
+            let icon = node.entry.icon_class.as_deref() != Some("none");
+            if icon && m.icon_w > 0.0 {
+                let icon_fg = extra_color(cx.style, "icon_fg")
+                    .unwrap_or_else(|| ts.color.with_alpha((u16::from(ts.color.a) * 3 / 5) as u8));
+                let at = Point::new(
+                    x0 + m.tri_w + m.pad_x,
+                    y + ((m.row_h - m.icon_w) / 2.0).round(),
+                );
+                let open = node.entry.kind == EntryKind::Folder && self.is_expanded(id);
+                for (rect, alpha, radius) in icon_shapes(node.entry.kind, open, at, m.icon_w) {
+                    cx.list.push(DrawCmd::Rect {
+                        rect,
+                        color: icon_fg.with_alpha((f32::from(icon_fg.a) * alpha) as u8),
+                        radius,
+                    });
+                }
+            }
             cx.list.text(
-                Point::new(x0 + m.tri_w + m.pad_x, ty),
+                Point::new(x0 + m.label_x(icon), ty),
                 &node.entry.label,
                 ts.clone(),
             );
@@ -739,14 +965,63 @@ impl Widget for TreeView {
                 }
             }
         }
+        let alpha = self.bar_alpha.get();
+        if alpha > 0 {
+            let color = extra_color(cx.style, "scrollbar_fg")
+                .unwrap_or(fg)
+                .with_alpha(alpha);
+            let (v, h) = self.bars(content, cx.scale);
+            for bar in [v, h].into_iter().flatten() {
+                let rect = bar.thumb(self.offset_of(bar.vertical));
+                cx.list.push(DrawCmd::Rect {
+                    rect,
+                    color,
+                    radius: rect.w.min(rect.h) / 2.0,
+                });
+            }
+        }
         cx.list.push(DrawCmd::PopClip);
     }
 
     fn event(&mut self, cx: &mut EventCx<'_>, ev: &Event) -> Handled {
+        let rows_gen = self.rows_gen;
+        let handled = self.handle(cx, ev);
+        if self.rows_gen != rows_gen {
+            // Rows came or went: the content width is measured again.
+            cx.request_layout();
+        }
+        handled
+    }
+
+    fn focusable(&self) -> bool {
+        true
+    }
+
+    widget_any!();
+}
+
+impl TreeView {
+    fn handle(&mut self, cx: &mut EventCx<'_>, ev: &Event) -> Handled {
         self.viewport_h.set(cx.content.h);
+        self.viewport_w.set(cx.content.w);
         self.apply_pending_scroll();
+        let now = Instant::now();
         match ev {
             Event::PointerMove(p) => {
+                if let Some((vertical, grab)) = self.drag {
+                    if let Some(bar) = self.bar_at_axis(vertical, cx) {
+                        let pos = if vertical { p.y } else { p.x };
+                        self.scroll_axis(vertical, bar.offset_for(pos, grab));
+                    }
+                    cx.request_paint();
+                    return Handled::Yes;
+                }
+                let over = self.bar_at(*p, cx.content, cx.scale).is_some();
+                self.over_bar.set(over);
+                if over && self.bar_alpha.get() < scrollbar::ALPHA {
+                    self.touch_bars(now);
+                    cx.request_paint();
+                }
                 let row = self.hit_row(*p, cx.content);
                 if row != self.hover_row {
                     self.hover_row = row;
@@ -754,12 +1029,32 @@ impl Widget for TreeView {
                 }
                 Handled::No
             }
+            Event::PointerLeave => {
+                self.over_bar.set(false);
+                Handled::No
+            }
             Event::Scroll { delta, .. } => {
-                let old = self.scroll_offset();
-                self.set_scroll_offset(old + delta.y);
-                if self.scroll_offset() != old {
+                let old = (self.scroll_offset(), self.scroll_offset_x());
+                self.set_scroll_offset(old.0 + delta.y);
+                self.set_scroll_offset_x(old.1 + delta.x);
+                if (self.scroll_offset(), self.scroll_offset_x()) != old {
+                    self.touch_bars(now);
                     cx.request_paint();
                 }
+                Handled::Yes
+            }
+            Event::PointerDown {
+                pos,
+                button: MouseButton::Left,
+                ..
+            } if self.bar_at(*pos, cx.content, cx.scale).is_some() => {
+                let bar = self.bar_at(*pos, cx.content, cx.scale).unwrap();
+                let at = if bar.vertical { pos.y } else { pos.x };
+                let grab = bar.grab(self.offset_of(bar.vertical), at);
+                self.drag = Some((bar.vertical, grab));
+                self.hold_bars(true, now);
+                self.scroll_axis(bar.vertical, bar.offset_for(at, grab));
+                cx.request_paint();
                 Handled::Yes
             }
             Event::PointerDown {
@@ -796,7 +1091,14 @@ impl Widget for TreeView {
                 cx.request_paint();
                 Handled::Yes
             }
-            Event::PointerUp { .. } => Handled::Yes,
+            Event::PointerUp { .. } => {
+                if self.drag.take().is_some() {
+                    // The fade starts when the drag ends.
+                    self.hold_bars(false, now);
+                    cx.request_paint();
+                }
+                Handled::Yes
+            }
             Event::Key(k) => {
                 if self.key(cx, k.code) {
                     Handled::Yes
@@ -812,9 +1114,16 @@ impl Widget for TreeView {
         }
     }
 
-    fn focusable(&self) -> bool {
-        true
+    fn bar_at_axis(&self, vertical: bool, cx: &EventCx<'_>) -> Option<Bar> {
+        let (v, h) = self.bars(cx.content, cx.scale);
+        if vertical { v } else { h }
     }
 
-    widget_any!();
+    fn scroll_axis(&mut self, vertical: bool, offset: f32) {
+        if vertical {
+            self.set_scroll_offset(offset);
+        } else {
+            self.set_scroll_offset_x(offset);
+        }
+    }
 }
