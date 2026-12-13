@@ -5,7 +5,7 @@
 #   --universal   build for arm64 and x86_64 and join them with lipo
 #   --dmg         also make target/dist/Hyperlime-VERSION-macos.dmg
 #   --cask        also write target/dist/hyperlime.rb, the Homebrew cask for the
-#                 .dmg (needs --dmg --universal; the cask clears the quarantine flag unless
+#                 .dmg (needs --dmg; the cask clears the quarantine flag unless
 #                 the .dmg was notarized)
 #   --no-build    use the binaries already in target/dist-release
 #
@@ -34,8 +34,8 @@ for a in "$@"; do
     *) echo "unknown option $a" >&2; exit 2 ;;
   esac
 done
-if [ "$CASK" = 1 ] && { [ "$DMG" != 1 ] || [ "$UNIVERSAL" != 1 ]; }; then
-  echo "error: --cask needs --dmg and --universal (the cask installs the universal .dmg)" >&2
+if [ "$CASK" = 1 ] && [ "$DMG" != 1 ]; then
+  echo "error: --cask needs --dmg" >&2
   exit 2
 fi
 
@@ -178,7 +178,8 @@ notarize() {
 }
 
 if [ "$DMG" = 1 ]; then
-  SUFFIX="macos"
+  # macos-universal, or macos-ARCH (arm64, x86_64) for the machine's own build
+  SUFFIX="macos-$(uname -m)"
   [ "$UNIVERSAL" = 1 ] && SUFFIX="macos-universal"
   DMGFILE="$DIST/Hyperlime-$VERSION-$SUFFIX.dmg"
   STAGE="$(mktemp -d)"
@@ -198,8 +199,13 @@ fi
 if [ "$CASK" = 1 ]; then
   SUM="$(shasum -a 256 "$DMGFILE" | cut -d' ' -f1)"
   CASKFILE="$DIST/hyperlime.rb"
-  sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHA256@/$SUM/" \
+  sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHA256@/$SUM/" -e "s/@SUFFIX@/$SUFFIX/g" \
     packaging/macos/hyperlime.rb > "$CASKFILE"
+  if [ "$UNIVERSAL" = 1 ]; then
+    sed -i '' '/@ARCH@/d' "$CASKFILE"
+  else
+    sed -i '' "s/@ARCH@/$(uname -m)/" "$CASKFILE"
+  fi
   if [ "$NOTARIZED" = 1 ]; then
     # Notarized: Gatekeeper accepts the quarantined app, so drop the workaround.
     sed -i '' '/# unsigned-begin/,/# unsigned-end/d' "$CASKFILE"

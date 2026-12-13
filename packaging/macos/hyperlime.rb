@@ -5,7 +5,7 @@ cask "hyperlime" do
   version "@VERSION@"
   sha256 "@SHA256@"
 
-  url "https://github.com/wolfposd/hyperlime-text/releases/download/v#{version}/Hyperlime-#{version}-macos-universal.dmg"
+  url "https://github.com/wolfposd/hyperlime-text/releases/download/v#{version}/Hyperlime-#{version}-@SUFFIX@.dmg"
   name "Hyperlime"
   desc "Fast, native text editor compatible with Sublime Text packages"
   homepage "https://github.com/wolfposd/hyperlime-text"
@@ -15,6 +15,7 @@ cask "hyperlime" do
     strategy :github_latest
   end
 
+  depends_on arch: :@ARCH@
   depends_on :macos
 
   app "Hyperlime.app"

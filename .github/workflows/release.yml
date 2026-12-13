@@ -86,14 +86,12 @@ jobs:
           if-no-files-found: error
 
   macos:
-    name: macos (universal)
+    name: macos (arm64)
     needs: version
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - name: Import the signing certificate
         env:
@@ -118,14 +116,14 @@ jobs:
           MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
           MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
           MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
-        run: scripts/bundle-macos.sh --universal --dmg --cask
+        run: scripts/bundle-macos.sh --dmg --cask
       - name: Smoke test
         run: target/dist/Hyperlime.app/Contents/SharedSupport/bin/hlime --version
       - name: Check the cask
         run: |
           # brew style needs the cask in a tap, so only the syntax is checked.
           ruby -c target/dist/hyperlime.rb
-          grep -q 'Hyperlime-.*-macos-universal.dmg' target/dist/hyperlime.rb
+          grep -q 'Hyperlime-.*-macos-arm64.dmg' target/dist/hyperlime.rb
       - uses: actions/upload-artifact@v4
         with:
           name: packages-macos

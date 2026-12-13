@@ -4,7 +4,7 @@
 
 | Platform | Script | Output (`target/dist/`) |
 | --- | --- | --- |
-| macOS | `scripts/bundle-macos.sh [--universal] [--dmg [--cask]]` | `Hyperlime.app`, `Hyperlime-VERSION-macos[-universal].dmg`, `hyperlime.rb` (the Homebrew cask) |
+| macOS | `scripts/bundle-macos.sh [--universal] [--dmg [--cask]]` (releases: Apple silicon only) | `Hyperlime.app`, `Hyperlime-VERSION-macos-arm64.dmg` (`-universal` with `--universal`), `hyperlime.rb` (the Homebrew cask) |
 | Windows | `scripts/package-windows.ps1` | `hyperlime-VERSION-windows-x86_64.zip`, `.msi` (needs WiX v4) |
 | Linux | `scripts/package-linux.sh [--flatpak]` | `.tar.gz`, `.deb`, `.rpm` (needs `rpmbuild`), `.AppImage` (needs `appimagetool`), the Flatpak manifest |
 
@@ -48,11 +48,11 @@ uploads the packages as workflow artifacts without making a release.
 
 ## Homebrew
 
-`brew install --cask wolfposd/tap/hyperlime` installs the universal `.dmg`
+`brew install --cask wolfposd/tap/hyperlime` installs the Apple silicon `.dmg`
 and links `hlime` into Homebrew's `bin`. The cask lives in a tap, the
 repository `wolfposd/homebrew-tap`, as `Casks/hyperlime.rb`.
 
-The release workflow runs `scripts/bundle-macos.sh --universal --dmg --cask`,
+The release workflow runs `scripts/bundle-macos.sh --dmg --cask`,
 which fills the version and the `.dmg`'s SHA-256 into
 `packaging/macos/hyperlime.rb` and attaches the result to the release as
 `hyperlime.rb`. After publishing the release, copy that file into the tap and
