@@ -4517,6 +4517,13 @@ fn hovering_a_call_shows_the_definitions_popup() {
     std::fs::write(f.root.join("lib.rs"), "fn helper() {}\n").unwrap();
     gfx(&mut f);
     f.ws.shells[0].session.sync_settings();
+    // The session indexed the folder when it was created, in the background:
+    // that scan may have run before `lib.rs` was written, and the folder
+    // watcher only reports it after its debounce. Index again, so the wait
+    // below covers `lib.rs` however the scan and the write interleaved.
+    f.ws.shells[0]
+        .session
+        .run_command("rebuild_index", &json!({}));
     let idle = f.ws.shells[0]
         .session
         .symbol_index()
