@@ -126,6 +126,7 @@ cp -a $RPM/stage/. %{buildroot}/
 
 %files
 /usr/bin/hyperlime
+/usr/bin/hlime
 /usr/lib/hyperlime
 /usr/share/applications/org.hyperlime.Hyperlime.desktop
 /usr/share/icons/hicolor/256x256/apps/org.hyperlime.Hyperlime.png
