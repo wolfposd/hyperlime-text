@@ -97,6 +97,12 @@ cd hyperlime-text
 cargo run -p hyperlime --release -- path/to/file
 ```
 
+On macOS, with Homebrew:
+
+```sh
+brew install --cask wolfposd/tap/hyperlime
+```
+
 Packages for macOS (`.dmg`), Windows (`.msi`, `.zip`) and Linux (`.deb`,
 `.rpm`, AppImage, tarball, Flatpak) are built by `scripts/bundle-macos.sh`,
 `scripts/package-windows.ps1` and `scripts/package-linux.sh`, and by the

@@ -4,6 +4,9 @@
 # Options:
 #   --universal   build for arm64 and x86_64 and join them with lipo
 #   --dmg         also make target/dist/Hyperlime-VERSION-macos.dmg
+#   --cask        also write target/dist/hyperlime.rb, the Homebrew cask for the
+#                 .dmg (needs --dmg --universal; the cask clears the quarantine flag unless
+#                 the .dmg was notarized)
 #   --no-build    use the binaries already in target/dist-release
 #
 # Signing and notarization happen only when the environment provides them
@@ -20,15 +23,21 @@ cd "$ROOT"
 
 UNIVERSAL=0
 DMG=0
+CASK=0
 BUILD=1
 for a in "$@"; do
   case "$a" in
     --universal) UNIVERSAL=1 ;;
     --dmg) DMG=1 ;;
+    --cask) CASK=1 ;;
     --no-build) BUILD=0 ;;
     *) echo "unknown option $a" >&2; exit 2 ;;
   esac
 done
+if [ "$CASK" = 1 ] && { [ "$DMG" != 1 ] || [ "$UNIVERSAL" != 1 ]; }; then
+  echo "error: --cask needs --dmg and --universal (the cask installs the universal .dmg)" >&2
+  exit 2
+fi
 
 # Homebrew's rustup and the standard rustup installer don't always put cargo on PATH.
 if ! command -v cargo >/dev/null 2>&1; then
@@ -149,6 +158,7 @@ fi
 codesign --verify --strict "$APP"
 echo "Built $APP"
 
+NOTARIZED=0
 notarize() {
   local file="$1"
   if [ -z "${MACOS_SIGN_IDENTITY:-}" ]; then
@@ -164,6 +174,7 @@ notarize() {
     return
   fi
   xcrun stapler staple "$file"
+  NOTARIZED=1
 }
 
 if [ "$DMG" = 1 ]; then
@@ -181,4 +192,19 @@ if [ "$DMG" = 1 ]; then
   fi
   notarize "$DMGFILE"
   echo "Built $DMGFILE"
+fi
+
+# --- Homebrew cask for this release
+if [ "$CASK" = 1 ]; then
+  SUM="$(shasum -a 256 "$DMGFILE" | cut -d' ' -f1)"
+  CASKFILE="$DIST/hyperlime.rb"
+  sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHA256@/$SUM/" \
+    packaging/macos/hyperlime.rb > "$CASKFILE"
+  if [ "$NOTARIZED" = 1 ]; then
+    # Notarized: Gatekeeper accepts the quarantined app, so drop the workaround.
+    sed -i '' '/# unsigned-begin/,/# unsigned-end/d' "$CASKFILE"
+  else
+    sed -i '' -e '/# unsigned-begin/d' -e '/# unsigned-end/d' "$CASKFILE"
+  fi
+  echo "Wrote $CASKFILE"
 fi

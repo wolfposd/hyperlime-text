@@ -4,7 +4,7 @@
 
 | Platform | Script | Output (`target/dist/`) |
 | --- | --- | --- |
-| macOS | `scripts/bundle-macos.sh [--universal] [--dmg]` | `Hyperlime.app`, `Hyperlime-VERSION-macos[-universal].dmg` |
+| macOS | `scripts/bundle-macos.sh [--universal] [--dmg [--cask]]` | `Hyperlime.app`, `Hyperlime-VERSION-macos[-universal].dmg`, `hyperlime.rb` (the Homebrew cask) |
 | Windows | `scripts/package-windows.ps1` | `hyperlime-VERSION-windows-x86_64.zip`, `.msi` (needs WiX v4) |
 | Linux | `scripts/package-linux.sh [--flatpak]` | `.tar.gz`, `.deb`, `.rpm` (needs `rpmbuild`), `.AppImage` (needs `appimagetool`), the Flatpak manifest |
 
@@ -37,12 +37,42 @@ Where they go:
    `SHA256SUMS.txt` to a *draft* GitHub release.
 3. Check the draft and publish it. Editors with `update_check` on see the new
    version within a day (Help ▸ Check for Updates sees it at once).
-4. Optional: submit the winget manifests (`packaging/windows/winget/`) and the
+4. Optional: copy the release's `hyperlime.rb` into the Homebrew tap (see
+   below).
+5. Optional: submit the winget manifests (`packaging/windows/winget/`) and the
    Flatpak manifest (the release's `org.hyperlime.Hyperlime.yml`, version and
    checksum already filled in) to winget-pkgs and Flathub.
 
 Running the workflow by hand (`workflow_dispatch`) builds everything and
 uploads the packages as workflow artifacts without making a release.
+
+## Homebrew
+
+`brew install --cask wolfposd/tap/hyperlime` installs the universal `.dmg`
+and links `hlime` into Homebrew's `bin`. The cask lives in a tap, the
+repository `wolfposd/homebrew-tap`, as `Casks/hyperlime.rb`.
+
+The release workflow runs `scripts/bundle-macos.sh --universal --dmg --cask`,
+which fills the version and the `.dmg`'s SHA-256 into
+`packaging/macos/hyperlime.rb` and attaches the result to the release as
+`hyperlime.rb`. After publishing the release, copy that file into the tap and
+push. Nothing else changes between releases, and `brew livecheck hyperlime`
+reports when the tap is behind.
+
+Homebrew puts the quarantine flag on everything it downloads, and the app is
+not notarized (it is ad-hoc signed, see below), so Gatekeeper would refuse it
+as "damaged" or from an unidentified developer. Until releases are notarized
+the cask therefore clears the flag in a `postflight_steps` block
+(`xattr -dr com.apple.quarantine`). The script drops that block from the cask
+by itself when it notarizes the `.dmg`. Homebrew's own `homebrew-cask`
+repository does not accept un-notarized apps, so a personal tap is the way
+until then. The cask needs a Homebrew with `postflight_steps` (7.x).
+
+Test a cask change without publishing anything: create a throwaway tap
+(`brew tap-new --no-git local/test`), copy the cask into its `Casks/`, point
+the `url` at a local `.dmg` with a `file://` URL, and run
+`brew install --cask local/test/hyperlime --appdir=/some/tmp/dir`. Then check
+that `xattr -lr` on the installed app shows no `com.apple.quarantine`.
 
 ## Signing (repository secrets)
 
