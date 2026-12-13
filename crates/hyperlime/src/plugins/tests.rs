@@ -1166,6 +1166,28 @@ fn interpreter_choice() {
     assert!(!fallback.is_empty());
 }
 
+#[test]
+fn bundled_interpreter_is_found_beside_the_app() {
+    let t = tempfile::tempdir().unwrap();
+    let mac = t.path().join("Hyperlime.app/Contents");
+    let exe = mac.join("MacOS/hyperlime");
+    std::fs::create_dir_all(mac.join("MacOS")).unwrap();
+    assert_eq!(bundled_interpreter(&exe), None);
+
+    let py = mac.join("Resources/python/bin/python3.8");
+    std::fs::create_dir_all(py.parent().unwrap()).unwrap();
+    std::fs::write(&py, "").unwrap();
+    let found = bundled_interpreter(&exe).unwrap();
+    assert_eq!(found.canonicalize().unwrap(), py.canonicalize().unwrap());
+
+    // A portable build keeps `python/` next to the executable.
+    let portable = t.path().join("portable");
+    let py = portable.join("python/bin/python3.8");
+    std::fs::create_dir_all(py.parent().unwrap()).unwrap();
+    std::fs::write(&py, "").unwrap();
+    assert_eq!(bundled_interpreter(&portable.join("hyperlime")), Some(py));
+}
+
 /// The real Python host: loads a plugin package, runs its text and window
 /// commands, and gets an event listener's async API call served by `poll`.
 #[test]

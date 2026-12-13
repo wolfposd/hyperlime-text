@@ -8,6 +8,8 @@
 #                 .dmg (needs --dmg; the cask clears the quarantine flag unless
 #                 the .dmg was notarized)
 #   --no-build    use the binaries already in target/dist-release
+#   --no-python   don't bundle Python 3.8 (the plugin host then uses the
+#                 system's python3); universal builds don't bundle it either
 #
 # Signing and notarization happen only when the environment provides them
 # (the release workflow passes repository secrets):
@@ -25,12 +27,14 @@ UNIVERSAL=0
 DMG=0
 CASK=0
 BUILD=1
+PYTHON=1
 for a in "$@"; do
   case "$a" in
     --universal) UNIVERSAL=1 ;;
     --dmg) DMG=1 ;;
     --cask) CASK=1 ;;
     --no-build) BUILD=0 ;;
+    --no-python) PYTHON=0 ;;
     *) echo "unknown option $a" >&2; exit 2 ;;
   esac
 done
@@ -146,12 +150,36 @@ PLIST
 
 plutil -lint "$APP/Contents/Info.plist"
 
+# --- the Python the plugin host runs on (Resources/python, found by
+# plugins::bundled_interpreter)
+if [ "$PYTHON" = 1 ] && [ "$UNIVERSAL" = 1 ]; then
+  echo "note: universal builds don't bundle Python; the plugin host uses the system's python3"
+  PYTHON=0
+fi
+if [ "$PYTHON" = 1 ]; then
+  case "$(uname -m)" in
+    arm64) PY_TARGET=aarch64-apple-darwin ;;
+    x86_64) PY_TARGET=x86_64-apple-darwin ;;
+    *) echo "error: no bundled Python for $(uname -m)" >&2; exit 1 ;;
+  esac
+  scripts/fetch-python.sh "$PY_TARGET" "$APP/Contents/Resources/python"
+fi
+
 # --- signing (inside out: the launcher, then the app)
 ENTITLEMENTS="$ROOT/packaging/macos/entitlements.plist"
 if [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then
   SIGN=(codesign --force --timestamp --options runtime --entitlements "$ENTITLEMENTS" --sign "$MACOS_SIGN_IDENTITY")
 else
   SIGN=(codesign --force --sign -)
+fi
+if [ -d "$APP/Contents/Resources/python" ]; then
+  # Every Mach-O file (the interpreter, libpython, extension modules) needs its
+  # own signature; the app's seal then covers them as resources.
+  while IFS= read -r f; do
+    if file -b "$f" | grep -q Mach-O; then
+      "${SIGN[@]}" "$f"
+    fi
+  done < <(find "$APP/Contents/Resources/python" -type f)
 fi
 "${SIGN[@]}" "$APP/Contents/SharedSupport/bin/hlime"
 "${SIGN[@]}" "$APP"

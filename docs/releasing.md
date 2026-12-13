@@ -18,6 +18,15 @@ no debug info) and ship two programs:
   app as a separate process, so the terminal is free again. On Windows the
   launcher is the console program, and `hyperlime.exe` is a GUI program.
 
+The macOS app also carries its own Python 3.8 (`Contents/Resources/python`,
+a [python-build-standalone](https://github.com/astral-sh/python-build-standalone)
+build with OpenSSL), so plugins don't depend on the system's Python.
+`scripts/fetch-python.sh` downloads it, checked against a pinned SHA-256, and
+`bundle-macos.sh` signs every Mach-O file in it. 3.8.20 from release 20241002 is
+the last build of 3.8 python-build-standalone made; bump the pins in the script
+together. Universal builds, `--no-python`, Windows and Linux don't bundle it
+yet and fall back to `python3` on `PATH`.
+
 Where they go:
 
 - **macOS:** `Hyperlime.app/Contents/MacOS/hyperlime`, with the launcher at

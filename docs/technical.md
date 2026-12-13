@@ -23,7 +23,9 @@ in [CONTRIBUTING.md](../CONTRIBUTING.md).
 ### Plugin host settings
 
 - The Python interpreter comes from the `python_interpreter` setting, then
-  `$HL_PYTHON`, then `python3`.
+  `$HL_PYTHON`, then the Python 3.8 bundled with the app
+  (`Hyperlime.app/Contents/Resources/python` on macOS, `python/` beside the
+  executable in portable builds), then `python3` on `PATH`.
 - `HL_NO_PLUGINS=1` disables plugins.
 - `HYPERLIME_DATA_DIR` points the editor at a different data directory
   (useful for testing).

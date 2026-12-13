@@ -10,7 +10,8 @@ plugins of every package. This document is the contract between the editor
 ## Transport
 
 - The editor spawns `python3 -u host.py` (interpreter from the setting
-  `python_interpreter`, else `$HL_PYTHON`, else `python3` on `PATH`).
+  `python_interpreter`, else `$HL_PYTHON`, else the bundled Python 3.8, else `python3` on
+  `PATH`).
 - Messages are **one JSON object per line** (UTF-8, `\n`-terminated, no
   embedded newlines) on the host's stdin (editor → host) and stdout
   (host → editor). The host's stderr is the console log: the editor forwards

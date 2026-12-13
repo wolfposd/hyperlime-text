@@ -301,13 +301,28 @@ impl std::fmt::Debug for PluginHost {
 }
 
 /// The Python interpreter: `python_interpreter` from the preferences, else
-/// `$HL_PYTHON`, else `python3`.
+/// `$HL_PYTHON`, else the Python that ships with the app, else `python3`.
 pub fn interpreter(setting: Option<&str>) -> String {
     setting
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(|| std::env::var("HL_PYTHON").ok().filter(|s| !s.is_empty()))
+        .or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            bundled_interpreter(&exe).map(|p| p.to_string_lossy().into_owned())
+        })
         .unwrap_or_else(|| "python3".to_owned())
+}
+
+/// The Python 3.8 that packages are built next to, if there is one: in a
+/// macOS app bundle (`Contents/MacOS/hyperlime` -> `Contents/Resources/python`)
+/// or beside the executable (`python/`, for portable builds).
+fn bundled_interpreter(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let bin = Path::new("python").join("bin").join("python3.8");
+    [dir.join("../Resources").join(&bin), dir.join(&bin)]
+        .into_iter()
+        .find(|p| p.is_file())
 }
 
 impl PluginHost {

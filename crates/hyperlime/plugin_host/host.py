@@ -19,6 +19,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import _hl_compat  # noqa: E402
 import _hl_ipc  # noqa: E402  (must follow the sys.path tweak)
 
 
@@ -154,6 +155,7 @@ def main():
     wfile = os.fdopen(proto_fd, "w", encoding="utf-8", newline="\n")
     rfile = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", newline="\n")
 
+    _hl_compat.patch_ssl()
     import sublime  # noqa: F401  (import order: after the redirect)
     import sublime_plugin  # noqa: F401
 
