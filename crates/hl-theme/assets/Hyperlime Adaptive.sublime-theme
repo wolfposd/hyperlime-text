@@ -13,7 +13,7 @@
         "warning": "var(--warning, #e5b567)",
 
         "chrome": "color(var(bg) l(- 3%))",
-        "chrome_deep": "color(var(bg) l(- 5.5%))",
+        "chrome_deep": "color(var(bg) l(- 15%))",
         "raised": "color(var(bg) l(+ 4%))",
         "field": "color(var(bg) l(- 3%))",
     },
