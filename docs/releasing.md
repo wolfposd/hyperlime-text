@@ -46,8 +46,8 @@ Where they go:
    `SHA256SUMS.txt` to a *draft* GitHub release.
 3. Check the draft and publish it. Editors with `update_check` on see the new
    version within a day (Help ▸ Check for Updates sees it at once).
-4. Optional: copy the release's `hyperlime.rb` into the Homebrew tap (see
-   below).
+4. Optional: run `scripts/publish.sh` to put the release's cask into the
+   Homebrew tap (see below).
 5. Optional: submit the winget manifests (`packaging/windows/winget/`) and the
    Flatpak manifest (the release's `org.hyperlime.Hyperlime.yml`, version and
    checksum already filled in) to winget-pkgs and Flathub.
@@ -64,8 +64,10 @@ repository `wolfposd/homebrew-tap`, as `Casks/hyperlime.rb`.
 The release workflow runs `scripts/bundle-macos.sh --dmg --cask`,
 which fills the version and the `.dmg`'s SHA-256 into
 `packaging/macos/hyperlime.rb` and attaches the result to the release as
-`hyperlime.rb`. After publishing the release, copy that file into the tap and
-push. Nothing else changes between releases, and `brew livecheck hyperlime`
+`hyperlime.rb`. After publishing the release, run `scripts/publish.sh`: it
+downloads the latest release's `hyperlime.rb`, commits it to the tap and pushes
+(`--dry-run` stops before the push; a tag argument publishes an older
+release). Nothing else changes between releases, and `brew livecheck hyperlime`
 reports when the tap is behind.
 
 Homebrew puts the quarantine flag on everything it downloads, and the app is
