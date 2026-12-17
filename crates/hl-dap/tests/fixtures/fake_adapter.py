@@ -252,7 +252,10 @@ class Adapter:
 def main():
     if len(sys.argv) >= 3 and sys.argv[1] == "--port":
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if sys.platform != "win32":
+            # On Windows SO_REUSEADDR lets a second socket bind a port that is
+            # already in use, which hides port clashes instead of failing.
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind(("127.0.0.1", int(sys.argv[2])))
         server.listen(1)
         conn, _ = server.accept()

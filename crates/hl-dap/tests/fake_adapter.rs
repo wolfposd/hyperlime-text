@@ -302,20 +302,30 @@ fn tcp_adapter_runs_to_the_end() {
     let Some(py) = python() else {
         return;
     };
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
     let dir = tempfile::tempdir().unwrap();
     let prog = program(dir.path());
-    let spec = AdapterSpec::from_json(&json!({
-        "command": [py, fixture(), "--port", port.to_string()],
-        "connect": {"port": port},
-    }))
-    .unwrap();
-    assert_eq!(spec.connect, Some(("127.0.0.1".into(), port)));
-    let mut s =
-        DebugSession::start(&spec, config(&prog, json!({})), BTreeMap::new(), wake()).unwrap();
+    // The port is only reserved by binding and releasing it, so something else
+    // (on Windows, another test's ephemeral client socket) can grab it before
+    // the adapter does. Retry with a fresh port rather than flaking.
+    let mut attempt = 0;
+    let mut s = loop {
+        attempt += 1;
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let spec = AdapterSpec::from_json(&json!({
+            "command": [py, fixture(), "--port", port.to_string()],
+            "connect": {"port": port},
+        }))
+        .unwrap();
+        assert_eq!(spec.connect, Some(("127.0.0.1".into(), port)));
+        match DebugSession::start(&spec, config(&prog, json!({})), BTreeMap::new(), wake()) {
+            Ok(s) => break s,
+            Err(e) if attempt < 3 => eprintln!("attempt {attempt} failed: {e}"),
+            Err(e) => panic!("{e}"),
+        }
+    };
     let mut seen = Log::default();
     let end = until(&mut s, &mut seen, |e| {
         matches!(e, SessionEvent::Terminated { .. })

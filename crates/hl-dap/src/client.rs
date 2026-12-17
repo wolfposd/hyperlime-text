@@ -30,7 +30,7 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long [`DapClient::spawn`] keeps trying to reach a TCP adapter.
-const CONNECT_PATIENCE: Duration = Duration::from_secs(10);
+const CONNECT_PATIENCE: Duration = Duration::from_secs(20);
 
 /// How to start or reach a debug adapter (the `debug_adapters` setting).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
