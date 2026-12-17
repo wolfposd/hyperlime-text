@@ -232,6 +232,44 @@ fn export_to_html_styles_scopes_and_escapes() {
 }
 
 #[test]
+fn a_plugin_can_record_a_jump_with_view_run_command() {
+    let mut f = fx("one\ntwo\nthree\n");
+    let v = f.view();
+    f.ok(
+        "view.run_command",
+        json!({"view_id": v, "name": "add_jump_record", "args": {"selection": [[5, 5]]}}),
+    );
+    f.ws.shells[0].run_command("move_to", &json!({"to": "eof"}));
+    f.ws.shells[0].run_command("jump_back", &Value::Null);
+    let sel = f.ws.shells[0].session.doc.view().selection().clone();
+    assert_eq!(sel.iter().map(|r| (r.a, r.b)).collect::<Vec<_>>(), [(5, 5)]);
+}
+
+#[test]
+fn meta_info_gives_the_syntax_preferences_at_a_point() {
+    let mut f = fx_as("a.rs", "fn main() {}\n");
+    let v = f.view();
+    let vars = f.ok(
+        "view.meta_info",
+        json!({"view_id": v, "key": "shellVariables", "point": 0}),
+    );
+    let comment = vars
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "TM_COMMENT_START")
+        .unwrap_or_else(|| panic!("no TM_COMMENT_START in {vars}"));
+    assert_eq!(comment["value"], json!("// "));
+    assert!(
+        f.ok(
+            "view.meta_info",
+            json!({"view_id": v, "key": "noSuchSetting", "point": 0})
+        )
+        .is_null()
+    );
+}
+
+#[test]
 fn view_ids_round_trip() {
     assert_eq!(split_view_id(view_id(3, 17)), (3, 17));
     assert_ne!(view_id(1, 2), view_id(2, 1));

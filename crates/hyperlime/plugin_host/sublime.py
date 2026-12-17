@@ -1685,7 +1685,10 @@ class View(object):
         return Settings({"view": self.view_id})
 
     def meta_info(self, key, pt):
-        return None
+        """The syntax-specific preference ``key`` (a ``.tmPreferences``
+        setting such as ``"shellVariables"`` or ``"increaseIndentPattern"``)
+        at point ``pt``; ``None`` if it is not set."""
+        return self._c("view.meta_info", key=key, point=pt)
 
     # -- text -------------------------------------------------------------
 

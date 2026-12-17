@@ -69,7 +69,11 @@ impl History {
 fn is_history_command(name: &str) -> bool {
     matches!(
         name,
-        "jump_back" | "jump_forward" | "next_view_in_stack" | "prev_view_in_stack"
+        "jump_back"
+            | "jump_forward"
+            | "add_jump_record"
+            | "next_view_in_stack"
+            | "prev_view_in_stack"
     )
 }
 
@@ -125,8 +129,9 @@ impl Session {
     }
 
     /// Carries out a history command; false if `name` is none.
-    pub(super) fn history_command(&mut self, name: &str, _args: &Value) -> bool {
+    pub(super) fn history_command(&mut self, name: &str, args: &Value) -> bool {
         match name {
+            "add_jump_record" => self.add_jump_record(args),
             "jump_back" => self.jump(true),
             "jump_forward" => self.jump(false),
             "next_view_in_stack" => self.walk_stack(1),
@@ -134,6 +139,31 @@ impl Session {
             _ => return false,
         }
         true
+    }
+
+    /// `add_jump_record {"selection": [[a, b], ...]}`: remembers a position
+    /// of the active tab (default: its selection) as a place `jump_back`
+    /// returns to. Plugins call it before they move the caret themselves
+    /// (LSP's go to definition does).
+    fn add_jump_record(&mut self, args: &Value) {
+        let mut loc = self.location();
+        if let Some(list) = args.get("selection").and_then(Value::as_array) {
+            let len = self.doc.view().buffer().len();
+            let regions: Vec<Region> = list
+                .iter()
+                .filter_map(|r| {
+                    let pair = r.as_array()?;
+                    let a = usize::try_from(pair.first()?.as_u64()?).ok()?;
+                    let b = usize::try_from(pair.get(1)?.as_u64()?).ok()?;
+                    Some(Region::new(a.min(len), b.min(len)))
+                })
+                .collect();
+            if let Some(last) = regions.last() {
+                loc.line = self.doc.view().buffer().line_of(last.b);
+                loc.regions = regions;
+            }
+        }
+        self.push_jump(loc);
     }
 
     /// `jump_back` / `jump_forward`: returns to the previous (next)

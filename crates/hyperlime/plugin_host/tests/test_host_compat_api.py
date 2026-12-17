@@ -67,6 +67,50 @@ class PackageSupportTest(HostTestCase):
         res = self.load()
         self.assertEqual(res["errors"], [])
 
+    def test_default_history_list_records_jumps(self):
+        from sublime import Region
+        vid = self.editor.add_view("hello world")
+        wid = self.editor.views[vid]["window"]
+        self.write("Hist/plugin.py", "from Default.history_list import get_jump_history, "
+                   "get_jump_history_for_view\n")
+        res = self.load()
+        self.assertEqual(res["errors"], [])
+        from Default.history_list import get_jump_history, get_jump_history_for_view
+        view = sublime.View(vid)
+        self.assertIs(get_jump_history(wid), get_jump_history(wid))
+        self.assertIs(get_jump_history_for_view(view), get_jump_history(wid))
+        view.sel().clear()
+        view.sel().add(Region(2, 4))
+        get_jump_history(wid).push_selection(view)
+        get_jump_history(wid).push_selection(view, [Region(6, 6), (8, 9)])
+        recorded = [p["args"] for p in self.editor.called("view.run_command")
+                    if p["name"] == "add_jump_record"]
+        self.assertEqual(recorded, [{"selection": [(2, 4)]},
+                                    {"selection": [(6, 6), (8, 9)]}])
+        get_jump_history(wid).jump_back()
+        get_jump_history(wid).jump_forward()
+        self.assertEqual([n for n, _ in self.editor.window_commands],
+                         ["jump_back", "jump_forward"])
+
+    def test_default_comment_builds_comment_data(self):
+        self.write("Cmt/plugin.py", "from Default.comment import build_comment_data\n")
+        self.assertEqual(self.load()["errors"], [])
+        from Default.comment import build_comment_data
+        vid = self.editor.add_view("x")
+        view = sublime.View(vid)
+        self.assertEqual(build_comment_data(view, 0), ([], []))
+        var = lambda n, v: {"name": n, "value": v}
+        self.editor.views[vid]["meta"] = {"shellVariables": [
+            var("TM_COMMENT_START", "// "),
+            var("TM_COMMENT_START_2", "/*"), var("TM_COMMENT_END_2", "*/"),
+            var("TM_COMMENT_DISABLE_INDENT_2", "yes"),
+            var("TM_COMMENT_START_3", "<!--"), var("TM_COMMENT_END_3", "-->"),
+            var("TM_COMMENT_START_5", "unreachable"),
+            var("UNRELATED", "1")]}
+        self.assertEqual(build_comment_data(view, 0), (
+            [("// ", False)], [("/*", "*/", True), ("<!--", "-->", False)]))
+        self.assertEqual(view.meta_info("increaseIndentPattern", 0), None)
+
     def test_loose_default_package_is_not_shadowed(self):
         self.write("Default/paste_from_history.py", "class ClipboardHistory:\n    MARK = 1\n")
         self.write("Clip/plugin.py", """

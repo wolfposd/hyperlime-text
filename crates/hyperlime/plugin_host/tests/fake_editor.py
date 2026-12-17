@@ -533,6 +533,9 @@ class FakeEditor(object):
             pos += len(part) + 1
         return out
 
+    def api_view_meta_info(self, view_id, key, point):
+        return self._v(view_id).get("meta", {}).get(key)
+
     def api_view_is_auto_complete_visible(self, view_id):
         return False
 

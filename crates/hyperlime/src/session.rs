@@ -3443,6 +3443,26 @@ mod tests {
     }
 
     #[test]
+    fn plugins_can_add_a_jump_record_before_moving_the_caret() {
+        let mut f = fx();
+        let text: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        f.s.run_command("insert", &json!({"characters": text}));
+        f.s.run_command("move_to", &json!({"to": "bof"}));
+        // A short hop is no jump by itself; recording it makes it one.
+        f.s.run_command("add_jump_record", &json!({"selection": [[5, 5]]}));
+        f.s.run_command("move", &json!({"by": "lines", "forward": true}));
+        f.s.run_command("jump_back", &Value::Null);
+        assert_eq!(sel(&f), vec![(5, 5)]);
+        // Without a selection the current one is recorded; past-the-end
+        // positions are clamped.
+        f.s.run_command("add_jump_record", &json!({"selection": [[9999, 9999]]}));
+        f.s.run_command("move_to", &json!({"to": "bof"}));
+        f.s.run_command("jump_back", &Value::Null);
+        let end = f.s.doc.view().buffer().len();
+        assert_eq!(sel(&f), vec![(end, end)]);
+    }
+
+    #[test]
     fn jump_history_and_view_stack() {
         let mut f = fx();
         let text: String = (0..40).map(|i| format!("line {i}\n")).collect();

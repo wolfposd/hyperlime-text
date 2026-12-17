@@ -345,6 +345,7 @@ pub const EXT_COMMANDS: &[&str] = &[
     // session/history.rs
     "jump_back",
     "jump_forward",
+    "add_jump_record",
     "next_view_in_stack",
     "prev_view_in_stack",
 ];

@@ -2367,6 +2367,28 @@ fn view_read_inner(doc: &Document, id: u64, m: &str, p: &Value) -> R {
             }
             Ok(json!(out.iter().map(|r| reg(*r)).collect::<Vec<_>>()))
         }
+        "view.meta_info" => {
+            // The `.tmPreferences` setting `key` as it applies at `point`
+            // (null when the syntax sets nothing for it).
+            let pt = point_param(p, "point")?.min(doc.view().buffer().len());
+            let meta = doc.syntaxes.metadata_for_scope(&doc.scope_or_base(pt));
+            let text = |v: &Option<String>| v.as_ref().map_or(Value::Null, |t| json!(t));
+            Ok(match s(p, "key")? {
+                "shellVariables" if !meta.shell_variables.is_empty() => json!(
+                    meta.shell_variables
+                        .iter()
+                        .map(|(k, v)| json!({"name": k, "value": v}))
+                        .collect::<Vec<_>>()
+                ),
+                "increaseIndentPattern" => text(&meta.increase_indent_pattern),
+                "decreaseIndentPattern" => text(&meta.decrease_indent_pattern),
+                "bracketIndentNextLinePattern" => text(&meta.bracket_indent_next_line_pattern),
+                "disableIndentNextLinePattern" => text(&meta.disable_indent_next_line_pattern),
+                "unIndentedLinePattern" => text(&meta.unindented_line_pattern),
+                "indentParens" => meta.indent_parens.map_or(Value::Null, |b| json!(b)),
+                _ => Value::Null,
+            })
+        }
         "view.style" => Ok(super::export_html::view_style(doc)),
         "view.export_html" => {
             let opts = super::export_html::Options {

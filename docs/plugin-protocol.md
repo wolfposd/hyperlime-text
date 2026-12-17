@@ -377,6 +377,7 @@ output and gets the same navigation.
 | `view.extract_scope` | `point` | region (same scope, searched within the line) |
 | `view.context_backtrace` | `point` | `[str]` (the scope stack, outermost first) |
 | `view.style_for_scope` | `scope` | `{"foreground": "#rrggbb", "background"?, "bold"?, "italic"?}` from the active color scheme |
+| `view.meta_info` | `key`, `point` | the `.tmPreferences` setting at the point's scope: `shellVariables` as `[{"name", "value"}, ...]`, the `*IndentPattern` strings, `indentParens`; null if unset |
 | `view.style` | — | `{"background", "foreground", "caret"?, "selection"?, ...}` (`#rrggbb`) |
 | `view.export_html` | `regions` (empty: all), `enclosing_tags`, `font_size`, `font_family`, `minihtml` | HTML string: scope-coloured `<span>`s, `<br>` for newlines, `&nbsp;` for repeated spaces and tabs; with `enclosing_tags` a `<div>` carrying the view's colours and font |
 | `view.match_selector` | `point`, `selector` | bool |
@@ -643,8 +644,8 @@ Libraries (what Package Control installs for `dependencies.json`) live in
 `Lib/python38` next to `Packages` (the data directory); the host puts that
 directory on `sys.path` when loading. The Python modules of Sublime's
 `Default` package that plugins import are provided by the host
-(`plugin_host/Default/`: `Default.sort`, `Default.paste_from_history` and
-`Default.exec`, the `exec` window command build systems run) unless the data
+(`plugin_host/Default/`: `Default.sort`, `Default.paste_from_history`, `Default.history_list`,
+`Default.comment` and `Default.exec`, the `exec` window command build systems run) unless the data
 directory has its own `Packages/Default/<module>.py`. A build system's `target` names a window command that runs the build (the
 expanded system is its arguments; `{"kill": true}` cancels); `exec` is the
 built-in runner. The private
