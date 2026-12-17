@@ -1231,6 +1231,49 @@ fn bundled_interpreter_is_found_beside_the_app() {
     assert_eq!(bundled_interpreter(&portable.join("hyperlime")), Some(py));
 }
 
+/// The host's own `exec` window command (the target build systems can name)
+/// runs a program and streams its output into the `exec` panel.
+#[test]
+#[cfg(unix)]
+fn real_host_exec_command_fills_the_exec_panel() {
+    let has_python = std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_python {
+        eprintln!("python3 not found; skipping");
+        return;
+    }
+    let mut f = fx("abc");
+    let dirs = f.ws.shells[0].session.dirs().clone();
+    let mut host = PluginHost::new(dirs, "python3".into(), std::sync::Arc::new(|| {}));
+    host.start(&mut f.ws);
+    assert!(host.is_running(), "host failed to start");
+    assert_eq!(host.commands().kind_of("exec"), Some("window"));
+    let key = f.key();
+    let doc = f.ws.shells[0].session.active_id();
+    let args = json!({"shell_cmd": "echo from-exec", "file_regex": "^(x)$"});
+    assert!(host.run_command(&mut f.ws, key, Some(doc), "exec", &args));
+    let text = |f: &Fx| -> String {
+        let ses = &f.ws.shells[0].session;
+        ses.find_output_panel("exec")
+            .and_then(|id| ses.document(id))
+            .map(|d| d.view().buffer().text())
+            .unwrap_or_default()
+    };
+    for _ in 0..300 {
+        host.poll(&mut f.ws);
+        host.after_input(&mut f.ws);
+        if text(&f).contains("[Finished") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let out = text(&f);
+    assert!(out.contains("from-exec"), "{out:?}");
+    assert!(out.contains("[Finished in"), "{out:?}");
+}
+
 /// The real Python host: loads a plugin package, runs its text and window
 /// commands, and gets an event listener's async API call served by `poll`.
 #[test]

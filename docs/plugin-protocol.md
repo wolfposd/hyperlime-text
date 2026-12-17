@@ -639,8 +639,11 @@ Libraries (what Package Control installs for `dependencies.json`) live in
 `Lib/python38` next to `Packages` (the data directory); the host puts that
 directory on `sys.path` when loading. The Python modules of Sublime's
 `Default` package that plugins import are provided by the host
-(`_hl_default.py`, currently `Default.paste_from_history`) unless the data
-directory has its own `Packages/Default/<module>.py`. The private
+(`plugin_host/Default/`: `Default.sort`, `Default.paste_from_history` and
+`Default.exec`, the `exec` window command build systems run) unless the data
+directory has its own `Packages/Default/<module>.py`. A build system's `target` names a window command that runs the build (the
+expanded system is its arguments; `{"kill": true}` cancels); `exec` is the
+built-in runner. The private
 `sublime_api` module can be imported, but its functions are not implemented.
 The package compatibility suite (`plugin_host/compat`) exercises all of this
 with real packages.

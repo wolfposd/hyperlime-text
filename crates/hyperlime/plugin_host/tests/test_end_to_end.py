@@ -99,7 +99,7 @@ class EndToEndTest(unittest.TestCase):
         self.assertTrue(os.path.isdir(os.path.join(self.tmp, "Lib", "python38")))
         self.assertEqual(res, {"loaded": ["Greeter.greet"], "errors": [], "hooks": [], "wants_newer": []})
         pushed = [m for m in self.seen if m.get("method") == "commands.changed"]
-        self.assertEqual(pushed[-1]["params"], {"text": ["greet"], "window": [],
+        self.assertEqual(pushed[-1]["params"], {"text": ["greet"], "window": ["exec"],
                                                 "application": [], "hooks": []})
 
         inserted = []

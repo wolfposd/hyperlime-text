@@ -17,6 +17,7 @@ class FakeEditor(object):
         self.notifications = []
         self.clipboard = ""
         self.status = []
+        self.window_commands = []  # Window.run_command calls
         self.dialogs = []        # what the plugins asked the person
         self.dialog_answer = 0   # DIALOG_CANCEL; 1 yes / ok, 2 no
         self.dialog_paths = []   # what a file dialog returns
@@ -255,7 +256,7 @@ class FakeEditor(object):
         self.status.append(message)
 
     def api_window_run_command(self, window_id, name, args=None):
-        pass
+        self.window_commands.append((name, args))
 
     def api_window_layout(self, window_id):
         return dict(self.windows[window_id]["layout"])
@@ -476,7 +477,18 @@ class FakeEditor(object):
         v["text"] = v["text"][:region[0]] + text + v["text"][region[1]:]
 
     def api_view_run_command(self, view_id, name, args=None):
-        self.run_text_command(view_id, name, args)
+        v = self._v(view_id)
+        if name == "append":  # built in to the editor
+            v["text"] += (args or {})["characters"]
+        elif name == "select_all":
+            v["sel"] = [[0, len(v["text"])]]
+        elif name == "left_delete":
+            a, b = v["sel"][0]
+            if a != b:
+                v["text"] = v["text"][:min(a, b)] + v["text"][max(a, b):]
+                v["sel"] = [[min(a, b), min(a, b)]]
+        else:
+            self.run_text_command(view_id, name, args)
 
     def api_view_line(self, view_id, region):
         t = self._v(view_id)["text"]

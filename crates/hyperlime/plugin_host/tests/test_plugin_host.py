@@ -73,7 +73,7 @@ class CommandTests(HostTestCase):
         self.assertEqual(res, {"loaded": ["Demo.commands"], "errors": [], "hooks": [], "wants_newer": []})
         self.assertEqual(self.command_names(), {
             "text": ["insert_hello", "upper_word"],
-            "window": ["show_msg"],
+            "window": ["exec", "show_msg"],
             "application": ["boom", "ping"],
             "hooks": []})
 

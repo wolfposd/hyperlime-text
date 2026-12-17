@@ -70,6 +70,9 @@ pub struct BuildState {
     pub result_panel: Option<DocId>,
     /// The error F4 last visited.
     current: Option<usize>,
+    /// The plugin command (`target`) that runs the current build, if it
+    /// isn't the built-in runner; `cancel_build` tells it to kill.
+    target: Option<String>,
 }
 
 impl std::fmt::Debug for BuildState {
@@ -317,8 +320,36 @@ impl Session {
     }
 
     fn start_build(&mut self, system: BuildSystem, ctx: BuildContext) {
+        if let Some(old) = self.build.target.take() {
+            // The previous build is a plugin command's; it kills it itself
+            // when it runs again, but a different target needs telling.
+            if system.target.as_deref() != Some(old.as_str()) {
+                self.run_command(&old, &json!({ "kill": true }));
+            }
+        }
         self.cancel_build_quiet();
         let expanded = system.expanded(&ctx);
+        if let Some(target) = system
+            .target
+            .clone()
+            .filter(|t| !t.is_empty() && t != "exec")
+        {
+            // `"target": "my_command"`: a window command (usually a plugin's,
+            // a `Default.exec` look-alike) runs the build; it gets the
+            // expanded system as arguments.
+            let mut args = expanded.to_value();
+            if let Some(o) = args.as_object_mut() {
+                for key in [
+                    "target", "variants", "name", "selector", "keyfiles", "cancel",
+                ] {
+                    o.remove(key);
+                }
+            }
+            self.build.current = None;
+            self.build.target = Some(target.clone());
+            self.run_command(&target, &args);
+            return;
+        }
         let label = system.name.clone().unwrap_or_default();
         // The build output is the `exec` output panel's document; the
         // system's regexes become its `result_*` view settings, so F4 and
@@ -375,6 +406,9 @@ impl Session {
     pub(super) fn cancel_build(&mut self) {
         if self.build.running.is_some() {
             self.cancel_build_quiet();
+        }
+        if let Some(target) = self.build.target.clone() {
+            self.run_command(&target, &json!({ "kill": true }));
         }
     }
 

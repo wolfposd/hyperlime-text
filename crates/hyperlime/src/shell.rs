@@ -7100,6 +7100,66 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
     }
 
     #[test]
+    fn a_build_target_runs_that_window_command_with_the_system_as_arguments() {
+        let mut f = build_fx("true");
+        let dir = f.s.session.dirs().packages().join("Tmp");
+        let sys = json!({
+            "name": "Targeted",
+            "target": "my_exec",
+            "shell_cmd": "make ${file_base_name}",
+            "file_regex": "^(x)$",
+            "variants": [{"name": "V", "shell_cmd": "v"}],
+        });
+        std::fs::write(dir.join("Targeted.sublime-build"), sys.to_string()).unwrap();
+        f.s.session.reload_settings();
+        f.run("open_file", json!({"file": proj_file(&f, "x.rs")}));
+        let _ = f.s.session.take_unknown_commands();
+        f.run("build", json!({"system": "Targeted"}));
+        // Not the built-in runner.
+        assert!(!f.s.session.build_state().is_running());
+        let got = f.s.session.take_unknown_commands();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, "my_exec");
+        assert_eq!(got[0].1["shell_cmd"], "make x");
+        assert_eq!(got[0].1["file_regex"], "^(x)$");
+        for key in ["target", "variants", "name"] {
+            assert!(got[0].1.get(key).is_none(), "{key} leaked: {:?}", got[0].1);
+        }
+        // Cancelling asks the same command to kill.
+        f.run("cancel_build", json!({}));
+        let got = f.s.session.take_unknown_commands();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            (got[0].0.as_str(), &got[0].1),
+            ("my_exec", &json!({"kill": true}))
+        );
+        // Switching to the built-in runner kills the target's build first.
+        f.run("build", json!({"system": "Tmp"}));
+        let names: Vec<String> =
+            f.s.session
+                .take_unknown_commands()
+                .into_iter()
+                .map(|c| c.0)
+                .collect();
+        assert_eq!(names, ["my_exec"]);
+        wait_build(&mut f);
+    }
+
+    #[test]
+    fn the_exec_target_stays_with_the_built_in_runner() {
+        let mut f = build_fx("echo hi");
+        let dir = f.s.session.dirs().packages().join("Tmp");
+        let sys = json!({"name": "E", "target": "exec", "shell_cmd": "echo hi"});
+        std::fs::write(dir.join("E.sublime-build"), sys.to_string()).unwrap();
+        f.s.session.reload_settings();
+        let _ = f.s.session.take_unknown_commands();
+        f.run("build", json!({"system": "E"}));
+        assert!(f.s.session.take_unknown_commands().is_empty());
+        wait_build(&mut f);
+        assert!(f.s.session.build_lines().iter().any(|l| l.contains("hi")));
+    }
+
+    #[test]
     fn output_panel_replaces_the_find_panel() {
         let mut f = fx(FILES, false);
         f.run("show_panel", json!({"panel": "output.exec"}));

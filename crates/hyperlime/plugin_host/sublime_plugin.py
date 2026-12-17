@@ -337,6 +337,9 @@ def _zipped_packages(installed_dir):
 # The host's own ``Default`` package (``Default.sort`` etc.), the last root
 # of ``Default`` so user overrides win.
 _BUILTIN_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Default")
+# Files of it that are loaded as plugins (``exec`` is the command build
+# systems run); the rest are only imported.
+_BUILTIN_PLUGINS = ("exec.py",)
 
 
 def _package_roots(pkg, packages_dir, zips):
@@ -381,9 +384,11 @@ def _plugin_files(roots):
     out = []
     seen = set()
     for root in roots:
-        if root == _BUILTIN_DEFAULT:  # support modules, not plugins
-            continue
         for f in _root_files(root):
+            # The other built-in modules only support imports; the ones in
+            # _BUILTIN_PLUGINS define commands.
+            if root == _BUILTIN_DEFAULT and f not in _BUILTIN_PLUGINS:
+                continue
             if f not in seen:
                 seen.add(f)
                 out.append(f)
@@ -534,8 +539,15 @@ def _finish_load(new_modules, errors):
         names = set(m.__name__ for m in new_modules)
         # After this request returns, so the listeners get the full API.
         sublime.set_timeout(lambda: _greet_new_listeners(names), 0)
-    return {"loaded": [m.__name__ for m in new_modules], "errors": errors,
+    # The host's own plugins (``Default.exec``) are not the user's packages.
+    shown = [m.__name__ for m in new_modules if not _is_builtin(m)]
+    return {"loaded": shown, "errors": errors,
             "hooks": listener_hooks(), "wants_newer": sorted(_wants_newer)}
+
+
+def _is_builtin(mod):
+    f = getattr(mod, "__file__", None) or ""
+    return os.path.abspath(f).startswith(_BUILTIN_DEFAULT + os.sep)
 
 
 def _greet_new_listeners(modnames):
@@ -590,6 +602,9 @@ def _available_packages(packages_dir, zips):
     for name, _ in zips:
         if name not in names:
             names.append(name)
+    if "Default" not in names:
+        # The host's own Default modules (``Default.exec`` ...) always exist.
+        names.insert(0, "Default")
     return names
 
 
@@ -601,6 +616,9 @@ def _load_package(pkg, packages_dir, zips, errors):
     # Considered either way, so reconcile_packages does not retry it.
     _loaded_packages.add(pkg)
     if not _runs_here(pkg, roots):
+        if pkg == "Default":
+            # Its commands live on the other host; here it stays importable.
+            _ensure_package(pkg, roots, errors)
         return []
     if not _ensure_package(pkg, roots, errors):
         _loaded_packages.discard(pkg)
@@ -674,9 +692,9 @@ def load_all():
     importlib.invalidate_caches()
     zips = _zipped_packages(sublime.installed_packages_path())
     names = _available_packages(packages_dir, zips)
-    if "Default" not in names:  # importable, but has no plugins of its own
-        _ensure_package("Default", _package_roots("Default", packages_dir, zips), errors)
     ignored = _ignored_packages()
+    if "Default" in ignored:  # no plugins, but packages still import its modules
+        _ensure_package("Default", _package_roots("Default", packages_dir, zips), errors)
     _watch_preferences()
     loaded = []
     for pkg in names:
