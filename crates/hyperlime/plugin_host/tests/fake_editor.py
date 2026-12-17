@@ -842,6 +842,21 @@ class FakeEditor(object):
         t = self.windows[window_id].get("transient")
         return t if t and group == 0 else 0
 
+    def _view_symbols(self, view_id, key):
+        return self._v(view_id).get("symbols", {}).get(key, [])
+
+    def api_view_symbols(self, view_id):
+        return self._view_symbols(view_id, "symbols")
+
+    def api_view_indexed_symbols(self, view_id):
+        return self._view_symbols(view_id, "indexed_symbols")
+
+    def api_view_indexed_references(self, view_id):
+        return self._view_symbols(view_id, "indexed_references")
+
+    def api_view_symbol_regions(self, view_id):
+        return self._view_symbols(view_id, "symbol_regions")
+
     def api_view_clear_undo_stack(self, view_id):
         self._v(view_id)["undo_cleared"] = self._v(view_id).get("undo_cleared", 0) + 1
 

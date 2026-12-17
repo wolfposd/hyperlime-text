@@ -280,6 +280,8 @@ The contract is `docs/plugin-protocol.md`. The interpreter comes from the `pytho
 
 **Small API holes (done, 2026-12-17):** `Window.set_sidebar_visible` / `set_minimap_visible` / `set_status_bar_visible` / `set_tabs_visible` / `set_menu_visible` and real `is_*_visible` getters (the status bar and tab bars hide like in distraction free mode; new commands `toggle_status_bar`, `toggle_tabs`, `toggle_menu`, with palette entries; the menu flag is only recorded), `Window.workspace_file_name`, `template_settings`, `transient_sheet_in_group`, `transient_view_in_group`, `hwnd` (0), `View.change_id` / `transform_region_from`, `clear_undo_stack` (Terminus and LSP call it; keeps the text and the dirty state), `sublime.find_syntax_by_first_line`, `set_clipboard_async`, `log_fps`. Stubs, by design: `View.overwrite_status` (always `False`) and `set_overwrite_status`, because the editor has no overwrite mode; `View.command_history` still returns `("", None, 0)`. Not added because the contract is unknown: `sublime.executable_hash`, `html_format_command`. The window UI parts are not saved in the workspace file.
 
+**View symbols (done, 2026-12-17):** `View.symbols`, `indexed_symbols`, `indexed_references` and `symbol_regions` (`sublime.SymbolRegion`) scan the view's current text with its syntax on the highlight worker, the scan Goto Symbol and the project index already use, so unsaved edits count. No project-wide index is involved; the window-level `lookup_*` / `symbol_locations` calls keep using it.
+
 **Wave F2: plugin UI, view API, command hooks (done)**
 Four Mistral Vibe agents worked in parallel worktrees; the lead reviewed the branches, merged them and resolved the conflicts.
 - Panels (F2-A):

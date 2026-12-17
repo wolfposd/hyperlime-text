@@ -730,6 +730,20 @@ def _symbol_location_of(d):
                           d.get("type", 0), tuple(kind) if kind else None)
 
 
+class SymbolRegion(object):
+    """A symbol or reference in a view (see ``View.symbol_regions``)."""
+
+    def __init__(self, name, region, syntax, type, kind):
+        self.name = name
+        self.region = region
+        self.syntax = syntax
+        self.type = type
+        self.kind = kind
+
+    def __repr__(self):
+        return "SymbolRegion(%r, %r, %r, %d)" % (self.name, self.region, self.syntax, self.type)
+
+
 class Sheet(object):
     """A content container (a tab) within a window.
 
@@ -1605,6 +1619,31 @@ class View(object):
 
     def change_count(self):
         return self._c("view.change_count")
+
+    def symbols(self):
+        """The symbols Goto Symbol lists for this view: ``[(Region, name)]``."""
+        return [(Region(a, b), name) for (a, b), name in self._c("view.symbols") or []]
+
+    def indexed_symbols(self):
+        """The definitions the project index would take from this view:
+        ``[(Region, name)]``."""
+        return [(Region(a, b), name)
+                for (a, b), name in self._c("view.indexed_symbols") or []]
+
+    def indexed_references(self):
+        """The references the project index would take from this view:
+        ``[(Region, name)]``."""
+        return [(Region(a, b), name)
+                for (a, b), name in self._c("view.indexed_references") or []]
+
+    def symbol_regions(self):
+        """Definitions and references in this view, by position."""
+        out = []
+        for d in self._c("view.symbol_regions") or []:
+            kind = d.get("kind")
+            out.append(SymbolRegion(d["name"], Region(*d["region"]), d.get("syntax", ""),
+                                    d.get("type", 0), tuple(kind) if kind else None))
+        return out
 
     def change_id(self):
         """Identifies the current state of the buffer, for

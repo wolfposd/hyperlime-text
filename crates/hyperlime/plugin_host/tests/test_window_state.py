@@ -95,3 +95,35 @@ class ModuleTests(HostTestCase):
 
     def test_log_fps_is_accepted(self):
         sublime.log_fps(True)
+
+
+class SymbolTests(HostTestCase):
+    def test_view_symbols_become_regions_and_names(self):
+        vid = self.editor.add_view("x")
+        self.editor.views[vid]["symbols"] = {
+            "symbols": [[[3, 9], "helper"]],
+            "indexed_symbols": [[[3, 9], "helper"], [[19, 23], "main"]],
+            "indexed_references": [[[32, 38], "helper"]],
+            "symbol_regions": [
+                {"name": "helper", "region": [3, 9], "syntax": "Rust", "type": 1,
+                 "kind": [3, "f", "function"]},
+                {"name": "helper", "region": [32, 38], "syntax": "Rust", "type": 2,
+                 "kind": None},
+            ],
+        }
+        view = sublime.View(vid)
+        self.assertEqual(view.symbols(), [(Region(3, 9), "helper")])
+        self.assertEqual([n for _, n in view.indexed_symbols()], ["helper", "main"])
+        self.assertEqual(view.indexed_references(), [(Region(32, 38), "helper")])
+        regions = view.symbol_regions()
+        self.assertEqual([(r.name, r.region, r.type) for r in regions],
+                         [("helper", Region(3, 9), 1), ("helper", Region(32, 38), 2)])
+        self.assertEqual(regions[0].kind, (3, "f", "function"))
+        self.assertEqual(regions[0].syntax, "Rust")
+        self.assertIsNone(regions[1].kind)
+
+    def test_no_symbols_gives_empty_lists(self):
+        view = sublime.View(self.editor.add_view("x"))
+        self.assertEqual(
+            (view.symbols(), view.indexed_symbols(), view.indexed_references(),
+             view.symbol_regions()), ([], [], [], []))

@@ -5184,3 +5184,96 @@ mod window_state_calls {
         assert_eq!(none, json!([]));
     }
 }
+
+mod view_symbol_calls {
+    use super::*;
+
+    const SRC: &str = "fn helper() {}\n\nfn main() {\n    helper();\n}\n";
+
+    fn names(v: &Value) -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e[1].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn symbols_lists_the_definitions_with_their_regions() {
+        let mut f = fx_as("main.rs", SRC);
+        let v = f.view();
+        let syms = f.ok("view.symbols", json!({"view_id": v}));
+        assert_eq!(names(&syms), ["helper", "main"]);
+        // The region covers just the name.
+        assert_eq!(syms[0][0], json!([3, 9]));
+        assert_eq!(syms[1][0], json!([19, 23]));
+        let idx = f.ok("view.indexed_symbols", json!({"view_id": v}));
+        assert_eq!(names(&idx), ["helper", "main"]);
+    }
+
+    #[test]
+    fn symbols_follow_the_current_text() {
+        let mut f = fx_as("main.rs", SRC);
+        let v = f.view();
+        f.st.edit = Some((7, v));
+        f.ws.shells[0]
+            .session
+            .doc
+            .view_mut()
+            .begin_edit("plugin_cmd");
+        f.ok(
+            "view.insert",
+            json!({"view_id": v, "edit_token": 7, "point": 0, "text": "fn first() {}\n"}),
+        );
+        f.ws.shells[0].session.doc.view_mut().end_edit();
+        let syms = f.ok("view.symbols", json!({"view_id": v}));
+        assert_eq!(names(&syms), ["first", "helper", "main"]);
+    }
+
+    #[test]
+    fn symbol_regions_mixes_definitions_and_references_by_position() {
+        let mut f = fx_as("main.rs", SRC);
+        let v = f.view();
+        let all = f.ok("view.symbol_regions", json!({"view_id": v}));
+        let all = all.as_array().unwrap();
+        assert!(!all.is_empty());
+        let starts: Vec<u64> = all
+            .iter()
+            .map(|e| e["region"][0].as_u64().unwrap())
+            .collect();
+        assert!(starts.windows(2).all(|w| w[0] <= w[1]), "{starts:?}");
+        for e in all {
+            assert_eq!(e["syntax"], json!("Rust"));
+            match e["type"].as_u64().unwrap() {
+                1 => assert_eq!(e["kind"][2], json!("function"), "{e}"),
+                2 => assert!(e["kind"].is_null(), "{e}"),
+                t => panic!("type {t}"),
+            }
+        }
+        let helper = all.iter().find(|e| e["name"] == "helper" && e["type"] == 1);
+        assert_eq!(helper.unwrap()["kind"], json!([3, "f", "function"]));
+        // The call in `main` is the one reference.
+        let call = all.iter().find(|e| e["type"] == 2).unwrap();
+        assert_eq!(
+            (call["name"].as_str(), &call["region"]),
+            (Some("helper"), &json!([32, 38]))
+        );
+        let refs = f.ok("view.indexed_references", json!({"view_id": v}));
+        assert_eq!(refs, json!([[[32, 38], "helper"]]));
+        assert_eq!(
+            refs.as_array().unwrap().len(),
+            all.iter().filter(|e| e["type"] == 2).count()
+        );
+    }
+
+    #[test]
+    fn a_plain_text_view_has_no_symbols() {
+        let mut f = fx("just words\n");
+        let v = f.view();
+        assert_eq!(f.ok("view.symbols", json!({"view_id": v})), json!([]));
+        assert_eq!(
+            f.ok("view.symbol_regions", json!({"view_id": v})),
+            json!([])
+        );
+    }
+}

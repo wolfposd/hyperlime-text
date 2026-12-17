@@ -350,6 +350,9 @@ output and gets the same navigation.
 | `view.substr` | `region` (`[a,b]`) | str |
 | `view.change_count` | — | int |
 | `view.transform_region_from` | `region`, `change_count` | `[a,b]` (a region recorded when the buffer had `change_count` edits, moved through the edits since; the host's `change_id()` is `(change_count, 0, 0)`) |
+| `view.symbols` | — | `[[[a,b], name]]` (the symbols Goto Symbol lists, in order) |
+| `view.indexed_symbols` / `view.indexed_references` | — | `[[[a,b], name]]` (the definitions / references the project index takes from this view) |
+| `view.symbol_regions` | — | `[{"name", "region": [a,b], "syntax", "type": 1 definition / 2 reference, "kind": [id, letter, name] or null}]`, by position. All four scan the view's current text with its syntax on the highlight worker (waits up to the symbol timeout; `[]` when it is slower) |
 | `view.clear_undo_stack` | — | `null` (forgets undo and redo; text, selection and dirty state stay) |
 | `view.sel` | — | `[[a,b]...]` |
 | `view.sel_set` | `regions` | `null` (replace the whole selection; Python's `Selection` methods compute the new list and call this) |

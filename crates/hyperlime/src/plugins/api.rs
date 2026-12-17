@@ -612,6 +612,56 @@ fn sheet(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
     }
 }
 
+/// A symbol kind (`function`, `class`, ...) as Sublime's `(kind id, letter,
+/// name)` tuple.
+fn kind_json(k: &str) -> Value {
+    let kind = hl_snippets::Kind::named(match k {
+        "class" | "struct" | "enum" | "trait" | "type" => "type",
+        "module" => "namespace",
+        "constant" => "variable",
+        "section" => "navigation",
+        other => other,
+    });
+    json!([kind.id(), kind.letter, k])
+}
+
+/// `View.symbols()` and friends: the symbols of one open document, scanned
+/// with its syntax on the highlight worker (the same scan Goto Symbol and
+/// the project index use). Pairs of `[region, name]`; `symbol_regions` gives
+/// objects with the syntax, type (1 definition, 2 reference) and kind.
+fn view_symbols(doc: &mut Document, m: &str) -> Value {
+    use crate::highlight_worker::SYMBOL_TIMEOUT;
+    use hl_syntax::Symbol;
+    let pair = |s: &Symbol| json!([reg(Region::new(s.region.start, s.region.end)), s.name]);
+    if m == "view.symbols" {
+        return json!(doc.symbols().iter().map(pair).collect::<Vec<_>>());
+    }
+    let (defs, refs) = doc.index_lists_within(SYMBOL_TIMEOUT).unwrap_or_default();
+    match m {
+        "view.indexed_symbols" => json!(defs.iter().map(pair).collect::<Vec<_>>()),
+        "view.indexed_references" => json!(refs.iter().map(pair).collect::<Vec<_>>()),
+        _ => {
+            let syntax = doc.syntax_name().to_owned();
+            let mut all: Vec<(u8, &Symbol)> = defs.iter().map(|s| (1, s)).collect();
+            all.extend(refs.iter().map(|s| (2, s)));
+            all.sort_by_key(|(_, s)| (s.region.start, s.region.end));
+            json!(
+                all.into_iter()
+                    .map(|(ty, s)| json!({
+                        "name": s.name,
+                        "region": reg(Region::new(s.region.start, s.region.end)),
+                        "syntax": syntax,
+                        "type": ty,
+                        "kind": (ty == 1)
+                            .then(|| s.kind.map(|k| kind_json(crate::symbol_index::kind_name(k))))
+                            .flatten(),
+                    }))
+                    .collect::<Vec<_>>()
+            )
+        }
+    }
+}
+
 /// Which parts of the window are shown (`Window.is_*_visible`).
 fn ui_state(ses: &Session) -> Value {
     let w = ses.window();
@@ -931,16 +981,7 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
                         continue; // an unsaved tab: no path to report
                     }
                     let display = ses.display_path(&l.path, l.doc);
-                    let kind = l.kind.as_deref().map(|k| {
-                        let kind = hl_snippets::Kind::named(match k {
-                            "class" | "struct" | "enum" | "trait" | "type" => "type",
-                            "module" => "namespace",
-                            "constant" => "variable",
-                            "section" => "navigation",
-                            other => other,
-                        });
-                        json!([kind.id(), kind.letter, k])
-                    });
+                    let kind = l.kind.as_deref().map(kind_json);
                     out.push(json!({
                         "path": l.path,
                         "display_name": display,
@@ -1336,6 +1377,12 @@ fn view(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             }
             st.touched.insert(key);
             return Ok(Value::Null);
+        }
+        "view.symbols"
+        | "view.indexed_symbols"
+        | "view.indexed_references"
+        | "view.symbol_regions" => {
+            return Ok(view_symbols(doc_ref(ws, id)?, m));
         }
         "view.clear_undo_stack" => {
             doc_ref(ws, id)?.view_mut().clear_undo();
