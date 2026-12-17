@@ -857,6 +857,12 @@ class FakeEditor(object):
     def api_view_symbol_regions(self, view_id):
         return self._view_symbols(view_id, "symbol_regions")
 
+    def api_view_overwrite_status(self, view_id):
+        return self._v(view_id).get("overwrite", False)
+
+    def api_view_set_overwrite_status(self, view_id, flag):
+        self._v(view_id)["overwrite"] = bool(flag)
+
     def api_view_clear_undo_stack(self, view_id):
         self._v(view_id)["undo_cleared"] = self._v(view_id).get("undo_cleared", 0) + 1
 

@@ -253,4 +253,6 @@
 	{ "keys": ["ctrl+k", "ctrl+]"], "command": "reindent", "args": {"single_line": true} },
 	{ "keys": ["alt+o"], "command": "switch_file", "args": {"extensions": ["cpp", "cxx", "cc", "c", "hpp", "hxx", "hh", "h", "ipp", "inl", "m", "mm"]} },
 	{ "keys": ["alt+shift+o"], "command": "switch_file", "args": {"extensions": ["cpp", "cxx", "cc", "c", "hpp", "hxx", "hh", "h", "ipp", "inl", "m", "mm"], "side_by_side": true} },
+	{ "keys": ["alt+."], "command": "close_tag", "args": {"insert_slash": true}, "context": [{"key": "selection_empty", "operand": true, "match_all": true}, {"key": "preceding_text", "operator": "regex_match", "operand": ".*<$", "match_all": true}] },
+	{ "keys": ["alt+."], "command": "close_tag" }
 ]

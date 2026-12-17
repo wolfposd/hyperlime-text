@@ -45,6 +45,7 @@ use crate::window::{DocId, Layout, Window};
 mod build;
 mod debug;
 mod ext;
+mod extra;
 mod history;
 mod marks;
 mod menus;
@@ -270,6 +271,8 @@ pub struct Session {
     debug: debug::Debugger,
     library: LibraryHandle,
     popup: Option<Popup>,
+    /// How many `chain` commands are running inside each other.
+    chain_depth: usize,
     /// The last `on_query_completions` round, whose late `CompletionList`s
     /// are merged into the popup (see [`Session::plugin_completions_arrived`]).
     completion_query: Option<CompletionQuery>,
@@ -535,6 +538,7 @@ impl Session {
             debug: debug::Debugger::default(),
             library,
             popup: None,
+            chain_depth: 0,
             completion_query: None,
             completion_hook: None,
             closed_files: Vec::new(),

@@ -67,7 +67,7 @@ impl Session {
                     self.close_around(&json!({ "id": id }), right);
                 }
             }
-            "set_line_endings" => self.set_line_endings(args),
+            "set_line_endings" | "set_line_ending" => self.set_line_endings(args),
             "set_encoding" => self.set_encoding(args),
             "reopen_with_encoding" => self.reopen_with_encoding(args),
             "set_file_type" => self.set_file_type(args),
@@ -126,6 +126,7 @@ impl Session {
                 "Hyperlime {} - an open-source, Sublime-compatible editor",
                 env!("CARGO_PKG_VERSION")
             )),
+            other if self.extra_command(other, args) => {}
             other if self.mark_command(other, args) => {}
             other if self.history_command(other, args) => {}
             other if self.spell_command(other, args) => {}
@@ -470,6 +471,159 @@ mod tests {
                 .iter()
                 .any(|m| m.contains("2.7 is not available"))
         );
+    }
+
+    fn text(f: &Fx) -> String {
+        f.s.doc.view().buffer().text()
+    }
+
+    fn caret_line(f: &Fx) -> usize {
+        let v = f.s.doc.view();
+        v.buffer().line_of(v.selection().last().unwrap().b)
+    }
+
+    #[test]
+    fn chain_runs_its_commands_in_order() {
+        let mut f = fx(&[("a.txt", b"abc")]);
+        f.s.run_command(
+            "chain",
+            &json!({"commands": [
+                ["move_to", {"to": "eof"}],
+                ["insert", {"characters": "X"}],
+                "select_all",
+                ["insert", {"characters": "Y"}],
+            ]}),
+        );
+        assert_eq!(text(&f), "Y");
+    }
+
+    #[test]
+    fn chain_stops_nesting_too_deep_and_needs_commands() {
+        let mut f = fx(&[("a.txt", b"abc")]);
+        let mut nested = json!({"commands": [["insert", {"characters": "!"}]]});
+        for _ in 0..12 {
+            nested = json!({"commands": [["chain", nested]]});
+        }
+        f.s.run_command("chain", &nested);
+        assert_eq!(text(&f), "abc", "the innermost insert is too deep to run");
+        assert!(f.s.take_messages().iter().any(|m| m.contains("too deeply")));
+        f.s.run_command("chain", &Value::Null);
+        assert!(f.s.take_messages().iter().any(|m| m.contains("needs")));
+    }
+
+    #[test]
+    fn set_line_ending_is_the_singular_name_of_set_line_endings() {
+        let mut f = fx(&[("a.txt", b"one\ntwo\n")]);
+        f.s.run_command("set_line_ending", &json!({"type": "windows"}));
+        assert_eq!(f.s.status_info().line_endings, "Windows");
+    }
+
+    #[test]
+    fn close_all_closes_every_tab() {
+        let mut f = fx(&[("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")]);
+        f.s.run_command("close_all", &Value::Null);
+        let left = titles(&f.s);
+        assert!(!left.iter().any(|t| t.ends_with(".txt")), "{left:?}");
+    }
+
+    #[test]
+    fn panes_split_close_and_move_tabs_between_groups() {
+        let mut f = fx(&[("a.txt", b"a"), ("b.txt", b"b")]);
+        let [a, b] = [f.s.doc_ids()[0], f.s.doc_ids()[1]];
+        f.s.activate(b);
+        f.s.run_command("new_pane", &Value::Null);
+        assert_eq!(f.s.window().groups.len(), 2);
+        assert_eq!(
+            f.s.window().group_of(b),
+            Some(1),
+            "the active tab moved over"
+        );
+        assert_eq!(f.s.window().group_of(a), Some(0));
+        assert_eq!(f.s.window().active_group, 1);
+        assert_eq!(f.s.window().layout.cols, vec![0.0, 0.5, 1.0]);
+
+        f.s.run_command("move_to_neighboring_group", &json!({"forward": false}));
+        assert_eq!(f.s.window().group_of(b), Some(0));
+        f.s.run_command("move_to_neighboring_group", &Value::Null);
+        assert_eq!(f.s.window().group_of(b), Some(1));
+
+        f.s.run_command("close_pane", &Value::Null);
+        assert_eq!(f.s.window().groups.len(), 1);
+        assert_eq!(f.s.window().layout, crate::window::Layout::single());
+        assert_eq!(f.s.window().group_of(a), Some(0));
+        assert_eq!(f.s.window().group_of(b), Some(0));
+        assert_eq!(f.s.active_id(), b);
+
+        f.s.run_command("close_pane", &Value::Null);
+        assert!(f.s.take_messages().iter().any(|m| m.contains("close_pane")));
+        assert_eq!(f.s.window().groups.len(), 1);
+    }
+
+    #[test]
+    fn new_pane_without_move_leaves_the_tab_and_a_lone_tab_stays() {
+        let mut f = fx(&[("a.txt", b"a"), ("b.txt", b"b")]);
+        let b = f.s.doc_ids()[1];
+        f.s.activate(b);
+        f.s.run_command("new_pane", &json!({"move": false}));
+        assert_eq!(f.s.window().groups.len(), 2);
+        assert_eq!(f.s.window().group_of(b), Some(0));
+        assert_eq!(
+            f.s.window().active_group,
+            1,
+            "the empty new pane has the focus"
+        );
+    }
+
+    #[test]
+    fn modifications_are_found_by_the_gutter_diff_and_wrap() {
+        let mut f = fx(&[("a.txt", b"a\nb\nc\nd\ne\n")]);
+        f.s.run_command("next_modification", &Value::Null);
+        assert!(
+            f.s.take_messages()
+                .iter()
+                .any(|m| m.contains("No modifications"))
+        );
+        // Lines 1 and 3 differ from the base.
+        f.s.doc.set_diff_base(Some("a\nB\nc\nD\ne\n".into()));
+        assert_eq!(caret_line(&f), 0);
+        f.s.run_command("next_modification", &Value::Null);
+        assert_eq!(caret_line(&f), 1);
+        f.s.run_command("next_modification", &Value::Null);
+        assert_eq!(caret_line(&f), 3);
+        f.s.run_command("next_modification", &Value::Null);
+        assert_eq!(caret_line(&f), 1, "wraps around");
+        f.s.run_command("prev_modification", &Value::Null);
+        assert_eq!(caret_line(&f), 3, "wraps around backwards");
+        f.s.run_command("prev_modification", &Value::Null);
+        assert_eq!(caret_line(&f), 1);
+    }
+
+    #[test]
+    fn revert_hunk_puts_the_base_text_back() {
+        let mut f = fx(&[("a.txt", b"a\nX\nc\n")]);
+        f.s.doc.set_diff_base(Some("a\nb\nc\n".into()));
+        f.s.run_command("next_modification", &Value::Null);
+        f.s.run_command("revert_hunk", &Value::Null);
+        assert_eq!(text(&f), "a\nb\nc\n");
+    }
+
+    #[test]
+    fn insert_best_completion_inserts_what_the_matches_share() {
+        let mut f = fx(&[("a.txt", b"foobar foobaz foo")]);
+        f.s.run_command("move_to", &json!({"to": "eof"}));
+        f.s.run_command("insert_best_completion", &json!({"default": "\t"}));
+        assert_eq!(text(&f), "foobar foobaz fooba");
+        // No more in common now: the default is inserted instead.
+        f.s.run_command("insert_best_completion", &json!({"default": "!"}));
+        assert_eq!(text(&f), "foobar foobaz fooba!");
+    }
+
+    #[test]
+    fn insert_best_completion_takes_a_single_match() {
+        let mut f = fx(&[("a.txt", b"hippopotamus hip")]);
+        f.s.run_command("move_to", &json!({"to": "eof"}));
+        f.s.run_command("insert_best_completion", &Value::Null);
+        assert_eq!(text(&f), "hippopotamus hippopotamus");
     }
 
     #[test]

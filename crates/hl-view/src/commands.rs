@@ -328,6 +328,7 @@ impl View {
                 self.cmd_delete_line();
                 CommandResult::Handled
             }
+            "close_tag" => self.cmd_close_tag(arg_bool(args, "insert_slash", false)),
             "insert_line_after" => {
                 self.cmd_insert_line(true);
                 CommandResult::Handled

@@ -76,10 +76,11 @@ class ViewStateTests(HostTestCase):
         sublime.View(vid).clear_undo_stack()
         self.assertEqual(self.editor.views[vid]["undo_cleared"], 1)
 
-    def test_overwrite_mode_is_not_supported(self):
+    def test_overwrite_status_round_trips(self):
         view = sublime.View(self.editor.add_view("x"))
-        view.set_overwrite_status(True)
         self.assertFalse(view.overwrite_status())
+        view.set_overwrite_status(True)
+        self.assertTrue(view.overwrite_status())
 
 
 class ModuleTests(HostTestCase):

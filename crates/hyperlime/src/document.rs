@@ -826,6 +826,7 @@ impl Document {
         "insert_line_after",
         "insert_line_before",
         "sort_lines",
+        "close_tag",
         "insert_snippet",
         "commit_completion",
         "toggle_comment",

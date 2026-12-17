@@ -1662,11 +1662,11 @@ class View(object):
         self._c("view.clear_undo_stack")
 
     def overwrite_status(self):
-        """STUB: the editor has no overwrite mode, so this is always False."""
-        return False
+        """True while typing overwrites the next character."""
+        return bool(self._c("view.overwrite_status"))
 
     def set_overwrite_status(self, value):
-        """STUB: the editor has no overwrite mode; the call is ignored."""
+        self._c("view.set_overwrite_status", flag=bool(value))
 
     def size(self):
         return self._c("view.size")

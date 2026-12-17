@@ -1384,6 +1384,13 @@ fn view(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
         | "view.symbol_regions" => {
             return Ok(view_symbols(doc_ref(ws, id)?, m));
         }
+        "view.set_overwrite_status" => {
+            doc_ref(ws, id)?
+                .view_mut()
+                .set_overwrite(bool_param(p, "flag", true));
+            st.touched.insert(key);
+            return Ok(Value::Null);
+        }
         "view.clear_undo_stack" => {
             doc_ref(ws, id)?.view_mut().clear_undo();
             st.touched.insert(key);
@@ -2084,6 +2091,7 @@ fn view_read_inner(doc: &Document, id: u64, m: &str, p: &Value) -> R {
             Ok(json!(b.substr(r)))
         }
         "view.change_count" => Ok(json!(doc.view().buffer().change_count())),
+        "view.overwrite_status" => Ok(json!(doc.view().overwrite())),
         // A region recorded when the buffer had `change_count` edits, mapped
         // through the edits made since.
         "view.transform_region_from" => {

@@ -107,6 +107,7 @@
 
 mod brackets;
 mod clock;
+mod close_tag;
 mod commands;
 mod comment;
 mod fields;
@@ -299,6 +300,7 @@ pub const COMMAND_NAMES: &[&str] = &[
     "insert_line_after",
     "insert_line_before",
     "sort_lines",
+    "close_tag",
     "insert_snippet",
     "next_field",
     "prev_field",

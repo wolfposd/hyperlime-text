@@ -131,6 +131,87 @@ impl Layout {
         Ok(Layout { cols, rows, cells })
     }
 
+    /// The layout with cell `i` split into two columns of equal width. The
+    /// new cell is appended (it is group `len()`).
+    pub fn split_cell(&self, i: usize) -> Option<Layout> {
+        let [x1, y1, x2, y2] = *self.cells.get(i)?;
+        let mid = (self.cols[x1] + self.cols[x2]) / 2.0;
+        // The first grid line right of the middle, which the new line goes
+        // before.
+        let at = (x1 + 1..=x2).find(|&k| self.cols[k] > mid)?;
+        let mut cols = self.cols.clone();
+        cols.insert(at, mid);
+        let shift = |k: usize| if k >= at { k + 1 } else { k };
+        let mut cells: Vec<[usize; 4]> = self
+            .cells
+            .iter()
+            .map(|c| [shift(c[0]), c[1], shift(c[2]), c[3]])
+            .collect();
+        cells[i] = [x1, y1, at, y2];
+        cells.push([at, y1, x2 + 1, y2]);
+        Some(Layout {
+            cols,
+            rows: self.rows.clone(),
+            cells,
+        })
+    }
+
+    /// The layout without cell `i`, its area given to a cell that shares a
+    /// whole edge with it (left, right, above, then below), and that cell's
+    /// number in the new layout. `None` for the only cell, or when no cell
+    /// has such an edge.
+    pub fn without_cell(&self, i: usize) -> Option<(Layout, usize)> {
+        let [x1, y1, x2, y2] = *self.cells.get(i)?;
+        let near = self.cells.iter().enumerate().find_map(|(j, c)| {
+            if j == i {
+                return None;
+            }
+            let same_rows = c[1] == y1 && c[3] == y2;
+            let same_cols = c[0] == x1 && c[2] == x2;
+            ((same_rows && (c[2] == x1 || c[0] == x2)) || (same_cols && (c[3] == y1 || c[1] == y2)))
+                .then_some(j)
+        });
+        let j = near?;
+        let c = self.cells[j];
+        let merged = [c[0].min(x1), c[1].min(y1), c[2].max(x2), c[3].max(y2)];
+        let mut cells = self.cells.clone();
+        cells[j] = merged;
+        cells.remove(i);
+        let into = if j > i { j - 1 } else { j };
+        Some((
+            Layout {
+                cols: self.cols.clone(),
+                rows: self.rows.clone(),
+                cells,
+            }
+            .pruned(),
+            into,
+        ))
+    }
+
+    /// Drops the inner grid lines no cell starts or ends at.
+    fn pruned(mut self) -> Layout {
+        fn prune(lines: &mut Vec<f32>, cells: &mut [[usize; 4]], lo: usize, hi: usize) {
+            let mut k = lines.len() - 2;
+            while k >= 1 {
+                if !cells.iter().any(|c| c[lo] == k || c[hi] == k) {
+                    lines.remove(k);
+                    for c in cells.iter_mut() {
+                        for e in [lo, hi] {
+                            if c[e] > k {
+                                c[e] -= 1;
+                            }
+                        }
+                    }
+                }
+                k -= 1;
+            }
+        }
+        prune(&mut self.cols, &mut self.cells, 0, 2);
+        prune(&mut self.rows, &mut self.cells, 1, 3);
+        self
+    }
+
     /// Number of groups.
     pub fn len(&self) -> usize {
         self.cells.len()
@@ -501,6 +582,26 @@ impl Window {
         self.layout = layout;
     }
 
+    /// Adds a group for the new last cell of `layout` (see
+    /// [`Layout::split_cell`]) and focuses it. Returns its index.
+    pub fn add_group(&mut self, layout: Layout) -> usize {
+        self.layout = layout;
+        self.groups.push(Group::default());
+        self.active_group = self.groups.len() - 1;
+        self.active_group
+    }
+
+    /// Removes group `g` after its tabs went to another group, applying the
+    /// `layout` that no longer has its cell (see [`Layout::without_cell`]).
+    /// `into` is the group that took over, numbered in the new layout.
+    pub fn remove_group(&mut self, g: usize, layout: Layout, into: usize) {
+        if g < self.groups.len() && self.groups.len() > 1 {
+            self.groups.remove(g);
+        }
+        self.layout = layout;
+        self.active_group = into.min(self.groups.len() - 1);
+    }
+
     /// Gives keyboard focus to group `index` (no-op if it does not exist).
     /// Returns its selected tab.
     pub fn focus_group(&mut self, index: usize) -> Option<Option<DocId>> {
@@ -691,6 +792,61 @@ mod tests {
         w.add_folder("/x".into());
         w.add_folder("/x".into());
         assert_eq!(w.folders.len(), 1);
+    }
+
+    #[test]
+    fn splitting_a_cell_adds_a_column_and_a_group_at_the_end() {
+        let one = Layout::single();
+        let two = one.split_cell(0).unwrap();
+        assert_eq!(two.cols, vec![0.0, 0.5, 1.0]);
+        assert_eq!(two.cells, vec![[0, 0, 1, 1], [1, 0, 2, 1]]);
+        // Splitting the left one again puts the new line inside it, and the
+        // right cell keeps its area.
+        let three = two.split_cell(0).unwrap();
+        assert_eq!(three.cols, vec![0.0, 0.25, 0.5, 1.0]);
+        assert_eq!(three.cells, vec![[0, 0, 1, 1], [2, 0, 3, 1], [1, 0, 2, 1]]);
+        // A cell spanning the width of two others above it widens.
+        let stacked = Layout::from_json(&serde_json::json!({
+            "cols": [0.0, 0.5, 1.0], "rows": [0.0, 0.5, 1.0],
+            "cells": [[0, 0, 1, 1], [1, 0, 2, 1], [0, 1, 2, 2]]
+        }))
+        .unwrap();
+        let split = stacked.split_cell(0).unwrap();
+        assert_eq!(split.cols, vec![0.0, 0.25, 0.5, 1.0]);
+        assert_eq!(
+            split.cells[2],
+            [0, 1, 3, 2],
+            "the bottom cell still spans it all"
+        );
+    }
+
+    #[test]
+    fn removing_a_cell_gives_its_area_to_the_neighbour() {
+        let two = Layout::single().split_cell(0).unwrap();
+        let (one, into) = two.without_cell(1).unwrap();
+        assert_eq!((one, into), (Layout::single(), 0));
+        let (one, into) = two.without_cell(0).unwrap();
+        assert_eq!((one, into), (Layout::single(), 0));
+        assert!(Layout::single().without_cell(0).is_none());
+        // Three columns: the middle one goes to its left neighbour.
+        let three = two.split_cell(0).unwrap(); // cells: left, right, middle-new
+        let (l, into) = three.without_cell(2).unwrap();
+        assert_eq!(l.cells.len(), 2);
+        assert_eq!(into, 0);
+        assert_eq!(l.cols, vec![0.0, 0.5, 1.0], "the unused line is dropped");
+        // No cell shares a whole edge with a cell next to two smaller ones.
+        let l_shape = Layout::from_json(&serde_json::json!({
+            "cols": [0.0, 0.5, 1.0], "rows": [0.0, 0.5, 1.0],
+            "cells": [[0, 0, 1, 2], [1, 0, 2, 1], [1, 1, 2, 2]]
+        }))
+        .unwrap();
+        let (l, into) = l_shape.without_cell(1).unwrap();
+        // The cell below took the area; the row line nobody uses is gone.
+        assert_eq!(
+            (l.cells.clone(), into),
+            (vec![[0, 0, 1, 1], [1, 0, 2, 1]], 1)
+        );
+        assert_eq!(l.rows, vec![0.0, 1.0]);
     }
 
     fn two_cols() -> Layout {

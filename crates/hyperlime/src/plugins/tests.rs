@@ -5137,6 +5137,30 @@ mod window_state_calls {
     }
 
     #[test]
+    fn overwrite_status_is_the_views_overwrite_mode() {
+        let mut f = fx("abc");
+        let v = f.view();
+        assert_eq!(
+            f.ok("view.overwrite_status", json!({"view_id": v})),
+            json!(false)
+        );
+        f.ok(
+            "view.set_overwrite_status",
+            json!({"view_id": v, "flag": true}),
+        );
+        assert!(f.ws.shells[0].session.doc.view().overwrite());
+        assert_eq!(
+            f.ok("view.overwrite_status", json!({"view_id": v})),
+            json!(true)
+        );
+        f.ws.shells[0].run_command("toggle_overwrite", &Value::Null);
+        assert_eq!(
+            f.ok("view.overwrite_status", json!({"view_id": v})),
+            json!(false)
+        );
+    }
+
+    #[test]
     fn clear_undo_stack_on_a_clean_buffer_stays_clean() {
         let mut f = fx("abc");
         let v = f.view();

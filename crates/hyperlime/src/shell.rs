@@ -2963,6 +2963,23 @@ impl Shell {
                 let w = self.session.window_mut();
                 w.sidebar_visible = !w.sidebar_visible;
             }
+            "toggle_regex"
+            | "toggle_case_sensitive"
+            | "toggle_whole_word"
+            | "toggle_preserve_case"
+            | "toggle_in_selection" => {
+                let mut o = FindPanel::options(&self.ui, self.n.find);
+                let flag = match name {
+                    "toggle_regex" => &mut o.regex,
+                    "toggle_case_sensitive" => &mut o.case_sensitive,
+                    "toggle_whole_word" => &mut o.whole_word,
+                    "toggle_preserve_case" => &mut o.preserve_case,
+                    _ => &mut o.in_selection,
+                };
+                *flag = !*flag;
+                FindPanel::set_options(&mut self.ui, self.n.find, o);
+            }
+            "refresh_folder_list" => self.rebuild_tree(),
             "toggle_status_bar" => {
                 let w = self.session.window_mut();
                 w.status_bar_visible = !w.status_bar_visible;
@@ -7333,6 +7350,41 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
         assert!(!f.s.ui.is_hidden(f.s.groups[0].tabs));
         assert!(!f.s.ui.is_hidden(f.s.n.status));
         assert!(!f.s.ui.is_hidden(f.s.n.sidebar));
+    }
+
+    #[test]
+    fn find_option_toggles_flip_the_panels_options() {
+        let mut f = fx(FILES, false);
+        let o = |f: &Fx| FindPanel::options(&f.s.ui, f.s.n.find);
+        let before = o(&f);
+        for (cmd, get) in [
+            (
+                "toggle_regex",
+                (|o: hl_ui::widgets::find_panel::FindPanelOptions| o.regex) as fn(_) -> bool,
+            ),
+            ("toggle_case_sensitive", |o| o.case_sensitive),
+            ("toggle_whole_word", |o| o.whole_word),
+            ("toggle_preserve_case", |o| o.preserve_case),
+            ("toggle_in_selection", |o| o.in_selection),
+        ] {
+            let was = get(o(&f));
+            f.run(cmd, Value::Null);
+            assert_eq!(get(o(&f)), !was, "{cmd}");
+            f.run(cmd, Value::Null);
+            assert_eq!(get(o(&f)), was, "{cmd} twice");
+        }
+        assert_eq!(o(&f), before);
+    }
+
+    #[test]
+    fn refresh_folder_list_shows_files_created_behind_the_editors_back() {
+        let mut f = fx(FILES, true);
+        let late = f.t.path().join("proj").join("late.txt");
+        let listed = |f: &Fx| f.s.tree.paths.values().any(|p| p.ends_with("late.txt"));
+        std::fs::write(&late, "x").unwrap();
+        assert!(!listed(&f), "not seen before a refresh");
+        f.run("refresh_folder_list", Value::Null);
+        assert!(listed(&f));
     }
 
     #[test]

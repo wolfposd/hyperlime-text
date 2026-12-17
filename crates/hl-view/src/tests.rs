@@ -1406,3 +1406,30 @@ fn wrap_lines_reflows_paragraphs() {
     v.run_command("wrap_lines", &json!({"width": 6}));
     assert_eq!(v.buffer().text(), "\tabcdefghij\n\tk");
 }
+
+#[test]
+fn close_tag_closes_the_open_tags_one_by_one() {
+    let mut v = view("<div><p>one</p>\n<ul><li>two|");
+    run(&mut v, "close_tag", json!({}));
+    assert_view(&v, "<div><p>one</p>\n<ul><li>two</li>|");
+    run(&mut v, "close_tag", json!({}));
+    run(&mut v, "close_tag", json!({}));
+    assert_view(&v, "<div><p>one</p>\n<ul><li>two</li></ul></div>|");
+    // Nothing is open any more: no change.
+    run(&mut v, "close_tag", json!({}));
+    assert_view(&v, "<div><p>one</p>\n<ul><li>two</li></ul></div>|");
+}
+
+#[test]
+fn close_tag_with_insert_slash_completes_a_typed_angle_bracket() {
+    let mut v = view("<div><span>x<|");
+    run(&mut v, "close_tag", json!({"insert_slash": true}));
+    assert_view(&v, "<div><span>x</span>|");
+}
+
+#[test]
+fn close_tag_leaves_a_caret_without_an_open_tag_alone() {
+    let mut v = view("<a>x|</a> y|");
+    run(&mut v, "close_tag", json!({}));
+    assert_view(&v, "<a>x</a>|</a> y|");
+}
