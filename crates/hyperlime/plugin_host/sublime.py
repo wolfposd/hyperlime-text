@@ -400,6 +400,17 @@ _callbacks = {}
 _callbacks_lock = threading.Lock()
 _token_ids = itertools.count(1)
 
+# Ids this host hands to the editor (callback tokens, input handler ids) carry
+# the host's index above this many bits, so the editor can tell which of its
+# plugin hosts an answer belongs to when it runs several (one per Python).
+HOST_ID_SHIFT = 40
+
+
+def _set_host_index(index):
+    """Start this host's token ids at ``index << HOST_ID_SHIFT``."""
+    global _token_ids
+    _token_ids = itertools.count((int(index) << HOST_ID_SHIFT) + 1)
+
 
 def _new_token(fn, group, terminal):
     """Register ``fn``; ``group`` is a list shared by sibling tokens that are

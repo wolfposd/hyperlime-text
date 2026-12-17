@@ -70,7 +70,7 @@ class CommandTests(HostTestCase):
 
     def test_load_registers_and_pushes(self):
         res = self.load()
-        self.assertEqual(res, {"loaded": ["Demo.commands"], "errors": [], "hooks": []})
+        self.assertEqual(res, {"loaded": ["Demo.commands"], "errors": [], "hooks": [], "wants_newer": []})
         self.assertEqual(self.command_names(), {
             "text": ["insert_hello", "upper_word"],
             "window": ["show_msg"],
@@ -514,7 +514,7 @@ class LoadingTests(HostTestCase):
                 def run(self): pass
         ''')
         res = self.host.handle_request("plugins.reload", {"path": path})
-        self.assertEqual(res, {"loaded": ["Rl.p"], "errors": [], "hooks": []})
+        self.assertEqual(res, {"loaded": ["Rl.p"], "errors": [], "hooks": [], "wants_newer": []})
         self.assertEqual(self.command_names()["application"], ["keep", "other", "two"])
 
     def test_reload_with_error_unregisters(self):
@@ -549,7 +549,7 @@ class LoadingTests(HostTestCase):
         self.assertEqual(self.command_names()["application"], ["use"])
         os.remove(p)
         res = self.host.handle_request("plugins.reload", {"path": p})
-        self.assertEqual(res, {"loaded": [], "errors": [], "hooks": []})
+        self.assertEqual(res, {"loaded": [], "errors": [], "hooks": [], "wants_newer": []})
         self.assertEqual(self.command_names()["application"], [])
 
     def test_reload_outside_packages(self):

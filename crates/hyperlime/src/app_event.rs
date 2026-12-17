@@ -28,6 +28,9 @@ pub enum AppEvent {
     /// The Package Control download finished (the saved package, or why
     /// not).
     PackageControlInstalled(Result<PathBuf, String>),
+    /// A Python download finished (the version and its interpreter, or why
+    /// not).
+    PythonInstalled(crate::python_install::Version, Result<PathBuf, String>),
     /// An update check finished (`manual`: asked for from the menu).
     UpdateChecked {
         outcome: crate::update::Outcome,

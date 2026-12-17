@@ -27,6 +27,33 @@ the last build of 3.8 python-build-standalone made; bump the pins in the script
 together. Universal builds, `--no-python`, Windows and Linux don't bundle it
 yet and fall back to `python3` on `PATH`.
 
+### Install Python
+
+The command palette's **Install Python…** offers Python 3.8 or 3.15 on every
+platform, bundled or not. It downloads the matching python-build-standalone
+`install_only_stripped` archive with `curl`, checks it against a SHA-256
+pinned in `crates/hyperlime/src/python_install.rs`, unpacks it into
+`Local/Python/VERSION/`, runs it once to check its version, and restarts the
+plugin hosts.
+
+Packages run on the Python their `.python-version` asks for: 3.8 (or older,
+or no file) on the first host, 3.9 and newer (a package for 3.13 or 3.14, say)
+on a second host running 3.15, as soon as 3.15 is installed. The first host
+runs on `python_interpreter`, else `$HL_PYTHON`, else the installed 3.8, the
+bundled 3.8, or `python3`. The second needs `python_interpreter_modern`, else
+`$HL_PYTHON_MODERN`, else the installed 3.15. Without a second Python
+everything runs on the first (as before), and the editor says which packages
+asked for a newer one. A `python_interpreter` setting or `HL_PYTHON` set by
+hand keeps running everything, unless the second is set by hand too.
+`HL_PYTHON_BASE_URL` points the download at a mirror (the pins still apply).
+
+The pins come from each release's `SHA256SUMS` (3.8.20 is in release
+20241002, the last 3.8 build; 3.15.3 in 20261215). When bumping, change the
+release, version and every platform's hash together, and
+`scripts/fetch-python.sh` with them. 3.8 has no Windows-on-ARM build.
+`cargo test -p hyperlime -- --ignored real_pythons` downloads and runs both for
+the current machine.
+
 Where they go:
 
 - **macOS:** `Hyperlime.app/Contents/MacOS/hyperlime`, with the launcher at

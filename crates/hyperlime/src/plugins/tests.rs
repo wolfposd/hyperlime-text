@@ -1161,9 +1161,52 @@ fn plugin_command_lists() {
 
 #[test]
 fn interpreter_choice() {
-    assert_eq!(interpreter(Some("/opt/py")), "/opt/py");
-    let fallback = interpreter(Some(""));
+    let installed = Some(PathBuf::from("/data/Local/Python/3.8/bin/python3.8"));
+    // The setting beats everything.
+    assert_eq!(interpreter(Some("/opt/py"), installed.clone()), "/opt/py");
+    // Otherwise (no `$HL_PYTHON` here) the downloaded Python beats the
+    // bundled one and `python3`.
+    if std::env::var_os("HL_PYTHON").is_none() {
+        assert_eq!(
+            interpreter(Some(""), installed.clone()),
+            "/data/Local/Python/3.8/bin/python3.8"
+        );
+        assert_eq!(
+            interpreter(None, installed),
+            "/data/Local/Python/3.8/bin/python3.8"
+        );
+    }
+    let fallback = interpreter(Some(""), None);
     assert!(!fallback.is_empty());
+}
+
+#[test]
+fn the_newer_interpreter_is_the_downloaded_one_unless_everything_is_pinned() {
+    let p315 = Some(PathBuf::from("/data/Local/Python/3.15/bin/python3.15"));
+    let s = |x: &str| Some(x.to_owned());
+    // Nothing installed, nothing set: one host runs everything.
+    assert_eq!(modern_interpreter(Some(""), None, false, None), None);
+    // Installed 3.15 runs the packages that ask for a newer Python.
+    assert_eq!(
+        modern_interpreter(Some(""), None, false, p315.clone()),
+        s("/data/Local/Python/3.15/bin/python3.15")
+    );
+    // The setting, then the environment, win over the download.
+    assert_eq!(
+        modern_interpreter(Some("/opt/py313"), s("/env/py"), false, p315.clone()),
+        s("/opt/py313")
+    );
+    assert_eq!(
+        modern_interpreter(Some(""), s("/env/py"), false, p315.clone()),
+        s("/env/py")
+    );
+    // A Python pinned by hand for everything is not overruled by a download,
+    // but a newer one set by hand next to it is honoured.
+    assert_eq!(modern_interpreter(Some(""), None, true, p315.clone()), None);
+    assert_eq!(
+        modern_interpreter(Some("/opt/py313"), None, true, p315),
+        s("/opt/py313")
+    );
 }
 
 #[test]
@@ -4576,4 +4619,237 @@ fn hovering_a_call_shows_the_definitions_popup() {
     f.ws.shells[0].pointer_moved(embed.x + 40.0 + 30.0 * 8.0, embed.y + lh * 1.5);
     f.ws.shells[0].tick(std::time::Instant::now() + std::time::Duration::from_millis(800));
     assert!(!f.ws.shells[0].session.doc.plugin_popup_visible());
+}
+
+/// "Install Python" switches the running hosts to other interpreters: the old
+/// one is stopped, plugins load again on the new one and their commands run.
+/// `HL_TEST_PYTHON` names the interpreter to switch to (the test suite uses
+/// `python3` itself otherwise).
+#[test]
+fn reconfigure_runs_plugins_on_the_new_interpreter() {
+    let to = std::env::var("HL_TEST_PYTHON").unwrap_or_else(|_| "python3".into());
+    let works = |p: &str| {
+        std::process::Command::new(p)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    if !works("python3") || !works(&to) {
+        eprintln!("python3 or {to} not found; skipping");
+        return;
+    }
+    let mut f = fx("abc");
+    let dirs = f.ws.shells[0].session.dirs().clone();
+    let pkg = dirs.packages().join("Versions");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("versions.py"),
+        r#"
+import sys
+import sublime, sublime_plugin
+
+class PyVersionCommand(sublime_plugin.TextCommand):
+    def run(self, edit):
+        self.view.insert(edit, 0, "py%d.%d " % sys.version_info[:2])
+"#,
+    )
+    .unwrap();
+    let mut host = PluginHost::new(dirs, "python3".into(), std::sync::Arc::new(|| {}));
+    host.start(&mut f.ws);
+    assert!(host.is_running(), "host failed to start");
+    let key = f.key();
+    let doc = f.ws.shells[0].session.active_id();
+    assert!(host.run_command(&mut f.ws, key, Some(doc), "py_version", &Value::Null));
+    let first = f.text();
+    assert!(
+        first.ends_with("abc") && first.starts_with("py3."),
+        "{first}"
+    );
+
+    assert!(host.reconfigure(&mut f.ws, to.clone(), None));
+    assert!(host.is_running());
+    assert_eq!(host.commands().kind_of("py_version"), Some("text"));
+    assert!(host.run_command(&mut f.ws, key, Some(doc), "py_version", &Value::Null));
+    assert!(f.text().starts_with("py3."), "{}", f.text());
+    let out = std::process::Command::new(&to)
+        .arg("--version")
+        .output()
+        .unwrap();
+    let ver = String::from_utf8_lossy(&out.stdout).replace("Python ", "");
+    let mut parts = ver.trim().split('.');
+    let want = format!("py{}.{} ", parts.next().unwrap(), parts.next().unwrap());
+    assert!(f.text().starts_with(&want), "{} vs {want}", f.text());
+
+    // A host that cannot start reports it instead of pretending.
+    assert!(!host.reconfigure(&mut f.ws, "/no/such/python".into(), None));
+    assert!(!host.is_running());
+    host.shutdown();
+}
+
+/// One host per Python: packages run on the host their `.python-version`
+/// asks for; commands, events and panel callbacks reach the right one.
+#[test]
+fn two_hosts_run_packages_by_the_python_they_ask_for() {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping");
+        return;
+    }
+    // `HL_TEST_PYTHON_LEGACY` / `HL_TEST_PYTHON` pick the two interpreters
+    // (say a 3.8 and a 3.15); the system's `python3` runs both otherwise.
+    let legacy = std::env::var("HL_TEST_PYTHON_LEGACY").unwrap_or_else(|_| "python3".into());
+    let modern = std::env::var("HL_TEST_PYTHON").unwrap_or_else(|_| "python3".into());
+    let minor_of = |py: &str| {
+        let out = std::process::Command::new(py)
+            .arg("--version")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        let v: Vec<&str> = text
+            .trim()
+            .trim_start_matches("Python ")
+            .split('.')
+            .collect();
+        format!("{}.{}", v[0], v[1])
+    };
+    let (legacy_v, modern_v) = (minor_of(&legacy), minor_of(&modern));
+    let mut f = fx("abc");
+    let dirs = f.ws.shells[0].session.dirs().clone();
+    // `Old` has no `.python-version` (so it asks for 3.3), `New` asks for 3.14.
+    let plugin = |name: &str, tag: &str| {
+        format!(
+            r#"
+import sublime, sublime_plugin
+
+class {name}WhoCommand(sublime_plugin.ApplicationCommand):
+    def run(self):
+        import sys
+        sublime.set_clipboard("{tag}:%s:%d.%d" % ((sublime_plugin._role,) + sys.version_info[:2]))
+
+class {name}PickCommand(sublime_plugin.WindowCommand):
+    def run(self):
+        self.window.show_quick_panel(["x", "y"], self.picked)
+
+    def picked(self, index):
+        sublime.set_clipboard("{tag}-picked:%d" % index)
+
+class {name}Listener(sublime_plugin.EventListener):
+    def on_modified(self, view):
+        view.set_status("{tag}", "{tag}:%d" % view.size())
+
+    def on_query_context(self, view, key, operator, operand, match_all):
+        if key == "{tag}_ctx":
+            return True
+        return None
+
+    def on_query_completions(self, view, prefix, locations):
+        return [("{tag}_item", "{tag}_item")]
+
+    def on_pre_save(self, view):
+        view.run_command("{tag}_mark")
+
+class {name}MarkCommand(sublime_plugin.TextCommand):
+    def run(self, edit):
+        self.view.insert(edit, self.view.size(), "[{tag}]")
+"#
+        )
+    };
+    for (pkg, tag, version) in [("Old", "old", None), ("New", "new", Some("3.14"))] {
+        let dir = dirs.packages().join(pkg);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("plugin.py"), plugin(pkg, tag)).unwrap();
+        if let Some(v) = version {
+            std::fs::write(dir.join(".python-version"), v).unwrap();
+        }
+    }
+
+    // One Python: everything runs on it, and the host says who wanted more.
+    let wake: hl_ipc::Wake = std::sync::Arc::new(|| {});
+    let mut single = PluginHost::new(dirs, "python3".into(), wake);
+    single.start(&mut f.ws);
+    assert!(single.is_running());
+    assert_eq!(single.commands().kind_of("old_who"), Some("application"));
+    assert_eq!(single.commands().kind_of("new_who"), Some("application"));
+    assert_eq!(single.wants_newer_python(), ["New"]);
+    assert!(!single.has_modern());
+
+    // A second Python is installed: the editor switches to two hosts, and
+    // each runs its own packages.
+    let mut host = single;
+    assert!(host.reconfigure(&mut f.ws, legacy, Some(modern)));
+    assert!(host.is_running(), "a host failed to start");
+    assert!(host.has_modern() && host.wants_newer_python().is_empty());
+    for c in ["old_who", "new_who", "old_pick", "new_pick"] {
+        assert!(host.commands().kind_of(c).is_some(), "{c} is unknown");
+    }
+    let key = f.key();
+    let doc = f.ws.shells[0].session.active_id();
+    assert!(host.run_command(&mut f.ws, key, Some(doc), "old_who", &Value::Null));
+    wait_clipboard(&mut host, &mut f, &format!("old:legacy:{legacy_v}"));
+    assert!(host.run_command(&mut f.ws, key, Some(doc), "new_who", &Value::Null));
+    wait_clipboard(&mut host, &mut f, &format!("new:modern:{modern_v}"));
+
+    // Quick panel callbacks go back to the host that opened the panel.
+    assert!(host.run_command(&mut f.ws, key, Some(doc), "new_pick", &Value::Null));
+    assert!(f.ws.shells[0].overlay_visible());
+    press(&mut f, "down");
+    press(&mut f, "enter");
+    host.after_input(&mut f.ws);
+    wait_clipboard(&mut host, &mut f, "new-picked:1");
+    assert!(host.run_command(&mut f.ws, key, Some(doc), "old_pick", &Value::Null));
+    press(&mut f, "enter");
+    host.after_input(&mut f.ws);
+    wait_clipboard(&mut host, &mut f, "old-picked:0");
+
+    // Events reach both hosts.
+    f.ws.shells[0].run_command("insert", &json!({"characters": "z"}));
+    let status = |f: &mut Fx, host: &mut PluginHost, k: &str| -> Value {
+        let v = f.view();
+        api::serve(
+            &mut f.ws,
+            &mut host.api,
+            "view.get_status",
+            json!({"view_id": v, "key": k}),
+        )
+        .unwrap()
+    };
+    for _ in 0..200 {
+        host.poll(&mut f.ws);
+        host.after_input(&mut f.ws);
+        if status(&mut f, &mut host, "old") == json!("old:4")
+            && status(&mut f, &mut host, "new") == json!("new:4")
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(status(&mut f, &mut host, "old"), json!("old:4"));
+    assert_eq!(status(&mut f, &mut host, "new"), json!("new:4"));
+
+    // Keymap contexts are asked of each host in turn, completions of all.
+    {
+        let v = f.view();
+        let doc = &f.ws.shells[0].session.doc;
+        use hl_keymap::Operator::Equal;
+        let mut q = |key: &str| host.query_context(v, doc, key, Equal, &json!(true), false);
+        assert_eq!(q("old_ctx"), Some(true));
+        assert_eq!(q("new_ctx"), Some(true));
+        assert_eq!(q("nobody_knows"), None);
+        let c = host.query_completions(v, doc, "", &[0], 1).unwrap();
+        let mut triggers: Vec<&str> = c.items.iter().map(|i| i.trigger.as_str()).collect();
+        triggers.sort_unstable();
+        assert_eq!(triggers, ["new_item", "old_item"]);
+    }
+
+    // `on_pre_save` runs on both when the document is saved.
+    let host = std::rc::Rc::new(std::cell::RefCell::new(host));
+    f.ws.shells[0].session.set_plugin_host(host.clone());
+    host.borrow_mut().after_input(&mut f.ws);
+    f.ws.shells[0].run_command("save", &Value::Null);
+    let saved = std::fs::read_to_string(f.root.join("a.txt")).unwrap();
+    assert!(
+        saved.contains("[old]") && saved.contains("[new]"),
+        "{saved:?}"
+    );
+    host.borrow_mut().shutdown();
 }

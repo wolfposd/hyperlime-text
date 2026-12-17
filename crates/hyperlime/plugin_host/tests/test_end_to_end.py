@@ -97,7 +97,7 @@ class EndToEndTest(unittest.TestCase):
         res = self.request("plugins.load_all", {}, generic)
         # Library folders (Package Control installs into Lib/python38).
         self.assertTrue(os.path.isdir(os.path.join(self.tmp, "Lib", "python38")))
-        self.assertEqual(res, {"loaded": ["Greeter.greet"], "errors": [], "hooks": []})
+        self.assertEqual(res, {"loaded": ["Greeter.greet"], "errors": [], "hooks": [], "wants_newer": []})
         pushed = [m for m in self.seen if m.get("method") == "commands.changed"]
         self.assertEqual(pushed[-1]["params"], {"text": ["greet"], "window": [],
                                                 "application": [], "hooks": []})

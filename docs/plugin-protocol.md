@@ -10,8 +10,8 @@ plugins of every package. This document is the contract between the editor
 ## Transport
 
 - The editor spawns `python3 -u host.py` (interpreter from the setting
-  `python_interpreter`, else `$HL_PYTHON`, else the bundled Python 3.8, else `python3` on
-  `PATH`).
+  `python_interpreter`, else `$HL_PYTHON`, else the Python that "Install Python" downloaded
+  (`Local/Python/`), else the bundled Python 3.8, else `python3` on `PATH`).
 - Messages are **one JSON object per line** (UTF-8, `\n`-terminated, no
   embedded newlines) on the host's stdin (editor → host) and stdout
   (host → editor). The host's stderr is the console log: the editor forwards
@@ -56,9 +56,9 @@ plugins of every package. This document is the contract between the editor
 
 | Method | Params | Result |
 |---|---|---|
-| `host.init` | `packages_path`, `installed_packages_path`, `cache_path`, `user_dir`, `executable_path`, `platform` (`osx`/`linux`/`windows`), `arch`, `version` (int), `channel` | `{}` |
-| `plugins.load_all` | — | `{"loaded": [module names], "errors": [str], "hooks": [str]}` |
-| `plugins.reload` | `path` (a `.py` under the packages path) | `{"loaded": [...], "errors": [...], "hooks": [...]}` |
+| `host.init` | `packages_path`, `installed_packages_path`, `cache_path`, `user_dir`, `executable_path`, `platform` (`osx`/`linux`/`windows`), `arch`, `version` (int), `channel`, `host_index`? (int, default 0), `python_role`? (`all` (default) / `legacy` / `modern`, see "Several hosts") | `{}` |
+| `plugins.load_all` | — | `{"loaded": [module names], "errors": [str], "hooks": [str], "wants_newer": [package names]}` |
+| `plugins.reload` | `path` (a `.py` under the packages path) | `{"loaded": [...], "errors": [...], "hooks": [...], "wants_newer": [...]}` (a package another host runs is ignored: nothing loaded, no error) |
 | `command.run` | `kind` (`text`/`window`/`application`), `name`, `args` (object or null), `window_id`, `view_id`, `edit_token` (text commands only) | `{"ran": bool}` |
 | `command.query` | `kind`, `name`, `args`, `window_id`, `view_id`, `what` (`is_enabled`/`is_visible`/`is_checked`/`description`/`input`, or a list of them, answered as an object) | bool / str / null, or an object |
 | `input.call` | `id` (a live handler id from a `command.query` `input` answer), `method`, `arg`? | see below |
@@ -582,6 +582,29 @@ when `next` is null, runs the command with every collected argument merged
 into its args. Escape at the first step (or closing the palette) sends
 `cancel` to the live handler.
 
+## Several hosts
+
+The editor runs one host per Python it has. With a single Python the host
+has `python_role` `all` and loads every package. With a second, newer one
+(`Local/Python/3.15` from "Install Python", or `python_interpreter_modern`)
+there are two hosts: index 0 with role `legacy` loads the packages whose
+`.python-version` is 3.8 or older, is missing or cannot be read (Sublime
+treats a missing file as 3.3); index 1 with role `modern` loads those that ask
+for 3.9 or newer (3.13, 3.14, ...). A host with role `all` lists the packages
+that asked for a newer Python in `wants_newer`, so the editor can suggest
+installing one. Libraries are looked up in `Lib/python38` and `Lib/python33`
+by a `legacy` host, in `Lib/python315`, `Lib/python314` and `Lib/python313`
+by a `modern` one (`all`: all of them).
+
+The editor sends every command to the host that registered it (the union of
+the hosts' `commands.changed` is what it offers), events and notifications to
+all hosts, `on_query_context` / `on_text_command` to each host in turn until
+one answers, and merges the `on_query_completions` answers. Ids a host hands
+out and the editor sends back (callback tokens, input handler ids) carry the
+host's index in the bits above `1 << 40` (`sublime.HOST_ID_SHIFT`), so
+`callback` notifications and `input.call` requests reach the host that made
+them.
+
 ## Packages
 
 `plugins.load_all` imports the top-level `*.py` of every package of
@@ -590,8 +613,8 @@ into its args. Escape at the first step (or closing the palette) sends
 the package's `__path__` points at the zip). A loose `Packages/NAME/` dir
 overrides the files of `Installed Packages/NAME.sublime-package` (its dir
 comes first in `__path__`, the zip supplies the rest). A package's
-`.python-version` file (loose or in the zip) is only logged — the host runs
-a single interpreter. Saving a loose `.py` under the packages path sends
+`.python-version` file (loose or in the zip) says which Python it runs on
+(see "Several hosts"). Saving a loose `.py` under the packages path sends
 `plugins.reload` (zips are not reloaded).
 
 Libraries (what Package Control installs for `dependencies.json`) live in

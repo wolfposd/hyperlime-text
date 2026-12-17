@@ -69,7 +69,14 @@ class Host(object):
 
     def _init(self, p):
         import sublime
+        import sublime_plugin
+        p = dict(p)
+        # Which of the editor's plugin hosts this is, and which packages it
+        # runs (see sublime_plugin.configure_host).
+        index = p.pop("host_index", 0)
+        role = p.pop("python_role", "all")
         sublime._init(**p)
+        sublime_plugin.configure_host(index, role)
         return {}
 
     def _load_all(self, p):

@@ -309,6 +309,7 @@ pub const EXT_COMMANDS: &[&str] = &[
     "about",
     "check_for_updates",
     "install_package_control",
+    "install_python",
     // session/marks.rs
     "set_mark",
     "swap_with_mark",

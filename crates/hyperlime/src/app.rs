@@ -153,6 +153,10 @@ struct App {
     waits: crate::instance::Waits,
     /// Update checks (see [`crate::update`]).
     updates: Updates,
+    /// A Python download is running.
+    installing_python: bool,
+    /// The packages the last "ask for a newer Python" hint named.
+    newer_hint: Vec<String>,
 }
 
 /// The state of update checks.
@@ -309,6 +313,8 @@ pub fn run(
         pending_remote,
         waits: crate::instance::Waits::default(),
         updates: Updates::default(),
+        installing_python: false,
+        newer_hint: Vec::new(),
     };
     if let Some((url, state)) = updates_due {
         crate::update::record(&state, std::time::SystemTime::now());
@@ -992,6 +998,32 @@ impl App {
                         app_event::log("cannot start the Package Control download");
                     }
                 }
+                AppRequest::InstallPython(version) => {
+                    if self.installing_python {
+                        self.windows[idx]
+                            .shell
+                            .session
+                            .push_message("Python is already being installed".into());
+                        continue;
+                    }
+                    let session = &mut self.windows[idx].shell.session;
+                    session.push_message(format!(
+                        "Installing Python {} (a download of a few MB)\u{2026}",
+                        version.id()
+                    ));
+                    let local = session.dirs().local();
+                    let proxy = self.proxy.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("install-python".into())
+                        .spawn(move || {
+                            let r = crate::python_install::install(&local, version);
+                            let _ = proxy.send_event(AppEvent::PythonInstalled(version, r));
+                        });
+                    match spawned {
+                        Ok(_) => self.installing_python = true,
+                        Err(_) => app_event::log("cannot start the Python download"),
+                    }
+                }
                 AppRequest::ToggleFullScreen => {
                     let w = &self.windows[idx].gfx.window;
                     let on = w.fullscreen().is_none();
@@ -1091,22 +1123,18 @@ impl App {
         {
             return;
         }
+        let (setting, modern_setting, local) = self.python_settings();
+        let (legacy, modern) =
+            crate::plugins::choose_interpreters(&setting, &modern_setting, &local);
         let ses = &self.windows[0].shell.session;
-        let setting = ses
-            .settings_store()
-            .load_settings("Preferences")
-            .get_str("python_interpreter", "");
         let proxy = std::sync::Mutex::new(self.proxy.clone());
         let wake: hl_ipc::Wake = std::sync::Arc::new(move || {
             if let Ok(p) = proxy.lock() {
                 let _ = p.send_event(AppEvent::Plugins);
             }
         });
-        let mut host = crate::plugins::PluginHost::new(
-            ses.dirs().clone(),
-            crate::plugins::interpreter(Some(&setting)),
-            wake,
-        );
+        let mut host =
+            crate::plugins::PluginHost::with_modern(ses.dirs().clone(), legacy, modern, wake);
         let mut ws = AppWorkspace::new(&mut self.windows, &self.focus_order);
         host.start(&mut ws);
         let host: crate::plugins::HostRef = std::rc::Rc::new(std::cell::RefCell::new(host));
@@ -1114,6 +1142,54 @@ impl App {
             w.shell.session.set_plugin_host(host.clone());
         }
         self.plugins = Some(host);
+        self.hint_newer_python();
+    }
+
+    /// `python_interpreter` and `python_interpreter_modern` from the
+    /// preferences, and the data folder's `Local`.
+    fn python_settings(&self) -> (String, String, PathBuf) {
+        let Some(w) = self.windows.first() else {
+            return (String::new(), String::new(), PathBuf::new());
+        };
+        let prefs = w
+            .shell
+            .session
+            .settings_store()
+            .load_settings("Preferences");
+        (
+            prefs.get_str("python_interpreter", ""),
+            prefs.get_str("python_interpreter_modern", ""),
+            w.shell.session.dirs().local(),
+        )
+    }
+
+    /// Says once (per list of packages) that packages ask for a newer Python
+    /// than the one running them, and what to do about it.
+    fn hint_newer_python(&mut self) {
+        let Some(host) = self.plugins.clone() else {
+            return;
+        };
+        let wanted = {
+            let h = host.borrow();
+            if h.has_modern() {
+                Vec::new()
+            } else {
+                h.wants_newer_python().to_vec()
+            }
+        };
+        if wanted.is_empty() || wanted == self.newer_hint {
+            return;
+        }
+        let msg = format!(
+            "{} ask{} for Python 3.9 or newer but run on an older one: \
+             \"Install Python\u{2026}\" in the command palette adds 3.15",
+            wanted.join(", "),
+            if wanted.len() == 1 { "s" } else { "" }
+        );
+        self.newer_hint = wanted;
+        if let Some(w) = self.windows.first_mut() {
+            w.shell.session.push_message(msg);
+        }
     }
 
     /// Hands commands no native handler knew (in window `idx`) to plugins,
@@ -1142,6 +1218,50 @@ impl App {
         }
     }
 
+    /// Runs the plugin hosts on the Pythons they now have after `version`
+    /// was installed; the status message to show.
+    fn use_python(&mut self, version: crate::python_install::Version) -> String {
+        use crate::python_install::Version;
+        let id = version.id();
+        let Some(host) = self.plugins.clone() else {
+            // Plugins are off, or the app has not started its host yet.
+            self.start_plugins();
+            return if self.plugins.is_some() {
+                format!("Python {id} installed, plugins started")
+            } else {
+                format!("Python {id} installed (plugins are disabled)")
+            };
+        };
+        let (setting, modern_setting, local) = self.python_settings();
+        let env_set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+        if !setting.is_empty() || env_set("HL_PYTHON") {
+            return format!(
+                "Python {id} installed; plugins keep using the interpreter set in \
+                 python_interpreter / HL_PYTHON"
+            );
+        }
+        let (legacy, modern) =
+            crate::plugins::choose_interpreters(&setting, &modern_setting, &local);
+        let up = {
+            let mut host = host.borrow_mut();
+            let mut ws = AppWorkspace::new(&mut self.windows, &self.focus_order);
+            let up = host.reconfigure(&mut ws, legacy, modern);
+            host.after_input(&mut ws);
+            up
+        };
+        self.newer_hint.clear();
+        self.hint_newer_python();
+        match (up, version) {
+            (false, _) => {
+                format!("Python {id} installed, but a plugin host did not start (see the console)")
+            }
+            (true, Version::V3_15) => format!(
+                "Python {id} installed; packages that ask for Python 3.9 or newer run on it"
+            ),
+            (true, Version::V3_8) => format!("Python {id} installed, plugins restarted on it"),
+        }
+    }
+
     /// Has the running plugin host load packages that were just installed.
     /// False when there is no host or it failed.
     fn reconcile_plugins(&mut self) -> bool {
@@ -1159,6 +1279,7 @@ impl App {
             w.shell.invalidate();
             w.request_redraw();
         }
+        self.hint_newer_python();
         ok
     }
 
@@ -1267,6 +1388,19 @@ impl ApplicationHandler<AppEvent> for App {
                         Ok(_) => "Package Control installed: restart Hyperlime to load it".into(),
                         Err(e) => format!("Package Control: {e}"),
                     };
+                    self.windows[i].shell.session.push_message(msg);
+                    self.windows[i].shell.invalidate();
+                    self.windows[i].request_redraw();
+                }
+            }
+            AppEvent::PythonInstalled(version, result) => {
+                self.installing_python = false;
+                app_event::log(&format!("install python {}: {result:?}", version.id()));
+                let msg = match result {
+                    Ok(_) => self.use_python(version),
+                    Err(e) => format!("Install Python {}: {e}", version.id()),
+                };
+                if let Some(i) = self.target_window() {
                     self.windows[i].shell.session.push_message(msg);
                     self.windows[i].shell.invalidate();
                     self.windows[i].request_redraw();

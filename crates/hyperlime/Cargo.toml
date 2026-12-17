@@ -48,6 +48,11 @@ rfd = "0.15"
 png = "0.18"
 trash = "5.2"
 encoding_rs = "0.8.35"
+# "Install Python": verify (sha2) and unpack (flate2, tar) the downloaded
+# interpreter.
+sha2 = "0.10"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Native menu bar (macOS only; see src/menus.rs). Default features pull in GTK

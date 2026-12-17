@@ -274,44 +274,162 @@ pub enum CommandRewrite {
     Cancel,
 }
 
-/// The running plugin host, if any, plus what the editor knows about it.
-pub struct PluginHost {
+/// Which packages a host process runs, by the Python they ask for in their
+/// `.python-version` file (see `sublime_plugin.configure_host`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// Everything: the editor has a single Python.
+    All,
+    /// Packages for Python 3.8 and older, and those without a version.
+    Legacy,
+    /// Packages that ask for Python 3.9 or newer.
+    Modern,
+}
+
+impl Role {
+    fn name(self) -> &'static str {
+        match self {
+            Role::All => "all",
+            Role::Legacy => "legacy",
+            Role::Modern => "modern",
+        }
+    }
+}
+
+/// The host index in the high bits of the ids a host hands out (callback
+/// tokens, input handler ids): `sublime.HOST_ID_SHIFT`.
+const HOST_ID_SHIFT: u32 = 40;
+
+/// Which host handed out `id` (its index in [`PluginHost`]'s hosts).
+fn host_of_id(id: u64) -> usize {
+    (id >> HOST_ID_SHIFT) as usize
+}
+
+/// One plugin host process and what the editor knows about it.
+struct Proc {
+    role: Role,
+    interpreter: String,
     proc: Option<HostProcess>,
     commands: PluginCommands,
-    /// Base names of the `on_*` handlers any listener implements, as the
-    /// host last reported them (see `commands.changed` / `plugins.load_all`).
+    /// Base names of the `on_*` handlers any of its listeners implements, as
+    /// the host last reported them (see `commands.changed` /
+    /// `plugins.load_all`).
     hooks: BTreeSet<String>,
-    pub api: ApiState,
-    watch: watch::Watcher,
-    dirs: DataDirs,
-    interpreter: String,
-    wake: Wake,
     /// When the host died; it is restarted once, a second later.
     died: Option<Instant>,
     restarted: bool,
 }
 
+impl Proc {
+    fn new(role: Role, interpreter: String) -> Proc {
+        Proc {
+            role,
+            interpreter,
+            proc: None,
+            commands: PluginCommands::default(),
+            hooks: BTreeSet::new(),
+            died: None,
+            restarted: false,
+        }
+    }
+
+    fn is_up(&mut self) -> bool {
+        self.proc.as_mut().is_some_and(HostProcess::is_running)
+    }
+}
+
+/// The plugin hosts, if any are running, plus what the editor knows about
+/// them. With one Python there is one host (it runs every package); with a
+/// second, newer one there are two: packages whose `.python-version` asks
+/// for 3.9 or newer run on the newer one, all others on the first. Commands
+/// go to the host that owns them, events go to all, answers of the hosts are
+/// merged.
+pub struct PluginHost {
+    procs: Vec<Proc>,
+    /// The commands of all hosts together.
+    commands: PluginCommands,
+    /// The hooks of all hosts together.
+    hooks: BTreeSet<String>,
+    pub api: ApiState,
+    watch: watch::Watcher,
+    dirs: DataDirs,
+    wake: Wake,
+    /// Packages that ask for a newer Python than the one running them (set
+    /// while there is no newer one).
+    newer_wanted: Vec<String>,
+}
+
 impl std::fmt::Debug for PluginHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PluginHost")
-            .field("proc", &self.proc)
+            .field("hosts", &self.procs.len())
             .field("commands", &self.commands)
             .finish_non_exhaustive()
     }
 }
 
 /// The Python interpreter: `python_interpreter` from the preferences, else
-/// `$HL_PYTHON`, else the Python that ships with the app, else `python3`.
-pub fn interpreter(setting: Option<&str>) -> String {
+/// `$HL_PYTHON`, else the Python 3.8 "Install Python" downloaded
+/// (`installed`, see [`crate::python_install::installed`]), else the Python
+/// that ships with the app, else `python3`.
+pub fn interpreter(setting: Option<&str>, installed: Option<PathBuf>) -> String {
     setting
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(|| std::env::var("HL_PYTHON").ok().filter(|s| !s.is_empty()))
+        .or_else(|| installed.map(|p| p.to_string_lossy().into_owned()))
         .or_else(|| {
             let exe = std::env::current_exe().ok()?;
             bundled_interpreter(&exe).map(|p| p.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| "python3".to_owned())
+}
+
+/// The interpreter for packages that ask for Python 3.9 or newer, if there
+/// is one: `python_interpreter_modern` from the preferences, else
+/// `$HL_PYTHON_MODERN`, else the Python 3.15 "Install Python" downloaded.
+/// An interpreter set by hand for everything (`explicit_legacy`:
+/// `python_interpreter` or `$HL_PYTHON`) keeps running everything unless the
+/// newer one is set by hand too.
+pub fn modern_interpreter(
+    setting: Option<&str>,
+    env: Option<String>,
+    explicit_legacy: bool,
+    installed: Option<PathBuf>,
+) -> Option<String> {
+    setting
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(env.filter(|s| !s.is_empty()))
+        .or_else(|| {
+            installed
+                .filter(|_| !explicit_legacy)
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+}
+
+/// The interpreters the plugin hosts run on: the one for older packages
+/// and, if there is one, the one for newer packages. `setting` and
+/// `modern_setting` are `python_interpreter` and `python_interpreter_modern`
+/// from the preferences; `local` is the data folder's `Local`, where
+/// "Install Python" puts its Pythons.
+pub fn choose_interpreters(
+    setting: &str,
+    modern_setting: &str,
+    local: &Path,
+) -> (String, Option<String>) {
+    use crate::python_install::{Version, installed};
+    let env = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty());
+    let explicit = !setting.is_empty() || env("HL_PYTHON").is_some();
+    (
+        interpreter(Some(setting), installed(local, Version::V3_8)),
+        modern_interpreter(
+            Some(modern_setting),
+            env("HL_PYTHON_MODERN"),
+            explicit,
+            installed(local, Version::V3_15),
+        ),
+    )
 }
 
 /// The Python 3.8 that packages are built next to, if there is one: in a
@@ -326,47 +444,128 @@ fn bundled_interpreter(exe: &Path) -> Option<PathBuf> {
 }
 
 impl PluginHost {
-    /// A host that isn't running yet; [`start`](Self::start) launches it.
+    /// A host that isn't running yet, running every package on `interpreter`;
+    /// [`start`](Self::start) launches it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(dirs: DataDirs, interpreter: String, wake: Wake) -> PluginHost {
+        PluginHost::with_modern(dirs, interpreter, None, wake)
+    }
+
+    /// Like [`new`](Self::new), with a second interpreter for the packages
+    /// that ask for Python 3.9 or newer (`interpreter` then runs the others).
+    pub fn with_modern(
+        dirs: DataDirs,
+        interpreter: String,
+        modern: Option<String>,
+        wake: Wake,
+    ) -> PluginHost {
         PluginHost {
-            proc: None,
+            procs: Self::procs_for(interpreter, modern),
             commands: PluginCommands::default(),
             hooks: BTreeSet::new(),
             api: ApiState::default(),
             watch: watch::Watcher::default(),
             dirs,
-            interpreter,
             wake,
-            died: None,
-            restarted: false,
+            newer_wanted: Vec::new(),
         }
     }
 
-    /// True while the host process is up.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn is_running(&mut self) -> bool {
-        self.proc.as_mut().is_some_and(HostProcess::is_running)
+    fn procs_for(legacy: String, modern: Option<String>) -> Vec<Proc> {
+        match modern {
+            None => vec![Proc::new(Role::All, legacy)],
+            Some(m) => vec![Proc::new(Role::Legacy, legacy), Proc::new(Role::Modern, m)],
+        }
     }
 
-    /// The plugin commands the host reported.
+    /// True while every host process is up.
+    pub fn is_running(&mut self) -> bool {
+        self.procs.iter_mut().all(Proc::is_up)
+    }
+
+    /// The plugin commands the hosts reported.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn commands(&self) -> &PluginCommands {
         &self.commands
     }
 
-    /// Writes the host's Python files, spawns it, initialises it and loads
-    /// every plugin. Errors are logged; the editor works without plugins.
+    /// The packages that ask for a newer Python than the one running them,
+    /// as the last package load reported them. Empty once a newer Python
+    /// runs them.
+    pub fn wants_newer_python(&self) -> &[String] {
+        &self.newer_wanted
+    }
+
+    /// True when a second host runs the packages that ask for a newer Python.
+    pub fn has_modern(&self) -> bool {
+        self.procs.iter().any(|p| p.role == Role::Modern)
+    }
+
+    /// The commands and hooks of all hosts together again.
+    fn merge(&mut self) {
+        let mut commands = PluginCommands::default();
+        let mut hooks = BTreeSet::new();
+        for p in &self.procs {
+            commands.text.extend(p.commands.text.iter().cloned());
+            commands.window.extend(p.commands.window.iter().cloned());
+            commands
+                .application
+                .extend(p.commands.application.iter().cloned());
+            hooks.extend(p.hooks.iter().cloned());
+        }
+        self.commands = commands;
+        self.hooks = hooks;
+    }
+
+    /// The host that owns plugin command `name`, and its kind.
+    fn locate(&self, name: &str) -> Option<(usize, &'static str)> {
+        self.procs
+            .iter()
+            .enumerate()
+            .find_map(|(i, p)| Some((i, p.commands.kind_of(name)?)))
+    }
+
+    /// Takes what a package load told about host `i`: its hooks and, for a
+    /// host that runs everything, the packages that wanted a newer Python.
+    fn apply_load_result(&mut self, i: usize, r: &Value) {
+        let Some(p) = self.procs.get_mut(i) else {
+            return;
+        };
+        p.hooks = hooks_of(r);
+        if p.role == Role::All
+            && let Some(list) = r.get("wants_newer").and_then(Value::as_array)
+        {
+            self.newer_wanted = list
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        self.merge();
+    }
+
+    /// Writes the host's Python files, spawns the hosts, initialises them
+    /// and loads every plugin. Errors are logged; the editor works without
+    /// plugins.
     pub fn start(&mut self, ws: &mut dyn Workspace) {
-        if let Err(e) = self.try_start(ws) {
+        for i in 0..self.procs.len() {
+            self.start_one(ws, i);
+        }
+        self.merge();
+    }
+
+    fn start_one(&mut self, ws: &mut dyn Workspace, i: usize) {
+        if let Err(e) = self.try_start(ws, i) {
             app_event::log(&format!("plugin host: {e}"));
-            self.proc = None;
+            self.procs[i].proc = None;
         }
     }
 
-    fn try_start(&mut self, ws: &mut dyn Workspace) -> Result<(), String> {
+    fn try_start(&mut self, ws: &mut dyn Workspace, i: usize) -> Result<(), String> {
         let dir = files::install(&self.dirs.cache().join("plugin_host"))
             .map_err(|e| format!("installing host files: {e}"))?;
-        let mut cmd = Command::new(&self.interpreter);
+        let interpreter = self.procs[i].interpreter.clone();
+        let mut cmd = Command::new(&interpreter);
         cmd.arg("-u").arg(dir.join("host.py")).current_dir(&dir);
         let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|l: &str| {
             // The console shows plugin output as it is (like Sublime's).
@@ -374,21 +573,25 @@ impl PluginHost {
             app_event::log_target(&format!("plugin: {l}"));
         });
         let proc = HostProcess::spawn(cmd, self.wake.clone(), log)
-            .map_err(|e| format!("starting {}: {e}", self.interpreter))?;
-        app_event::log(&format!("plugin host started (pid {})", proc.pid()));
-        self.proc = Some(proc);
-        self.call(ws, "host.init", self.init_params(), INIT_TIMEOUT)
+            .map_err(|e| format!("starting {interpreter}: {e}"))?;
+        app_event::log(&format!(
+            "plugin host {i} ({}) started (pid {}, {interpreter})",
+            self.procs[i].role.name(),
+            proc.pid()
+        ));
+        self.procs[i].proc = Some(proc);
+        self.call_on(ws, i, "host.init", self.init_params(i), INIT_TIMEOUT)
             .map_err(|e| format!("host.init: {e}"))?;
         let r = self
-            .call(ws, "plugins.load_all", json!({}), INIT_TIMEOUT)
+            .call_on(ws, i, "plugins.load_all", json!({}), INIT_TIMEOUT)
             .map_err(|e| format!("plugins.load_all: {e}"))?;
         log_load_result(&r);
-        self.hooks = hooks_of(&r);
+        self.apply_load_result(i, &r);
         self.watch.reset(ws);
         Ok(())
     }
 
-    fn init_params(&self) -> Value {
+    fn init_params(&self, i: usize) -> Value {
         json!({
             "packages_path": self.dirs.packages(),
             "installed_packages_path": self.dirs.installed(),
@@ -401,23 +604,34 @@ impl PluginHost {
             "arch": arch_name(),
             "version": 4200,
             "channel": "stable",
+            "host_index": i,
+            "python_role": self.procs[i].role.name(),
         })
     }
 
-    /// Sends a request and serves the host's API calls until it answers.
-    pub fn call(
+    /// Sends a request to host `i` and serves its API calls until it
+    /// answers.
+    fn call_on(
         &mut self,
         ws: &mut dyn Workspace,
+        i: usize,
         method: &str,
         params: Value,
         timeout: Duration,
     ) -> Result<Value, CallError> {
-        let Some(proc) = self.proc.as_mut() else {
+        let Some(Proc {
+            proc,
+            commands,
+            hooks,
+            ..
+        }) = self.procs.get_mut(i)
+        else {
+            return Err(CallError::Closed);
+        };
+        let Some(proc) = proc.as_mut() else {
             return Err(CallError::Closed);
         };
         let api = &mut self.api;
-        let commands = &mut self.commands;
-        let hooks = &mut self.hooks;
         let r = proc.peer.call(method, params, timeout, &mut |m, p| {
             api::serve(ws, api, m, p)
         });
@@ -428,54 +642,73 @@ impl PluginHost {
         for inc in proc.peer.poll() {
             handle_incoming(ws, api, commands, hooks, &mut proc.peer, inc);
         }
+        self.merge();
         r
     }
 
-    /// Sends a notification (no answer). Ignored while the host is down.
+    /// Sends a notification to every host (no answer). Ignored while they
+    /// are down.
     pub fn notify(&mut self, method: &str, params: Value) {
-        if let Some(p) = self.proc.as_mut() {
-            let _ = p.peer.notify(method, params);
+        for p in &mut self.procs {
+            if let Some(h) = p.proc.as_mut() {
+                let _ = h.peer.notify(method, params.clone());
+            }
         }
     }
 
-    /// Serves whatever the host sent outside calls (async API calls,
+    /// Sends a notification to host `i`.
+    fn notify_on(&mut self, i: usize, method: &str, params: Value) {
+        if let Some(h) = self.procs.get_mut(i).and_then(|p| p.proc.as_mut()) {
+            let _ = h.peer.notify(method, params);
+        }
+    }
+
+    /// Serves whatever the hosts sent outside calls (async API calls,
     /// command list updates), and restarts a dead host once. Call when the
     /// reader thread woke the event loop and from time to time.
     pub fn poll(&mut self, ws: &mut dyn Workspace) {
         self.flush_callbacks(ws);
-        if let Some(proc) = self.proc.as_mut() {
-            for inc in proc.peer.poll() {
-                handle_incoming(
-                    ws,
-                    &mut self.api,
-                    &mut self.commands,
-                    &mut self.hooks,
-                    &mut proc.peer,
-                    inc,
-                );
+        let mut restart = Vec::new();
+        for (i, p) in self.procs.iter_mut().enumerate() {
+            let Proc {
+                proc,
+                commands,
+                hooks,
+                died,
+                restarted,
+                ..
+            } = p;
+            if let Some(h) = proc.as_mut() {
+                for inc in h.peer.poll() {
+                    handle_incoming(ws, &mut self.api, commands, hooks, &mut h.peer, inc);
+                }
+                for g in h.peer.take_garbage() {
+                    app_event::log(&format!("plugin host (stdout): {g}"));
+                }
+                if h.peer.is_closed() || !h.is_running() {
+                    app_event::log(&format!("plugin host {i} exited"));
+                    *proc = None;
+                    *commands = PluginCommands::default();
+                    hooks.clear();
+                    *died = Some(Instant::now());
+                }
+            } else if let Some(t) = *died
+                && !*restarted
+                && t.elapsed() >= Duration::from_secs(1)
+            {
+                *restarted = true;
+                *died = None;
+                restart.push(i);
             }
-            for g in proc.peer.take_garbage() {
-                app_event::log(&format!("plugin host (stdout): {g}"));
-            }
-            if proc.peer.is_closed() || !proc.is_running() {
-                app_event::log("plugin host exited");
-                self.proc = None;
-                self.commands = PluginCommands::default();
-                self.hooks.clear();
-                self.died = Some(Instant::now());
-            }
-        } else if let Some(t) = self.died
-            && !self.restarted
-            && t.elapsed() >= Duration::from_secs(1)
-        {
-            self.restarted = true;
-            self.died = None;
-            self.start(ws);
         }
+        for i in restart {
+            self.start_one(ws, i);
+        }
+        self.merge();
     }
 
-    /// Runs plugin command `name` if the host has one by that name. `key` /
-    /// `doc` say which window and view it runs in. The host's
+    /// Runs plugin command `name` if a host has one by that name. `key` /
+    /// `doc` say which window and view it runs in. The hosts'
     /// `on_text_command` / `on_window_command` listeners may rewrite or
     /// cancel it first, and `on_post_*_command` is told afterwards. Returns
     /// false if it isn't a plugin command (the caller logs it as
@@ -488,16 +721,18 @@ impl PluginHost {
         name: &str,
         args: &Value,
     ) -> bool {
-        let Some(mut kind) = self.commands.kind_of(name).map(str::to_owned) else {
+        let Some((mut host, kind)) = self.locate(name) else {
             return false;
         };
+        let mut kind = kind.to_owned();
         let mut name = name.to_owned();
         let mut args = args.clone();
         match self.before_command(ws, &kind, key, doc, &name, &args) {
             CommandRewrite::Unchanged => {}
             CommandRewrite::Replace(n, a) => {
-                if self.commands.kind_of(&n).is_some() {
-                    kind = self.commands.kind_of(&n).unwrap().to_owned();
+                if let Some((h, k)) = self.locate(&n) {
+                    host = h;
+                    kind = k.to_owned();
                     name = n;
                     args = a;
                 } else {
@@ -527,7 +762,7 @@ impl PluginHost {
                 doc.view_mut().begin_edit(&name);
             }
         }
-        let r = self.call(ws, "command.run", params, RUN_TIMEOUT);
+        let r = self.call_on(ws, host, "command.run", params, RUN_TIMEOUT);
         if token.is_some() {
             self.api.edit = None;
             if let Some(d) = doc
@@ -545,14 +780,16 @@ impl PluginHost {
     }
 
     /// True if some listener implements the `on_*` handler `name` (as the
-    /// host reported in `plugins.load_all` / `commands.changed`).
+    /// hosts reported in `plugins.load_all` / `commands.changed`).
     pub fn has_hook(&self, name: &str) -> bool {
         self.hooks.contains(name)
     }
 
     /// `event.on_text_command` / `event.on_window_command` for a command
     /// about to run (`kind` is `"text"` or `"window"`), with the fast
-    /// timeout. The host's API calls meanwhile are served through `ws`.
+    /// timeout, asked of each host with such a listener until one rewrites
+    /// or cancels the command. The hosts' API calls meanwhile are served
+    /// through `ws`.
     pub fn before_command(
         &mut self,
         ws: &mut dyn Workspace,
@@ -567,12 +804,6 @@ impl PluginHost {
             "window" => ("on_window_command", "event.on_window_command"),
             _ => return CommandRewrite::Unchanged,
         };
-        if !self.has_hook(event) {
-            return CommandRewrite::Unchanged;
-        }
-        let Some(proc) = self.proc.as_mut() else {
-            return CommandRewrite::Unchanged;
-        };
         let view = doc.map(|d| view_id(key, d)).unwrap_or(0);
         let params = json!({
             "view_id": view,
@@ -580,26 +811,33 @@ impl PluginHost {
             "name": name,
             "args": args,
         });
-        let api = &mut self.api;
-        let r = proc.peer.call(method, params, FAST_TIMEOUT, &mut |m, p| {
-            api::serve(ws, api, m, p)
-        });
-        match r {
-            Ok(Value::Null) => CommandRewrite::Unchanged,
-            Ok(Value::Array(a)) if a.len() == 2 => match a[0].as_str() {
-                Some("") => CommandRewrite::Cancel,
-                Some(n) => CommandRewrite::Replace(n.to_owned(), a[1].clone()),
-                None => CommandRewrite::Unchanged,
-            },
-            Ok(_) => CommandRewrite::Unchanged,
-            Err(e) => {
-                app_event::log(&format!("{event} {name}: {e}"));
-                CommandRewrite::Unchanged
+        for p in &mut self.procs {
+            if !p.hooks.contains(event) {
+                continue;
+            }
+            let Some(proc) = p.proc.as_mut() else {
+                continue;
+            };
+            let api = &mut self.api;
+            let r = proc
+                .peer
+                .call(method, params.clone(), FAST_TIMEOUT, &mut |m, p| {
+                    api::serve(ws, api, m, p)
+                });
+            match r {
+                Ok(Value::Array(a)) if a.len() == 2 => match a[0].as_str() {
+                    Some("") => return CommandRewrite::Cancel,
+                    Some(n) => return CommandRewrite::Replace(n.to_owned(), a[1].clone()),
+                    None => {}
+                },
+                Ok(_) => {}
+                Err(e) => app_event::log(&format!("{event} {name}: {e}")),
             }
         }
+        CommandRewrite::Unchanged
     }
 
-    /// Tells the host a command ran (`on_post_text_command` /
+    /// Tells the hosts a command ran (`on_post_text_command` /
     /// `on_post_window_command`, fire-and-forget).
     pub fn post_command(
         &mut self,
@@ -680,7 +918,8 @@ impl PluginHost {
         what: &Value,
         serve: &mut dyn FnMut(&mut ApiState, &str, Value) -> api::R,
     ) -> Option<Value> {
-        let proc = self.proc.as_mut()?;
+        let (host, _) = self.locate(name)?;
+        let proc = self.procs[host].proc.as_mut()?;
         let api = &mut self.api;
         let params = json!({
             "kind": kind,
@@ -722,11 +961,12 @@ impl PluginHost {
     }
 
     /// `input.call {id, method, arg}`: drives a live input handler in the
-    /// host (list_items / preview / validate / confirm / next / cancel /
-    /// drop / ...; see `docs/plugin-protocol.md`). `fast` uses the
-    /// [`FAST_TIMEOUT`] (for `preview` / `validate` on the typing path), else
-    /// [`RUN_TIMEOUT`]. While it waits, the host's API calls get read-only
-    /// access to `doc` (like `on_query_context`). `None` on error/timeout.
+    /// host that made it (its index is in the id's high bits): list_items /
+    /// preview / validate / confirm / next / cancel / drop / ...; see
+    /// `docs/plugin-protocol.md`. `fast` uses the [`FAST_TIMEOUT`] (for
+    /// `preview` / `validate` on the typing path), else [`RUN_TIMEOUT`].
+    /// While it waits, the host's API calls get read-only access to `doc`
+    /// (like `on_query_context`). `None` on error/timeout.
     pub fn input_call_doc(
         &mut self,
         doc: &crate::document::Document,
@@ -736,7 +976,7 @@ impl PluginHost {
         arg: &Value,
         fast: bool,
     ) -> Option<Value> {
-        let proc = self.proc.as_mut()?;
+        let proc = self.procs.get_mut(host_of_id(id))?.proc.as_mut()?;
         let params = json!({"id": id, "method": method, "arg": arg});
         let timeout = if fast { FAST_TIMEOUT } else { RUN_TIMEOUT };
         match proc
@@ -753,10 +993,11 @@ impl PluginHost {
     }
 
     /// `event.on_pre_save` for document `doc_id` of window `key`, as a
-    /// request with [`RUN_TIMEOUT`]: the host runs `on_pre_save` (and waits
-    /// for `on_pre_save_async`) and may edit the buffer through the
-    /// `edit_token` issued here — the edit is what gets saved. Skipped
-    /// entirely when no listener implements `on_pre_save`.
+    /// request with [`RUN_TIMEOUT`] to every host with such a listener: the
+    /// host runs `on_pre_save` (and waits for `on_pre_save_async`) and may
+    /// edit the buffer through the `edit_token` issued here — the edit is
+    /// what gets saved. Skipped entirely when no listener implements
+    /// `on_pre_save`.
     pub fn pre_save_doc(&mut self, key: u64, doc_id: DocId, doc: &mut crate::document::Document) {
         if !self.has_hook("on_pre_save") {
             return;
@@ -770,27 +1011,33 @@ impl PluginHost {
         });
         self.api.edit = Some((token, view));
         doc.view_mut().begin_edit("on_pre_save");
-        let r = match self.proc.as_mut() {
-            Some(proc) => {
-                let api = &mut self.api;
-                proc.peer
-                    .call_nested_only("event.on_pre_save", params, RUN_TIMEOUT, &mut |m, p| {
-                        api::serve_doc_mut(doc, view, api, m, p)
-                    })
+        for p in &mut self.procs {
+            if !p.hooks.contains("on_pre_save") {
+                continue;
             }
-            None => Err(CallError::Closed),
-        };
+            let Some(proc) = p.proc.as_mut() else {
+                continue;
+            };
+            let api = &mut self.api;
+            let r = proc.peer.call_nested_only(
+                "event.on_pre_save",
+                params.clone(),
+                RUN_TIMEOUT,
+                &mut |m, p| api::serve_doc_mut(doc, view, api, m, p),
+            );
+            if let Err(e) = r {
+                app_event::log(&format!("on_pre_save: {e}"));
+            }
+        }
         self.api.edit = None;
         doc.view_mut().end_edit();
         self.api.touched.insert(key);
-        if let Err(e) = r {
-            app_event::log(&format!("on_pre_save: {e}"));
-        }
     }
 
     /// `on_query_context`: asks plugins about keymap context `key` for view
-    /// `view` (`doc`). `None` if no plugin knows the key, the host is down or
-    /// slow ([`FAST_TIMEOUT`]). Plugins may only read the view meanwhile.
+    /// `view` (`doc`), the hosts one after the other until one knows it.
+    /// `None` if no plugin knows the key, the hosts are down or slow
+    /// ([`FAST_TIMEOUT`]). Plugins may only read the view meanwhile.
     #[allow(clippy::too_many_arguments)]
     pub fn query_context(
         &mut self,
@@ -801,7 +1048,6 @@ impl PluginHost {
         operand: &Value,
         match_all: bool,
     ) -> Option<bool> {
-        let proc = self.proc.as_mut()?;
         let op = match op {
             hl_keymap::Operator::Equal => 0,
             hl_keymap::Operator::NotEqual => 1,
@@ -817,27 +1063,32 @@ impl PluginHost {
             "operand": operand,
             "match_all": match_all,
         });
-        let r =
-            proc.peer
-                .call_nested_only("event.query_context", params, FAST_TIMEOUT, &mut |m, p| {
-                    api::serve_doc(doc, view, m, p)
-                });
-        match r {
-            Ok(Value::Bool(b)) => Some(b),
-            Ok(_) => None,
-            Err(e) => {
-                app_event::log(&format!("on_query_context {key}: {e}"));
-                None
+        for p in &mut self.procs {
+            let Some(proc) = p.proc.as_mut() else {
+                continue;
+            };
+            let r = proc.peer.call_nested_only(
+                "event.query_context",
+                params.clone(),
+                FAST_TIMEOUT,
+                &mut |m, p| api::serve_doc(doc, view, m, p),
+            );
+            match r {
+                Ok(Value::Bool(b)) => return Some(b),
+                Ok(_) => {}
+                Err(e) => app_event::log(&format!("on_query_context {key}: {e}")),
             }
         }
+        None
     }
 
     /// `on_query_completions`: asks plugins for completions at `locations`
-    /// (the carets) of view `view` (`doc`), with the [`FAST_TIMEOUT`].
-    /// `query_id` tags the `CompletionList`s a plugin fills later (they
-    /// arrive as `completions.update`, see [`Session::plugin_completions_arrived`]).
-    /// `None` if no listener implements it, none answered, or the host is
-    /// down or slow. Plugins may only read the view meanwhile.
+    /// (the carets) of view `view` (`doc`), with the [`FAST_TIMEOUT`], and
+    /// merges the answers of all hosts. `query_id` tags the `CompletionList`s
+    /// a plugin fills later (they arrive as `completions.update`, see
+    /// [`Session::plugin_completions_arrived`]). `None` if no listener
+    /// implements it, none answered, or the hosts are down or slow. Plugins
+    /// may only read the view meanwhile.
     pub fn query_completions(
         &mut self,
         view: u64,
@@ -846,55 +1097,73 @@ impl PluginHost {
         locations: &[usize],
         query_id: u64,
     ) -> Option<PluginCompletions> {
-        if !self.has_hook("on_query_completions") {
-            return None;
-        }
-        let proc = self.proc.as_mut()?;
         let params = json!({
             "view_id": view,
             "prefix": prefix,
             "locations": locations,
             "query_id": query_id,
         });
-        let r = proc.peer.call_nested_only(
-            "event.query_completions",
-            params,
-            FAST_TIMEOUT,
-            &mut |m, p| api::serve_doc(doc, view, m, p),
-        );
-        match r {
-            Ok(v) if v.is_object() => Some(PluginCompletions::from_value(&v)),
-            Ok(_) => None,
-            Err(e) => {
-                app_event::log(&format!("on_query_completions: {e}"));
-                None
+        let mut out: Option<PluginCompletions> = None;
+        for p in &mut self.procs {
+            if !p.hooks.contains("on_query_completions") {
+                continue;
+            }
+            let Some(proc) = p.proc.as_mut() else {
+                continue;
+            };
+            let r = proc.peer.call_nested_only(
+                "event.query_completions",
+                params.clone(),
+                FAST_TIMEOUT,
+                &mut |m, p| api::serve_doc(doc, view, m, p),
+            );
+            match r {
+                Ok(v) if v.is_object() => {
+                    let c = PluginCompletions::from_value(&v);
+                    match out.as_mut() {
+                        Some(all) => {
+                            all.items.extend(c.items);
+                            all.flags |= c.flags;
+                            all.pending += c.pending;
+                        }
+                        None => out = Some(c),
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => app_event::log(&format!("on_query_completions: {e}")),
             }
         }
+        out
     }
 
     /// Sends the windows' queued panel callbacks (quick panel / input panel
-    /// results) to the host as `callback` notifications. Called from the
-    /// event loop, never while serving a request.
+    /// results) to the host that registered each (its index is in the
+    /// token's high bits) as `callback` notifications. Called from the event
+    /// loop, never while serving a request.
     fn flush_callbacks(&mut self, ws: &mut dyn Workspace) {
-        if self.proc.is_none() {
+        if self.procs.iter().all(|p| p.proc.is_none()) {
             return;
         }
         for key in ws.window_keys() {
             let Some(sh) = ws.shell(key) else { continue };
             for (token, args) in sh.take_plugin_callbacks() {
-                self.notify("callback", json!({ "token": token, "args": args }));
+                self.notify_on(
+                    host_of_id(token),
+                    "callback",
+                    json!({ "token": token, "args": args }),
+                );
             }
         }
     }
 
-    /// After input: brings touched windows up to date and tells the host
+    /// After input: brings touched windows up to date and tells the hosts
     /// what changed since last time (see [`watch`]).
     pub fn after_input(&mut self, ws: &mut dyn Workspace) {
         self.flush_callbacks(ws);
         for key in std::mem::take(&mut self.api.touched) {
             ws.touched(key);
         }
-        if self.proc.is_none() {
+        if self.procs.iter().all(|p| p.proc.is_none()) {
             return;
         }
         let mut reload = Vec::new();
@@ -913,37 +1182,73 @@ impl PluginHost {
         }
     }
 
-    /// Asks the host to stop (plugin_unloaded) and kills it after a grace
+    /// Stops the hosts and starts them again on `legacy` (and `modern`, for
+    /// the packages that ask for a newer Python), after "Install Python".
+    /// True when all of them are up.
+    pub fn reconfigure(
+        &mut self,
+        ws: &mut dyn Workspace,
+        legacy: String,
+        modern: Option<String>,
+    ) -> bool {
+        self.shutdown();
+        self.procs = Self::procs_for(legacy, modern);
+        self.newer_wanted.clear();
+        self.merge();
+        self.start(ws);
+        self.is_running()
+    }
+
+    /// Asks the hosts to stop (plugin_unloaded) and kills them after a grace
     /// period.
     pub fn shutdown(&mut self) {
-        if let Some(mut p) = self.proc.take() {
-            let _ = p.peer.notify("host.shutdown", json!({}));
-            p.shutdown(Duration::from_secs(1));
+        let mut hosts: Vec<HostProcess> = self
+            .procs
+            .iter_mut()
+            .filter_map(|p| p.proc.take())
+            .collect();
+        for h in &mut hosts {
+            let _ = h.peer.notify("host.shutdown", json!({}));
+        }
+        for h in &mut hosts {
+            h.shutdown(Duration::from_secs(1));
         }
     }
 
     /// Loads packages that appeared in `Packages` / `Installed Packages`
-    /// (and unloads vanished ones) without restarting the host. False when
-    /// the host is not running or the call failed.
+    /// (and unloads vanished ones) without restarting the hosts. False when
+    /// no host is running or a call failed.
     pub fn reconcile(&mut self, ws: &mut dyn Workspace) -> bool {
-        match self.call(ws, "plugins.reconcile", json!({}), INIT_TIMEOUT) {
-            Ok(r) => {
-                log_load_result(&r);
-                self.hooks = hooks_of(&r);
-                true
+        let (mut any, mut all) = (false, true);
+        for i in 0..self.procs.len() {
+            if self.procs[i].proc.is_none() {
+                continue;
             }
-            Err(e) => {
-                app_event::log(&format!("plugins.reconcile: {e}"));
-                false
+            match self.call_on(ws, i, "plugins.reconcile", json!({}), INIT_TIMEOUT) {
+                Ok(r) => {
+                    log_load_result(&r);
+                    self.apply_load_result(i, &r);
+                    any = true;
+                }
+                Err(e) => {
+                    app_event::log(&format!("plugins.reconcile: {e}"));
+                    all = false;
+                }
             }
         }
+        any && all
     }
 
-    /// Reloads one plugin file after it was saved.
+    /// Reloads one plugin file after it was saved (the host that runs its
+    /// package does; the others ignore it).
     pub fn reload(&mut self, ws: &mut dyn Workspace, path: &Path) {
-        if let Ok(r) = self.call(ws, "plugins.reload", json!({"path": path}), INIT_TIMEOUT) {
-            log_load_result(&r);
-            self.hooks = hooks_of(&r);
+        for i in 0..self.procs.len() {
+            if let Ok(r) =
+                self.call_on(ws, i, "plugins.reload", json!({"path": path}), INIT_TIMEOUT)
+            {
+                log_load_result(&r);
+                self.apply_load_result(i, &r);
+            }
         }
     }
 }

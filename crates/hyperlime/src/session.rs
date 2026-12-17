@@ -140,6 +140,9 @@ pub enum AppRequest {
     },
     /// Download Package Control into `Installed Packages`.
     InstallPackageControl,
+    /// Download a Python for the plugin host into `Local/Python` and run
+    /// the host on it (see [`crate::python_install`]).
+    InstallPython(crate::python_install::Version),
     /// Toggle full screen for the window.
     ToggleFullScreen,
     /// Help ▸ Check for Updates (see [`crate::update`]).

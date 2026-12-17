@@ -17,6 +17,45 @@ use crate::file_format::{parse_encoding, parse_line_ending};
 use crate::window::DocId;
 
 impl Session {
+    /// `install_python`: without `version`, a picker of the Pythons that can
+    /// be downloaded; with `{"version": "3.8"}`, the download itself.
+    fn install_python(&mut self, args: &Value) {
+        use crate::python_install::{self as py, Version};
+        let local = self.dirs.local();
+        let offered = py::available();
+        let Some(asked) = args.get("version").and_then(Value::as_str) else {
+            if offered.is_empty() {
+                self.messages
+                    .push("There is no Python download for this system".into());
+                return;
+            }
+            let items: Vec<Value> = offered
+                .iter()
+                .map(|v| {
+                    let state = if py::installed(&local, *v).is_some() {
+                        "installed"
+                    } else {
+                        "download"
+                    };
+                    json!({"label": format!("Python {}", v.id()),
+                           "detail": format!("{} \u{b7} {state}", v.note()),
+                           "command": "install_python", "args": {"version": v.id()}})
+                })
+                .collect();
+            self.shell_requests.push((
+                "show_choices".into(),
+                json!({"title": "Install Python", "items": items}),
+            ));
+            return;
+        };
+        match Version::parse(asked).filter(|v| offered.contains(v)) {
+            Some(v) => self.app_requests.push(AppRequest::InstallPython(v)),
+            None => self
+                .messages
+                .push(format!("Python {asked} is not available for this system")),
+        }
+    }
+
     /// Carries out one of [`EXT_COMMANDS`](crate::commands::EXT_COMMANDS).
     pub(super) fn ext_command(&mut self, name: &str, args: &Value) {
         match name {
@@ -74,6 +113,7 @@ impl Session {
                     self.app_requests.push(AppRequest::InstallPackageControl);
                 }
             }
+            "install_python" => self.install_python(args),
             "redo_or_repeat" => self.redo_or_repeat(),
             "toggle_overwrite" => {
                 let on = !self.doc.view().overwrite();
@@ -400,6 +440,36 @@ mod tests {
 
     fn titles(s: &Session) -> Vec<String> {
         s.sheet_infos().into_iter().map(|i| i.title).collect()
+    }
+
+    #[test]
+    fn install_python_offers_the_versions_and_queues_the_download() {
+        use crate::python_install::Version;
+        let mut f = fx(&[("a.txt", b"a")]);
+        f.s.run_command("install_python", &Value::Null);
+        let reqs = f.s.take_shell_requests();
+        let (name, args) = reqs.iter().find(|(n, _)| n == "show_choices").unwrap();
+        assert_eq!(name, "show_choices");
+        let items = args["items"].as_array().unwrap();
+        let labels: Vec<&str> = items.iter().map(|i| i["label"].as_str().unwrap()).collect();
+        assert_eq!(labels, ["Python 3.8", "Python 3.15"]);
+        // Choosing a row runs the command again with its version.
+        assert_eq!(items[1]["command"], "install_python");
+        assert_eq!(items[1]["args"], json!({"version": "3.15"}));
+        assert!(f.s.take_app_requests().is_empty());
+
+        f.s.run_command("install_python", &json!({"version": "3.8"}));
+        assert_eq!(
+            f.s.take_app_requests(),
+            [AppRequest::InstallPython(Version::V3_8)]
+        );
+        f.s.run_command("install_python", &json!({"version": "2.7"}));
+        assert!(f.s.take_app_requests().is_empty());
+        assert!(
+            f.s.take_messages()
+                .iter()
+                .any(|m| m.contains("2.7 is not available"))
+        );
     }
 
     #[test]

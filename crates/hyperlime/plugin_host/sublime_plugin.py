@@ -390,9 +390,56 @@ def _plugin_files(roots):
     return out
 
 
-def _log_python_version(pkg, roots):
-    """Log the package's ``.python-version`` request, if any (we run a single
-    interpreter, so the request is informational only)."""
+# Which packages this host runs, by the Python they ask for in their
+# ``.python-version`` file ("3.8" or older, or no file: ``legacy``; 3.9 and
+# newer: ``modern``). ``all`` runs everything (the editor has only one Python,
+# or no newer one installed).
+_role = "all"
+# Packages that asked for a newer Python than the one running them (only
+# when ``_role`` is ``all``); reported to the editor so it can say so.
+_wants_newer = set()
+_ROLES = ("all", "legacy", "modern")
+
+
+def configure_host(index=0, role="all"):
+    """Called by ``host.init``: this host's index (the high bits of the ids
+    it hands out) and which packages it loads."""
+    global _role, _input_seq
+    _role = role if role in _ROLES else "all"
+    _input_seq = itertools.count((int(index) << sublime.HOST_ID_SHIFT) + 1)
+    sublime._set_host_index(index)
+
+
+def _python_minor(version):
+    """The minor number of a ``.python-version`` value (``"3.13"`` -> 13), or
+    None when it is not a 3.x version."""
+    m = re.match(r"\s*3\.(\d+)", version or "")
+    return int(m.group(1)) if m else None
+
+
+def _runs_here(pkg, roots):
+    """Whether this host loads ``pkg`` (see ``_role``)."""
+    version = _requested_python(roots)
+    minor = _python_minor(version)
+    newer = minor is not None and minor > 8
+    if _role == "all":
+        if newer:
+            _wants_newer.add(pkg)
+            _hl_ipc.log("package %s requests Python %s; running %s"
+                        % (pkg, version, platform.python_version()))
+        elif version:
+            _hl_ipc.log("package %s requests Python %s; running %s"
+                        % (pkg, version, platform.python_version()))
+        return True
+    here = newer if _role == "modern" else not newer
+    if here and version:
+        _hl_ipc.log("package %s requests Python %s; running %s"
+                    % (pkg, version, platform.python_version()))
+    return here
+
+
+def _requested_python(roots):
+    """The package's ``.python-version`` text, if any root has one."""
     for root in roots:
         version = None
         if os.path.isdir(root):
@@ -411,9 +458,8 @@ def _log_python_version(pkg, roots):
             except (OSError, zipfile.BadZipFile, KeyError):
                 version = None
         if version:
-            _hl_ipc.log("package %s requests Python %s; running %s"
-                        % (pkg, version, platform.python_version()))
-            return
+            return version
+    return None
 
 
 def _ensure_package(pkg, roots, errors):
@@ -489,7 +535,7 @@ def _finish_load(new_modules, errors):
         # After this request returns, so the listeners get the full API.
         sublime.set_timeout(lambda: _greet_new_listeners(names), 0)
     return {"loaded": [m.__name__ for m in new_modules], "errors": errors,
-            "hooks": listener_hooks()}
+            "hooks": listener_hooks(), "wants_newer": sorted(_wants_newer)}
 
 
 def _greet_new_listeners(modnames):
@@ -552,10 +598,13 @@ def _load_package(pkg, packages_dir, zips, errors):
     roots = _package_roots(pkg, packages_dir, zips)
     if not roots:
         return []
-    _log_python_version(pkg, roots)
-    if not _ensure_package(pkg, roots, errors):
-        return []
+    # Considered either way, so reconcile_packages does not retry it.
     _loaded_packages.add(pkg)
+    if not _runs_here(pkg, roots):
+        return []
+    if not _ensure_package(pkg, roots, errors):
+        _loaded_packages.discard(pkg)
+        return []
     out = []
     for fname in _plugin_files(roots):
         mod = _import_plugin("%s.%s" % (pkg, fname[:-3]), errors)
@@ -573,12 +622,16 @@ def _unload_package(pkg):
     if getattr(sys.modules.get(pkg), "_hl_package", False):
         sys.modules.pop(pkg, None)
     _loaded_packages.discard(pkg)
+    _wants_newer.discard(pkg)
 
 
 # ``Data/Lib/<dir>`` folders that hold libraries packages depend on (Package
 # Control installs them there for our reported version, 4200: python38);
-# all go on sys.path, newest first.
+# all go on sys.path, newest first. A host that runs the newer packages looks
+# in the folders of the newer Pythons instead, which hold libraries written
+# for them.
 LIBRARY_DIRS = ("python38", "python33")
+MODERN_LIBRARY_DIRS = ("python315", "python314", "python313")
 
 
 def add_library_paths(packages_dir):
@@ -587,7 +640,9 @@ def add_library_paths(packages_dir):
     if not packages_dir:
         return
     lib = os.path.join(os.path.dirname(packages_dir), "Lib")
-    for name in LIBRARY_DIRS:
+    dirs = LIBRARY_DIRS + MODERN_LIBRARY_DIRS if _role == "all" else \
+        MODERN_LIBRARY_DIRS if _role == "modern" else LIBRARY_DIRS
+    for name in dirs:
         d = os.path.join(lib, name)
         try:
             os.makedirs(d, exist_ok=True)
@@ -608,6 +663,7 @@ def load_all():
     errors = []
     unload_all()
     _loaded_packages.clear()
+    _wants_newer.clear()
     packages_dir = sublime.packages_path()
     if not packages_dir or not os.path.isdir(packages_dir):
         return {"loaded": [], "errors": ["packages path not found: %r" % packages_dir],
@@ -691,6 +747,11 @@ def reload_path(path):
                 "hooks": listener_hooks()}
     pkg = parts[0]
     pkg_dir = os.path.join(sublime.packages_path(), pkg)
+    if not _runs_here(pkg, _package_roots(
+            pkg, sublime.packages_path(),
+            _zipped_packages(sublime.installed_packages_path()))):
+        # Another host runs this package.
+        return {"loaded": [], "errors": [], "hooks": listener_hooks()}
     importlib.invalidate_caches()
     if packages_dir not in [os.path.realpath(p) for p in sys.path if p]:
         sys.path.append(sublime.packages_path())

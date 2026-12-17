@@ -272,6 +272,10 @@ The contract is `docs/plugin-protocol.md`. The interpreter comes from the `pytho
   - a plugin command run from inside another plugin call is queued and runs after it;
   - view ids change when a tab moves to another window.
 
+**Install Python (done, 2026-12-16):** palette entry "Install Python…" (`install_python`, a picker of 3.8 / 3.15, or `{"version": "3.8"}`). Downloads a pinned python-build-standalone build for the platform, verifies its SHA-256, unpacks to `Local/Python/VERSION`, checks `--version`, makes it the active interpreter (`Local/Python/active`) and restarts the plugin host on it (`PluginHost::restart_with`). See `docs/releasing.md`.
+
+**One host per Python (done, 2026-12-16):** the editor runs a second plugin host on the installed 3.15 (or `python_interpreter_modern` / `$HL_PYTHON_MODERN`) and sends it the packages whose `.python-version` asks for 3.9 or newer; the first host (`python_interpreter` / `$HL_PYTHON`, the installed or bundled 3.8, `python3`) keeps the rest, which includes packages with no `.python-version` (Sublime's 3.3). `PluginHost` holds the host processes: commands go to their owner, events and callbacks are broadcast or routed by the host index in the high bits of tokens and input ids (`sublime.HOST_ID_SHIFT`), `on_query_context` / `on_text_command` ask each host in turn, completions are merged, `on_pre_save` runs on each. Without a second Python everything still runs on the first, and the editor says which packages asked for more. Contract: `docs/plugin-protocol.md` ("Several hosts"). Not yet: Package Control installs libraries for the Python of its own host only (a 3.14 package's dependencies go to `Lib/python38` unless it puts them in `Lib/python314`); more than two Pythons (3.9 to 3.14 all run on the newest).
+
 **Wave F2: plugin UI, view API, command hooks (done)**
 Four Mistral Vibe agents worked in parallel worktrees; the lead reviewed the branches, merged them and resolved the conflicts.
 - Panels (F2-A):

@@ -41,6 +41,7 @@ mod perf_bench;
 mod phantoms;
 mod plugins;
 mod project;
+mod python_install;
 mod session;
 mod shell;
 mod sidebar_ops;
