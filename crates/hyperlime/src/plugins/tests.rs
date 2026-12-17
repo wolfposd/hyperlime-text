@@ -4853,3 +4853,148 @@ class {name}MarkCommand(sublime_plugin.TextCommand):
     );
     host.borrow_mut().shutdown();
 }
+
+// ---- dialogs plugins open ---------------------------------------------------
+
+mod dialog_calls {
+    use super::*;
+    use crate::dialogs::tests::{Script, Scripted};
+    use crate::dialogs::{Answer, FileKind, Level};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn scripted(f: &mut Fx) -> Rc<RefCell<Script>> {
+        let script = Rc::new(RefCell::new(Script::default()));
+        f.ws.shells[0]
+            .session
+            .set_dialogs(Box::new(Scripted(script.clone())));
+        script
+    }
+
+    #[test]
+    fn messages_open_a_dialog_with_the_level() {
+        let mut f = fx("text\n");
+        let script = scripted(&mut f);
+        f.ok("app.message_dialog", json!({"message": "hello"}));
+        f.ok("app.error_message", json!({"message": "broken"}));
+        let s = script.borrow();
+        assert_eq!(s.messages.len(), 2);
+        assert_eq!(s.messages[0].0, Level::Info);
+        assert_eq!(
+            (s.messages[0].1.as_str(), s.messages[0].2.as_str()),
+            ("Hyperlime", "hello")
+        );
+        assert_eq!(s.messages[1].0, Level::Error);
+    }
+
+    #[test]
+    fn without_a_window_messages_go_to_the_status_bar() {
+        let mut f = fx("text\n");
+        f.ok("app.error_message", json!({"message": "broken"}));
+        assert!(
+            f.ws.shells[0]
+                .session
+                .take_messages()
+                .contains(&"broken".to_string())
+        );
+        // Questions are answered "cancel" and file dialogs return nothing.
+        assert_eq!(
+            f.ok("app.ok_cancel_dialog", json!({"message": "q"})),
+            json!(false)
+        );
+        assert_eq!(
+            f.ok("app.yes_no_cancel_dialog", json!({"message": "q"})),
+            json!(0)
+        );
+        assert_eq!(f.ok("app.file_dialog", json!({"kind": "open"})), json!([]));
+    }
+
+    #[test]
+    fn ok_cancel_maps_the_answer_and_names_the_buttons() {
+        let mut f = fx("text\n");
+        let script = scripted(&mut f);
+        assert_eq!(
+            f.ok("app.ok_cancel_dialog", json!({"message": "q"})),
+            json!(false)
+        );
+        script.borrow_mut().answer = Some(Answer::Yes);
+        let r = f.ok(
+            "app.ok_cancel_dialog",
+            json!({"message": "q2", "ok_title": "Do it", "title": "Careful"}),
+        );
+        assert_eq!(r, json!(true));
+        let s = script.borrow();
+        assert_eq!(
+            s.questions[0],
+            ("Hyperlime".into(), "q".into(), "OK".into(), None)
+        );
+        assert_eq!(
+            s.questions[1],
+            ("Careful".into(), "q2".into(), "Do it".into(), None)
+        );
+    }
+
+    #[test]
+    fn yes_no_cancel_uses_sublimes_numbers() {
+        let mut f = fx("text\n");
+        let script = scripted(&mut f);
+        let ask = |f: &mut Fx| {
+            f.ok(
+                "app.yes_no_cancel_dialog",
+                json!({"message": "q", "no_title": ""}),
+            )
+        };
+        assert_eq!(ask(&mut f), json!(0));
+        script.borrow_mut().answer = Some(Answer::Yes);
+        assert_eq!(ask(&mut f), json!(1));
+        script.borrow_mut().answer = Some(Answer::No);
+        assert_eq!(ask(&mut f), json!(2));
+        let s = script.borrow();
+        assert_eq!(s.questions[0].2, "Yes");
+        assert_eq!(s.questions[0].3.as_deref(), Some("No"));
+    }
+
+    #[test]
+    fn file_dialogs_pass_their_options_and_return_the_paths() {
+        let mut f = fx("text\n");
+        let script = scripted(&mut f);
+        script.borrow_mut().paths = vec!["/a/x.txt".into(), "/a/y.txt".into()];
+        let r = f.ok(
+            "app.file_dialog",
+            json!({
+                "kind": "open",
+                "file_types": [["Text", ["txt", ".md", "*.log"]], ["bad"]],
+                "directory": "/a",
+                "multi_select": true,
+            }),
+        );
+        assert_eq!(r, json!(["/a/x.txt", "/a/y.txt"]));
+        f.ok(
+            "app.file_dialog",
+            json!({"kind": "save", "name": "n", "extension": "json"}),
+        );
+        f.ok("app.file_dialog", json!({"kind": "folder"}));
+        let s = script.borrow();
+        let open = &s.requests[0];
+        assert_eq!(open.kind, FileKind::Open);
+        assert_eq!(
+            open.filters,
+            vec![(
+                "Text".to_string(),
+                vec!["txt".to_string(), "md".into(), "log".into()]
+            )]
+        );
+        assert_eq!(open.directory.as_deref(), Some(std::path::Path::new("/a")));
+        assert!(open.multi_select);
+        assert_eq!(s.requests[1].kind, FileKind::Save);
+        assert_eq!(s.requests[1].name.as_deref(), Some("n"));
+        assert_eq!(s.requests[1].extension.as_deref(), Some("json"));
+        assert_eq!(s.requests[2].kind, FileKind::Folder);
+    }
+
+    #[test]
+    fn an_unknown_file_dialog_kind_is_an_error() {
+        let mut f = fx("text\n");
+        assert!(f.call("app.file_dialog", json!({"kind": "weird"})).is_err());
+    }
+}

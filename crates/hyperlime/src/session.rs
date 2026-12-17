@@ -34,6 +34,7 @@ use crate::app_event;
 use crate::commands::{self, Reg, Request, WindowCtx};
 use crate::context::DocContext;
 use crate::default_package;
+use crate::dialogs::{self, Answer, Dialogs, FileRequest, Level};
 use crate::document::Document;
 use crate::find_ops::{self, FindState};
 use crate::keymap::current_platform;
@@ -241,6 +242,8 @@ pub struct Session {
     /// reload can tell whether anything changed.
     syntax_resources: Vec<String>,
     clip: Clip,
+    /// Dialogs plugins open (`sublime.message_dialog` and friends).
+    dialogs: Box<dyn Dialogs>,
     interactive: bool,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     exit: bool,
@@ -504,6 +507,11 @@ impl Session {
             } else {
                 Clip::Memory(shared_clip.unwrap_or_default())
             },
+            dialogs: if interactive {
+                Box::new(dialogs::Native)
+            } else {
+                Box::new(dialogs::Silent)
+            },
             interactive,
             wake: None,
             exit: false,
@@ -715,6 +723,42 @@ impl Session {
     /// Requests for the application (new window), queued by commands.
     pub fn take_app_requests(&mut self) -> Vec<AppRequest> {
         std::mem::take(&mut self.app_requests)
+    }
+
+    /// Replaces the dialogs plugins open (tests script them).
+    #[cfg(test)]
+    pub fn set_dialogs(&mut self, d: Box<dyn Dialogs>) {
+        self.dialogs = d;
+    }
+
+    /// `sublime.message_dialog` / `error_message`: a modal box, or a status
+    /// message when there is no window to show one in.
+    pub fn plugin_message(&mut self, level: Level, text: &str) {
+        self.dialogs.message(level, dialogs::DEFAULT_TITLE, text);
+        if !self.dialogs.modal() {
+            self.messages.push(text.to_owned());
+        }
+    }
+
+    /// `sublime.ok_cancel_dialog` / `yes_no_cancel_dialog`.
+    pub fn plugin_confirm(
+        &mut self,
+        title: &str,
+        text: &str,
+        yes: &str,
+        no: Option<&str>,
+    ) -> Answer {
+        let title = if title.is_empty() {
+            dialogs::DEFAULT_TITLE
+        } else {
+            title
+        };
+        self.dialogs.confirm(title, text, yes, no)
+    }
+
+    /// `sublime.open_dialog` / `save_dialog` / `select_folder_dialog`.
+    pub fn plugin_pick(&mut self, request: &FileRequest) -> Vec<PathBuf> {
+        self.dialogs.pick(request)
     }
 
     /// Reads the clipboard.

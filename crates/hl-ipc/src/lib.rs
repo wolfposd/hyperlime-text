@@ -227,7 +227,7 @@ impl Peer {
             io::ErrorKind::BrokenPipe => CallError::Closed,
             _ => CallError::Io(e.to_string()),
         })?;
-        let deadline = Instant::now() + timeout;
+        let mut deadline = Instant::now() + timeout;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let ev = match self.rx.recv_timeout(left) {
@@ -266,7 +266,11 @@ impl Peer {
                     method,
                     params,
                 }) => {
+                    // The time the editor spends answering the peer (a dialog
+                    // waiting for a person, say) is not the peer's own time.
+                    let served = Instant::now();
                     let r = serve(&method, params);
+                    deadline += served.elapsed();
                     if self.respond(rid, r).is_err() {
                         return Err(CallError::Closed);
                     }

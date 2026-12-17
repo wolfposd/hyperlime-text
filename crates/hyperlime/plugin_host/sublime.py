@@ -456,33 +456,74 @@ def status_message(string):
 
 
 def error_message(string):
-    """Show an error (status bar + log)."""
+    """Show an error dialog (the status bar when the editor has no window)."""
     _hl_ipc.call("app.error_message", message=str(string))
 
 
 def message_dialog(string):
-    """Show a message dialog."""
+    """Show a message dialog (the status bar when the editor has no window)."""
     _hl_ipc.call("app.message_dialog", message=str(string))
 
 
 def ok_cancel_dialog(msg, ok_title="", title=""):
-    """STUB: logs the message and returns False (cancelled)."""
-    _hl_ipc.log("ok_cancel_dialog (stub, answering cancel): %s" % msg)
-    return False
+    """Ask a question with an OK and a Cancel button; True when OK was chosen."""
+    return bool(_hl_ipc.call(
+        "app.ok_cancel_dialog", message=str(msg), ok_title=ok_title or "", title=title or ""))
 
 
 def yes_no_cancel_dialog(msg, yes_title="", no_title="", title=""):
-    """STUB: logs the message and returns DIALOG_CANCEL."""
-    _hl_ipc.log("yes_no_cancel_dialog (stub, answering cancel): %s" % msg)
-    return DIALOG_CANCEL
+    """Ask a question; returns ``DIALOG_YES``, ``DIALOG_NO`` or ``DIALOG_CANCEL``."""
+    return _hl_ipc.call(
+        "app.yes_no_cancel_dialog", message=str(msg), yes_title=yes_title or "",
+        no_title=no_title or "", title=title or "")
 
 
-def open_dialog(*args, **kwargs):
-    """STUB: file dialogs are not available; the callback gets no files."""
-    _hl_ipc.log("open_dialog is not supported")
+def _file_dialog(kind, callback, **params):
+    """Runs the dialog now and reports to ``callback`` on the main thread."""
+    paths = _hl_ipc.call("app.file_dialog", kind=kind, **params) or []
+    set_timeout(lambda: callback(paths), 0)
+    return paths
 
 
-save_dialog = select_folder_dialog = open_dialog
+def _file_types(file_types):
+    return [[str(desc), [str(e) for e in exts]] for desc, exts in (file_types or [])]
+
+
+def open_dialog(callback, file_types=[], directory=None, multi_select=False,
+                allow_folders=False, flags=0):
+    """Show a file chooser. ``callback`` gets the chosen path (a list of paths
+    when ``multi_select``), or ``None`` when cancelled.
+
+    ``allow_folders`` is accepted but the chooser still picks files; use
+    :func:`select_folder_dialog` for folders.
+    """
+    def done(paths):
+        if not paths:
+            callback(None)
+        else:
+            callback(list(paths) if multi_select else paths[0])
+
+    _file_dialog("open", done, file_types=_file_types(file_types),
+                 directory=directory, multi_select=bool(multi_select))
+
+
+def save_dialog(callback, file_types=[], directory=None, name=None, extension=None):
+    """Show a save chooser. ``callback`` gets the path or ``None``."""
+    _file_dialog("save", lambda paths: callback(paths[0] if paths else None),
+                 file_types=_file_types(file_types), directory=directory, name=name,
+                 extension=extension)
+
+
+def select_folder_dialog(callback, directory=None, multi_select=False):
+    """Show a folder chooser. ``callback`` gets the folder (a list when
+    ``multi_select``) or ``None``."""
+    def done(paths):
+        if not paths:
+            callback(None)
+        else:
+            callback(list(paths) if multi_select else paths[0])
+
+    _file_dialog("folder", done, directory=directory, multi_select=bool(multi_select))
 
 
 def get_clipboard(size_limit=16777216):

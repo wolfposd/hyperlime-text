@@ -13,6 +13,7 @@ use hl_ui::widgets::quick_panel::QuickPanelItem;
 use serde_json::{Map, Value, json};
 
 use super::{ApiState, Workspace, split_view_id, view_id, view_ids};
+use crate::dialogs::{Answer, FileKind, FileRequest, Level};
 use crate::document::Document;
 use crate::session::Session;
 
@@ -134,6 +135,38 @@ fn any_session(ws: &mut dyn Workspace) -> Result<&mut Session, String> {
     ws.session(k).ok_or_else(|| "no window".into())
 }
 
+/// An optional string parameter (`null` counts as missing).
+fn opt_str(p: &Value, k: &str) -> Option<String> {
+    p.get(k).and_then(Value::as_str).map(str::to_owned)
+}
+
+/// `file_types`: `[["Text", ["txt", ".md", "*.log"]], ...]` as
+/// `(description, extensions without the dot)`.
+fn file_filters(v: Option<&Value>) -> Vec<(String, Vec<String>)> {
+    let Some(list) = v.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|e| {
+            let pair = e.as_array()?;
+            let name = pair.first()?.as_str()?.to_owned();
+            let exts = pair
+                .get(1)?
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|x| {
+                    x.trim_start_matches("*.")
+                        .trim_start_matches('.')
+                        .to_owned()
+                })
+                .filter(|x| !x.is_empty())
+                .collect();
+            Some((name, exts))
+        })
+        .collect()
+}
+
 fn app(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
     match m {
         "app.windows" => Ok(json!(ws.window_keys())),
@@ -157,12 +190,88 @@ fn app(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             st.touched.insert(k);
             Ok(Value::Null)
         }
-        "app.status_message" | "app.error_message" | "app.message_dialog" => {
+        "app.status_message" => {
             let msg = s(p, "message")?.to_owned();
             crate::app_event::log(&format!("plugin message: {msg}"));
             let k = any_key(ws)?;
             ws.session(k).ok_or("no window")?.push_message(msg);
             Ok(Value::Null)
+        }
+        // Modal boxes. Without a window (tests, headless) the message goes to
+        // the status bar and questions are answered "cancel".
+        "app.error_message" | "app.message_dialog" => {
+            let level = if m == "app.error_message" {
+                Level::Error
+            } else {
+                Level::Info
+            };
+            let msg = s(p, "message")?.to_owned();
+            crate::app_event::log(&format!("plugin message: {msg}"));
+            any_session(ws)?.plugin_message(level, &msg);
+            Ok(Value::Null)
+        }
+        // `ok_cancel_dialog`: true for OK. `yes_no_cancel_dialog` (with `no`):
+        // 1 yes, 2 no, 0 cancel (`sublime.DIALOG_*`).
+        "app.ok_cancel_dialog" | "app.yes_no_cancel_dialog" => {
+            let text = s(p, "message")?.to_owned();
+            let title = opt_str(p, "title").unwrap_or_default();
+            let yes = opt_str(
+                p,
+                if m == "app.ok_cancel_dialog" {
+                    "ok_title"
+                } else {
+                    "yes_title"
+                },
+            )
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| {
+                (if m == "app.ok_cancel_dialog" {
+                    "OK"
+                } else {
+                    "Yes"
+                })
+                .into()
+            });
+            let no = (m == "app.yes_no_cancel_dialog").then(|| {
+                opt_str(p, "no_title")
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| "No".into())
+            });
+            let a = any_session(ws)?.plugin_confirm(&title, &text, &yes, no.as_deref());
+            Ok(if no.is_some() {
+                json!(match a {
+                    Answer::Cancel => 0,
+                    Answer::Yes => 1,
+                    Answer::No => 2,
+                })
+            } else {
+                json!(a == Answer::Yes)
+            })
+        }
+        // `open_dialog` / `save_dialog` / `select_folder_dialog`: the chosen
+        // paths, `[]` when cancelled.
+        "app.file_dialog" => {
+            let kind = match s(p, "kind")? {
+                "open" => FileKind::Open,
+                "save" => FileKind::Save,
+                "folder" => FileKind::Folder,
+                other => return Err(format!("unknown file dialog kind {other:?}")),
+            };
+            let req = FileRequest {
+                kind,
+                filters: file_filters(p.get("file_types")),
+                directory: opt_str(p, "directory").map(Into::into),
+                name: opt_str(p, "name"),
+                extension: opt_str(p, "extension"),
+                multi_select: bool_param(p, "multi_select", false),
+            };
+            let paths = any_session(ws)?.plugin_pick(&req);
+            Ok(json!(
+                paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+            ))
         }
         "app.get_clipboard" => Ok(json!(any_session(ws)?.clipboard_get())),
         "app.set_clipboard" => {

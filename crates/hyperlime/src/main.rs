@@ -12,6 +12,7 @@ mod completion_popup;
 mod console;
 mod context;
 mod default_package;
+mod dialogs;
 mod document;
 mod file_format;
 mod files;

@@ -204,6 +204,44 @@ fn nested_requests_are_served_during_a_call() {
 }
 
 #[test]
+fn time_spent_serving_the_peer_does_not_count_against_the_timeout() {
+    // The peer asks the editor something that takes longer than the call's
+    // timeout (a dialog waiting for a person), then answers at once.
+    let mut pending = None;
+    let (mut peer, _) = fake_host(move |m, w| match m {
+        Message::Request { id, .. } => {
+            pending = Some(id);
+            send(
+                w,
+                Message::Request {
+                    id: 1,
+                    method: "app.ok_cancel_dialog".into(),
+                    params: json!({}),
+                },
+            );
+        }
+        Message::Response { .. } => send(
+            w,
+            Message::Response {
+                id: pending.unwrap(),
+                result: Ok(json!("done")),
+            },
+        ),
+        Message::Notification { .. } => {}
+    });
+    let r = peer.call(
+        "command.run",
+        json!({}),
+        Duration::from_millis(100),
+        &mut |_, _| {
+            thread::sleep(Duration::from_millis(300));
+            Ok(json!(true))
+        },
+    );
+    assert_eq!(r, Ok(json!("done")));
+}
+
+#[test]
 fn timeouts_drop_the_late_response_and_keep_going() {
     let (mut peer, _) = fake_host(|m, w| {
         if let Message::Request { id, method, .. } = m {

@@ -17,6 +17,9 @@ class FakeEditor(object):
         self.notifications = []
         self.clipboard = ""
         self.status = []
+        self.dialogs = []        # what the plugins asked the person
+        self.dialog_answer = 0   # DIALOG_CANCEL; 1 yes / ok, 2 no
+        self.dialog_paths = []   # what a file dialog returns
         self.quick_panels = []
         self.input_panels = []
         self.popups = []
@@ -93,10 +96,24 @@ class FakeEditor(object):
         return sorted(self.windows)[0] if self.windows else 0
 
     def api_app_message_dialog(self, message):
+        self.dialogs.append(("message", message))
         self.status.append(message)
 
     def api_app_error_message(self, message):
+        self.dialogs.append(("error", message))
         self.status.append(message)
+
+    def api_app_ok_cancel_dialog(self, message, ok_title="", title=""):
+        self.dialogs.append(("ok_cancel", message, ok_title, title))
+        return self.dialog_answer == 1
+
+    def api_app_yes_no_cancel_dialog(self, message, yes_title="", no_title="", title=""):
+        self.dialogs.append(("yes_no_cancel", message, yes_title, no_title, title))
+        return self.dialog_answer
+
+    def api_app_file_dialog(self, kind, **params):
+        self.dialogs.append(("file", kind, params))
+        return list(self.dialog_paths)
 
     def api_app_status_message(self, message):
         self.status.append(message)

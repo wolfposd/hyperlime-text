@@ -243,7 +243,7 @@ class ViewApiTests(HostTestCase):
         self.assertEqual(sublime.platform(), "linux")
         self.assertEqual(sublime.version(), "4200")
         self.assertEqual(sublime.score_selector("source.python", "source"), 1)
-        self.assertFalse(sublime.ok_cancel_dialog("really?"))
+        self.assertIs(sublime.ok_cancel_dialog("really?"), False)
         self.assertEqual(sublime.active_window().id(), sorted(self.editor.windows)[0])
         self.assertEqual(sublime.packages_path(), self.packages)
         with self.assertRaises(FileNotFoundError):

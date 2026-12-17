@@ -36,7 +36,10 @@ plugins of every package. This document is the contract between the editor
   `event.query_context`, `event.query_completions`, `event.on_text_command`, `event.on_window_command`
   and `command.query`, `5 s` for `command.run` and `event.on_pre_save`.
   On timeout the editor carries on as if the answer were "no / not handled"
-  and logs it; the late response is dropped.
+  and logs it; the late response is dropped. The time the editor spends
+  answering the host's own nested requests does not count, so a dialog a
+  command opens (`app.ok_cancel_dialog`) can stay open as long as the person
+  likes without the command timing out.
 
 ## Values
 
@@ -202,8 +205,11 @@ Every method answers a JSON value. `view.*` take `view_id`, `window.*` take
 | `app.active_window` | — | `window_id` |
 | `app.run_command` | `name`, `args` | `null` |
 | `app.status_message` | `message` | `null` |
-| `app.error_message` | `message` | `null` (shown as a status message + log) |
-| `app.message_dialog` | `message` | `null` |
+| `app.error_message` | `message` | `null` (an error box; a status message when the editor has no window) |
+| `app.message_dialog` | `message` | `null` (a message box; a status message when the editor has no window) |
+| `app.ok_cancel_dialog` | `message`, `ok_title`, `title` (the last two may be empty) | bool, true for OK |
+| `app.yes_no_cancel_dialog` | `message`, `yes_title`, `no_title`, `title` | `0` cancel, `1` yes, `2` no (`sublime.DIALOG_*`) |
+| `app.file_dialog` | `kind` (`open` / `save` / `folder`), `file_types` (`[[description, [ext, ...]], ...]`), `directory`, `name`, `extension` (save), `multi_select` | `[path]`, empty when cancelled; the host turns it into the callback argument |
 | `app.get_clipboard` | — | str |
 | `app.set_clipboard` | `text` | `null` |
 | `app.score_selector` | `scope`, `selector` | int |
