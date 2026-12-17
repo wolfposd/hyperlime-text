@@ -373,6 +373,30 @@ class CompletionTests(HostTestCase):
         self.assertEqual(len(ups), 1)
 
 
+class DisabledCommandTests(HostTestCase):
+    SRC = """
+import sublime_plugin
+
+class GateCommand(sublime_plugin.ApplicationCommand):
+    ran = 0
+    def is_enabled(self, allow=False):
+        return allow
+    def run(self, allow=False):
+        GateCommand.ran += 1
+"""
+
+    def test_a_command_that_is_not_enabled_does_not_run(self):
+        self.write("Gate/gate.py", self.SRC)
+        self.load()
+        import sublime_plugin
+        res = sublime_plugin.run_command("application", "gate", {})
+        self.assertEqual(res, {"ran": False, "disabled": True})
+        res = sublime_plugin.run_command("application", "gate", {"allow": True})
+        self.assertEqual(res, {"ran": True})
+        mod = sys.modules["Gate.gate"]
+        self.assertEqual(mod.GateCommand.ran, 1)
+
+
 class LoadingTests(HostTestCase):
     def test_ignored_packages_and_reconcile(self):
         self.write("Pkg/plugin.py", """

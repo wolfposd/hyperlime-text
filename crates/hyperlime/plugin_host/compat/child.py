@@ -14,6 +14,7 @@ those that raised), and the outcome of each smoke action.
 import json
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -99,6 +100,19 @@ class DataDirEditor(RecordingEditor):
                     out["Packages/%s/%s" % (pkg, os.path.relpath(full, root).replace(os.sep, "/"))] = full
         return out
 
+    def api_view_assign_syntax(self, view_id, syntax):
+        """Any syntax file the packages ship is accepted (named by its file)."""
+        try:
+            return super().api_view_assign_syntax(view_id, syntax)
+        except RuntimeError:
+            if not syntax.endswith((".sublime-syntax", ".tmLanguage")) or \
+                    self._read_resource(syntax) is None:
+                raise
+            name = os.path.basename(syntax).rsplit(".", 1)[0]
+            self._v(view_id)["syntax"] = {"path": syntax, "name": name,
+                                          "scope": "source." + name.lower(),
+                                          "hidden": False}
+
     def api_app_find_resources(self, pattern):
         import fnmatch
         names = set(self._disk_resources()) | set(self._zip_files()) | set(self.resources)
@@ -135,6 +149,25 @@ class DataDirEditor(RecordingEditor):
             self.file_settings[target["file"]] = merged
         return super()._settings(target)
 
+    # A view's settings fall back to the user's preferences, as in the app.
+    def _prefs(self):
+        return self._settings({"file": "Preferences.sublime-settings"})
+
+    def api_settings_get(self, target, key):
+        own = self._settings(target)
+        if "view" in target and key not in own:
+            return self._prefs().get(key)
+        return own.get(key)
+
+    def api_settings_has(self, target, key):
+        return key in self._settings(target) or (
+            "view" in target and key in self._prefs())
+
+    def api_settings_to_dict(self, target):
+        out = dict(self._prefs()) if "view" in target else {}
+        out.update(self._settings(target))
+        return out
+
     @staticmethod
     def _decode(text):
         try:
@@ -165,6 +198,11 @@ class Run(object):
         os.makedirs(default, exist_ok=True)
         with open(os.path.join(default, "sort.py"), "w") as fh:
             fh.write("# minimal Default package fixture\n")
+        # The app's real default preferences (packages read e.g.
+        # ``folder_exclude_patterns`` from them).
+        prefs = os.path.join(PLUGIN_HOST, "..", "assets", "Default", "Preferences.sublime-settings")
+        if os.path.isfile(prefs):
+            shutil.copy(prefs, os.path.join(default, "Preferences.sublime-settings"))
         _hl_ipc.log = lambda m: self.logs.append(str(m))
         if hasattr(threading, "excepthook"):
             threading.excepthook = self._thread_hook
@@ -245,6 +283,8 @@ class Run(object):
         t0 = time.time()
         try:
             self.setup()
+            for fname, value in (self.spec.get("user_settings") or {}).items():
+                self.editor.resources["Packages/User/" + fname] = json.dumps(self.sub(value))
             result = self.host.handle_request("plugins.load_all", {})
         except BaseException as exc:  # noqa: B902
             out["fatal"] = "".join(traceback.format_exception_only(type(exc), exc)).strip()
@@ -398,8 +438,149 @@ class Run(object):
         self.action("command_hooks", hooks)
         for cmd in self.spec.get("smoke_commands", []):
             self.action("run %s" % cmd["name"], lambda cmd=cmd: self.run_cmd(cmd, wid, vid, names))
+        for sc in self.spec.get("scenarios", []):
+            self.action("scenario %s" % sc["name"], lambda sc=sc: self.run_scenario(sc, wid))
         self.action("close_events", close)
         self.action("unload", lambda: self.host.handle_request("host.shutdown", {}))
+
+    # -- scenarios ----------------------------------------------------------
+    #
+    # A scenario drives one package the way a user would and checks what
+    # ended up in the (fake) editor: the text, the regions and statuses the
+    # package drew, the settings it saved, the views it opened. Declarative:
+    #
+    #   {"name": ..., "requires": ["posix", "git"]?, "files": {"rel/path": "text"},
+    #    "git": "rel/dir"?, "edit_files": {"rel/path": "new text"},
+    #    "folders": ["rel/dir"], "view": {"file": "rel/path"? | "text": ...,
+    #    "scope": "source.python", "caret": [a, b] | "end" | "start"},
+    #    "events": ["on_load", ...], "steps": [{"kind", "name", "args"}],
+    #    "input": {"kind", "name", "args"}?, "timeout": 5,
+    #    "expect": {"text", "text_contains", "regions", "regions_nonempty",
+    #               "any_view_text_contains", "settings", "input_items_min"}}
+    #
+    # ``{work}``, ``{python}`` and ``{fixtures}`` in strings are replaced.
+
+    def sub(self, obj, work=None):
+        if isinstance(obj, str):
+            work = work or os.path.join(self.spec["data_dir"], "work")
+            return (obj.replace("{work}", work).replace("{python}", sys.executable)
+                    .replace("{fixtures}", os.path.join(HERE, "fixtures")))
+        if isinstance(obj, list):
+            return [self.sub(x, work) for x in obj]
+        if isinstance(obj, dict):
+            return dict((k, self.sub(v, work)) for k, v in obj.items())
+        return obj
+
+    def run_scenario(self, sc, wid):
+        import subprocess
+        needs = sc.get("requires", [])
+        if (("posix" in needs and os.name != "posix")
+                or ("git" in needs and not shutil.which("git"))):
+            return
+        ed = self.editor
+        work = os.path.join(self.spec["data_dir"], "work", "scenario-%d" % len(self.smoke))
+        os.makedirs(work, exist_ok=True)
+        sc = self.sub(sc, work)
+
+        def path(rel):
+            return os.path.join(work, rel)
+
+        def write(files):
+            for rel, text in files.items():
+                os.makedirs(os.path.dirname(path(rel)), exist_ok=True)
+                with open(path(rel), "w", encoding="utf-8", newline="") as fh:
+                    fh.write(text)
+
+        write(sc.get("files", {}))
+        if sc.get("git"):
+            repo = path(sc["git"])
+            for args in (["init", "-q"], ["add", "-A"],
+                         ["-c", "user.email=a@b.c", "-c", "user.name=t", "commit", "-qm", "x"]):
+                subprocess.check_call(["git"] + args, cwd=repo, stdout=subprocess.DEVNULL)
+        write(sc.get("edit_files", {}))
+        spec_view = sc.get("view", {})
+        vpath = path(spec_view["file"]) if spec_view.get("file") else None
+        text = spec_view.get("text")
+        if text is None:
+            text = open(vpath, encoding="utf-8").read() if vpath else ""
+        vid = ed.add_view(text)
+        ed.views[vid]["path"] = vpath
+        ed.views[vid]["syntax"] = dict(ed.views[vid]["syntax"],
+                                       scope=spec_view.get("scope", "text.plain"))
+        caret = spec_view.get("caret", "end")
+        caret = [len(text)] * 2 if caret == "end" else [0, 0] if caret == "start" else caret
+        ed.views[vid]["sel"] = [list(caret)]
+        wid = ed.views[vid]["window"]
+        ed.windows[wid]["folders"] = [path(f) for f in sc.get("folders", [])]
+        self.captured = {}
+
+        def event(name, **kw):
+            params = {"name": name}
+            params.update(kw)
+            self.host.handle_notification("event", params)
+
+        for name in sc.get("events", []):
+            event(name, **({"window_id": wid} if "window" in name else {"view_id": vid}))
+        for step in sc.get("steps", []):
+            kind = step.get("kind", "application")
+            if kind == "text":
+                r = ed.run_text_command(vid, step["name"], step.get("args") or {})
+            else:
+                r = self.host.handle_request("command.run", {
+                    "kind": kind, "name": step["name"], "args": step.get("args") or {},
+                    "window_id": wid, "view_id": 0})
+            if not (r or {}).get("ran"):
+                raise RuntimeError("command %r did not run%s" % (
+                    step["name"], " (not enabled)" if (r or {}).get("disabled") else ""))
+        if sc.get("input"):
+            q = sc["input"]
+            desc = self.host.handle_request("command.query", {
+                "kind": q.get("kind", "application"), "name": q["name"],
+                "args": q.get("args") or {}, "window_id": wid, "view_id": 0, "what": "input"})
+            self.captured["input_items"] = self.host.handle_request(
+                "input.call", {"id": desc["id"], "method": "list_items"})["items"]
+        deadline = time.time() + sc.get("timeout", 5)
+        while True:
+            problem = self.check_expect(sc.get("expect", {}), vid, path)
+            if problem is None:
+                return
+            if time.time() > deadline:
+                raise AssertionError(problem)
+            time.sleep(0.1)
+
+    def check_expect(self, expect, vid, path):
+        ed = self.editor
+        v = ed.views[vid]
+        if "text" in expect and v["text"] != expect["text"]:
+            return "text is %r, expected %r" % (v["text"], expect["text"])
+        for frag in expect.get("text_contains", []):
+            if frag not in v["text"]:
+                return "text %r lacks %r" % (v["text"], frag)
+        regions = dict((str(k), d["regions"]) for k, d in v["regions"].items())
+        for key, want in expect.get("regions", {}).items():
+            got = [list(r) for r in regions.get(key, [])]
+            if got != want:
+                return "regions %r are %r, expected %r" % (key, got, want)
+        for part in expect.get("regions_nonempty", []):
+            if not any(part in k and any(a != b for a, b in rs) for k, rs in regions.items()):
+                return "no non-empty region under a key containing %r (keys: %s)" % (
+                    part, ", ".join(sorted(k for k, rs in regions.items() if rs))[:300])
+        frag = expect.get("any_view_text_contains")
+        if frag and not any(frag in d["text"] for d in ed.views.values()):
+            return "no view's text contains %r" % frag
+        for fname, want in expect.get("settings", {}).items():
+            got = ed._settings({"file": fname})
+            for k, val in want.items():
+                if got.get(k) != val:
+                    return "setting %s %s is %r, expected %r" % (fname, k, got.get(k), val)
+        need = expect.get("input_items_min")
+        if need is not None and len(self.captured.get("input_items", [])) < need:
+            return "input offers %d items, expected at least %d" % (
+                len(self.captured.get("input_items", [])), need)
+        for rel in expect.get("files_exist", []):
+            if not os.path.exists(path(rel)):
+                return "file %s does not exist" % rel
+        return None
 
     def run_cmd(self, cmd, wid, vid, names):
         kind = cmd.get("kind", "application")
@@ -412,7 +593,9 @@ class Run(object):
             r = self.host.handle_request("command.run", {
                 "kind": kind, "name": cmd["name"], "args": args,
                 "window_id": wid, "view_id": 0})
-        if not (r or {}).get("ran"):
+        # A command that says it is not enabled here (no git repository, no
+        # server, ...) is not an error: the editor does not run it either.
+        if not (r or {}).get("ran") and not (r or {}).get("disabled"):
             raise RuntimeError("command %r did not run" % cmd["name"])
 
 

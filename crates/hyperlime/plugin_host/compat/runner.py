@@ -165,6 +165,8 @@ def run_suite(manifest, out_dir, cache_dir=None, only=None, keep=False, log=prin
                 python, note = find_python(entry.get("python", manifest.get("python", "3.8")))
                 spec = {"name": name, "data_dir": data_dir,
                         "smoke_commands": entry.get("smoke_commands", []),
+                        "scenarios": entry.get("scenarios", []),
+                        "user_settings": entry.get("user_settings", {}),
                         "sublime_version": entry.get("sublime_version", 4200)}
                 result.update(run_child(spec, python, data_dir))
                 result["python_note"] = note

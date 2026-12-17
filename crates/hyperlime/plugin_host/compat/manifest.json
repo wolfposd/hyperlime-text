@@ -56,6 +56,54 @@
           "kind": "text",
           "name": "lsp_document_symbols"
         }
+      ],
+      "user_settings": {
+        "LSP.sublime-settings": {
+          "clients": {
+            "fake": {
+              "enabled": true,
+              "command": [
+                "{python}",
+                "{fixtures}/fake_lsp_server.py"
+              ],
+              "selector": "source.python",
+              "schemes": [
+                "file"
+              ]
+            }
+          }
+        }
+      },
+      "scenarios": [
+        {
+          "name": "a language server's diagnostics are drawn",
+          "files": {
+            "proj/a.py": "foo = 1\n"
+          },
+          "folders": [
+            "proj"
+          ],
+          "view": {
+            "file": "proj/a.py",
+            "scope": "source.python",
+            "caret": "start"
+          },
+          "events": [
+            "on_new_window",
+            "on_load",
+            "on_activated"
+          ],
+          "expect": {
+            "regions": {
+              "lspfakeds1_underline": [
+                [
+                  0,
+                  3
+                ]
+              ]
+            }
+          }
+        }
       ]
     },
     {
@@ -73,6 +121,47 @@
         {
           "kind": "text",
           "name": "git_gutter"
+        }
+      ],
+      "scenarios": [
+        {
+          "name": "mark inserted and changed lines against HEAD",
+          "requires": [
+            "git"
+          ],
+          "files": {
+            "repo/f.txt": "one\ntwo\nthree\nfour\n"
+          },
+          "git": "repo",
+          "edit_files": {
+            "repo/f.txt": "one\nTWO\nthree\nnew\nfour\n"
+          },
+          "view": {
+            "file": "repo/f.txt",
+            "caret": "start"
+          },
+          "steps": [
+            {
+              "kind": "text",
+              "name": "git_gutter"
+            }
+          ],
+          "expect": {
+            "regions": {
+              "git_gutter_inserted": [
+                [
+                  14,
+                  15
+                ]
+              ],
+              "git_gutter_changed": [
+                [
+                  4,
+                  5
+                ]
+              ]
+            }
+          }
         }
       ]
     },
@@ -121,6 +210,39 @@
           "kind": "text",
           "name": "emmet_balance"
         }
+      ],
+      "scenarios": [
+        {
+          "name": "expand an abbreviation in HTML",
+          "view": {
+            "text": "ul>li*2",
+            "scope": "text.html.basic"
+          },
+          "steps": [
+            {
+              "kind": "text",
+              "name": "emmet_expand_abbreviation"
+            }
+          ],
+          "expect": {
+            "text": "<ul>\n\t<li></li>\n\t<li></li>\n</ul>"
+          }
+        },
+        {
+          "name": "evaluate math",
+          "view": {
+            "text": "2+3*4"
+          },
+          "steps": [
+            {
+              "kind": "text",
+              "name": "emmet_evaluate_math"
+            }
+          ],
+          "expect": {
+            "text": "14"
+          }
+        }
       ]
     },
     {
@@ -131,7 +253,33 @@
       "license": "MIT",
       "python": "3.14",
       "sublime_version": 4207,
-      "libraries": []
+      "libraries": [],
+      "scenarios": [
+        {
+          "name": "choose a file icon theme",
+          "steps": [
+            {
+              "kind": "application",
+              "name": "afi_select_file_icon_theme",
+              "args": {
+                "name": "Foo.sublime-file-icons"
+              }
+            }
+          ],
+          "input": {
+            "kind": "application",
+            "name": "afi_select_file_icon_theme"
+          },
+          "expect": {
+            "settings": {
+              "Preferences.sublime-settings": {
+                "file_icon_theme": "Foo.sublime-file-icons"
+              }
+            },
+            "input_items_min": 1
+          }
+        }
+      ]
     },
     {
       "name": "Terminus",
@@ -149,6 +297,32 @@
         {
           "kind": "window",
           "name": "terminus_close_all"
+        }
+      ],
+      "scenarios": [
+        {
+          "name": "open a terminal that runs a command",
+          "requires": [
+            "posix"
+          ],
+          "steps": [
+            {
+              "kind": "window",
+              "name": "terminus_open",
+              "args": {
+                "cmd": [
+                  "/bin/sh",
+                  "-c",
+                  "echo hello-from-terminus; sleep 1"
+                ],
+                "title": "T",
+                "cwd": "{work}"
+              }
+            }
+          ],
+          "expect": {
+            "any_view_text_contains": "hello-from-terminus"
+          }
         }
       ]
     }

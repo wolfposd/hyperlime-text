@@ -62,7 +62,7 @@ plugins of every package. This document is the contract between the editor
 | `host.init` | `packages_path`, `installed_packages_path`, `cache_path`, `user_dir`, `executable_path`, `platform` (`osx`/`linux`/`windows`), `arch`, `version` (int), `channel`, `host_index`? (int, default 0), `python_role`? (`all` (default) / `legacy` / `modern`, see "Several hosts") | `{}` |
 | `plugins.load_all` | — | `{"loaded": [module names], "errors": [str], "hooks": [str], "wants_newer": [package names]}` |
 | `plugins.reload` | `path` (a `.py` under the packages path) | `{"loaded": [...], "errors": [...], "hooks": [...], "wants_newer": [...]}` (a package another host runs is ignored: nothing loaded, no error) |
-| `command.run` | `kind` (`text`/`window`/`application`), `name`, `args` (object or null), `window_id`, `view_id`, `edit_token` (text commands only) | `{"ran": bool}` |
+| `command.run` | `kind` (`text`/`window`/`application`), `name`, `args` (object or null), `window_id`, `view_id`, `edit_token` (text commands only) | `{"ran": bool}`; a command whose `is_enabled(**args)` is false (or raises) does not run: `{"ran": false, "disabled": true}` |
 | `command.query` | `kind`, `name`, `args`, `window_id`, `view_id`, `what` (`is_enabled`/`is_visible`/`is_checked`/`description`/`input`, or a list of them, answered as an object) | bool / str / null, or an object |
 | `input.call` | `id` (a live handler id from a `command.query` `input` answer), `method`, `arg`? | see below |
 | `event.query_context` | `view_id`, `key`, `operator` (int, `sublime.OP_*`), `operand`, `match_all` | `true`/`false`/`null` (null: no listener knows the key) |

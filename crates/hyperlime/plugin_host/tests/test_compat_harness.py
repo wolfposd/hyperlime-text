@@ -39,6 +39,18 @@ class ManifestTest(unittest.TestCase):
             self.assertTrue(p["license"], p["name"])
             self.assertRegex(p["python"], r"^3\.\d+$")
 
+    def test_scenarios_are_well_formed(self):
+        known = {"text", "text_contains", "regions", "regions_nonempty",
+                 "any_view_text_contains", "settings", "input_items_min", "files_exist"}
+        count = 0
+        for p in self.manifest["packages"]:
+            for sc in p.get("scenarios", []):
+                count += 1
+                self.assertTrue(sc["name"], p["name"])
+                self.assertTrue(sc["expect"], "%s: %s needs expectations" % (p["name"], sc["name"]))
+                self.assertLessEqual(set(sc["expect"]), known, sc["name"])
+        self.assertGreaterEqual(count, 6)
+
     def test_libraries_are_pinned_and_known(self):
         libs = dict((l["name"], l) for l in self.manifest["libraries"])
         for l in libs.values():
@@ -177,6 +189,48 @@ class HlProbeListener(sublime_plugin.EventListener):
             self.skipTest("api.rs is not available outside a checkout")
         self.assertIn("view.hl_made_up_method", res["real_api_gaps"])
         self.assertIn("view.hl_made_up_method", res["unserved_in_fake"])
+
+    SCENARIO_PKG = """
+import sublime, sublime_plugin
+
+class HlShoutCommand(sublime_plugin.TextCommand):
+    def run(self, edit):
+        self.view.replace(edit, sublime.Region(0, self.view.size()),
+                          self.view.substr(sublime.Region(0, self.view.size())).upper())
+        self.view.add_regions("hl_shout", [sublime.Region(0, 2)], "region.redish")
+
+class HlNeverCommand(sublime_plugin.TextCommand):
+    def is_enabled(self):
+        return False
+    def run(self, edit):
+        raise AssertionError("must not run")
+"""
+
+    def scenario(self, name, expect, steps=None, **extra):
+        sc = {"name": name, "view": {"text": "abc"},
+              "steps": steps or [{"kind": "text", "name": "hl_shout"}],
+              "timeout": 0.3, "expect": expect}
+        sc.update(extra)
+        res = self.run_package("Scen", {"plugin.py": self.SCENARIO_PKG}, scenarios=[sc])
+        res = runner.evaluate(res, served_api.served_methods())
+        return [e for e in res["smoke"] if e["action"].startswith("scenario")][0]
+
+    def test_a_scenario_checks_text_and_regions(self):
+        entry = self.scenario("shout", {"text": "ABC", "regions": {"hl_shout": [[0, 2]]},
+                                        "regions_nonempty": ["shout"]})
+        self.assertTrue(entry["ok"], entry)
+
+    def test_a_scenario_fails_on_a_wrong_expectation(self):
+        entry = self.scenario("shout", {"text": "abc"})
+        self.assertFalse(entry["ok"])
+        self.assertIn("'ABC'", entry["error"])
+        entry = self.scenario("shout", {"regions": {"hl_shout": [[0, 3]]}})
+        self.assertFalse(entry["ok"])
+
+    def test_a_scenario_fails_when_a_command_is_not_enabled(self):
+        entry = self.scenario("never", {}, steps=[{"kind": "text", "name": "hl_never"}])
+        self.assertFalse(entry["ok"])
+        self.assertIn("not enabled", entry["error"])
 
     def test_missing_sublime_names_are_listed(self):
         src = "import sublime\nsublime.hl_no_such_name()\n"

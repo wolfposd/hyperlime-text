@@ -22,11 +22,17 @@ What it does (see ``manifest.json`` for the pinned sources):
    errors, commands, listeners and every host -> editor API call;
 3. runs smoke actions: command queries, view/window events, completions,
    command hooks, a few package commands, unload;
-4. compares the called API methods with what ``plugins/api.rs`` serves, so
+4. runs the package's *scenarios* (``scenarios`` in the manifest, see
+   ``compat/child.py``): a user-level task with the result checked in the
+   fake editor, e.g. Emmet expands ``ul>li*2``, GitGutter marks the changed
+   lines of a file in a real git repository, LSP starts a tiny language
+   server (``fixtures/fake_lsp_server.py``) and draws its diagnostics,
+   Terminus runs a command in a pty, A File Icon saves its setting;
+5. compares the called API methods with what ``plugins/api.rs`` serves, so
    the report says which real-editor gaps each package hits.
 
-A package passes when it loads without exceptions and no smoke action
-raises or logs a traceback. Packages are executed, never vendored.
+A package passes when it loads without exceptions and no smoke action or
+scenario raises, fails its expectations or logs a traceback. Packages are executed, never vendored.
 
 CI: ``.github/workflows/compat.yml`` (Python 3.8, plus 3.14 for A File Icon).
 """

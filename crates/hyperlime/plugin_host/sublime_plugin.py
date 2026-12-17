@@ -830,8 +830,9 @@ def _instance(kind, cls, window_id, view_id):
 def run_command(kind, name, args, window_id=0, view_id=0, edit_token=None):
     """Run a plugin command. Returns ``{"ran": bool}``.
 
-    An exception inside the command is logged; the command still counts as
-    having run.
+    A command whose ``is_enabled`` is false does not run (``"disabled":
+    true``). An exception inside the command is logged; the command still
+    counts as having run.
     """
     entry = _commands.get(kind, {}).get(name)
     if entry is None:
@@ -843,6 +844,14 @@ def run_command(kind, name, args, window_id=0, view_id=0, edit_token=None):
     try:
         if inst.want_event():
             kwargs.setdefault("event", {})
+        # Like Sublime, a command that says it is not enabled does not run
+        # (and plugins such as GitGutter set themselves up in is_enabled).
+        if not _call_filtered(inst.is_enabled, kwargs):
+            return {"ran": False, "disabled": True}
+    except Exception:
+        _hl_ipc.log_exception("Error in %s.is_enabled:" % name)
+        return {"ran": False, "disabled": True}
+    try:
         if kind == "text":
             inst.run(sublime.Edit(edit_token), **kwargs)
         else:

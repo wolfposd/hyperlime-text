@@ -487,8 +487,54 @@ class FakeEditor(object):
             if a != b:
                 v["text"] = v["text"][:min(a, b)] + v["text"][max(a, b):]
                 v["sel"] = [[min(a, b), min(a, b)]]
+        elif name == "insert_snippet":
+            self._insert_snippet(v, args or {})
+        elif name == "insert":
+            self._insert_text(v, (args or {}).get("characters", ""))
         else:
             self.run_text_command(view_id, name, args)
+
+    def _insert_text(self, v, text):
+        """Replace every selection with ``text`` (back to front)."""
+        for a, b in sorted((sorted(r) for r in v["sel"]), reverse=True):
+            v["text"] = v["text"][:a] + text + v["text"][b:]
+        a = sorted(v["sel"][0])[0]
+        v["sel"] = [[a + len(text), a + len(text)]]
+
+    SNIPPET_FIELD = re.compile(r"\$\{(\d+)(?::([^}]*))?\}|\$(\d+)")
+
+    def _insert_snippet(self, v, args):
+        """A snippet without field cycling: defaults are inserted, the caret
+        goes to ``$0`` (else the end)."""
+        contents = args.get("contents", "")
+        for k, val in (args.get("snippet_args") or {}).items():
+            contents = contents.replace("$" + k, str(val))
+        out, caret, last = [], None, 0
+        for m in self.SNIPPET_FIELD.finditer(contents):
+            out.append(contents[last:m.start()])
+            last = m.end()
+            n = m.group(1) or m.group(3)
+            if n == "0" and caret is None:
+                caret = sum(len(x) for x in out)
+            out.append(m.group(2) or "" if m.group(1) else "")
+        out.append(contents[last:])
+        text = "".join(out)
+        a = sorted(v["sel"][0])[0]
+        for x, y in sorted((sorted(r) for r in v["sel"]), reverse=True):
+            v["text"] = v["text"][:x] + text + v["text"][y:]
+        pos = a + (len(text) if caret is None else caret)
+        v["sel"] = [[pos, pos]]
+
+    def api_view_split_by_newlines(self, view_id, region):
+        t = self._v(view_id)["text"]
+        out, pos = [], region[0]
+        for part in t[region[0]:region[1]].split("\n"):
+            out.append([pos, pos + len(part)])
+            pos += len(part) + 1
+        return out
+
+    def api_view_is_auto_complete_visible(self, view_id):
+        return False
 
     def api_view_line(self, view_id, region):
         t = self._v(view_id)["text"]
@@ -825,10 +871,14 @@ class FakeEditor(object):
         return w["active"] if group == 0 else 0
 
     def api_window_folders(self, window_id):
-        return []
+        return list(self.windows[window_id].get("folders", []))
 
     def api_window_project_data(self, window_id):
-        return None
+        w = self.windows[window_id]
+        if "project_data" in w:
+            return w["project_data"]
+        folders = w.get("folders")
+        return {"folders": [{"path": f} for f in folders]} if folders else None
 
     def api_window_set_project_data(self, window_id, data):
         self.windows[window_id]["project_data"] = data
