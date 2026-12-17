@@ -341,7 +341,9 @@ output and gets the same navigation.
 |---|---|---|
 | `view.window` | — | `window_id` or 0 |
 | `view.is_valid` | — | bool |
-| `view.buffer_id` | — | int |
+| `view.buffer_id` | — | the primary view's id (a clone's buffer is its original's) |
+| `view.clones` | — | the other views of this view's buffer (`clone_file`) |
+| `view.is_primary` | — | bool |
 | `view.file_name` | — | str or `null` |
 | `view.name` / `view.set_name` | — / `name` | str / `null` |
 | `view.is_dirty`, `view.is_read_only`, `view.is_scratch`, `view.is_loading` | — | bool |
@@ -375,6 +377,8 @@ output and gets the same navigation.
 | `view.extract_scope` | `point` | region (same scope, searched within the line) |
 | `view.context_backtrace` | `point` | `[str]` (the scope stack, outermost first) |
 | `view.style_for_scope` | `scope` | `{"foreground": "#rrggbb", "background"?, "bold"?, "italic"?}` from the active color scheme |
+| `view.style` | — | `{"background", "foreground", "caret"?, "selection"?, ...}` (`#rrggbb`) |
+| `view.export_html` | `regions` (empty: all), `enclosing_tags`, `font_size`, `font_family`, `minihtml` | HTML string: scope-coloured `<span>`s, `<br>` for newlines, `&nbsp;` for repeated spaces and tabs; with `enclosing_tags` a `<div>` carrying the view's colours and font |
 | `view.match_selector` | `point`, `selector` | bool |
 | `view.score_selector` | `point`, `selector` | int |
 | `view.syntax` | — | `{"path", "name", "scope", "hidden"}` (`path` is the packages path, `""` when unknown) or `null` |

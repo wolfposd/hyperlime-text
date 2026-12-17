@@ -128,3 +128,45 @@ class SymbolTests(HostTestCase):
         self.assertEqual(
             (view.symbols(), view.indexed_symbols(), view.indexed_references(),
              view.symbol_regions()), ([], [], [], []))
+
+
+class CloneTests(HostTestCase):
+    def test_clones_share_a_buffer(self):
+        a = self.editor.add_view("x")
+        b = self.editor.add_view("x")
+        self.editor.views[b]["buffer"] = a
+        va, vb = sublime.View(a), sublime.View(b)
+        self.assertTrue(va.is_primary())
+        self.assertFalse(vb.is_primary())
+        self.assertEqual(va.clones(), [vb])
+        self.assertEqual(vb.clones(), [va])
+        self.assertEqual(vb.buffer().id(), a)
+        self.assertEqual(va.buffer(), vb.buffer())
+        self.assertEqual(vb.buffer().views(), [va, vb])
+        self.assertEqual(vb.buffer().primary_view(), va)
+
+    def test_a_lone_view_has_no_clones(self):
+        view = sublime.View(self.editor.add_view("x"))
+        self.assertTrue(view.is_primary())
+        self.assertEqual(view.clones(), [])
+        self.assertEqual(view.buffer().views(), [view])
+
+
+class ExportTests(HostTestCase):
+    def test_export_to_html_passes_regions_and_flags(self):
+        view = sublime.View(self.editor.add_view("abc"))
+        self.assertEqual(view.export_to_html(), "<html>abc</html>")
+        view.export_to_html(Region(1, 2), minihtml=True, enclosing_tags=True,
+                            font_size=False)
+        view.export_to_html([Region(0, 1), Region(2, 3)])
+        first, second, third = self.editor.exports
+        self.assertEqual(first["regions"], [])
+        self.assertEqual(first["enclosing_tags"], False)
+        self.assertEqual(second, {"regions": [[1, 2]], "enclosing_tags": True,
+                                  "font_size": False, "font_family": True,
+                                  "minihtml": True})
+        self.assertEqual(third["regions"], [[0, 1], [2, 3]])
+
+    def test_style_has_the_scheme_colors(self):
+        style = sublime.View(self.editor.add_view("x")).style()
+        self.assertEqual(style["background"], "#102030")

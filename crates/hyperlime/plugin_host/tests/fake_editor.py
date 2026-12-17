@@ -899,7 +899,23 @@ class FakeEditor(object):
         self._v(view_id)["status"].pop(key, None)
 
     def api_view_buffer_id(self, view_id):
-        return view_id
+        return self._v(view_id).get("buffer", view_id)
+
+    def api_view_clones(self, view_id):
+        buf = self.api_view_buffer_id(view_id)
+        return [v for v, d in self.views.items()
+                if v != view_id and d.get("buffer", v) == buf]
+
+    def api_view_is_primary(self, view_id):
+        return self.api_view_buffer_id(view_id) == view_id
+
+    def api_view_style(self, view_id):
+        return {"background": "#102030", "foreground": "#eeeeee", "caret": "#ffffff"}
+
+    def api_view_export_html(self, view_id, **params):
+        self.exports = getattr(self, "exports", [])
+        self.exports.append(params)
+        return "<html>%s</html>" % self._v(view_id)["text"]
 
     def api_view_text_point(self, view_id, row, col):
         lines = self._v(view_id)["text"].split("\n")

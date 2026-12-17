@@ -21,6 +21,7 @@ impl Session {
         match name {
             "chain" => self.chain(args),
             "close_all" => self.close_all(),
+            "clone_file" => self.clone_file(),
             "new_pane" => self.new_pane(args),
             "close_pane" => self.close_pane(),
             "move_to_neighboring_group" => self.move_to_neighboring_group(args),

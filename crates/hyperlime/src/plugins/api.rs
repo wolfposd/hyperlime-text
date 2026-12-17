@@ -1349,6 +1349,28 @@ fn view(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
                 ws.session_ref(key).is_some_and(|s| s.document(d).is_some())
             ));
         }
+        // Clones (`clone_file`) share a buffer, named by its primary view.
+        "view.buffer_id" => {
+            let primary = ws.session_ref(key).map_or(d, |s| s.buffer_id(d));
+            return Ok(json!(view_id(key, primary)));
+        }
+        "view.clones" => {
+            let others: Vec<u64> = ws
+                .session_ref(key)
+                .map(|s| {
+                    s.views_of_buffer(d)
+                        .into_iter()
+                        .filter(|&o| o != d)
+                        .map(|o| view_id(key, o))
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Ok(json!(others));
+        }
+        "view.is_primary" => {
+            let primary = ws.session_ref(key).is_none_or(|s| s.buffer_id(d) == d);
+            return Ok(json!(primary));
+        }
         "view.window" => {
             let ok = ws.session_ref(key).is_some_and(|s| s.document(d).is_some());
             return Ok(json!(if ok { key } else { 0 }));
@@ -2344,6 +2366,19 @@ fn view_read_inner(doc: &Document, id: u64, m: &str, p: &Value) -> R {
                 }
             }
             Ok(json!(out.iter().map(|r| reg(*r)).collect::<Vec<_>>()))
+        }
+        "view.style" => Ok(super::export_html::view_style(doc)),
+        "view.export_html" => {
+            let opts = super::export_html::Options {
+                enclosing_tags: bool_param(p, "enclosing_tags", false),
+                font_size: bool_param(p, "font_size", true),
+                font_family: bool_param(p, "font_family", true),
+            };
+            Ok(json!(super::export_html::export(
+                doc,
+                &regions_param(p, "regions"),
+                &opts
+            )))
         }
         "view.style_for_scope" => {
             let style = doc.scheme().style_for_scope(s(p, "scope")?);

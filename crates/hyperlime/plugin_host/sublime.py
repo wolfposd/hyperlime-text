@@ -832,9 +832,11 @@ class Buffer(object):
         return v.file_name() if v else None
 
     def views(self):
-        """The views of this buffer (each buffer has exactly one for now)."""
+        """The views of this buffer: the primary view, then its clones."""
         v = View(self._id)
-        return [v] if v.is_valid() else []
+        if not v.is_valid():
+            return []
+        return [v] + v.clones()
 
     def primary_view(self):
         views = self.views()
@@ -1562,10 +1564,11 @@ class View(object):
         return Window(wid) if wid else None
 
     def is_primary(self):
-        return True
+        return bool(self._c("view.is_primary"))
 
     def clones(self):
-        return []
+        """The other views of this view's buffer (see ``clone_file``)."""
+        return [View(i) for i in self._c("view.clones") or []]
 
     def sheet(self):
         """The Sheet for this view, if displayed in one (text sheets are
@@ -2050,7 +2053,25 @@ class View(object):
         return bool(self._c("view.is_auto_complete_visible"))
 
     def style(self):
-        return {}
+        """The color scheme's global colors for this view: ``{"background":
+        "#rrggbb", "foreground", "caret"?, "selection"?, ...}``."""
+        return dict(self._c("view.style") or {})
+
+    def export_to_html(self, regions=None, minihtml=False, enclosing_tags=False,
+                       font_size=True, font_family=True):
+        """The text as HTML with the color scheme's styling (``regions``:
+        a Region or a list of them, default the whole view). With
+        ``enclosing_tags`` the result is wrapped in a ``<div>`` that carries
+        the view's colors, font size and font family. The markup suits
+        minihtml and browsers alike (``minihtml`` is accepted for
+        compatibility)."""
+        if regions is None:
+            regions = []
+        elif isinstance(regions, Region):
+            regions = [regions]
+        return self._c("view.export_html", regions=[_rg(r) for r in regions],
+                       enclosing_tags=bool(enclosing_tags), font_size=bool(font_size),
+                       font_family=bool(font_family), minihtml=bool(minihtml))
 
     def style_for_scope(self, scope):
         """The color scheme's style for ``scope``: ``{"foreground": "#rrggbb",

@@ -318,6 +318,30 @@ impl Document {
         Self::open(path, self.syntaxes.clone(), self.scheme.clone())
     }
 
+    /// A second view of this document (`clone_file`): the same text, path,
+    /// format, syntax, selection and unsaved state, with its own undo
+    /// history and scroll. The session keeps the two texts equal (see
+    /// `session/clones.rs`). `None` for sheets that have no text to share.
+    pub fn duplicate(&self) -> Option<Self> {
+        if self.is_scratch() || self.is_html_sheet() || self.is_image_sheet() {
+            return None;
+        }
+        let buffer = Buffer::from_str(&self.view.buffer().text());
+        let mut d = Self::from_parts(
+            self.syntaxes.clone(),
+            self.scheme.clone(),
+            self.path.clone(),
+            buffer,
+            self.format,
+        );
+        d.set_syntax_id(self.syntax);
+        d.view.set_selection(self.view.selection().clone());
+        if self.view.is_dirty() {
+            d.view.mark_unsaved();
+        }
+        Some(d)
+    }
+
     fn from_parts(
         syntaxes: Arc<Syntaxes>,
         scheme: ColorScheme,

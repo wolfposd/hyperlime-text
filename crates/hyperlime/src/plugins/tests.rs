@@ -92,6 +92,146 @@ impl Fx {
 }
 
 #[test]
+fn clone_file_makes_a_second_view_that_follows_the_text() {
+    let mut f = fx("abc");
+    let a = f.view();
+    f.ws.shells[0].run_command("clone_file", &Value::Null);
+    let b = f.view();
+    assert_ne!(a, b);
+    let k = f.key();
+    // One buffer, named by its first view.
+    assert_eq!(f.ok("view.buffer_id", json!({"view_id": b})), json!(a));
+    assert_eq!(f.ok("view.clones", json!({"view_id": a})), json!([b]));
+    assert_eq!(f.ok("view.clones", json!({"view_id": b})), json!([a]));
+    assert_eq!(f.ok("view.is_primary", json!({"view_id": a})), json!(true));
+    assert_eq!(f.ok("view.is_primary", json!({"view_id": b})), json!(false));
+    assert_eq!(f.ok("window.views", json!({"window_id": k})), json!([a, b]));
+    let text = |f: &mut Fx, v: u64| f.ok("view.substr", json!({"view_id": v, "region": [0, 100]}));
+    let dirty = |f: &mut Fx, v: u64| f.ok("view.is_dirty", json!({"view_id": v}));
+
+    // Typing in the clone shows in the first view.
+    f.ws.shells[0].run_command("insert", &json!({"characters": "X"}));
+    assert_eq!(text(&mut f, b), json!("Xabc"));
+    assert_eq!(text(&mut f, a), json!("Xabc"));
+    assert_eq!(
+        (dirty(&mut f, a), dirty(&mut f, b)),
+        (json!(true), json!(true))
+    );
+
+    // And the other way round, with a plugin-style edit through the API.
+    let (_, da) = split_view_id(a);
+    f.ws.shells[0].session.activate(da);
+    f.ws.shells[0].run_command("move_to", &json!({"to": "eof"}));
+    f.ws.shells[0].run_command("insert", &json!({"characters": "!"}));
+    assert_eq!(text(&mut f, b), json!("Xabc!"));
+    // Undo in either view takes the text back in both.
+    f.ws.shells[0].run_command("undo", &Value::Null);
+    assert_eq!(text(&mut f, a), json!("Xabc"));
+    assert_eq!(text(&mut f, b), json!("Xabc"));
+
+    // Saving one saves both.
+    f.ws.shells[0].run_command("save", &Value::Null);
+    assert_eq!(
+        (dirty(&mut f, a), dirty(&mut f, b)),
+        (json!(false), json!(false))
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.root.join("a.txt")).unwrap(),
+        "Xabc"
+    );
+
+    // Undoing back to the saved text leaves both clean again.
+    f.ws.shells[0].run_command("insert", &json!({"characters": "Y"}));
+    assert_eq!(dirty(&mut f, b), json!(true));
+    f.ws.shells[0].run_command("undo", &Value::Null);
+    assert_eq!(
+        (dirty(&mut f, a), dirty(&mut f, b)),
+        (json!(false), json!(false))
+    );
+
+    // Closing the clone leaves a plain view.
+    assert_eq!(f.ok("view.close", json!({"view_id": b})), json!(true));
+    assert_eq!(f.ok("view.clones", json!({"view_id": a})), json!([]));
+    assert_eq!(f.ok("view.buffer_id", json!({"view_id": a})), json!(a));
+}
+
+#[test]
+fn a_plugin_edit_of_a_clone_reaches_the_other_view_when_the_window_is_touched() {
+    let mut f = fx("abc");
+    let a = f.view();
+    f.ws.shells[0].run_command("clone_file", &Value::Null);
+    let b = f.view();
+    f.st.edit = Some((7, b));
+    f.ws.shells[0]
+        .session
+        .doc
+        .view_mut()
+        .begin_edit("plugin_cmd");
+    f.ok(
+        "view.insert",
+        json!({"view_id": b, "edit_token": 7, "point": 3, "text": "!"}),
+    );
+    f.ws.shells[0].session.doc.view_mut().end_edit();
+    let k = f.key();
+    f.ws.touched(k);
+    assert_eq!(
+        f.ok("view.substr", json!({"view_id": a, "region": [0, 10]})),
+        json!("abc!")
+    );
+}
+
+#[test]
+fn closing_a_clone_with_unsaved_text_asks_nothing_and_loses_nothing() {
+    let mut f = fx("abc");
+    let a = f.view();
+    f.ws.shells[0].run_command("clone_file", &Value::Null);
+    let b = f.view();
+    f.ws.shells[0].run_command("insert", &json!({"characters": "X"}));
+    assert_eq!(f.ok("view.close", json!({"view_id": a})), json!(true));
+    // The primary went; the survivor is primary now and keeps the text.
+    assert_eq!(f.ok("view.is_primary", json!({"view_id": b})), json!(true));
+    assert_eq!(f.text(), "Xabc");
+    assert_eq!(f.ok("view.is_dirty", json!({"view_id": b})), json!(true));
+}
+
+#[test]
+fn export_to_html_styles_scopes_and_escapes() {
+    let mut f = fx_as("a.py", "x = 'a<b'  # c\n\tz\n");
+    let v = f.view();
+    let all = f.ok("view.export_html", json!({"view_id": v}));
+    let all = all.as_str().unwrap();
+    assert!(all.contains("&lt;"), "{all}");
+    assert!(all.contains("<span style=\""), "{all}");
+    assert!(all.contains("<br>"), "{all}");
+    // Two spaces keep their width; tabs become tab-size non-breaking spaces.
+    assert!(all.contains(" &nbsp;"), "{all}");
+    assert!(all.contains("&nbsp;&nbsp;&nbsp;&nbsp;z"), "{all}");
+    assert!(!all.contains("<div"), "{all}");
+    // Only the asked region, in a wrapper with the view's colours and font.
+    let part = f.ok(
+        "view.export_html",
+        json!({"view_id": v, "regions": [[0, 1]], "enclosing_tags": true}),
+    );
+    let part = part.as_str().unwrap();
+    assert!(part.starts_with("<div style=\"color:#"), "{part}");
+    assert!(part.contains("background-color:#"), "{part}");
+    assert!(
+        part.contains("font-family:") && part.contains("font-size:"),
+        "{part}"
+    );
+    assert!(part.ends_with("x</div>"), "{part}");
+    let bare = f.ok(
+        "view.export_html",
+        json!({"view_id": v, "enclosing_tags": true, "font_size": false, "font_family": false}),
+    );
+    assert!(!bare.as_str().unwrap().contains("font-"), "{bare}");
+    // The scheme's global colours.
+    let st = f.ok("view.style", json!({"view_id": v}));
+    assert!(st["background"].as_str().unwrap().starts_with('#'));
+    assert!(st["foreground"].as_str().unwrap().starts_with('#'));
+}
+
+#[test]
 fn view_ids_round_trip() {
     assert_eq!(split_view_id(view_id(3, 17)), (3, 17));
     assert_ne!(view_id(1, 2), view_id(2, 1));

@@ -454,6 +454,11 @@ impl View {
         }
     }
 
+    /// Marks the buffer as having unsaved changes (a copy of a dirty view).
+    pub fn mark_unsaved(&mut self) {
+        self.history.mark_unsaved();
+    }
+
     /// Caps the undo history at `max` edit steps (`None`: unlimited,
     /// `Some(0)`: no undo), dropping the oldest steps now.
     pub fn set_undo_limit(&mut self, max: Option<usize>) {

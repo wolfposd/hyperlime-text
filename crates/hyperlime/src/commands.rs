@@ -301,6 +301,7 @@ pub const EXT_COMMANDS: &[&str] = &[
     "set_line_ending",
     "chain",
     "close_all",
+    "clone_file",
     "new_pane",
     "close_pane",
     "move_to_neighboring_group",

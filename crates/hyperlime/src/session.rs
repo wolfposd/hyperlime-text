@@ -43,6 +43,7 @@ use crate::paths::DataDirs;
 use crate::window::{DocId, Layout, Window};
 
 mod build;
+mod clones;
 mod debug;
 mod ext;
 mod extra;
@@ -273,6 +274,8 @@ pub struct Session {
     popup: Option<Popup>,
     /// How many `chain` commands are running inside each other.
     chain_depth: usize,
+    /// Views that share their text (`clone_file`).
+    clones: clones::Clones,
     /// The last `on_query_completions` round, whose late `CompletionList`s
     /// are merged into the popup (see [`Session::plugin_completions_arrived`]).
     completion_query: Option<CompletionQuery>,
@@ -539,6 +542,7 @@ impl Session {
             library,
             popup: None,
             chain_depth: 0,
+            clones: clones::Clones::default(),
             completion_query: None,
             completion_hook: None,
             closed_files: Vec::new(),
@@ -973,6 +977,7 @@ impl Session {
     pub fn run_command_in(&mut self, target: DocId, name: &str, args: &Value) -> RunResult {
         let before = self.location();
         let r = self.run_command_in_inner(target, name, args);
+        self.sync_clones();
         self.after_navigation(name, before);
         r
     }
@@ -1722,6 +1727,7 @@ impl Session {
     /// Brings derived state up to date after documents were changed from
     /// outside the command path (plugins): highlighting, popups, settings.
     pub fn after_external_edits(&mut self) {
+        self.sync_clones();
         self.doc.sync_highlighter();
         for p in self.parked.values_mut() {
             p.doc.sync_highlighter();
@@ -2524,6 +2530,7 @@ impl Session {
             match r {
                 Ok(()) => {
                     self.messages.push(format!("Saved {name}"));
+                    self.mark_clones_saved(id);
                     self.index_saved(path);
                 }
                 Err(e) => self.report_error("Save failed", &e.to_string()),
@@ -2549,6 +2556,7 @@ impl Session {
         match f(&mut self.doc) {
             Ok(()) => {
                 self.messages.push(format!("Saved {}", self.doc.name()));
+                self.mark_clones_saved(self.active_id);
                 let path = self.doc.path().map(Path::to_path_buf);
                 self.index_saved(path);
                 self.debug_saved(self.active_id);
@@ -2650,6 +2658,7 @@ impl Session {
             }
         }
         self.reg.forget_view(id);
+        self.clones.forget(id);
         self.parked.remove(&id)
     }
 
@@ -2695,6 +2704,14 @@ impl Session {
     /// True when it is fine to close document `id` (clean, saved, or
     /// discarded). Without dialogs (tests) unsaved changes are discarded.
     fn confirm_close_doc(&mut self, id: DocId) -> bool {
+        // Another view still shows the text: nothing is lost.
+        if self.has_other_view(id) {
+            return true;
+        }
+        self.confirm_close_text(id)
+    }
+
+    fn confirm_close_text(&mut self, id: DocId) -> bool {
         let needs = self.doc_ref(id).is_some_and(Document::needs_save_prompt);
         if !needs || !self.interactive {
             return true;
@@ -2722,10 +2739,14 @@ impl Session {
     /// True when the whole window may close: every document is clean, saved
     /// or discarded.
     pub fn confirm_close(&mut self) -> bool {
-        self.window
-            .all_docs()
-            .into_iter()
-            .all(|id| self.confirm_close_doc(id))
+        // A text shown in several tabs is asked about once, at its last tab.
+        let all = self.window.all_docs();
+        all.iter().enumerate().all(|(i, &id)| {
+            let shown_later = all[i + 1..]
+                .iter()
+                .any(|o| self.clones.others(id).contains(o));
+            shown_later || self.confirm_close_text(id)
+        })
     }
 
     // ---- find and replace ------------------------------------------------

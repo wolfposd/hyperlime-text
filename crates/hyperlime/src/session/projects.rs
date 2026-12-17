@@ -85,6 +85,10 @@ impl Session {
 
     fn capture_doc(&self, id: DocId, include_unsaved: bool) -> Option<DocSnapshot> {
         let d = self.doc_ref(id)?;
+        // Clones are views of a text another tab restores.
+        if self.buffer_id(id) != id {
+            return None;
+        }
         let scroll = if id == self.active_id {
             self.scroll
         } else {

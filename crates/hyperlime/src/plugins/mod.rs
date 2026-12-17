@@ -11,6 +11,7 @@
 //! process lifetime. A tab moved to another window gets a new view id.
 
 pub mod api;
+mod export_html;
 mod files;
 pub mod geom;
 pub mod watch;
