@@ -172,6 +172,10 @@ class FakeEditor(object):
     def api_app_find_syntax_for_file(self, path, first_line=""):
         return self._fake_syntax_for(path, first_line)
 
+    def api_app_find_syntax_by_first_line(self, first_line):
+        s = self._fake_syntax_for("", first_line)
+        return [s] if first_line.startswith("#!") else []
+
     def api_app_syntax_from_path(self, path):
         return self._fake_syntax_for(path)
 
@@ -183,6 +187,8 @@ class FakeEditor(object):
     def _settings(self, target):
         if "view" in target:
             return self.views[target["view"]]["settings"]
+        if "window" in target and target.get("template"):
+            return self.window_settings.setdefault(("template", target["window"]), {})
         if "window" in target:
             return self.window_settings.setdefault(target["window"], {})
         return self.file_settings.setdefault(target["file"], {})
@@ -817,7 +823,32 @@ class FakeEditor(object):
         return None
 
     def api_window_project_file_name(self, window_id):
-        return None
+        return self.windows[window_id].get("project_file")
+
+    def api_window_workspace_file_name(self, window_id):
+        project = self.windows[window_id].get("project_file")
+        return project[: -len("sublime-project")] + "sublime-workspace" if project else None
+
+    def api_window_ui_state(self, window_id):
+        state = {"sidebar": False, "minimap": True, "status_bar": True, "tabs": True,
+                 "menu": True}
+        state.update(self.windows[window_id].get("ui", {}))
+        return state
+
+    def api_window_set_ui_visible(self, window_id, part, flag):
+        self.windows[window_id].setdefault("ui", {})[part] = flag
+
+    def api_window_transient_in_group(self, window_id, group, views_only=False):
+        t = self.windows[window_id].get("transient")
+        return t if t and group == 0 else 0
+
+    def api_view_clear_undo_stack(self, view_id):
+        self._v(view_id)["undo_cleared"] = self._v(view_id).get("undo_cleared", 0) + 1
+
+    def api_view_transform_region_from(self, view_id, region, change_count):
+        v = self._v(view_id)
+        shift = v.get("change_count", 0) - change_count
+        return [region[0] + shift, region[1] + shift]
 
     def api_window_extract_variables(self, window_id):
         return {"packages": "", "platform": "Linux"}

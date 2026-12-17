@@ -442,6 +442,16 @@ impl View {
         &self.history
     }
 
+    /// Forgets the undo and redo history (`View.clear_undo_stack`). The text,
+    /// the selection and whether the buffer is dirty are unchanged.
+    pub fn clear_undo(&mut self) {
+        let dirty = self.history.is_dirty();
+        self.history.clear();
+        if dirty {
+            self.history.mark_unsaved();
+        }
+    }
+
     /// Caps the undo history at `max` edit steps (`None`: unlimited,
     /// `Some(0)`: no undo), dropping the oldest steps now.
     pub fn set_undo_limit(&mut self, max: Option<usize>) {

@@ -219,11 +219,14 @@ Every method answers a JSON value. `view.*` take `view_id`, `window.*` take
 | `app.list_syntaxes` | — | `[{path, name, scope, hidden}]` (every registered syntax) |
 | `app.find_syntax_by_name` | `name` | `[{...}]` (exact name match) |
 | `app.find_syntax_by_scope` | `scope` | `[{...}]` (exact base scope match) |
+| `app.find_syntax_by_first_line` | `first_line` | `[{...}]` (syntaxes whose `first_line_match` matches) |
 | `app.find_syntax_for_file` | `path`, `first_line`? | `{...}` (first line, then extension; `Plain Text` as fallback) |
 | `app.syntax_from_path` | `path` | `{...}` (by file name / extension only) |
 | `app.ui_info` | — | `{"system": "osx"/"linux"/"windows", "theme": <str>, "color_scheme": <str>}` (`sublime.ui_info()`) |
 
 **Settings**
+
+`target` is `{"view": id}`, `{"window": id}`, `{"window": id, "template": true}` (`Window.template_settings()`, a separate map) or `{"file": name}`.
 
 | Method | Params | Result |
 |---|---|---|
@@ -276,6 +279,10 @@ Syntaxes of a newly installed package are only picked up on the next start.
 | `window.run_command` | `name`, `args` | `null` |
 | `window.folders` | — | `[str]` |
 | `window.project_file_name` | — | str or `null` |
+| `window.workspace_file_name` | — | str (the `.sublime-workspace` beside the project file) or `null` |
+| `window.ui_state` | — | `{"sidebar", "minimap", "status_bar", "tabs", "menu"}`, each a bool |
+| `window.set_ui_visible` | `part` (one of those keys), `flag` | `null` (`menu` is only recorded, the native menu bar stays) |
+| `window.transient_in_group` | `group`, `views_only`? | sheet / view id of the group's preview tab, `0` when none (`views_only`: `0` for a non-text sheet) |
 | `window.project_data` / `window.set_project_data` | — / `data` | object or `null` / `null`. `set_project_data` replaces the data and its folders and writes the project file when there is one; on a window without a project file the data is kept in memory (Sublime stores it in the workspace) and served by `project_data` |
 | `window.extract_variables` | — | object (`file`, `file_path`, `file_name`, `file_base_name`, `file_extension`, `folder`, `packages`, `platform`, `project*`) |
 | `window.layout` / `window.get_layout` | — | `{"cols": [..], "rows": [..], "cells": [[x1,y1,x2,y2], ..]}` (the group layout) |
@@ -342,6 +349,8 @@ output and gets the same navigation.
 | `view.size` | — | int |
 | `view.substr` | `region` (`[a,b]`) | str |
 | `view.change_count` | — | int |
+| `view.transform_region_from` | `region`, `change_count` | `[a,b]` (a region recorded when the buffer had `change_count` edits, moved through the edits since; the host's `change_id()` is `(change_count, 0, 0)`) |
+| `view.clear_undo_stack` | — | `null` (forgets undo and redo; text, selection and dirty state stay) |
 | `view.sel` | — | `[[a,b]...]` |
 | `view.sel_set` | `regions` | `null` (replace the whole selection; Python's `Selection` methods compute the new list and call this) |
 | `view.insert` | `edit_token`, `point`, `text` | int (chars inserted) |

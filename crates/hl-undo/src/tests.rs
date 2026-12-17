@@ -773,3 +773,20 @@ proptest! {
         run(ops, true);
     }
 }
+
+#[test]
+fn clear_makes_the_state_saved_and_mark_unsaved_undoes_that() {
+    let mut d = Doc::new();
+    d.edit("a", 0, 0, "x", 1);
+    assert!(d.h.is_dirty());
+    d.h.clear();
+    assert!(!d.h.is_dirty(), "clear: the current state counts as saved");
+    assert!(!d.h.can_undo());
+    d.edit("a", 1, 0, "y", 2);
+    d.h.clear();
+    d.h.mark_unsaved();
+    assert!(d.h.is_dirty());
+    assert!(!d.h.can_undo());
+    d.h.mark_saved();
+    assert!(!d.h.is_dirty());
+}

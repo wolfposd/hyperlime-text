@@ -2195,14 +2195,16 @@ impl Shell {
         let shown = self.session.window().sidebar_shown();
         self.ui.set_hidden(self.n.sidebar, !shown);
         let df = self.session.window().distraction_free.is_some();
-        if self.ui.is_hidden(self.n.status) != df {
-            self.ui.set_hidden(self.n.status, df);
+        let hide_status = df || !self.session.window().status_bar_visible;
+        if self.ui.is_hidden(self.n.status) != hide_status {
+            self.ui.set_hidden(self.n.status, hide_status);
         }
         // ... and no tab bars.
+        let hide_tabs = df || !self.session.window().tabs_visible;
         let tab_nodes: Vec<NodeId> = self.groups.iter().map(|g| g.tabs).collect();
         for t in tab_nodes {
-            if self.ui.contains(t) && self.ui.is_hidden(t) != df {
-                self.ui.set_hidden(t, df);
+            if self.ui.contains(t) && self.ui.is_hidden(t) != hide_tabs {
+                self.ui.set_hidden(t, hide_tabs);
                 self.frame = None;
             }
         }
@@ -2960,6 +2962,18 @@ impl Shell {
             "toggle_side_bar" => {
                 let w = self.session.window_mut();
                 w.sidebar_visible = !w.sidebar_visible;
+            }
+            "toggle_status_bar" => {
+                let w = self.session.window_mut();
+                w.status_bar_visible = !w.status_bar_visible;
+            }
+            "toggle_tabs" => {
+                let w = self.session.window_mut();
+                w.tabs_visible = !w.tabs_visible;
+            }
+            "toggle_menu" => {
+                let w = self.session.window_mut();
+                w.menu_visible = !w.menu_visible;
             }
             "slurp_find_string" => {
                 let t = self.session.slurp_selection();
@@ -7319,6 +7333,27 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
         assert!(!f.s.ui.is_hidden(f.s.groups[0].tabs));
         assert!(!f.s.ui.is_hidden(f.s.n.status));
         assert!(!f.s.ui.is_hidden(f.s.n.sidebar));
+    }
+
+    #[test]
+    fn the_status_bar_and_tabs_can_be_toggled_apart_from_distraction_free() {
+        let mut f = fx(FILES, true);
+        f.s.paint();
+        assert!(!f.s.ui.is_hidden(f.s.n.status));
+        f.run("toggle_status_bar", Value::Null);
+        f.s.paint();
+        assert!(f.s.ui.is_hidden(f.s.n.status));
+        assert!(!f.s.ui.is_hidden(f.s.groups[0].tabs), "tabs stay");
+        f.run("toggle_tabs", Value::Null);
+        f.s.paint();
+        assert!(f.s.ui.is_hidden(f.s.groups[0].tabs));
+        f.run("toggle_status_bar", Value::Null);
+        f.run("toggle_tabs", Value::Null);
+        f.s.paint();
+        assert!(!f.s.ui.is_hidden(f.s.n.status));
+        assert!(!f.s.ui.is_hidden(f.s.groups[0].tabs));
+        f.run("toggle_menu", Value::Null);
+        assert!(!f.s.session.window().menu_visible);
     }
 
     #[test]

@@ -215,6 +215,13 @@ pub struct Window {
     pub sidebar_visible: bool,
     /// `toggle_minimap` state; `None` follows the `show_minimap` setting.
     pub minimap: Option<bool>,
+    /// The status bar is shown (`toggle_status_bar`, `show_status_bar`).
+    pub status_bar_visible: bool,
+    /// The tab bars are shown (`toggle_tabs`, `show_tabs`).
+    pub tabs_visible: bool,
+    /// The menu is shown (`toggle_menu`). Only recorded: the native menu bar
+    /// cannot be hidden.
+    pub menu_visible: bool,
     /// While distraction free mode is on: the sidebar and minimap state to
     /// restore when it ends (`toggle_distraction_free`).
     pub distraction_free: Option<(bool, Option<bool>)>,
@@ -240,6 +247,9 @@ impl Window {
             folders: Vec::new(),
             sidebar_visible: false,
             minimap: None,
+            status_bar_visible: true,
+            tabs_visible: true,
+            menu_visible: true,
             distraction_free: None,
             transient: None,
             next_id: 1,

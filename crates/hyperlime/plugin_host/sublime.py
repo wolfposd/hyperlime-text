@@ -526,6 +526,11 @@ def select_folder_dialog(callback, directory=None, multi_select=False):
     _file_dialog("folder", done, directory=directory, multi_select=bool(multi_select))
 
 
+def set_clipboard_async(text):
+    """Replace the clipboard text without waiting for it."""
+    set_clipboard(text)
+
+
 def get_clipboard(size_limit=16777216):
     """Return the clipboard text (truncated to ``size_limit`` characters)."""
     text = _hl_ipc.call("app.get_clipboard") or ""
@@ -555,6 +560,10 @@ def log_commands(flag):
 
 def log_input(flag):
     _hl_ipc.call("app.log_input", flag=bool(flag))
+
+
+def log_fps(flag):
+    """No-op (no editor equivalent)."""
 
 
 def log_result_regex(flag):
@@ -678,6 +687,12 @@ def find_syntax_by_scope(scope):
     """Syntaxes whose base scope matches exactly."""
     return [_syntax_of(d) for d in
             _hl_ipc.call("app.find_syntax_by_scope", scope=scope) or []]
+
+
+def find_syntax_by_first_line(first_line):
+    """Syntaxes whose ``first_line_match`` matches ``first_line``."""
+    return [_syntax_of(d) for d in
+            _hl_ipc.call("app.find_syntax_by_first_line", first_line=first_line) or []]
 
 
 def find_syntax_for_file(path, first_line=""):
@@ -1591,6 +1606,29 @@ class View(object):
     def change_count(self):
         return self._c("view.change_count")
 
+    def change_id(self):
+        """Identifies the current state of the buffer, for
+        :meth:`transform_region_from`."""
+        return (self._c("view.change_count"), 0, 0)
+
+    def transform_region_from(self, region, change_id):
+        """``region`` as recorded at ``change_id``, moved through the edits
+        made since."""
+        a, b = self._c("view.transform_region_from", region=[region.a, region.b],
+                       change_count=int(change_id[0]))
+        return Region(a, b)
+
+    def clear_undo_stack(self):
+        """Forget the undo and redo history; the text and its dirty state stay."""
+        self._c("view.clear_undo_stack")
+
+    def overwrite_status(self):
+        """STUB: the editor has no overwrite mode, so this is always False."""
+        return False
+
+    def set_overwrite_status(self, value):
+        """STUB: the editor has no overwrite mode; the call is ignored."""
+
     def size(self):
         return self._c("view.size")
 
@@ -2221,17 +2259,65 @@ class Window(object):
         if sheet is not None:
             self._c("window.focus_view", view_id=sheet.id())
 
+    def _ui_state(self):
+        return self._c("window.ui_state") or {}
+
+    def _set_visible(self, part, flag):
+        self._c("window.set_ui_visible", part=part, flag=bool(flag))
+
     def is_sidebar_visible(self):
-        return False
+        return bool(self._ui_state().get("sidebar", False))
+
+    def set_sidebar_visible(self, flag, animate=True):
+        self._set_visible("sidebar", flag)
 
     def is_minimap_visible(self):
-        return False
+        return bool(self._ui_state().get("minimap", False))
+
+    def set_minimap_visible(self, flag):
+        self._set_visible("minimap", flag)
 
     def is_status_bar_visible(self):
-        return True
+        return bool(self._ui_state().get("status_bar", True))
+
+    def set_status_bar_visible(self, flag):
+        self._set_visible("status_bar", flag)
+
+    def get_tabs_visible(self):
+        return bool(self._ui_state().get("tabs", True))
+
+    def set_tabs_visible(self, flag):
+        self._set_visible("tabs", flag)
 
     def is_menu_visible(self):
-        return True
+        return bool(self._ui_state().get("menu", True))
+
+    def set_menu_visible(self, flag):
+        """Recorded and reported by :meth:`is_menu_visible`; the native menu bar
+        itself stays."""
+        self._set_visible("menu", flag)
+
+    def hwnd(self):
+        """The native window handle; 0 off Windows (and not available here)."""
+        return 0
+
+    def workspace_file_name(self):
+        """The ``.sublime-workspace`` path next to the project file, or None."""
+        return self._c("window.workspace_file_name")
+
+    def template_settings(self):
+        """Settings kept per window, apart from :meth:`settings`."""
+        return Settings({"window": self.window_id, "template": True})
+
+    def transient_sheet_in_group(self, group):
+        """The group's preview sheet, or None."""
+        sid = self._c("window.transient_in_group", group=group)
+        return self._sheets([sid])[0] if sid else None
+
+    def transient_view_in_group(self, group):
+        """The group's preview view (a text sheet), or None."""
+        return _view_or_none(self._c("window.transient_in_group", group=group,
+                                     views_only=True))
 
     def lookup_symbol_in_index(self, symbol):
         """Definitions of ``symbol`` in the project index."""

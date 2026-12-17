@@ -301,6 +301,8 @@ pub struct Session {
     unknown: Vec<(String, Value, DocId)>,
     /// `window.settings()` of plugins: per-window values, not persisted.
     window_settings: serde_json::Map<String, Value>,
+    /// `Window.template_settings()`.
+    window_template_settings: serde_json::Map<String, Value>,
     /// Answers keymap context keys nothing built in knows (plugins).
     context_hook: Option<ContextHook>,
     /// The running plugin host (command hooks, `on_pre_save`, palette/menu
@@ -485,6 +487,7 @@ impl Session {
             key: NEXT_WINDOW_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             unknown: Vec::new(),
             window_settings: serde_json::Map::new(),
+            window_template_settings: serde_json::Map::new(),
             context_hook: None,
             plugins: None,
             doc,
@@ -1906,6 +1909,11 @@ impl Session {
     /// The window's own settings (`sublime.Window.settings()`).
     pub fn window_settings(&self) -> &serde_json::Map<String, Value> {
         &self.window_settings
+    }
+
+    /// `Window.template_settings()`.
+    pub fn window_template_settings_mut(&mut self) -> &mut serde_json::Map<String, Value> {
+        &mut self.window_template_settings
     }
 
     /// Mutable [`window_settings`](Self::window_settings).

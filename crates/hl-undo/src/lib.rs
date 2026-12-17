@@ -404,6 +404,12 @@ impl UndoHistory {
         self.broken = true;
     }
 
+    /// Declare that no state counts as saved: the buffer stays dirty until the
+    /// next [`mark_saved`](Self::mark_saved).
+    pub fn mark_unsaved(&mut self) {
+        self.saved = None;
+    }
+
     /// True if the current state differs from the last saved one. Once the
     /// saved state is lost (discarded redo branch or dropped by the memory
     /// cap) this stays true until the next [`mark_saved`](Self::mark_saved).

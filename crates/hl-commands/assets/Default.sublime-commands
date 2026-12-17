@@ -35,6 +35,9 @@
 
     { "caption": "View: Toggle Side Bar", "command": "toggle_side_bar" },
     { "caption": "View: Toggle Minimap", "command": "toggle_minimap" },
+    { "caption": "View: Toggle Status Bar", "command": "toggle_status_bar" },
+    { "caption": "View: Toggle Tabs", "command": "toggle_tabs" },
+    { "caption": "View: Toggle Menu", "command": "toggle_menu" },
     { "caption": "Code Folding: Fold", "command": "fold" },
     { "caption": "Code Folding: Unfold", "command": "unfold" },
     { "caption": "Code Folding: Unfold All", "command": "unfold_all" },

@@ -4998,3 +4998,189 @@ mod dialog_calls {
         assert!(f.call("app.file_dialog", json!({"kind": "weird"})).is_err());
     }
 }
+
+// ---- window state, undo stack, change ids ------------------------------------
+
+mod window_state_calls {
+    use super::*;
+
+    #[test]
+    fn ui_state_reports_and_sets_every_part() {
+        let mut f = fx("text\n");
+        let k = f.key();
+        let r = f.ok("window.ui_state", json!({"window_id": k}));
+        assert_eq!(r["status_bar"], json!(true));
+        assert_eq!(r["tabs"], json!(true));
+        assert_eq!(r["menu"], json!(true));
+        for part in ["sidebar", "minimap", "status_bar", "tabs", "menu"] {
+            let before = f.ok("window.ui_state", json!({"window_id": k}))[part]
+                .as_bool()
+                .unwrap();
+            f.ok(
+                "window.set_ui_visible",
+                json!({"window_id": k, "part": part, "flag": !before}),
+            );
+            let after = f.ok("window.ui_state", json!({"window_id": k}))[part]
+                .as_bool()
+                .unwrap();
+            assert_eq!(after, !before, "{part}");
+        }
+        assert!(
+            f.call(
+                "window.set_ui_visible",
+                json!({"window_id": k, "part": "toolbar", "flag": true})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn workspace_file_name_sits_next_to_the_project_file() {
+        let mut f = fx("text\n");
+        let k = f.key();
+        assert_eq!(
+            f.ok("window.workspace_file_name", json!({"window_id": k})),
+            Value::Null
+        );
+        let project = f.root.join("t.sublime-project");
+        std::fs::write(&project, r#"{"folders": [{"path": "."}]}"#).unwrap();
+        f.ws.shells[0].session.open_project(&project).unwrap();
+        let r = f.ok("window.workspace_file_name", json!({"window_id": k}));
+        assert_eq!(
+            r,
+            json!(f.root.join("t.sublime-workspace").to_string_lossy())
+        );
+    }
+
+    #[test]
+    fn template_settings_are_their_own_map() {
+        let mut f = fx("text\n");
+        let k = f.key();
+        f.ok(
+            "settings.set",
+            json!({"target": {"window": k}, "key": "a", "value": 1}),
+        );
+        f.ok(
+            "settings.set",
+            json!({"target": {"window": k, "template": true}, "key": "a", "value": 2}),
+        );
+        assert_eq!(
+            f.ok("settings.get", json!({"target": {"window": k}, "key": "a"})),
+            json!(1)
+        );
+        assert_eq!(
+            f.ok(
+                "settings.get",
+                json!({"target": {"window": k, "template": true}, "key": "a"})
+            ),
+            json!(2)
+        );
+    }
+
+    #[test]
+    fn transient_in_group_names_the_preview_sheet() {
+        let mut f = fx("text\n");
+        let k = f.key();
+        let none = f.ok(
+            "window.transient_in_group",
+            json!({"window_id": k, "group": 0}),
+        );
+        assert_eq!(none, json!(0));
+        let active = f.ws.shells[0].session.active_id();
+        f.ws.shells[0].session.window_mut().transient = Some(active);
+        let want = json!(view_id(k, active));
+        let got = f.ok(
+            "window.transient_in_group",
+            json!({"window_id": k, "group": 0}),
+        );
+        assert_eq!(got, want);
+        let views = f.ok(
+            "window.transient_in_group",
+            json!({"window_id": k, "group": 0, "views_only": true}),
+        );
+        assert_eq!(views, want);
+        let other = f.ok(
+            "window.transient_in_group",
+            json!({"window_id": k, "group": 1}),
+        );
+        assert_eq!(other, json!(0));
+    }
+
+    fn type_text(f: &mut Fx, at: usize, text: &str) {
+        let v = f.view();
+        f.st.edit = Some((7, v));
+        f.ws.shells[0]
+            .session
+            .doc
+            .view_mut()
+            .begin_edit("plugin_cmd");
+        f.ok(
+            "view.insert",
+            json!({"view_id": v, "edit_token": 7, "point": at, "text": text}),
+        );
+        f.ws.shells[0].session.doc.view_mut().end_edit();
+    }
+
+    #[test]
+    fn clear_undo_stack_forgets_history_but_keeps_the_text_and_dirty_state() {
+        let mut f = fx("abc");
+        let v = f.view();
+        type_text(&mut f, 0, "xx");
+        assert!(f.ws.shells[0].session.doc.view().history().can_undo());
+        f.ok("view.clear_undo_stack", json!({"view_id": v}));
+        assert!(!f.ws.shells[0].session.doc.view().history().can_undo());
+        assert_eq!(f.text(), "xxabc");
+        assert_eq!(f.ok("view.is_dirty", json!({"view_id": v})), json!(true));
+        // Undo has nothing left to undo.
+        f.ws.shells[0].run_command("undo", &Value::Null);
+        assert_eq!(f.text(), "xxabc");
+    }
+
+    #[test]
+    fn clear_undo_stack_on_a_clean_buffer_stays_clean() {
+        let mut f = fx("abc");
+        let v = f.view();
+        f.ok("view.clear_undo_stack", json!({"view_id": v}));
+        assert_eq!(f.ok("view.is_dirty", json!({"view_id": v})), json!(false));
+    }
+
+    #[test]
+    fn transform_region_from_follows_the_edits_made_since() {
+        let mut f = fx("abcdef");
+        let v = f.view();
+        let count = f.ok("view.change_count", json!({"view_id": v}));
+        type_text(&mut f, 0, ">>");
+        let r = f.ok(
+            "view.transform_region_from",
+            json!({"view_id": v, "region": [2, 4], "change_count": count}),
+        );
+        assert_eq!(r, json!([4, 6]));
+        // From the current state nothing moves.
+        let now = f.ok("view.change_count", json!({"view_id": v}));
+        let same = f.ok(
+            "view.transform_region_from",
+            json!({"view_id": v, "region": [2, 4], "change_count": now}),
+        );
+        assert_eq!(same, json!([2, 4]));
+    }
+
+    #[test]
+    fn syntax_by_first_line_finds_a_shebang() {
+        let mut f = fx("text\n");
+        let r = f.ok(
+            "app.find_syntax_by_first_line",
+            json!({"first_line": "#!/usr/bin/env python3"}),
+        );
+        assert!(
+            r.as_array().is_some_and(|a| a
+                .iter()
+                .any(|s| s["name"].as_str().is_some_and(|n| n.contains("Python")))),
+            "{r}"
+        );
+        let none = f.ok(
+            "app.find_syntax_by_first_line",
+            json!({"first_line": "just words"}),
+        );
+        assert_eq!(none, json!([]));
+    }
+}

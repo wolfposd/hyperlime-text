@@ -332,6 +332,16 @@ fn app(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
                     .collect::<Vec<_>>()
             ))
         }
+        "app.find_syntax_by_first_line" => {
+            let line = s(p, "first_line")?;
+            let sx = any_session(ws)?.syntaxes().clone();
+            Ok(json!(
+                sx.for_first_line(line)
+                    .into_iter()
+                    .map(|id| syntax_json(&sx, id))
+                    .collect::<Vec<_>>()
+            ))
+        }
         "app.find_syntax_for_file" => {
             let path = s(p, "path")?;
             let first_line = p.get("first_line").and_then(Value::as_str).unwrap_or("");
@@ -469,7 +479,11 @@ fn settings(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R 
     }
     if let Some(k) = p["target"].get("window").and_then(Value::as_u64) {
         let ses = ws.session(k).ok_or("no such window")?;
-        let map = ses.window_settings_mut();
+        let map = if p["target"].get("template").is_some() {
+            ses.window_template_settings_mut()
+        } else {
+            ses.window_settings_mut()
+        };
         return match m {
             "settings.get" => Ok(map.get(s(p, "key")?).cloned().unwrap_or(Value::Null)),
             "settings.has" => Ok(json!(map.contains_key(s(p, "key")?))),
@@ -596,6 +610,18 @@ fn sheet(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
         }
         _ => Err(format!("unknown method {m}")),
     }
+}
+
+/// Which parts of the window are shown (`Window.is_*_visible`).
+fn ui_state(ses: &Session) -> Value {
+    let w = ses.window();
+    json!({
+        "sidebar": w.sidebar_shown(),
+        "minimap": w.minimap.unwrap_or_else(|| ses.doc.minimap_on()),
+        "status_bar": w.status_bar_visible,
+        "tabs": w.tabs_visible,
+        "menu": w.menu_visible,
+    })
 }
 
 fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
@@ -782,6 +808,40 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
         "window.project_file_name" => Ok(ses_of(ws, key)?
             .project()
             .map_or(Value::Null, |pr| json!(pr.file))),
+        // The `.sublime-workspace` next to the project file.
+        "window.workspace_file_name" => Ok(ses_of(ws, key)?
+            .project()
+            .map_or(Value::Null, |pr| json!(pr.workspace_file()))),
+        "window.ui_state" => Ok(ui_state(ses_of(ws, key)?)),
+        "window.set_ui_visible" => {
+            let flag = p.get("flag").and_then(Value::as_bool).unwrap_or(true);
+            let part = s(p, "part")?;
+            let ses = ses_of(ws, key)?;
+            let w = ses.window_mut();
+            match part {
+                "sidebar" => w.sidebar_visible = flag,
+                "minimap" => w.minimap = Some(flag),
+                "status_bar" => w.status_bar_visible = flag,
+                "tabs" => w.tabs_visible = flag,
+                "menu" => w.menu_visible = flag,
+                other => return Err(format!("unknown window part {other:?}")),
+            }
+            st.touched.insert(key);
+            Ok(Value::Null)
+        }
+        // The transient (preview) sheet of a group, `0` when it has none.
+        "window.transient_in_group" => {
+            let g = u(p, "group")? as usize;
+            let ses = ses_of(ws, key)?;
+            let d = ses
+                .window()
+                .transient
+                .filter(|&d| ses.window().group_of(d) == Some(g));
+            let only_views = bool_param(p, "views_only", false);
+            Ok(or_zero(
+                d.filter(|&d| !only_views || ses.is_text_sheet(d)).map(vid),
+            ))
+        }
         "window.project_data" => Ok(ses_of(ws, key)?.project_data()),
         "window.set_project_data" => {
             let data = p.get("data").cloned().unwrap_or(Value::Null);
@@ -1277,6 +1337,11 @@ fn view(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             st.touched.insert(key);
             return Ok(Value::Null);
         }
+        "view.clear_undo_stack" => {
+            doc_ref(ws, id)?.view_mut().clear_undo();
+            st.touched.insert(key);
+            return Ok(Value::Null);
+        }
         "view.set_read_only" => {
             let doc = doc_ref(ws, id)?;
             doc.set_read_only(bool_param(p, "flag", true));
@@ -1754,6 +1819,7 @@ pub fn serve_session(
     let this_window = p.get("window_id").and_then(Value::as_u64) == Some(key);
     match m {
         "window.folders" if this_window => Ok(json!(ses.window().folders)),
+        "window.ui_state" if this_window => Ok(ui_state(ses)),
         "window.project_file_name" if this_window => {
             Ok(ses.project().map_or(Value::Null, |pr| json!(pr.file)))
         }
@@ -1971,6 +2037,14 @@ fn view_read_inner(doc: &Document, id: u64, m: &str, p: &Value) -> R {
             Ok(json!(b.substr(r)))
         }
         "view.change_count" => Ok(json!(doc.view().buffer().change_count())),
+        // A region recorded when the buffer had `change_count` edits, mapped
+        // through the edits made since.
+        "view.transform_region_from" => {
+            let r = region(p, "region")?;
+            let from = u(p, "change_count")?;
+            let r = doc.view().buffer().transform_region(r, from);
+            Ok(json!([r.a, r.b]))
+        }
         "view.sel" => Ok(json!(
             doc.view()
                 .selection()
