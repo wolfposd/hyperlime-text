@@ -396,6 +396,7 @@ mod tests {
 
     /// A distribution laid out like python-build-standalone's: everything
     /// under `python/`, the interpreter a script, `python3` a symlink.
+    #[cfg(unix)]
     fn fake_archive(dir: &Path, version: Version, banner: &str) -> PathBuf {
         let file = dir.join("dist.tar.gz");
         let gz = flate2::write::GzEncoder::new(
@@ -431,6 +432,7 @@ mod tests {
         file
     }
 
+    #[cfg(unix)]
     fn sha_of(p: &Path) -> String {
         let mut hash = Sha256::new();
         io::copy(&mut File::open(p).unwrap(), &mut hash).unwrap();
