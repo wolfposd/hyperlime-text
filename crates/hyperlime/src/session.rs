@@ -1474,6 +1474,7 @@ impl Session {
             Request::Shell(name, args) => self.shell_requests.push((name, args)),
             Request::Build(args) => self.build_command(&args),
             Request::CancelBuild => self.cancel_build(),
+            Request::BuildErrors(shown) => self.set_build_errors_shown(shown),
             Request::NextResult(forward) => self.step_result(forward),
             Request::SetBuildSystem(args) => self.set_build_system(&args),
             Request::Language(name, args) => self.language_request(&name, &args),

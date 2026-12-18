@@ -3342,6 +3342,11 @@ impl Shell {
     }
 
     fn hide_panel(&mut self) {
+        // Closing the build output also takes its inline errors off the
+        // text (Show Build Results brings them back).
+        if self.active_panel.as_deref() == Some("output.exec") {
+            self.session.set_build_errors_shown(false);
+        }
         self.ui.set_hidden(self.n.find, true);
         self.ui.set_hidden(self.n.output, true);
         self.ui.set_focus(Some(self.n.embed));
@@ -3399,6 +3404,9 @@ impl Shell {
                 return;
             }
         };
+        if name == "exec" {
+            self.session.set_build_errors_shown(true);
+        }
         self.ui.set_hidden(self.n.find, true);
         self.size_output_panel();
         self.ui.set_hidden(self.n.output, false);
@@ -7087,6 +7095,41 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
         f.s.pointer_up(x, y, MouseButton::Left, Modifiers::NONE);
         assert!(f.s.session.doc.path().unwrap().ends_with("x.rs"));
         assert_eq!(f.s.session.doc.caret(), (1, 0));
+    }
+
+    #[test]
+    fn closing_the_build_panel_hides_the_inline_errors_and_showing_it_brings_them_back() {
+        let mut f = build_fx("true");
+        let file = proj_file(&f, "x.rs");
+        let sys = json!({
+            "name": "Fails",
+            "shell_cmd": format!("echo '{file}:3:9: error: bad name'"),
+            "file_regex": r"^(?P<file>[^:]+):(?P<line>\d+):(?P<column>\d+): (?P<message>.*)$",
+        });
+        let dir = f.s.session.dirs().packages().join("Tmp");
+        std::fs::write(dir.join("Fails.sublime-build"), sys.to_string()).unwrap();
+        f.s.session.reload_settings();
+        f.run("open_file", json!({"file": file}));
+        f.run("build", json!({"system": "Fails"}));
+        wait_build(&mut f);
+        f.s.poll_background();
+        let boxes = |f: &Fx| f.s.session.doc.plugin_phantoms_mapped_ref().len();
+        assert_eq!(boxes(&f), 1, "the build's error shows under its line");
+        // Closing the panel takes the boxes off the text.
+        f.run("hide_panel", json!({}));
+        f.s.poll_background();
+        assert_eq!(boxes(&f), 0);
+        // Showing the build output puts them back.
+        f.run("show_panel", json!({"panel": "output.exec"}));
+        f.s.poll_background();
+        assert_eq!(boxes(&f), 1);
+        // The commands do the same without the panel.
+        f.run("hide_build_errors", json!({}));
+        f.s.poll_background();
+        assert_eq!(boxes(&f), 0);
+        f.run("show_build_errors", json!({}));
+        f.s.poll_background();
+        assert_eq!(boxes(&f), 1);
     }
 
     #[test]

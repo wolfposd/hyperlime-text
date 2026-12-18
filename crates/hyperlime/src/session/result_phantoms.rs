@@ -43,6 +43,9 @@ struct Seen {
 #[derive(Default)]
 pub(super) struct ResultPhantoms {
     seen: Option<Seen>,
+    /// Hidden by `hide_build_errors` (or by closing the build panel) until
+    /// the next build or `show_build_errors`.
+    hidden: bool,
     /// The phantoms each document currently shows from this module.
     applied: HashMap<DocId, Vec<Entry>>,
 }
@@ -130,6 +133,12 @@ fn content(message: &str, vars: &std::collections::HashMap<String, String>) -> S
 }
 
 impl Session {
+    /// `show_build_errors` / `hide_build_errors`: shows or hides the boxes
+    /// without forgetting the build output, so they can come back.
+    pub fn set_build_errors_shown(&mut self, shown: bool) {
+        self.build.phantoms.hidden = !shown;
+    }
+
     /// Brings the inline error phantoms up to date with the `exec` panel.
     /// True if any document's phantoms changed.
     pub(super) fn sync_result_phantoms(&mut self) -> bool {
@@ -138,10 +147,11 @@ impl Session {
             self.document(id)
                 .map(|d| (id, d.view().buffer().change_count()))
         });
-        let enabled = self
-            .doc
-            .settings()
-            .is_none_or(|s| s.get_bool("show_errors_inline", true));
+        let enabled = !self.build.phantoms.hidden
+            && self
+                .doc
+                .settings()
+                .is_none_or(|s| s.get_bool("show_errors_inline", true));
         let ids = self.doc_ids();
         let seen = Seen {
             panel: panel_key,

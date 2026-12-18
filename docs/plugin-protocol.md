@@ -338,7 +338,11 @@ results as phantoms (set `exec`, `LAYOUT_BELOW`) under the matching lines of
 every open file, red, or orange for a message that starts with `warning`,
 until the next build empties the panel (setting `show_errors_inline`). A
 plugin that writes the `exec` panel and its `result_*` settings, like
-`Default.exec`, gets this without doing anything.
+`Default.exec`, gets this without doing anything. Closing the
+`output.exec` panel (Escape, `hide_panel`) hides the boxes and showing it again
+brings them back; `hide_build_errors` and `show_build_errors` do the same on
+their own, and `exec` with `hide_phantoms_only` / `update_phantoms_only` runs
+them. A new build shows them again.
 
 **View**
 

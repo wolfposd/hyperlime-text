@@ -94,6 +94,9 @@ pub enum Request {
     Build(Value),
     /// Cancel the running build.
     CancelBuild,
+    /// `show_build_errors` (true) / `hide_build_errors` (false): the inline
+    /// error boxes of the last build.
+    BuildErrors(bool),
     /// Step through build errors (`true` = next).
     NextResult(bool),
     /// Choose the build system (`file`, `variant`).
@@ -608,6 +611,12 @@ pub fn build_registry() -> Reg {
     }
     request(&mut reg, "build", |a| Ok(Request::Build(a.clone())));
     request(&mut reg, "cancel_build", |_| Ok(Request::CancelBuild));
+    request(&mut reg, "show_build_errors", |_| {
+        Ok(Request::BuildErrors(true))
+    });
+    request(&mut reg, "hide_build_errors", |_| {
+        Ok(Request::BuildErrors(false))
+    });
     request(&mut reg, "next_result", |_| Ok(Request::NextResult(true)));
     request(&mut reg, "prev_result", |_| Ok(Request::NextResult(false)));
     request(&mut reg, "set_build_system", |a| {

@@ -322,6 +322,7 @@ impl Session {
     }
 
     fn start_build(&mut self, system: BuildSystem, ctx: BuildContext) {
+        self.set_build_errors_shown(true);
         if let Some(old) = self.build.target.take() {
             // The previous build is a plugin command's; it kills it itself
             // when it runs again, but a different target needs telling.

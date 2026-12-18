@@ -158,7 +158,10 @@ class ExecCommand(sublime_plugin.WindowCommand, ProcessListener):
             hide_phantoms_only=False, word_wrap=True, syntax=PLAIN_TEXT, **kwargs):
         if update_phantoms_only or hide_phantoms_only:
             # The editor draws the inline error phantoms itself, for any output
-            # in the ``exec`` panel (``show_errors_inline``): nothing to do.
+            # in the ``exec`` panel (``show_errors_inline``); these only show
+            # or hide them.
+            self.window.run_command("hide_build_errors" if hide_phantoms_only
+                                    else "show_build_errors")
             return
 
         if kill:
