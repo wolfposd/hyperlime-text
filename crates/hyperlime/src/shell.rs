@@ -7099,11 +7099,19 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
 
     #[test]
     fn closing_the_build_panel_hides_the_inline_errors_and_showing_it_brings_them_back() {
+        // A relative file name: an absolute Windows path has a colon of its
+        // own, which the regex would split at. (cmd's `echo` keeps a trailing
+        // space before `&`, so the text goes right before it.)
+        let script = if cfg!(windows) {
+            "echo x.rs:3:9: error: bad name& exit /b 1"
+        } else {
+            "echo 'x.rs:3:9: error: bad name'; exit 1"
+        };
         let mut f = build_fx("true");
         let file = proj_file(&f, "x.rs");
         let sys = json!({
             "name": "Fails",
-            "shell_cmd": format!("echo '{file}:3:9: error: bad name'"),
+            "shell_cmd": script,
             "file_regex": r"^(?P<file>[^:]+):(?P<line>\d+):(?P<column>\d+): (?P<message>.*)$",
         });
         let dir = f.s.session.dirs().packages().join("Tmp");
