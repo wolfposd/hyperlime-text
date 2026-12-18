@@ -1,0 +1,6 @@
+// Open a block between braces: a new indented line for the caret, with the closing
+// brace on the line after it. The key bindings for Enter between (), [] and {}
+// do the same.
+[
+	{"command": "insert_snippet", "args": {"contents": "\n\t$0\n"}}
+]

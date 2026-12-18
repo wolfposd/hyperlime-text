@@ -1480,6 +1480,7 @@ impl Session {
             Request::RunMacroFile(f) => {
                 if let Err(e) = self.run_macro_file(&f) {
                     eprintln!("hyperlime: run_macro_file {f}: {e}");
+                    self.messages.push(format!("Macro {f}: {e}"));
                 }
             }
             Request::ToggleRecordMacro => {
@@ -3858,6 +3859,71 @@ mod tests {
         assert_eq!(f.s.font().size_pt, 12.0);
         f.s.run_command("reset_font_size", &Value::Null);
         assert_eq!(f.s.font().size_pt, 13.0);
+    }
+
+    #[test]
+    fn the_default_macros_do_what_their_names_say() {
+        let run = |text: &str, setup: &[(&str, Value)], file: &str| {
+            let mut f = fx_with(Some(text));
+            for (c, a) in setup {
+                f.s.run_command(c, a);
+            }
+            // The path form a user's key binding uses (no `res://`).
+            f.s.run_command(
+                "run_macro_file",
+                &json!({"file": format!("Packages/Default/{file}.sublime-macro")}),
+            );
+            assert!(f.s.take_messages().is_empty(), "{file} failed");
+            f.text()
+        };
+        let down = ("move", json!({"by": "lines", "forward": true}));
+        // Delete Line: the line of the caret goes, with its line break.
+        assert_eq!(
+            run(
+                "one\ntwo\nthree\n",
+                std::slice::from_ref(&down),
+                "Delete Line"
+            ),
+            "one\nthree\n"
+        );
+        // Add Line / Add Line Before open a line and move there.
+        assert_eq!(run("one\ntwo\n", &[], "Add Line"), "one\n\ntwo\n");
+        assert_eq!(
+            run("one\ntwo\n", std::slice::from_ref(&down), "Add Line Before"),
+            "one\n\ntwo\n"
+        );
+        // Add Line in Braces opens a block between a pair of braces.
+        let into = ("move", json!({"by": "characters", "forward": true}));
+        assert_eq!(run("{}", &[into], "Add Line in Braces"), "{\n\t\n}");
+        // Delete to EOL / BOL cut from the caret.
+        let mid = ("move", json!({"by": "characters", "forward": true}));
+        assert_eq!(
+            run("abcd\n", &[mid.clone(), mid.clone()], "Delete to EOL"),
+            "ab\n"
+        );
+        assert_eq!(
+            run("abcd\n", &[mid.clone(), mid.clone()], "Delete to BOL"),
+            "cd\n"
+        );
+        assert_eq!(
+            run("abcd\n", &[mid.clone(), mid.clone()], "Delete to Hard EOL"),
+            "ab\n"
+        );
+        assert_eq!(
+            run("abcd\n", &[mid.clone(), mid], "Delete to Hard BOL"),
+            "cd\n"
+        );
+    }
+
+    #[test]
+    fn a_missing_macro_says_so_in_the_status_bar() {
+        let mut f = fx_with(Some("x"));
+        f.s.run_command(
+            "run_macro_file",
+            &json!({"file": "Packages/Default/Nope.sublime-macro"}),
+        );
+        let m = f.s.take_messages();
+        assert!(m.iter().any(|m| m.contains("Nope.sublime-macro")), "{m:?}");
     }
 
     #[test]

@@ -1,0 +1,4 @@
+// Open a new line above every caret and move there.
+[
+	{"command": "insert_line_before"}
+]

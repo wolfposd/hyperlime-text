@@ -60,6 +60,38 @@ pub fn register(set: &mut PackageSet) {
                 "Delete Left Right.sublime-macro",
                 include_bytes!("../assets/Default/Delete Left Right.sublime-macro"),
             ),
+            (
+                "Add Line.sublime-macro",
+                include_bytes!("../assets/Default/Add Line.sublime-macro"),
+            ),
+            (
+                "Add Line in Braces.sublime-macro",
+                include_bytes!("../assets/Default/Add Line in Braces.sublime-macro"),
+            ),
+            (
+                "Add Line Before.sublime-macro",
+                include_bytes!("../assets/Default/Add Line Before.sublime-macro"),
+            ),
+            (
+                "Delete Line.sublime-macro",
+                include_bytes!("../assets/Default/Delete Line.sublime-macro"),
+            ),
+            (
+                "Delete to BOL.sublime-macro",
+                include_bytes!("../assets/Default/Delete to BOL.sublime-macro"),
+            ),
+            (
+                "Delete to EOL.sublime-macro",
+                include_bytes!("../assets/Default/Delete to EOL.sublime-macro"),
+            ),
+            (
+                "Delete to Hard BOL.sublime-macro",
+                include_bytes!("../assets/Default/Delete to Hard BOL.sublime-macro"),
+            ),
+            (
+                "Delete to Hard EOL.sublime-macro",
+                include_bytes!("../assets/Default/Delete to Hard EOL.sublime-macro"),
+            ),
         ],
     );
     set.add_embedded(
@@ -127,6 +159,14 @@ mod tests {
             "Packages/Default/Hyperlime Dark.sublime-color-scheme",
             "Packages/Default/Hyperlime Light.sublime-color-scheme",
             "Packages/Default/Delete Left Right.sublime-macro",
+            "Packages/Default/Add Line.sublime-macro",
+            "Packages/Default/Add Line in Braces.sublime-macro",
+            "Packages/Default/Add Line Before.sublime-macro",
+            "Packages/Default/Delete Line.sublime-macro",
+            "Packages/Default/Delete to BOL.sublime-macro",
+            "Packages/Default/Delete to EOL.sublime-macro",
+            "Packages/Default/Delete to Hard BOL.sublime-macro",
+            "Packages/Default/Delete to Hard EOL.sublime-macro",
             "Packages/Hyperlime/Default.sublime-keymap",
         ] {
             assert!(!s.load_resource(r).unwrap().is_empty(), "{r}");

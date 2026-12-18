@@ -1,0 +1,4 @@
+// Open a new line below every caret and move there.
+[
+	{"command": "insert_line_after"}
+]

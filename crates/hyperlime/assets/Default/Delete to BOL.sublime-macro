@@ -1,0 +1,5 @@
+// Delete from every caret back to the start of its (wrapped) line.
+[
+	{"command": "move_to", "args": {"to": "bol", "extend": true}},
+	{"command": "right_delete"}
+]

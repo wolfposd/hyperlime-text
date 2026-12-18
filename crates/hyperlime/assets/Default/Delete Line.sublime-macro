@@ -1,0 +1,5 @@
+// Delete the line of every caret, or every line a selection touches, with
+// its line break.
+[
+	{"command": "delete_line"}
+]

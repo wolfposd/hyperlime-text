@@ -1,0 +1,5 @@
+// Delete from every caret to the end of its line, ignoring word wrap.
+[
+	{"command": "move_to", "args": {"to": "hardeol", "extend": true}},
+	{"command": "right_delete"}
+]
