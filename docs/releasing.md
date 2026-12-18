@@ -67,9 +67,15 @@ Where they go:
 
 ## Making a release
 
-1. Set `version` in the root `Cargo.toml` and commit.
-2. Tag `vVERSION` and push the tag. The **Release** workflow checks that the
-   tag matches `Cargo.toml`, builds every package, and attaches them with
+1. Run `scripts/release.sh VERSION` (for example `scripts/release.sh 0.1.4`;
+   `--dry-run` only checks). It needs a clean `main` that is level with
+   `origin` and a tag that doesn't exist yet. It sets `version` in the root
+   `Cargo.toml` (and the workspace crates' versions in `Cargo.lock`), commits
+   "Bump version to VERSION", pushes `main`, then tags `vVERSION` and pushes
+   the tag. By hand, that is: edit `Cargo.toml`, commit and push, tag, push the
+   tag.
+2. The tag starts the **Release** workflow. It checks that the tag matches
+   `Cargo.toml`, builds every package, and attaches them with
    `SHA256SUMS.txt` to a *draft* GitHub release.
 3. Check the draft and publish it. Editors with `update_check` on see the new
    version within a day (Help ▸ Check for Updates sees it at once).
