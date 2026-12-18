@@ -3349,6 +3349,50 @@ class HoverListener(sublime_plugin.EventListener):
 /// extra height reserved in the frame (and in `view.text_to_layout`), the
 /// boxes the window draws, link clicks firing `on_navigate`, and region
 /// annotations with `on_navigate` / `on_close`.
+/// At a device scale above 1 the box sits right under its line: the window
+/// rects are in physical pixels while an absolute node position is in DIPs,
+/// and the embed's origin (the tab bar, the sidebar) must not be scaled twice.
+#[test]
+fn phantom_boxes_sit_under_their_line_on_a_hidpi_window() {
+    let mut f = fx("hello world\nsecond line\n");
+    f.ws.shells[0].set_gfx(
+        std::rc::Rc::new(std::cell::RefCell::new(hl_ui::MonoMeasure)),
+        std::rc::Rc::new(std::cell::RefCell::new(FakeMetrics)),
+    );
+    f.ws.shells[0].resize((2000, 1400), 2.0);
+    let v = f.view();
+    let pid = f
+        .ok(
+            "view.add_phantom",
+            json!({"view_id": v, "key": "k", "region": [0, 0],
+                   "content": "<b>oops</b>", "layout": 1}),
+        )
+        .as_u64()
+        .unwrap();
+    f.ws.shells[0].invalidate();
+    f.ws.shells[0].paint();
+    let embed = f.ws.shells[0].editor_rect().unwrap();
+    assert!(embed.y > 0.0, "the editor sits below the tab bar");
+    let lh = {
+        let (_, frame) = f.ws.shells[0].editor_frame().unwrap();
+        crate::frame::line_height(&frame.font, frame.scale_factor)
+    };
+    let shown = f.ws.shells[0].phantom_shown();
+    let (_, r) = shown
+        .iter()
+        .find(|(a, _)| *a == crate::phantoms::BoxAnchor::Phantom(pid))
+        .unwrap();
+    // The node position is in DIPs; in pixels the box starts one line below
+    // the editor's top.
+    let (x_px, y_px) = (r.x * 2.0, r.y * 2.0);
+    assert!(
+        (y_px - (embed.y + lh)).abs() < 1.0,
+        "box y {y_px} vs line bottom {}",
+        embed.y + lh
+    );
+    assert!(x_px >= embed.x && x_px < embed.x + 200.0, "box x {x_px}");
+}
+
 #[test]
 fn phantoms_and_annotations_via_api() {
     let mut f = fx("hello world\nsecond line\n");

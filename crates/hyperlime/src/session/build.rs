@@ -73,6 +73,8 @@ pub struct BuildState {
     /// The plugin command (`target`) that runs the current build, if it
     /// isn't the built-in runner; `cancel_build` tells it to kill.
     target: Option<String>,
+    /// The inline error phantoms (see `session/result_phantoms.rs`).
+    pub(super) phantoms: super::result_phantoms::ResultPhantoms,
 }
 
 impl std::fmt::Debug for BuildState {

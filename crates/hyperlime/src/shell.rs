@@ -1778,7 +1778,10 @@ impl Shell {
     /// [`paint`](Self::paint).
     fn sync_phantoms(&mut self) {
         use crate::phantoms::{BoxAnchor, HtmlBox, PhantomPlace};
-        // Every visible text view: (document, frame, embed rect in window DIPs).
+        // Every visible text view: (document, frame, embed rect). `ui.rect`
+        // answers in physical pixels, while an absolute node position is in
+        // DIPs, so the box rects below divide by the scale after adding the
+        // embed's origin.
         let mut views: Vec<(DocId, &TextViewFrame, Rect)> = Vec::new();
         if let Some(f) = self.frame.as_ref()
             && let Some(r) = self
@@ -1850,8 +1853,8 @@ impl Shell {
             for (b, (id, r)) in boxes.iter().zip(rects.iter()) {
                 debug_assert_eq!(b.id, *id);
                 let wr = Rect::new(
-                    embed.x + r.x / scale,
-                    embed.y + r.y / scale,
+                    (embed.x + r.x) / scale,
+                    (embed.y + r.y) / scale,
                     r.w / scale,
                     r.h / scale,
                 );
@@ -1878,8 +1881,8 @@ impl Shell {
                 let x = (area_w - bw - frame.scroll_px.0).max(0.0);
                 let y = tops[row] - frame.scroll_px.1;
                 let wr = Rect::new(
-                    embed.x + x / scale,
-                    embed.y + y / scale,
+                    (embed.x + x) / scale,
+                    (embed.y + y) / scale,
                     bw / scale,
                     bh / scale,
                 );
@@ -2127,6 +2130,7 @@ impl Shell {
         }
         self.sync_popup();
         self.sync_html_popup();
+        self.sync_phantoms();
         self.ui.paint()
     }
 

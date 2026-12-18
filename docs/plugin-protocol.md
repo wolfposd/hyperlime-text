@@ -333,7 +333,12 @@ editor). The built-in build output is the output panel `exec`: a build
 creates it (unlisted), fills its document and sets its `result_*` settings
 from the build system's `file_regex` / `line_regex` / `working_dir`, so
 `output.exec` without a plugin panel of that name still shows the build
-output and gets the same navigation.
+output and gets the same navigation. The editor also draws that panel's
+results as phantoms (set `exec`, `LAYOUT_BELOW`) under the matching lines of
+every open file, red, or orange for a message that starts with `warning`,
+until the next build empties the panel (setting `show_errors_inline`). A
+plugin that writes the `exec` panel and its `result_*` settings, like
+`Default.exec`, gets this without doing anything.
 
 **View**
 

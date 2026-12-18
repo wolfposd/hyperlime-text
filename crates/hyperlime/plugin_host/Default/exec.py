@@ -157,7 +157,9 @@ class ExecCommand(sublime_plugin.WindowCommand, ProcessListener):
             encoding="utf-8", env=None, quiet=False, kill=False, update_phantoms_only=False,
             hide_phantoms_only=False, word_wrap=True, syntax=PLAIN_TEXT, **kwargs):
         if update_phantoms_only or hide_phantoms_only:
-            return  # inline error phantoms are not drawn
+            # The editor draws the inline error phantoms itself, for any output
+            # in the ``exec`` panel (``show_errors_inline``): nothing to do.
+            return
 
         if kill:
             if self.proc:

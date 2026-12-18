@@ -52,6 +52,7 @@ mod marks;
 mod menus;
 mod panels;
 mod projects;
+mod result_phantoms;
 mod spell;
 pub(crate) mod symbols;
 mod vcs;
@@ -2981,7 +2982,8 @@ impl Session {
         let built = self.poll_build();
         let vcs = self.poll_vcs();
         let debugged = self.poll_debug();
-        self.poll_find() || built || vcs || debugged
+        let errors = self.sync_result_phantoms();
+        self.poll_find() || built || vcs || debugged || errors
     }
 
     fn poll_find(&mut self) -> bool {
