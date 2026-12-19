@@ -494,8 +494,8 @@ def open_dialog(callback, file_types=[], directory=None, multi_select=False,
     """Show a file chooser. ``callback`` gets the chosen path (a list of paths
     when ``multi_select``), or ``None`` when cancelled.
 
-    ``allow_folders`` is accepted but the chooser still picks files; use
-    :func:`select_folder_dialog` for folders.
+    With ``allow_folders`` the chooser also accepts folders (on macOS the panel
+    allows both; on other platforms folders cannot be picked alongside files).
     """
     def done(paths):
         if not paths:
@@ -504,7 +504,8 @@ def open_dialog(callback, file_types=[], directory=None, multi_select=False,
             callback(list(paths) if multi_select else paths[0])
 
     _file_dialog("open", done, file_types=_file_types(file_types),
-                 directory=directory, multi_select=bool(multi_select))
+                 directory=directory, multi_select=bool(multi_select),
+                 allow_folders=bool(allow_folders))
 
 
 def save_dialog(callback, file_types=[], directory=None, name=None, extension=None):

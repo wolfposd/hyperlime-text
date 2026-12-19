@@ -209,7 +209,7 @@ Every method answers a JSON value. `view.*` take `view_id`, `window.*` take
 | `app.message_dialog` | `message` | `null` (a message box; a status message when the editor has no window) |
 | `app.ok_cancel_dialog` | `message`, `ok_title`, `title` (the last two may be empty) | bool, true for OK |
 | `app.yes_no_cancel_dialog` | `message`, `yes_title`, `no_title`, `title` | `0` cancel, `1` yes, `2` no (`sublime.DIALOG_*`) |
-| `app.file_dialog` | `kind` (`open` / `save` / `folder`), `file_types` (`[[description, [ext, ...]], ...]`), `directory`, `name`, `extension` (save), `multi_select` | `[path]`, empty when cancelled; the host turns it into the callback argument |
+| `app.file_dialog` | `kind` (`open` / `save` / `folder`), `file_types` (`[[description, [ext, ...]], ...]`), `directory`, `name`, `extension` (save), `multi_select`, `allow_folders` (open: also choose folders; macOS only, other platforms pick files) | `[path]`, empty when cancelled; the host turns it into the callback argument |
 | `app.get_clipboard` | — | str |
 | `app.set_clipboard` | `text` | `null` |
 | `app.score_selector` | `scope`, `selector` | int |

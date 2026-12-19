@@ -5231,6 +5231,7 @@ mod dialog_calls {
                 "file_types": [["Text", ["txt", ".md", "*.log"]], ["bad"]],
                 "directory": "/a",
                 "multi_select": true,
+                "allow_folders": true,
             }),
         );
         assert_eq!(r, json!(["/a/x.txt", "/a/y.txt"]));
@@ -5251,6 +5252,9 @@ mod dialog_calls {
         );
         assert_eq!(open.directory.as_deref(), Some(std::path::Path::new("/a")));
         assert!(open.multi_select);
+        assert!(open.allow_folders);
+        assert!(!s.requests[1].allow_folders);
+        assert!(!s.requests[2].allow_folders);
         assert_eq!(s.requests[1].kind, FileKind::Save);
         assert_eq!(s.requests[1].name.as_deref(), Some("n"));
         assert_eq!(s.requests[1].extension.as_deref(), Some("json"));

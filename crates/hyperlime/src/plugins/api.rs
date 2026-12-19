@@ -264,6 +264,7 @@ fn app(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
                 name: opt_str(p, "name"),
                 extension: opt_str(p, "extension"),
                 multi_select: bool_param(p, "multi_select", false),
+                allow_folders: bool_param(p, "allow_folders", false),
             };
             let paths = any_session(ws)?.plugin_pick(&req);
             Ok(json!(

@@ -13,6 +13,11 @@
 //!   chosen hunks of the index→`HEAD` diff to the index. Both patches are
 //!   applied forwards, so Git's search for the hunk's place starts at the
 //!   exact line.
+//! * A file that is not in the index (untracked) is staged line by line:
+//!   the carets' lines become the file's first index entry (`git
+//!   hash-object` + `git update-index --cacheinfo`). A staged file that is
+//!   not in `HEAD` is unstaged the same way; the entry is removed when no
+//!   line is left.
 //! * Patches carry up to three context lines, never more than the unchanged
 //!   run next to the hunk (so a context line is the same on both sides), and
 //!   hunks that would share context are joined. Lines without a final
@@ -370,6 +375,87 @@ fn apply_cached(git: &str, root: &Path, patch: &str) -> Result<(), String> {
     .map(|_| ())
 }
 
+/// The sorted, deduplicated 0-based lines the inclusive ranges cover (of at
+/// most `count` lines).
+fn covered_lines(lines: &[(usize, usize)], count: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    if count == 0 {
+        return out;
+    }
+    for &(a, b) in lines {
+        for l in a..=b.min(count - 1) {
+            out.push(l);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The mode the file has in the index (`100644`, `100755`, `120000`), or the
+/// work tree's default for a new entry.
+fn index_mode(git: &str, root: &Path, rel: &str, path: &Path) -> String {
+    if let Ok(out) = run_input(git, root, &["ls-files", "-s", "--", rel], None) {
+        if let Some(first) = String::from_utf8_lossy(&out).split_whitespace().next() {
+            if first.len() == 6 && first.bytes().all(|b| b.is_ascii_digit()) {
+                return first.to_owned();
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+        {
+            return "100755".to_owned();
+        }
+    }
+    "100644".to_owned()
+}
+
+/// Puts `text` in the index for `rel` as a new blob, keeping the entry's mode.
+fn write_index_blob(git: &str, root: &Path, rel: &str, path: &Path, text: &str) -> Result<(), String> {
+    let sha = run_input(git, root, &["hash-object", "-w", "--stdin"], Some(text.as_bytes()))?;
+    let sha = String::from_utf8_lossy(&sha).trim().to_owned();
+    let mode = index_mode(git, root, rel, path);
+    run_input(
+        git,
+        root,
+        &["update-index", "--add", "--cacheinfo", &mode, &sha, rel],
+        None,
+    )?;
+    Ok(())
+}
+
+/// Takes `rel` out of the index (the work tree is not touched).
+fn remove_from_index(git: &str, root: &Path, rel: &str) -> Result<(), String> {
+    run_input(git, root, &["update-index", "--force-remove", "--", rel], None)?;
+    Ok(())
+}
+
+/// Stages `lines` (inclusive 0-based ranges) of the buffer `text` of a file
+/// that is not in the index yet, as the file's first index entry.
+fn stage_new_file_lines(
+    git: &str,
+    root: &Path,
+    rel: &str,
+    path: &Path,
+    name: &str,
+    text: &str,
+    lines: &[(usize, usize)],
+) -> Result<String, String> {
+    let chosen = covered_lines(lines, split_lines(text).len());
+    if chosen.is_empty() {
+        return Err("Git: no lines at the caret".into());
+    }
+    let new_lines = split_lines(text);
+    let target: String = chosen.iter().map(|&i| new_lines[i]).collect();
+    write_index_blob(git, root, rel, path, &target)?;
+    Ok(format!("Git: staged {} in {name}", count(chosen.len())))
+}
+
 /// Stages the changes of `text` (the buffer of file `path`) against the
 /// index that lie on `lines` (inclusive 0-based line ranges: the carets).
 pub fn stage_hunks(
@@ -381,15 +467,13 @@ pub fn stage_hunks(
 ) -> Result<String, String> {
     let rel = super::rel_path(root, path)?;
     let name = file_name(path);
-    let Some(index) = blob(git, root, &format!(":{rel}"))? else {
-        return Err(format!(
-            "Git: {name} is not in the index; stage the whole file"
-        ));
+    let index = blob(git, root, &format!(":{rel}"))?;
+    let text = match &index {
+        Some(i) if i.contains("\r\n") => text.replace("\r\n", "\n").replace('\n', "\r\n"),
+        _ => text.to_owned(),
     };
-    let text = if index.contains("\r\n") {
-        text.replace("\r\n", "\n").replace('\n', "\r\n")
-    } else {
-        text.to_owned()
+    let Some(index) = index else {
+        return stage_new_file_lines(git, root, &rel, path, &name, &text, lines);
     };
     let hs = hunks(&index, &text);
     let count_new = split_lines(&text).len();
@@ -399,6 +483,36 @@ pub fn stage_hunks(
     }
     apply_cached(git, root, &hunk_patch(&rel, &index, &text, &hs, &chosen))?;
     Ok(format!("Git: staged {} in {name}", count(chosen.len())))
+}
+
+/// Removes `at` (inclusive index line ranges) from the index entry of a file
+/// that is not in `HEAD`; the entry goes away when no line is left.
+fn unstage_new_file_lines(
+    git: &str,
+    root: &Path,
+    rel: &str,
+    path: &Path,
+    name: &str,
+    index: &str,
+    at: &[(usize, usize)],
+) -> Result<String, String> {
+    let idx_lines = split_lines(index);
+    let remove = covered_lines(at, idx_lines.len());
+    if remove.is_empty() {
+        return Err("Git: no staged change at the caret".into());
+    }
+    let target: String = idx_lines
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !remove.contains(i))
+        .map(|(_, l)| *l)
+        .collect();
+    if target.is_empty() {
+        remove_from_index(git, root, rel)?;
+    } else {
+        write_index_blob(git, root, rel, path, &target)?;
+    }
+    Ok(format!("Git: unstaged {} in {name}", count(remove.len())))
 }
 
 /// Unstages the staged changes (index against `HEAD`) at `lines` of
@@ -415,13 +529,11 @@ pub fn unstage_hunks(
     let Some(index) = blob(git, root, &format!(":{rel}"))? else {
         return Err(format!("Git: {name} is not in the index"));
     };
-    let Some(head) = blob(git, root, &format!("HEAD:{rel}"))? else {
-        return Err(format!(
-            "Git: {name} is not in HEAD; unstage the whole file"
-        ));
-    };
     let to_index = hunks(&index.replace("\r\n", "\n"), &text.replace("\r\n", "\n"));
     let at: Vec<(usize, usize)> = lines.iter().map(|&r| map_to_old(&to_index, r)).collect();
+    let Some(head) = blob(git, root, &format!("HEAD:{rel}"))? else {
+        return unstage_new_file_lines(git, root, &rel, path, &name, &index, &at);
+    };
     let hs = hunks(&index, &head);
     let chosen = hunks_at(&hs, &at, false, split_lines(&index).len());
     if chosen.is_empty() {

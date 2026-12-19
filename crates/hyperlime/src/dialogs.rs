@@ -45,6 +45,8 @@ pub struct FileRequest {
     /// Added to the chosen name when it has no extension (save dialogs).
     pub extension: Option<String>,
     pub multi_select: bool,
+    /// Open dialogs may also choose folders (`open_dialog(allow_folders=True)`).
+    pub allow_folders: bool,
 }
 
 pub trait Dialogs {
@@ -128,6 +130,7 @@ impl Dialogs for Native {
             d = d.set_directory(dir);
         }
         match request.kind {
+            FileKind::Open if request.allow_folders => pick_files_and_folders(request),
             FileKind::Open if request.multi_select => d.pick_files().unwrap_or_default(),
             FileKind::Open => d.pick_file().into_iter().collect(),
             FileKind::Folder if request.multi_select => d.pick_folders().unwrap_or_default(),
@@ -143,6 +146,94 @@ impl Dialogs for Native {
             }
         }
     }
+}
+
+/// Picks files *and* folders in one dialog (`open_dialog(allow_folders=True)`).
+/// `rfd` cannot do that, so on macOS the chooser is an `NSOpenPanel` with both
+/// `canChooseFiles` and `canChooseDirectories` set, driven through `osascript`;
+/// elsewhere the stock file picker is used and folders cannot be chosen.
+fn pick_files_and_folders(request: &FileRequest) -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(paths) = pick_files_and_folders_macos(request) {
+            return paths;
+        }
+    }
+    let mut d = rfd::FileDialog::new();
+    if let Some(dir) = &request.directory {
+        d = d.set_directory(dir);
+    }
+    if request.multi_select {
+        d.pick_files().unwrap_or_default()
+    } else {
+        d.pick_file().into_iter().collect()
+    }
+}
+
+/// The `NSOpenPanel` script: `argv` is `[multi_select, directory, ext…]`.
+#[cfg(target_os = "macos")]
+const MIXED_PANEL_SCRIPT: &str = "\
+use framework \"Foundation\"
+on run argv
+\tset panel to current application's NSOpenPanel's openPanel()
+\tpanel's setCanChooseFiles:true
+\tpanel's setCanChooseDirectories:true
+\tpanel's setAllowsMultipleSelection:(item 1 of argv is \"1\")
+\tif item 2 of argv is not \"\" then panel's setDirectoryURL:(current application's NSURL's fileURLWithPath:(item 2 of argv))
+\tif (count of argv) > 2 then panel's setAllowedFileTypes:(current application's NSArray's arrayWithArray:(items 3 thru -1 of argv))
+\tif panel's runModal() is current application's NSOKButton then
+\t\tset out to \"\"
+\t\trepeat with u in panel's URLs()
+\t\t\tset out to out & (POSIX path of u) & linefeed
+\t\tend repeat
+\t\treturn out
+\tend if
+\treturn \"\"
+end run";
+
+/// The arguments of [`MIXED_PANEL_SCRIPT`]: `[multi_select, directory, ext…]`.
+#[cfg(any(target_os = "macos", test))]
+fn mixed_panel_args(request: &FileRequest) -> Vec<String> {
+    let mut args = vec![
+        (request.multi_select as u8).to_string(),
+        request
+            .directory
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    ];
+    for (_, exts) in &request.filters {
+        args.extend(exts.iter().map(|e| e.trim_start_matches('.').to_owned()));
+    }
+    args
+}
+
+/// Turns the script's output (one POSIX path per line) into paths.
+#[cfg(any(target_os = "macos", test))]
+fn parse_mixed_panel_output(out: &str) -> Vec<PathBuf> {
+    out.lines()
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// Runs the mixed panel; `None` when `osascript` could not run at all, so the
+/// caller can fall back to the plain file picker.
+#[cfg(target_os = "macos")]
+fn pick_files_and_folders_macos(request: &FileRequest) -> Option<Vec<PathBuf>> {
+    use std::process::Command;
+    let out = Command::new("osascript")
+        .arg("-e")
+        .arg(MIXED_PANEL_SCRIPT)
+        .args(mixed_panel_args(request))
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_mixed_panel_output(
+        &String::from_utf8_lossy(&out.stdout),
+    ))
 }
 
 /// Maps the button `rfd` reports to an [`Answer`]. Custom buttons come back
@@ -221,8 +312,45 @@ pub mod tests {
             name: None,
             extension: None,
             multi_select: false,
+            allow_folders: false,
         };
         assert!(d.pick(&r).is_empty());
+    }
+
+    #[test]
+    fn mixed_panel_args_carry_the_request() {
+        let r = FileRequest {
+            kind: FileKind::Open,
+            filters: vec![("Text".into(), vec![".txt".into(), "md".into()])],
+            directory: Some("/a b".into()),
+            name: None,
+            extension: None,
+            multi_select: true,
+            allow_folders: true,
+        };
+        assert_eq!(
+            mixed_panel_args(&r),
+            vec!["1".to_string(), "/a b".to_string(), "txt".into(), "md".into()]
+        );
+        let r = FileRequest {
+            allow_folders: true,
+            multi_select: false,
+            directory: None,
+            filters: vec![],
+            name: None,
+            extension: None,
+            kind: FileKind::Open,
+        };
+        assert_eq!(mixed_panel_args(&r), vec!["0".to_string(), String::new()]);
+    }
+
+    #[test]
+    fn mixed_panel_output_is_one_path_per_line() {
+        assert_eq!(
+            parse_mixed_panel_output("/a/x.txt\n/a/y\n"),
+            vec![PathBuf::from("/a/x.txt"), PathBuf::from("/a/y")]
+        );
+        assert!(parse_mixed_panel_output("").is_empty());
     }
 
     #[test]
