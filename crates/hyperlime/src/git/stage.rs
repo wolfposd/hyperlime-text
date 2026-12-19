@@ -395,12 +395,12 @@ fn covered_lines(lines: &[(usize, usize)], count: usize) -> Vec<usize> {
 /// The mode the file has in the index (`100644`, `100755`, `120000`), or the
 /// work tree's default for a new entry.
 fn index_mode(git: &str, root: &Path, rel: &str, path: &Path) -> String {
-    if let Ok(out) = run_input(git, root, &["ls-files", "-s", "--", rel], None) {
-        if let Some(first) = String::from_utf8_lossy(&out).split_whitespace().next() {
-            if first.len() == 6 && first.bytes().all(|b| b.is_ascii_digit()) {
-                return first.to_owned();
-            }
-        }
+    if let Ok(out) = run_input(git, root, &["ls-files", "-s", "--", rel], None)
+        && let Some(first) = String::from_utf8_lossy(&out).split_whitespace().next()
+        && first.len() == 6
+        && first.bytes().all(|b| b.is_ascii_digit())
+    {
+        return first.to_owned();
     }
     #[cfg(unix)]
     {
@@ -416,8 +416,19 @@ fn index_mode(git: &str, root: &Path, rel: &str, path: &Path) -> String {
 }
 
 /// Puts `text` in the index for `rel` as a new blob, keeping the entry's mode.
-fn write_index_blob(git: &str, root: &Path, rel: &str, path: &Path, text: &str) -> Result<(), String> {
-    let sha = run_input(git, root, &["hash-object", "-w", "--stdin"], Some(text.as_bytes()))?;
+fn write_index_blob(
+    git: &str,
+    root: &Path,
+    rel: &str,
+    path: &Path,
+    text: &str,
+) -> Result<(), String> {
+    let sha = run_input(
+        git,
+        root,
+        &["hash-object", "-w", "--stdin"],
+        Some(text.as_bytes()),
+    )?;
     let sha = String::from_utf8_lossy(&sha).trim().to_owned();
     let mode = index_mode(git, root, rel, path);
     run_input(
@@ -431,7 +442,12 @@ fn write_index_blob(git: &str, root: &Path, rel: &str, path: &Path, text: &str) 
 
 /// Takes `rel` out of the index (the work tree is not touched).
 fn remove_from_index(git: &str, root: &Path, rel: &str) -> Result<(), String> {
-    run_input(git, root, &["update-index", "--force-remove", "--", rel], None)?;
+    run_input(
+        git,
+        root,
+        &["update-index", "--force-remove", "--", rel],
+        None,
+    )?;
     Ok(())
 }
 
