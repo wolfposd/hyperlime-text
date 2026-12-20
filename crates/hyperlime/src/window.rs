@@ -26,9 +26,20 @@ pub struct Group {
     /// Tabs selected together with `active` (Sublime 4 multi-select:
     /// primary+click on a tab). Selecting a tab the plain way clears it.
     pub also: Vec<DocId>,
+    /// The tab that was selected before `active` (still open or not); the one
+    /// a tab that leaves for another group hands the selection back to.
+    pub previous: Option<DocId>,
 }
 
 impl Group {
+    /// Selects `id`, remembering the tab it takes over from.
+    fn select(&mut self, id: DocId) {
+        if self.active != Some(id) {
+            self.previous = self.active;
+        }
+        self.active = Some(id);
+    }
+
     /// The selected tabs, in tab order: the active one plus [`also`]
     /// (entries no longer in the group are ignored).
     ///
@@ -391,7 +402,7 @@ impl Window {
             .map_or(self.group().sheets.len(), |i| i + 1);
         let g = self.group_mut();
         g.sheets.insert(at, id);
-        g.active = Some(id);
+        g.select(id);
         if transient {
             self.transient = Some(id);
         }
@@ -410,7 +421,7 @@ impl Window {
                 let g = self.group_mut();
                 let at = at.min(g.sheets.len());
                 g.sheets.insert(at, id);
-                g.active = Some(id);
+                g.select(id);
             }
         }
     }
@@ -439,7 +450,7 @@ impl Window {
             return false;
         };
         self.active_group = gi;
-        self.groups[gi].active = Some(id);
+        self.groups[gi].select(id);
         self.groups[gi].also.clear();
         true
     }
@@ -642,11 +653,14 @@ impl Window {
             let i = g.sheets.iter().position(|&s| s == id).unwrap_or(0);
             g.sheets.remove(i);
             if g.active == Some(id) {
+                // The tab selected before it (a new tab that is moved away
+                // at once, as a preview pane is, leaves the view as it was).
                 g.active = g
-                    .sheets
-                    .get(i)
-                    .or_else(|| i.checked_sub(1).and_then(|j| g.sheets.get(j)))
-                    .copied();
+                    .previous
+                    .filter(|p| g.sheets.contains(p))
+                    .or_else(|| g.sheets.get(i).copied())
+                    .or_else(|| i.checked_sub(1).and_then(|j| g.sheets.get(j)).copied());
+                g.previous = None;
             }
             let to = &mut self.groups[index];
             let at = at.map_or_else(
@@ -659,7 +673,7 @@ impl Window {
             );
             to.sheets.insert(at, id);
         }
-        self.groups[index].active = Some(id);
+        self.groups[index].select(id);
         self.active_group = index;
         true
     }
@@ -681,6 +695,31 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tab_moved_away_hands_the_selection_back_to_the_previous_one() {
+        let mut w = Window::new();
+        let (a, b, c) = (w.alloc_id(), w.alloc_id(), w.alloc_id());
+        for id in [a, b, c] {
+            w.add_sheet(id, false);
+        }
+        w.set_layout(two_cols());
+        assert!(w.focus(b));
+        // A new tab opens right of `b` and is moved to the other group (what
+        // opening a preview pane does): `b` stays the selected tab, not `c`.
+        let d = w.alloc_id();
+        w.add_sheet(d, false);
+        assert_eq!(w.sheets(), [a, b, d, c]);
+        assert!(w.move_sheet_to_group(d, 1, Some(0)));
+        assert_eq!(w.groups[0].active, Some(b));
+        assert_eq!(w.groups[1].active, Some(d));
+        // Without a previous tab, the neighbour is selected as before.
+        let e = w.alloc_id();
+        w.groups[1].sheets.push(e);
+        w.groups[1].previous = None;
+        assert!(w.move_sheet_to_group(d, 0, None));
+        assert_eq!(w.groups[1].active, Some(e));
+    }
 
     #[test]
     fn add_focus_close_neighbours() {
