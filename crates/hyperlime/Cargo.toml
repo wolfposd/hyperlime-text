@@ -58,6 +58,11 @@ tar = { version = "0.4", default-features = false }
 # Native menu bar (macOS only; see src/menus.rs). Default features pull in GTK
 # on Linux, which we do not use.
 muda = { version = "0.17", default-features = false }
+# The files-and-folders chooser (src/dialogs.rs): an NSOpenPanel with both on.
+# Same versions as `rfd` uses, so nothing new is built.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "NSResponder", "NSApplication"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
