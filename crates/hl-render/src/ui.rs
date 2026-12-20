@@ -93,6 +93,16 @@ use hl_ui::{DisplayList, DrawCmd, Image, Insets, NodeId, Rect, Size, TextMeasure
 use crate::ui_images::{ImageInstance, UiImagePipeline};
 use crate::ui_rects::{UiRectInstance, UiRectPipeline};
 
+/// Fonts `family: "monospace"` resolves to (the editor's own list first), for
+/// HTML in a phantom or a popup, where the family is only a generic name.
+const PREFERRED_MONO: &[&str] = &[
+    "SF Mono",
+    "Menlo",
+    "Consolas",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+];
+
 /// Fonts preferred (in order) for UI text when a style names no family.
 const PREFERRED_UI: &[&str] = &[
     "SF Pro Text",
@@ -166,6 +176,7 @@ pub struct UiRenderer {
     images: UiImagePipeline,
     srgb: bool,
     default_family: Option<String>,
+    mono_family: Option<String>,
     shaped: HashMap<u64, Shaped>,
     generation: u64,
     ops: Vec<Op>,
@@ -197,6 +208,14 @@ impl UiRenderer {
                 .find(|(name, _)| name == want)
                 .map(|(name, _)| name.clone())
         });
+        let mono_family = PREFERRED_MONO.iter().find_map(|want| {
+            font_system
+                .db()
+                .faces()
+                .flat_map(|f| f.families.iter())
+                .find(|(name, _)| name == want)
+                .map(|(name, _)| name.clone())
+        });
         let srgb = format.is_srgb();
         let cache = Cache::new(device);
         let viewport = Viewport::new(device, &cache);
@@ -216,6 +235,7 @@ impl UiRenderer {
             images: UiImagePipeline::new(device, format),
             srgb,
             default_family,
+            mono_family,
             shaped: HashMap::new(),
             generation: 0,
             ops: Vec::new(),
@@ -625,9 +645,18 @@ impl UiRenderer {
         let height = (size * LINE_HEIGHT).round().max(1.0);
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, height));
         buffer.set_wrap(Wrap::None);
-        let family_name = style.family.clone().or_else(|| self.default_family.clone());
+        let generic_mono = style
+            .family
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case("monospace"));
+        let family_name = if generic_mono {
+            self.mono_family.clone()
+        } else {
+            style.family.clone().or_else(|| self.default_family.clone())
+        };
         let mut attrs = Attrs::new().family(match &family_name {
             Some(n) => Family::Name(n),
+            None if generic_mono => Family::Monospace,
             None => Family::SansSerif,
         });
         if style.bold {
