@@ -66,6 +66,10 @@ fn args_equal(a: &Value, b: &Value) -> bool {
     (empty(a) && empty(b)) || a == b
 }
 
+/// The `Hyperlime` package's keymap that loads after every other package
+/// and before `User` (see [`Keymap::load`]).
+pub const LATE_KEYMAP: &str = "Default (late).sublime-keymap";
+
 impl Keymap {
     /// An empty keymap for `platform` (which resolves `primary`).
     pub fn new(platform: Platform) -> Keymap {
@@ -107,6 +111,11 @@ impl Keymap {
     /// `Default (<Platform>).sublime-keymap` at the package root. Later
     /// bindings win. Files that fail to load are reported in
     /// [`Keymap::errors`].
+    ///
+    /// One more file sits between the other packages and `User`:
+    /// [`LATE_KEYMAP`] of the `Hyperlime` package, for the few keys the
+    /// editor owns whatever a package binds them to (the zoom keys), which a
+    /// user keymap can still override.
     pub fn load(set: &PackageSet, platform: Platform) -> Keymap {
         let existing: HashSet<String> =
             set.find_resources("*.sublime-keymap").into_iter().collect();
@@ -115,21 +124,31 @@ impl Keymap {
             "Default.sublime-keymap".to_owned(),
             format!("Default ({}).sublime-keymap", platform.name()),
         ];
-        for pkg in set.package_names() {
-            for name in &names {
-                let res = format!("Packages/{pkg}/{name}");
-                if !existing.contains(&res) {
-                    continue;
-                }
-                let loaded = set.load_resource(&res).map_err(|e| KeymapError {
-                    source: res.clone(),
-                    entry: None,
-                    message: e.to_string(),
-                });
-                if let Err(e) = loaded.and_then(|text| km.extend_from_str(&text, &res)) {
-                    km.errors.push(e);
-                }
+        let mut late_done = false;
+        let load = |km: &mut Keymap, res: String| {
+            if !existing.contains(&res) {
+                return;
             }
+            let loaded = set.load_resource(&res).map_err(|e| KeymapError {
+                source: res.clone(),
+                entry: None,
+                message: e.to_string(),
+            });
+            if let Err(e) = loaded.and_then(|text| km.extend_from_str(&text, &res)) {
+                km.errors.push(e);
+            }
+        };
+        for pkg in set.package_names() {
+            if pkg == "User" && !late_done {
+                late_done = true;
+                load(&mut km, format!("Packages/Hyperlime/{LATE_KEYMAP}"));
+            }
+            for name in &names {
+                load(&mut km, format!("Packages/{pkg}/{name}"));
+            }
+        }
+        if !late_done {
+            load(&mut km, format!("Packages/Hyperlime/{LATE_KEYMAP}"));
         }
         km
     }
@@ -420,6 +439,45 @@ mod tests {
         let kw = Keymap::load(&set, Platform::Windows);
         assert!(kw.bindings().iter().any(|b| b.command == "save_windows"));
         assert!(!kw.bindings().iter().any(|b| b.command == "save_linux"));
+    }
+
+    #[test]
+    fn the_late_keymap_beats_packages_and_yields_to_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let write = |pkg: &str, name: &str, body: &str| {
+            let d = p.join(pkg);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join(name), body).unwrap();
+        };
+        write(
+            "Zed",
+            "Default.sublime-keymap",
+            r#"[{"keys":["ctrl+="],"command":"zed_zoom"},{"keys":["ctrl+9"],"command":"zed_nine"}]"#,
+        );
+        write(
+            "Hyperlime",
+            LATE_KEYMAP,
+            r#"[{"keys":["ctrl+="],"command":"zoom"},{"keys":["ctrl+8"],"command":"eight"}]"#,
+        );
+        write(
+            "User",
+            "Default.sublime-keymap",
+            r#"[{"keys":["ctrl+8"],"command":"user_eight"}]"#,
+        );
+        let set = PackageSet::scan(&PackageRoots {
+            packages: Some(p.to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        let k = Keymap::load(&set, L);
+        let run = |key: &str| match Matcher::new().feed(&k, kp(key), &NoContext) {
+            crate::Match::Command { command, .. } => command,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(run("ctrl+="), "zoom", "after the package that binds it");
+        assert_eq!(run("ctrl+9"), "zed_nine", "other package keys stay");
+        assert_eq!(run("ctrl+8"), "user_eight", "User wins over it");
     }
 
     #[test]

@@ -102,6 +102,10 @@ pub fn register(set: &mut PackageSet) {
                 include_bytes!("../assets/Hyperlime/Default.sublime-keymap"),
             ),
             (
+                "Default (late).sublime-keymap",
+                include_bytes!("../assets/Hyperlime/Default (late).sublime-keymap"),
+            ),
+            (
                 "Default (Linux).sublime-keymap",
                 include_bytes!("../assets/Hyperlime/Default (Linux).sublime-keymap"),
             ),

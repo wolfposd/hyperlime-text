@@ -1,0 +1,12 @@
+// Keys the editor owns even when a package binds them: zoom. MarkdownGlance
+// binds Cmd+= / Cmd+- / Cmd+0 to its own preview zoom, which would leave the
+// editor behind; the HTML boxes follow the editor's zoom by themselves.
+// Loaded after every other package and before the User keymap, which can
+// still override these.
+[
+	{ "keys": ["primary+="], "command": "increase_font_size" },
+	{ "keys": ["primary+plus"], "command": "increase_font_size" },
+	{ "keys": ["primary+shift+="], "command": "increase_font_size" },
+	{ "keys": ["primary+-"], "command": "decrease_font_size" },
+	{ "keys": ["primary+0"], "command": "reset_font_size" }
+]
