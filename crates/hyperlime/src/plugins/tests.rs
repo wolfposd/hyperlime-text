@@ -767,6 +767,49 @@ fn panel_read_only_and_assign_syntax_via_api() {
     );
 }
 
+/// `view.settings().get("syntax")` is the syntax's resource path, as in
+/// Sublime (Pretty JSON and many others read it); setting it assigns it.
+#[test]
+fn the_syntax_view_setting_is_the_syntax_path() {
+    let mut f = fx("hello\n");
+    let k = f.key();
+    let id = f
+        .ok("window.active_view", json!({"window_id": k}))
+        .as_u64()
+        .unwrap();
+    let t = json!({"view": id});
+    f.ok(
+        "view.assign_syntax",
+        json!({"view_id": id, "syntax": "Packages/Rust/Rust.sublime-syntax"}),
+    );
+    let get = |f: &mut Fx, m: &str| f.ok(m, json!({"target": t, "key": "syntax"}));
+    assert_eq!(
+        get(&mut f, "settings.get"),
+        json!("Packages/Rust/Rust.sublime-syntax")
+    );
+    assert_eq!(get(&mut f, "settings.has"), json!(true));
+    let dict = f.ok("settings.to_dict", json!({"target": t}));
+    assert_eq!(dict["syntax"], json!("Packages/Rust/Rust.sublime-syntax"));
+    // Setting it switches the syntax; erasing it changes nothing.
+    f.ok(
+        "settings.set",
+        json!({"target": t, "key": "syntax", "value": "Packages/Python/Python.sublime-syntax"}),
+    );
+    assert_eq!(
+        f.ok("view.syntax", json!({"view_id": id}))["name"],
+        json!("Python")
+    );
+    f.ok("settings.erase", json!({"target": t, "key": "syntax"}));
+    assert_eq!(
+        f.ok("view.syntax", json!({"view_id": id}))["name"],
+        json!("Python")
+    );
+    assert_eq!(
+        get(&mut f, "settings.get"),
+        json!("Packages/Python/Python.sublime-syntax")
+    );
+}
+
 /// Sends a key press to the window's shell, as the window system would.
 fn press(f: &mut Fx, k: &str) {
     let p = hl_keymap::KeyPress::parse(k, f.ws.shells[0].session.platform()).unwrap();

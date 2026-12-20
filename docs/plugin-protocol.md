@@ -235,6 +235,8 @@ Every method answers a JSON value. `view.*` take `view_id`, `window.*` take
 | `settings.set` | `target`, `key`, `value` | `null` |
 | `settings.erase` | `target`, `key` | `null` |
 | `settings.to_dict` | `target` | object |
+
+On a view target the `syntax` key is the view's syntax path (`Packages/Rust/Rust.sublime-syntax`), served from the document; `settings.set` of it assigns the syntax like `view.assign_syntax`, and `settings.erase` of it does nothing.
 | `settings.save` | `file` | `null` (writes the user layer of that file) |
 
 **Independent requests.** A host request that is not part of answering an

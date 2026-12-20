@@ -367,11 +367,22 @@ fn app(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
     }
 }
 
+/// A syntax's resource path. Plain Text has none of its own; Sublime's is
+/// `Packages/Text/Plain text.tmLanguage`, which plugins compare against and
+/// take the base name of.
+fn syntax_path(sx: &hl_syntax::Syntaxes, id: hl_syntax::SyntaxId) -> String {
+    let path = sx.path(id);
+    if path.is_empty() && sx.scope(id) == "text.plain" {
+        return "Packages/Text/Plain text.tmLanguage".into();
+    }
+    path
+}
+
 /// One syntax of the registry as the `sublime.Syntax` dict (`path`, `name`,
 /// `scope`, `hidden`).
 fn syntax_json(sx: &hl_syntax::Syntaxes, id: hl_syntax::SyntaxId) -> Value {
     json!({
-        "path": sx.path(id),
+        "path": syntax_path(sx, id),
         "name": sx.name(id),
         "scope": sx.scope(id),
         "hidden": sx.hidden(id),
@@ -379,6 +390,37 @@ fn syntax_json(sx: &hl_syntax::Syntaxes, id: hl_syntax::SyntaxId) -> Value {
 }
 
 // ---- settings -----------------------------------------------------------------------
+
+/// The `syntax` view setting: the resource path of the view's syntax (what
+/// Sublime keeps there). Hyperlime holds the syntax on the document, so the
+/// key is served from it rather than stored in the settings layers.
+fn syntax_setting(doc: &Document) -> Option<String> {
+    Some(syntax_path(&doc.syntaxes, doc.syntax)).filter(|p| !p.is_empty())
+}
+
+/// Answers `settings.get/has/to_dict` on a view for the `syntax` key.
+fn with_syntax_setting(
+    doc: &Document,
+    m: &str,
+    key: Option<&str>,
+    map: Map<String, Value>,
+) -> Value {
+    let path = syntax_setting(doc);
+    match (m, key) {
+        ("settings.get", Some("syntax")) => path.map_or(Value::Null, Value::String),
+        ("settings.has", Some("syntax")) => json!(path.is_some()),
+        ("settings.to_dict", _) => {
+            let mut map = map;
+            if let Some(p) = path {
+                map.insert("syntax".into(), Value::String(p));
+            }
+            Value::Object(map)
+        }
+        ("settings.get", Some(k)) => map.get(k).cloned().unwrap_or(Value::Null),
+        ("settings.has", Some(k)) => json!(map.contains_key(k)),
+        _ => Value::Null,
+    }
+}
 
 /// One settings object the API can read and write.
 enum Target {
@@ -499,6 +541,30 @@ fn settings(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R 
             "settings.to_dict" => Ok(Value::Object(map.clone())),
             _ => Err(format!("not implemented: {m}")),
         };
+    }
+    if let Some(id) = p["target"].get("view").and_then(Value::as_u64) {
+        let key = p.get("key").and_then(Value::as_str);
+        match (m, key) {
+            ("settings.get" | "settings.has", Some("syntax")) => {
+                return Ok(with_syntax_setting(doc_ref(ws, id)?, m, key, Map::new()));
+            }
+            ("settings.to_dict", _) => {
+                let map = target(ws, st, p)?.to_map();
+                return Ok(with_syntax_setting(doc_ref(ws, id)?, m, None, map));
+            }
+            // Setting it assigns the syntax, like `View.assign_syntax`.
+            ("settings.set", Some("syntax")) => {
+                let (k, _) = split_view_id(id);
+                let what = p.get("value").and_then(Value::as_str).unwrap_or_default();
+                if let Some(syntax) = ses_of(ws, k)?.resolve_syntax(what) {
+                    doc_ref(ws, id)?.set_syntax_id(syntax);
+                    st.touched.insert(k);
+                }
+                return Ok(Value::Null);
+            }
+            ("settings.erase", Some("syntax")) => return Ok(Value::Null),
+            _ => {}
+        }
     }
     let t = target(ws, st, p)?;
     match m {
@@ -2027,8 +2093,14 @@ fn settings_write(
         Ok(Value::Null)
     } else if t.get("view").and_then(Value::as_u64) == Some(id) {
         let v = ses.doc.settings().cloned().ok_or("view has no settings")?;
-        match m {
-            "settings.set" => v.set(k, value),
+        match (m, k) {
+            ("settings.set", "syntax") => {
+                if let Some(syntax) = value.as_str().and_then(|w| ses.resolve_syntax(w)) {
+                    ses.doc.set_syntax_id(syntax);
+                }
+            }
+            (_, "syntax") => {}
+            ("settings.set", _) => v.set(k, value),
             _ => v.erase(k),
         }
         touched = true;
@@ -2057,10 +2129,15 @@ pub fn serve_doc(doc: &Document, id: u64, m: &str, p: Value) -> R {
                 return Err(format!("{m}: only the queried view is available here"));
             }
             let st = doc.settings().ok_or("view has no settings")?;
+            if m == "settings.to_dict" {
+                return Ok(with_syntax_setting(doc, m, None, st.to_map()));
+            }
+            if s(&p, "key")? == "syntax" {
+                return Ok(with_syntax_setting(doc, m, Some("syntax"), Map::new()));
+            }
             Ok(match m {
                 "settings.get" => st.get(s(&p, "key")?).unwrap_or(Value::Null),
-                "settings.has" => json!(st.has(s(&p, "key")?)),
-                _ => Value::Object(st.to_map()),
+                _ => json!(st.has(s(&p, "key")?)),
             })
         }
         "view.is_valid" if same_view(&p) => Ok(json!(true)),
