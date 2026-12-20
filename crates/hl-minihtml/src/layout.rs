@@ -211,18 +211,49 @@ fn extras_w(node: &SNode) -> f32 {
 fn children_intrinsic(children: &[SChild], style: &Style, m: &mut dyn TextMeasure) -> f32 {
     let mut block_max = 0.0f32;
     let mut inline_sum = 0.0f32;
+    // Whether the inline run has content yet, and whether whitespace
+    // follows it: a space between two pieces of content takes room, one at
+    // the run's ends does not (layout drops it there).
+    let mut started = false;
+    let mut pending = false;
+    let space = |st: &Style, m: &mut dyn TextMeasure| m.measure(" ", &text_style(st)).w;
     for c in children {
         match c {
-            SChild::Text(t) => inline_sum += text_intrinsic(t, style, m),
+            SChild::Text(t) if style.pre => {
+                inline_sum += text_intrinsic(t, style, m);
+                started = true;
+            }
+            SChild::Text(t) => {
+                let w = text_intrinsic(t, style, m);
+                let lead = t.chars().next().is_some_and(is_html_ws);
+                let trail = t.chars().next_back().is_some_and(is_html_ws);
+                if w == 0.0 {
+                    pending |= started && !t.is_empty();
+                    continue;
+                }
+                if started && (lead || pending) {
+                    inline_sum += space(style, m);
+                }
+                inline_sum += w;
+                started = true;
+                pending = trail;
+            }
             SChild::Node(b) => match b.style.display {
                 Display::None => {}
                 Display::Block => {
                     block_max = block_max.max(inline_sum);
                     inline_sum = 0.0;
+                    started = false;
+                    pending = false;
                     block_max = block_max.max(intrinsic(b, m));
                 }
                 Display::Inline | Display::InlineBlock => {
+                    if started && pending {
+                        inline_sum += space(style, m);
+                    }
                     inline_sum += intrinsic(b, m);
+                    started = true;
+                    pending = false;
                 }
             },
         }
@@ -441,6 +472,9 @@ enum InlineItem<'a> {
         style: &'a Style,
         href: Option<&'a str>,
     },
+    /// Collapsible whitespace at the end of a text run: the next word, in
+    /// whichever element it sits, takes a space before it (`A <b>word</b>`).
+    Space,
     /// A hard line break (`<br>`, or `\n` in `pre`).
     Newline,
     /// An inline-block box (with the link it sits in, if any).
@@ -515,6 +549,11 @@ fn collect_text<'a>(
             }),
             Tok::Newline => out.push(InlineItem::Newline),
         }
+    }
+    // The space after the last word (or a text of nothing else) belongs to
+    // whatever comes next.
+    if !style.pre && text.chars().next_back().is_some_and(is_html_ws) {
+        out.push(InlineItem::Space);
     }
 }
 
@@ -662,9 +701,12 @@ fn flush_inline(
     let mut line_has = false;
     let right = x + cw;
 
+    let mut pending_space = false;
     for item in items.drain(..) {
         match item {
+            InlineItem::Space => pending_space = true,
             InlineItem::Newline => {
+                pending_space = false;
                 flush_line(
                     &mut placed,
                     &mut line_y,
@@ -744,6 +786,7 @@ fn flush_inline(
                 let ts = text_style(style);
                 let size = m.measure(&text, &ts);
                 let mut space_w = 0.0;
+                let space_before = space_before || std::mem::take(&mut pending_space);
                 if space_before && line_has {
                     space_w = m.measure(" ", &ts).w;
                 }
@@ -865,6 +908,34 @@ mod tests {
             }
             c => panic!("{c:?}"),
         }
+    }
+
+    /// The x origin of each drawn word.
+    fn word_xs(l: &Layout) -> Vec<(String, f32)> {
+        l.cmds
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Text { origin, text, .. } => Some((text.clone(), origin.x)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_space_before_and_after_an_inline_element_stays() {
+        // MonoMeasure: 8.4 per char, so "A" + space puts "bc" at 16.8, and
+        // after "bc" (2 chars) a space puts "d" at 16.8 + 16.8 + 8.4.
+        let l = render_str("<p>A <b>bc</b> d</p>", 320.0);
+        let w = word_xs(&l);
+        assert_eq!(texts(&l), ["A", "bc", "d"]);
+        assert!((w[1].1 - 16.8).abs() < 0.01, "{w:?}");
+        assert!((w[2].1 - 42.0).abs() < 0.01, "{w:?}");
+        // Whitespace alone between two elements counts too, and none at all
+        // glues them.
+        let l = render_str("<p><b>a</b> <i>b</i><u>c</u></p>", 320.0);
+        let w = word_xs(&l);
+        assert!((w[1].1 - 16.8).abs() < 0.01, "{w:?}");
+        assert!((w[2].1 - 25.2).abs() < 0.01, "{w:?}");
     }
 
     #[test]
