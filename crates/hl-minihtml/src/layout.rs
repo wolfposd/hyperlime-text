@@ -75,7 +75,7 @@ pub fn render(src: &str, opts: &RenderOpts, m: &mut dyn TextMeasure) -> Layout {
     let dom = html::parse(src);
     let mut rules: Vec<Rule> = Vec::new();
     collect_style_rules(&dom, &mut rules);
-    let mut root = build_tree(&dom, &rules, &opts.variables, opts.font_size);
+    let mut root = build_tree(&dom, &rules, &opts.variables, opts.font_size, opts.scale);
     size_images(&mut root, opts);
     let avail = intrinsic(&root, m).clamp(0.0, opts.max_width);
     let mut cmds = Vec::new();
@@ -908,6 +908,33 @@ mod tests {
             }
             c => panic!("{c:?}"),
         }
+    }
+
+    /// The px size of each drawn word.
+    fn word_sizes(l: &Layout) -> Vec<f32> {
+        l.cmds
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Text { style, .. } => Some(style.size_px),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_html_font_size_in_px_follows_the_scale_and_sets_rem() {
+        // `html { font-size: 16px }` is 16 DIPs: 32 device px at scale 2,
+        // and `1rem` / `1.5rem` below it follow that, not the host's font.
+        let opts = RenderOpts {
+            scale: 2.0,
+            ..RenderOpts::default()
+        };
+        let l = render(
+            "<style>html { font-size: 16px } h1 { font-size: 1.5rem }</style><p>a</p><h1>b</h1>",
+            &opts,
+            &mut MonoMeasure,
+        );
+        assert_eq!(word_sizes(&l), [32.0, 48.0]);
     }
 
     /// The x origin of each drawn word.

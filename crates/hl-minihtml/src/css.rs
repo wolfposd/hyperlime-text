@@ -568,6 +568,10 @@ pub struct ApplyCtx<'a> {
     pub parent_font: f32,
     /// The root font size (rem).
     pub root_font: f32,
+    /// Device pixels per DIP. An absolute `font-size` (`16px`) is in DIPs,
+    /// like Sublime's, so it is multiplied by this; `em` and `rem` sizes
+    /// already derive from device-px font sizes.
+    pub scale: f32,
     /// Containing block width (for % of width/max-width).
     pub contain_w: Option<f32>,
     /// The variable scope.
@@ -671,6 +675,11 @@ pub fn apply(style: &mut Style, name: &str, value: &str, cx: &ApplyCtx) {
         }
         "font-size" => {
             if let Some(f) = length(v, cx.parent_font, cx.root_font, Some(cx.parent_font)) {
+                let f = if is_absolute_length(v) {
+                    f * cx.scale
+                } else {
+                    f
+                };
                 style.font_size = f.max(1.0);
             }
         }
@@ -954,6 +963,7 @@ pub fn build_tree(
     rules: &[Rule],
     vars0: &HashMap<String, String>,
     root_font: f32,
+    scale: f32,
 ) -> SNode {
     let mut vars = builtin_vars();
     vars.extend(vars0.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -997,6 +1007,7 @@ pub fn build_tree(
         &vars,
         rules,
         root_font,
+        scale,
         None,
         0,
         None,
@@ -1020,6 +1031,7 @@ fn compute_with_ancestors(
     parent_vars: &HashMap<String, String>,
     rules: &[Rule],
     root_font: f32,
+    scale: f32,
     contain_w: Option<f32>,
     list_depth: usize,
     marker: Option<String>,
@@ -1061,6 +1073,7 @@ fn compute_with_ancestors(
     let cx = ApplyCtx {
         parent_font: parent.font_size,
         root_font,
+        scale,
         contain_w,
         vars: &vars,
     };
@@ -1075,6 +1088,13 @@ fn compute_with_ancestors(
         }
     }
 
+    // `rem` is the root element's font size, so a stylesheet's
+    // `html { font-size: .. }` rescales it for everything below.
+    let root_font = if ancestors.is_empty() {
+        style.font_size
+    } else {
+        root_font
+    };
     let mut children = Vec::new();
     let mut li_index = 0usize;
     let ordered = el.tag == "ol";
@@ -1108,6 +1128,7 @@ fn compute_with_ancestors(
                     &vars,
                     rules,
                     root_font,
+                    scale,
                     contain_w,
                     child_depth,
                     child_marker,
@@ -1266,7 +1287,7 @@ mod tests {
         let css = "p { color: #111111 } .warn { color: #222222 } #main { color: #333333 } p.warn { color: #444444 }";
         let rules = parse_rules(css);
         let dom = html::parse("<p class=\"warn\" id=\"main\">x</p>");
-        let tree = build_tree(&dom, &rules, &HashMap::new(), 14.0);
+        let tree = build_tree(&dom, &rules, &HashMap::new(), 14.0, 1.0);
         // p is wrapped in a virtual html root.
         let html = &tree;
         let bodyless = match &html.children[0] {
@@ -1282,7 +1303,7 @@ mod tests {
     fn inline_style_wins() {
         let rules = parse_rules("p { color: #111111 }");
         let dom = html::parse("<p style=\"color: #abcdef\">x</p>");
-        let tree = build_tree(&dom, &rules, &HashMap::new(), 14.0);
+        let tree = build_tree(&dom, &rules, &HashMap::new(), 14.0, 1.0);
         let p = match &tree.children[0] {
             SChild::Node(n) => n,
             _ => panic!(),
@@ -1295,7 +1316,7 @@ mod tests {
         let css = "html { --fg: #102030 } p { color: var(--fg); background-color: color(var(--fg) alpha(0.5)) }";
         let rules = parse_rules(css);
         let dom = html::parse("<html><body><p>x</p></body></html>");
-        let tree = build_tree(&dom, &rules, &HashMap::new(), 14.0);
+        let tree = build_tree(&dom, &rules, &HashMap::new(), 14.0, 1.0);
         let body = match &tree.children[0] {
             SChild::Node(n) => n,
             _ => panic!(),
@@ -1313,7 +1334,7 @@ mod tests {
         let mut vars = HashMap::new();
         vars.insert("--foreground".to_string(), "#ff00ff".to_string());
         let dom = html::parse("<p>x</p>");
-        let tree = build_tree(&dom, &[], &vars, 14.0);
+        let tree = build_tree(&dom, &[], &vars, 14.0, 1.0);
         // The virtual root's colour is --foreground; p inherits it.
         let p = match &tree.children[0] {
             SChild::Node(n) => n,
@@ -1325,7 +1346,13 @@ mod tests {
     #[test]
     fn display_none_and_tag_defaults() {
         let dom = html::parse("<head><style>p{color:red}</style></head><p>x</p><b>y</b>");
-        let tree = build_tree(&dom, &parse_rules("p{color:red}"), &HashMap::new(), 14.0);
+        let tree = build_tree(
+            &dom,
+            &parse_rules("p{color:red}"),
+            &HashMap::new(),
+            14.0,
+            1.0,
+        );
         let head = match &tree.children[0] {
             SChild::Node(n) => n,
             _ => panic!(),
@@ -1352,6 +1379,7 @@ mod tests {
         let cx = ApplyCtx {
             parent_font: 14.0,
             root_font: 14.0,
+            scale: 1.0,
             contain_w: Some(400.0),
             vars: &vars,
         };
