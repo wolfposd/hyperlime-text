@@ -2,6 +2,13 @@
 //! [--scale N] [--folder DIR] [--commands JSON] [--settings JSON] [--type TEXT]
 //! [--preedit TEXT] [FILE...]`. Renders the whole window (sidebar, tabs,
 //! editor, panels, status bar) with the same shell as the real window.
+//!
+//! Three environment variables serve debugging plugins: `HL_SNAPSHOT_PLUGINS=1`
+//! starts the Python host (use `HYPERLIME_DATA_DIR` for a data folder with the
+//! packages), so `--commands` can run plugin commands and the console is
+//! printed to stderr; `HL_SNAPSHOT_SCROLL=x,y,dy` wheels over a window point
+//! after the commands (negative `dy` scrolls down); `HL_SNAPSHOT_KEYS=a,b`
+//! presses keys (`super+minus`) before that and prints the font size after each.
 
 use std::io::BufWriter;
 use std::path::PathBuf;
@@ -88,15 +95,81 @@ pub fn render(session: Session, args: &SnapshotArgs) -> Result<Option<RgbaImage>
         }
     }
     shell.session.sync_settings();
+    let plugins = start_plugins(&mut shell);
     for (name, a) in &args.commands {
         match shell.run_command(name, a) {
             RunResult::Ran => {}
-            RunResult::Unimplemented => return Err(format!("unknown command {name}")),
+            RunResult::Unimplemented => {
+                let Some(host) = &plugins else {
+                    return Err(format!("unknown command {name}"));
+                };
+                let key = shell.session.key();
+                let doc = shell.session.active_id();
+                // The host registers its commands while it starts up.
+                let started = std::time::Instant::now();
+                let mut ran = false;
+                while !ran && started.elapsed() < std::time::Duration::from_secs(15) {
+                    let mut ws = SnapWs(&mut shell);
+                    ran = host
+                        .borrow_mut()
+                        .run_command(&mut ws, key, Some(doc), name, a);
+                    if !ran {
+                        host.borrow_mut().poll(&mut ws);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+                if !ran {
+                    dump_console();
+                    return Err(format!("unknown command {name}"));
+                }
+                settle_plugins(host, &mut shell);
+            }
             RunResult::Failed(e) => return Err(format!("{name}: {e}")),
+        }
+    }
+    if let Some(host) = &plugins {
+        settle_plugins(host, &mut shell);
+    }
+    // `HL_SNAPSHOT_KEYS=super+minus,super+0` presses keys (the keymap's
+    // spelling) after the commands, and prints the font size after each.
+    if let Some(keys) = std::env::var("HL_SNAPSHOT_KEYS")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
+        for k in keys.split(',') {
+            let Ok(press) = hl_keymap::KeyPress::parse(k.trim(), shell.session.platform()) else {
+                return Err(format!("bad key {k}"));
+            };
+            shell.paint_blocking();
+            let used = shell.key(press, None);
+            if let Some(host) = &plugins {
+                settle_plugins(host, &mut shell);
+            }
+            shell.paint_blocking();
+            eprintln!("key {k}: used={used} font={}", shell.session.font().size_pt);
+        }
+    }
+    // `HL_SNAPSHOT_SCROLL=x,y,dy` wheels over (x, y) (negative `dy` scrolls
+    // down), to see what a scroll does to a preview or panel.
+    if let Some(s) = std::env::var("HL_SNAPSHOT_SCROLL")
+        .ok()
+        .filter(|s| !s.is_empty())
+    {
+        let n: Vec<f32> = s.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+        if let [x, y, dy] = n[..] {
+            shell.paint_blocking();
+            shell.scroll(x * args.scale, y * args.scale, 0.0, dy * args.scale);
+            if let Some(host) = &plugins {
+                shell.paint_blocking();
+                settle_plugins(host, &mut shell);
+            }
         }
     }
     if let Some(t) = &args.type_text {
         shell.type_text(t);
+    }
+    if plugins.is_some() {
+        dump_console();
     }
     // Background work (find in files, builds) finishes before the picture is taken.
     while shell.session.busy() {
@@ -113,6 +186,88 @@ pub fn render(session: Session, args: &SnapshotArgs) -> Result<Option<RgbaImage>
     let clear = shell.clear_color();
     let editors = shell.editor_frames();
     Ok(Some(hu.render_embeddings(&list, size, clear, &editors)))
+}
+
+/// A one-window workspace over the snapshot's shell, for the plugin host.
+struct SnapWs<'a>(&'a mut Shell);
+
+impl crate::plugins::Workspace for SnapWs<'_> {
+    fn shell(&mut self, key: u64) -> Option<&mut Shell> {
+        (key == self.0.session.key()).then_some(&mut *self.0)
+    }
+    fn window_keys(&self) -> Vec<u64> {
+        vec![self.0.session.key()]
+    }
+    fn session(&mut self, key: u64) -> Option<&mut Session> {
+        (key == self.0.session.key()).then_some(&mut self.0.session)
+    }
+    fn session_ref(&self, key: u64) -> Option<&Session> {
+        (key == self.0.session.key()).then_some(&self.0.session)
+    }
+    fn run_command(&mut self, key: u64, name: &str, args: &Value) {
+        if key == self.0.session.key() {
+            self.0.run_command(name, args);
+        }
+    }
+}
+
+/// Starts the Python plugin host when `HL_SNAPSHOT_PLUGINS` is set, so a
+/// snapshot can run plugin commands (`--commands '[["mdglance_open_side_by_side"]]'`)
+/// and show what they draw. Without it plugin commands are "unknown".
+fn start_plugins(shell: &mut Shell) -> Option<crate::plugins::HostRef> {
+    std::env::var_os("HL_SNAPSHOT_PLUGINS").filter(|v| !v.is_empty())?;
+    let dirs = shell.session.dirs().clone();
+    let prefs = shell.session.settings_store().load_settings("Preferences");
+    let (legacy, modern) = crate::plugins::choose_interpreters(
+        &prefs.get_str("python_interpreter", ""),
+        &prefs.get_str("python_interpreter_modern", ""),
+        &dirs.local(),
+    );
+    let mut host =
+        crate::plugins::PluginHost::with_modern(dirs, legacy, modern, std::sync::Arc::new(|| {}));
+    host.start(&mut SnapWs(shell));
+    let host: crate::plugins::HostRef = std::rc::Rc::new(std::cell::RefCell::new(host));
+    shell.session.set_plugin_host(host.clone());
+    // `plugin_loaded` and the first timers.
+    settle_plugins(&host, shell);
+    Some(host)
+}
+
+/// Serves the host until it has been quiet for a while (or a few seconds
+/// passed): what a plugin does with `set_timeout` and threads lands first.
+fn settle_plugins(host: &crate::plugins::HostRef, shell: &mut Shell) {
+    let started = std::time::Instant::now();
+    let mut quiet = 0;
+    while quiet < 100 && started.elapsed() < std::time::Duration::from_secs(8) {
+        let before = shell.session.active_id();
+        {
+            let mut ws = SnapWs(shell);
+            let mut h = host.borrow_mut();
+            h.poll(&mut ws);
+            h.after_input(&mut ws);
+        }
+        for (name, a, doc) in shell.session.take_unknown_commands() {
+            let key = shell.session.key();
+            let mut ws = SnapWs(shell);
+            host.borrow_mut()
+                .run_command(&mut ws, key, Some(doc), &name, &a);
+            quiet = 0;
+        }
+        shell.poll_background();
+        quiet = if before == shell.session.active_id() {
+            quiet + 1
+        } else {
+            0
+        };
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+/// What the plugins logged (tracebacks included), for whoever debugs.
+fn dump_console() {
+    for line in crate::console::since(0).0 {
+        eprintln!("console: {line}");
+    }
 }
 
 /// Entry point of the snapshot mode. Uses a throwaway data directory
