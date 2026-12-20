@@ -4227,6 +4227,25 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_tab_cycles_the_tabs_left_to_right_and_wraps() {
+        let mut f = fx();
+        let ps = files3(&f);
+        f.s.open_files(&ps);
+        f.s.run_command("select_by_index", &json!({"index": 0}));
+        let platform = f.s.platform();
+        let press = |f: &mut Fx, k: &str| {
+            let p = KeyPress::parse(k, platform).unwrap();
+            f.s.handle_press(p);
+            f.s.doc.name().to_string()
+        };
+        // Visit order a, b, c, a, ... whatever was used last.
+        let forward: Vec<_> = (0..4).map(|_| press(&mut f, "ctrl+tab")).collect();
+        assert_eq!(forward, ["b.txt", "c.txt", "a.txt", "b.txt"]);
+        let back: Vec<_> = (0..4).map(|_| press(&mut f, "ctrl+shift+tab")).collect();
+        assert_eq!(back, ["a.txt", "c.txt", "b.txt", "a.txt"]);
+    }
+
+    #[test]
     fn cli_args_files_and_folders() {
         let f = fx();
         let ps = files3(&f);
