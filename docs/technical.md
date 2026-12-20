@@ -101,7 +101,7 @@ cd crates/hyperlime/plugin_host
 python3 -m compat --out /tmp/hl-compat      # report.json + report.md
 ```
 
-CI runs it on pushes to `main`, weekly and on demand
+CI runs it on pushes to `main` and on demand
 (`.github/workflows/compat.yml`).
 
 ## Syntax tests

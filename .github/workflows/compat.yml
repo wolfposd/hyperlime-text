@@ -14,8 +14,6 @@ on:
       - "crates/hyperlime/src/plugins/api.rs"
       - ".github/workflows/compat.yml"
   workflow_dispatch:
-  schedule:
-    - cron: "17 4 * * 1"
 
 permissions:
   contents: read
