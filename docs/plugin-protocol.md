@@ -509,6 +509,12 @@ viewport of unknown height reports `viewport_lines * line_height` rows
 (`viewport_extent` width `0.0`). `animate` is accepted but scrolling is not
 animated yet.
 
+A font zoom (`increase_font_size`) also scales the `px` sizes and images of
+HTML boxes (phantoms, annotations), so `viewport_extent`'s *width* is divided
+by the zoom (13 pt zoomed to 26 pt reports half the width): the room holds that
+many fewer of the box's pixels, and a plugin fitting text to the width stays
+right. Heights, `layout_extent` and scroll offsets stay in plain DIPs.
+
 ### Popups
 
 `view.show_popup` stores the popup on the document; the window draws it as a

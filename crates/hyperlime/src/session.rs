@@ -815,6 +815,10 @@ impl Session {
         let font = FontConfig {
             family: (!family.is_empty()).then_some(family),
             size_pt: self.win.font_override.unwrap_or(size).clamp(6.0, 72.0),
+            zoom: self
+                .win
+                .font_override
+                .map_or(1.0, |o| o.clamp(6.0, 72.0) / size.max(1.0)),
             ..FontConfig::default()
         };
         if font != self.font {

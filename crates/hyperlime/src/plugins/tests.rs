@@ -1195,6 +1195,28 @@ fn word_classify_and_class_navigation() {
 }
 
 #[test]
+fn a_zoom_narrows_the_viewport_width_plugins_fit_html_to() {
+    // Zoomed 13 -> 26 pt, an HTML box's px sizes double, so the room holds half
+    // as many of them (MarkdownGlance counts table columns from this width).
+    // The height, compared with the layout extent, stays in plain DIPs.
+    let mut f = fx(&"x\n".repeat(100));
+    let v = f.view();
+    let before = f.ok("view.viewport_extent", json!({"view_id": v}));
+    for _ in 0..13 {
+        f.ws.shells[0]
+            .session
+            .run_command("increase_font_size", &Value::Null);
+    }
+    let after = f.ok("view.viewport_extent", json!({"view_id": v}));
+    assert_eq!(f.ws.shells[0].session.font().size_pt, 26.0);
+    assert_eq!(
+        after[0].as_f64().unwrap(),
+        before[0].as_f64().unwrap() / 2.0
+    );
+    assert_eq!(after[1], before[1]);
+}
+
+#[test]
 fn viewport_geometry() {
     // 100 lines of "x\n" -> 101 buffer lines (trailing empty line counts).
     let mut f = fx(&"x\n".repeat(100));

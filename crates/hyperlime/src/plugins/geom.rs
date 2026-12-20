@@ -194,10 +194,20 @@ pub fn visible_region(doc: &Document, g: &ViewGeom) -> Region {
 
 /// The size of the visible text area in DIPs. Without a frame, the height is
 /// `viewport_lines * line_height` and the width `0.0` (unknown).
+///
+/// The width is in the units HTML boxes are drawn in: a zoom (`font.zoom`)
+/// makes their `px` sizes larger, so the same room holds fewer of them. A
+/// plugin that fits text to the width (MarkdownGlance sizes a table in
+/// monospace columns from it) then still fits when the editor is zoomed. The
+/// height stays in plain DIPs, like the layout extent and scroll offset it is
+/// compared with.
 pub fn viewport_extent(doc: &Document, g: &ViewGeom) -> (f32, f32) {
     if g.size_px.0 > 0 && g.size_px.1 > 0 {
         let area = doc.text_area(g.size_px, g.scale);
-        (area.0 as f32 / g.scale, area.1 as f32 / g.scale)
+        (
+            area.0 as f32 / (g.scale * g.font.zoom.max(0.1)),
+            area.1 as f32 / g.scale,
+        )
     } else {
         (
             0.0,

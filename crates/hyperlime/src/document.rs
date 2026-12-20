@@ -1653,7 +1653,14 @@ impl Document {
             let pt = p.region.begin().min(buf.len());
             let line = idx.display_start(buf.line_of(pt));
             let v = idx.visible_index(line);
-            let l = self.phantom_layout_cached(p.id, &p.content, width_px, font_px, scale, m);
+            let l = self.phantom_layout_cached(
+                p.id,
+                &p.content,
+                width_px,
+                font_px,
+                scale * font.zoom,
+                m,
+            );
             rows.push((v, l.size.h + 2.0 * crate::phantoms::BOX_PAD));
         }
         // INLINE content taller than the line grows it (the tallest one on
@@ -1666,7 +1673,14 @@ impl Document {
         {
             let pt = p.region.begin().min(buf.len());
             let v = idx.visible_index(idx.display_start(buf.line_of(pt)));
-            let l = self.phantom_layout_cached(p.id, &p.content, width_px, font_px, scale, m);
+            let l = self.phantom_layout_cached(
+                p.id,
+                &p.content,
+                width_px,
+                font_px,
+                scale * font.zoom,
+                m,
+            );
             // Content taller than the line (the padding may stick out).
             let over = l.size.h + 2.0 * crate::phantoms::BOX_PAD - lh;
             if l.size.h > lh + 0.5 {
@@ -1766,7 +1780,14 @@ impl Document {
         let mut gaps: Vec<hl_view::Gap> = ps
             .iter()
             .map(|p| {
-                let l = self.phantom_layout_cached(p.id, &p.content, width_px, font_px, scale, m);
+                let l = self.phantom_layout_cached(
+                    p.id,
+                    &p.content,
+                    width_px,
+                    font_px,
+                    scale * font.zoom,
+                    m,
+                );
                 let w = l.size.w + 2.0 * crate::phantoms::BOX_PAD;
                 hl_view::Gap {
                     at: p.region.begin().min(len),
@@ -1805,7 +1826,8 @@ impl Document {
             // Displayed column (folds and inline gaps counted); an inline
             // phantom sits on its own gap, just after the caret position.
             let col = self.view.display_line(line).col_of(pt);
-            let layout = self.phantom_layout_cached(p.id, &p.content, area_w, font_px, scale, m);
+            let layout =
+                self.phantom_layout_cached(p.id, &p.content, area_w, font_px, scale * font.zoom, m);
             out.push(PhantomBox {
                 id: p.id,
                 place: crate::phantoms::PhantomPlace {
@@ -1875,7 +1897,12 @@ impl Document {
                         drop(cache);
                         let vars = self.scheme.minihtml_vars();
                         let layout = std::rc::Rc::new(crate::phantoms::render_html(
-                            html, area_w, font_px, scale, vars, m,
+                            html,
+                            area_w,
+                            font_px,
+                            scale * font.zoom,
+                            vars,
+                            m,
                         ));
                         self.annotation_cache.borrow_mut().insert(
                             cache_key.clone(),

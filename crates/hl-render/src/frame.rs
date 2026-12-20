@@ -16,6 +16,11 @@ pub struct FontConfig {
     pub size_pt: f32,
     /// Line height as a multiple of the font size (for example `1.3`).
     pub line_height: f32,
+    /// How far a zoom (`increase_font_size`) moved `size_pt` from the
+    /// configured `font_size`: 1.0 unzoomed. HTML boxes (phantoms, a Markdown
+    /// preview) multiply their `px` sizes and images by it, as the text of
+    /// the view follows `size_pt`.
+    pub zoom: f32,
 }
 
 impl Default for FontConfig {
@@ -24,6 +29,7 @@ impl Default for FontConfig {
             family: None,
             size_pt: 13.0,
             line_height: 1.35,
+            zoom: 1.0,
         }
     }
 }
