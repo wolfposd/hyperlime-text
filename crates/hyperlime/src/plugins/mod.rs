@@ -93,10 +93,14 @@ pub fn split_view_id(id: u64) -> (u64, DocId) {
 }
 
 /// Every view handle of `s`, in tab order (HTML sheets are not views).
-pub fn view_ids(s: &Session) -> Vec<u64> {
+/// `window.views`: the text sheets of the window. The transient (preview)
+/// tab is left out unless `include_transient`, as in Sublime's
+/// `Window.views(include_transient=False)`.
+pub fn window_view_ids(s: &Session, include_transient: bool) -> Vec<u64> {
+    let transient = s.window().transient.filter(|_| !include_transient);
     s.doc_ids()
         .into_iter()
-        .filter(|&d| s.is_text_sheet(d))
+        .filter(|&d| s.is_text_sheet(d) && Some(d) != transient)
         .map(|d| view_id(s.key(), d))
         .collect()
 }

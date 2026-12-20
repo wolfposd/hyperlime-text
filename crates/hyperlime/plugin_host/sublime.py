@@ -2123,8 +2123,11 @@ class Window(object):
     def active_view(self):
         return _view_or_none(self._c("window.active_view"))
 
-    def views(self):
-        return [View(v) for v in self._c("window.views") or []]
+    def views(self, *, include_transient=False):
+        """The window's views. The transient (preview) view is left out unless
+        ``include_transient``, as in Sublime 4."""
+        return [View(v) for v in self._c("window.views",
+                                         include_transient=bool(include_transient)) or []]
 
     def num_groups(self):
         return self._c("window.num_groups")

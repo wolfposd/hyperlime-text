@@ -214,8 +214,9 @@ class FakeEditor(object):
 
     # -- window ---------------------------------------------------------------------
 
-    def api_window_views(self, window_id):
-        return list(self.windows[window_id]["views"])
+    def api_window_views(self, window_id, include_transient=False):
+        w = self.windows[window_id]
+        return [v for v in w["views"] if include_transient or v != w.get("transient")]
 
     def api_window_active_view(self, window_id):
         return self.windows[window_id]["active"]
@@ -303,6 +304,15 @@ class FakeEditor(object):
 
     def api_window_sheets_in_group(self, window_id, group):
         return self.api_window_sheets(window_id) if group == 0 else []
+
+    def api_window_views_in_group(self, window_id, group):
+        return list(self.windows[window_id]["views"]) if group == 0 else []
+
+    def api_window_set_view_index(self, window_id, view_id, group, index):
+        views = self.windows[window_id]["views"]
+        if group == 0 and view_id in views:
+            views.remove(view_id)
+            views.insert(min(index, len(views)), view_id)
 
     def api_window_get_view_index(self, window_id, view_id):
         ids = self.api_window_sheets(window_id)

@@ -12,7 +12,7 @@ use hl_text::Region;
 use hl_ui::widgets::quick_panel::QuickPanelItem;
 use serde_json::{Map, Value, json};
 
-use super::{ApiState, Workspace, split_view_id, view_id, view_ids};
+use super::{ApiState, Workspace, split_view_id, view_id};
 use crate::dialogs::{Answer, FileKind, FileRequest, Level};
 use crate::document::Document;
 use crate::session::Session;
@@ -685,7 +685,10 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             let d = ses.active_id();
             Ok(json!(if ses.is_text_sheet(d) { vid(d) } else { 0 }))
         }
-        "window.views" => Ok(json!(view_ids(ses_of(ws, key)?))),
+        "window.views" => {
+            let include = bool_param(p, "include_transient", false);
+            Ok(json!(super::window_view_ids(ses_of(ws, key)?, include)))
+        }
         "window.num_groups" => Ok(json!(ses_of(ws, key)?.window().groups.len())),
         "window.active_group" => Ok(json!(ses_of(ws, key)?.window().active_group)),
         "window.active_view_in_group" => {
@@ -1906,7 +1909,10 @@ pub fn serve_session(
             Ok(Value::Null)
         }
         "window.extract_variables" if this_window => Ok(extract_variables(key, ses)),
-        "window.views" if this_window => Ok(json!(view_ids(ses))),
+        "window.views" if this_window => Ok(json!(super::window_view_ids(
+            ses,
+            bool_param(&p, "include_transient", false)
+        ))),
         "window.num_groups" if this_window => Ok(json!(ses.window().groups.len())),
         "window.active_group" if this_window => Ok(json!(ses.window().active_group)),
         "settings.get" | "settings.has" | "settings.to_dict"

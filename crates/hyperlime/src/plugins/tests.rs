@@ -5371,6 +5371,27 @@ mod window_state_calls {
         assert_eq!(other, json!(0));
     }
 
+    #[test]
+    fn window_views_leaves_out_the_preview_tab_unless_asked() {
+        let mut f = fx("text\n");
+        let k = f.key();
+        let all = f.ok("window.views", json!({"window_id": k}));
+        assert_eq!(all.as_array().unwrap().len(), 1, "no preview: every view");
+        let active = f.ws.shells[0].session.active_id();
+        f.ws.shells[0].session.window_mut().transient = Some(active);
+        let without = f.ok("window.views", json!({"window_id": k}));
+        assert_eq!(
+            without,
+            json!([]),
+            "the preview tab is not a view by default"
+        );
+        let with = f.ok(
+            "window.views",
+            json!({"window_id": k, "include_transient": true}),
+        );
+        assert_eq!(with, json!([view_id(k, active)]));
+    }
+
     fn type_text(f: &mut Fx, at: usize, text: &str) {
         let v = f.view();
         f.st.edit = Some((7, v));

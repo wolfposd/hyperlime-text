@@ -67,6 +67,19 @@ class PackageSupportTest(HostTestCase):
         res = self.load()
         self.assertEqual(res["errors"], [])
 
+    def test_window_views_leaves_out_the_preview_view_unless_asked(self):
+        a = self.editor.add_view("a")
+        b = self.editor.add_view("b")
+        wid = self.editor.views[a]["window"]
+        window = sublime.Window(wid)
+        self.assertEqual([v.id() for v in window.views()], [a, b])
+        self.editor.windows[wid]["transient"] = b
+        self.assertEqual([v.id() for v in window.views()], [a])
+        self.assertEqual([v.id() for v in window.views(include_transient=True)], [a, b])
+        # Sublime's parameter is keyword-only.
+        with self.assertRaises(TypeError):
+            window.views(True)
+
     def test_default_history_list_records_jumps(self):
         from sublime import Region
         vid = self.editor.add_view("hello world")

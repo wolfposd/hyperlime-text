@@ -266,7 +266,7 @@ Syntaxes of a newly installed package are only picked up on the next start.
 | Method | Params | Result |
 |---|---|---|
 | `window.active_view` | — | `view_id` or 0 |
-| `window.views` | — | `[view_id]` |
+| `window.views` | `include_transient` (default false) | `[view_id]`; the transient (preview) tab is left out unless `include_transient`, like `Window.views(include_transient=...)` |
 | `window.num_groups` / `window.active_group` | — | int |
 | `window.active_view_in_group` | `group` | `view_id` or 0 |
 | `window.views_in_group` | `group` | `[view_id]` |
