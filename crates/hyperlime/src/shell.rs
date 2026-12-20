@@ -468,6 +468,9 @@ pub struct Shell {
     /// When the scroll bars were last used (wheel scroll, a drag, the
     /// pointer over one): they show for a moment, then fade out.
     scrollbar_active: Option<Instant>,
+    /// The same for the output panel's scroll bars, which fade on their own
+    /// so scrolling the editor doesn't show them (and vice versa).
+    panel_scrollbar_active: Option<Instant>,
     /// What `side_frames` were built from.
     side_sig: Option<SideSig>,
     /// The side frames must be rebuilt (scroll, highlights, settings).
@@ -810,6 +813,7 @@ impl Shell {
             applied_layout: None,
             side_frames: vec![None],
             scrollbar_active: None,
+            panel_scrollbar_active: None,
             side_sig: None,
             side_dirty: true,
             seen_group: 0,
@@ -1379,12 +1383,10 @@ impl Shell {
         self.ui.paint()
     }
 
-    /// How visible the scroll bars are at `now` (0 hidden, 1 shown).
-    fn scrollbar_visibility(&self, now: Instant) -> f32 {
-        if self.ed.scrollbar_grab.is_some() || self.ed.hscrollbar_grab.is_some() {
-            return 1.0;
-        }
-        let Some(at) = self.scrollbar_active else {
+    /// How visible scroll bars last used at `active` are at `now` (0 hidden,
+    /// 1 shown).
+    fn fade_of(active: Option<Instant>, now: Instant) -> f32 {
+        let Some(at) = active else {
             return 0.0;
         };
         let e = now.saturating_duration_since(at);
@@ -1395,16 +1397,26 @@ impl Shell {
         }
     }
 
+    /// How visible the editor's scroll bars are at `now`.
+    fn scrollbar_visibility(&self, now: Instant) -> f32 {
+        if self.ed.scrollbar_grab.is_some() || self.ed.hscrollbar_grab.is_some() {
+            return 1.0;
+        }
+        Self::fade_of(self.scrollbar_active, now)
+    }
+
     /// Sets the scroll bars' opacity in the built frames.
     fn fade_scrollbars(&mut self, now: Instant) {
-        let a = (crate::document::SCROLLBAR_ALPHA as f32 * self.scrollbar_visibility(now)).round()
-            as u8;
+        let alpha = |v: f32| (crate::document::SCROLLBAR_ALPHA as f32 * v).round() as u8;
+        let a = alpha(self.scrollbar_visibility(now));
+        let pa = alpha(Self::fade_of(self.panel_scrollbar_active, now));
         let frames = self
             .frame
             .iter_mut()
             .chain(self.side_frames.iter_mut().flatten())
-            .chain(self.panel_frame.iter_mut());
-        for f in frames {
+            .map(|f| (f, a))
+            .chain(self.panel_frame.iter_mut().map(|f| (f, pa)));
+        for (f, a) in frames {
             if let Some(sb) = &mut f.scrollbar {
                 sb.color = sb.color.with_alpha(a);
             }
@@ -1414,9 +1426,14 @@ impl Shell {
         }
     }
 
-    /// The scroll bars were used: show them (again) from now.
+    /// The editor's scroll bars were used: show them (again) from now.
     fn touch_scrollbars(&mut self) {
         self.scrollbar_active = Some(Instant::now());
+    }
+
+    /// The output panel's scroll bars were used: show them from now.
+    fn touch_panel_scrollbars(&mut self) {
+        self.panel_scrollbar_active = Some(Instant::now());
     }
 
     /// Shows, hides and (re)renders the HTML sheet page of every group whose
@@ -2439,7 +2456,8 @@ impl Shell {
                 next = Some(next.map_or(n, |m: Instant| m.min(n)));
             }
         }
-        if let Some(at) = self.scrollbar_active {
+        for active in [&mut self.scrollbar_active, &mut self.panel_scrollbar_active] {
+            let Some(at) = *active else { continue };
             let fade_from = at + SCROLLBAR_HOLD;
             let gone = fade_from + SCROLLBAR_FADE;
             if now < fade_from {
@@ -2450,7 +2468,7 @@ impl Shell {
                     let step = now + FADE_STEP;
                     next = Some(next.map_or(step, |n: Instant| n.min(step)));
                 } else {
-                    self.scrollbar_active = None;
+                    *active = None;
                 }
             }
         }
@@ -5280,6 +5298,9 @@ impl Shell {
         self.panel_tail = sc.1 >= max - 1.0;
         self.panel_follow = self.panel_tail;
         self.panel_dirty = true;
+        if dx != 0.0 || dy != 0.0 {
+            self.touch_panel_scrollbars();
+        }
     }
 
     /// Scroll the editor by line-based wheel steps: `lines` of text lines.
@@ -7989,6 +8010,56 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
         assert_ne!(t.next, Some(deadline), "a past deadline is rescheduled");
         let t = f.s.tick(deadline + Duration::from_secs(5));
         assert_eq!(t.next, None, "idle once fired");
+    }
+
+    #[test]
+    fn console_and_editor_scrollbars_show_independently() {
+        let _lock = crate::console::test_lock();
+        let text: String = (0..600).map(|i| format!("line {i}\n")).collect();
+        let mut f = fx(&[("a.txt", &text)], false);
+        for i in 0..300 {
+            crate::console::push(&format!("console line {i}"));
+        }
+        f.run("show_panel", json!({"panel": "console"}));
+        f.s.paint();
+        let ed = |f: &Fx| {
+            f.s.editor_frame()
+                .unwrap()
+                .1
+                .scrollbar
+                .as_ref()
+                .unwrap()
+                .color
+                .a
+        };
+        let pa = |f: &Fx| {
+            f.s.panel_frame()
+                .unwrap()
+                .1
+                .scrollbar
+                .as_ref()
+                .unwrap()
+                .color
+                .a
+        };
+        assert_eq!((ed(&f), pa(&f)), (0, 0), "hidden until used");
+        // Scrolling the console shows its bar, not the editor's.
+        let p = f.s.ui.rect(f.s.n.output).unwrap();
+        f.s.scroll(p.x + 50.0, p.y + 30.0, 0.0, 50.0);
+        f.s.paint();
+        assert_eq!(
+            pa(&f),
+            crate::document::SCROLLBAR_ALPHA,
+            "console bar shown"
+        );
+        assert_eq!(ed(&f), 0, "editor bar stays hidden");
+        // And the other way round.
+        f.s.panel_scrollbar_active = None;
+        let r = f.s.editor_rect().unwrap();
+        f.s.scroll(r.x + 100.0, r.y + 100.0, 0.0, -50.0);
+        f.s.paint();
+        assert_eq!(ed(&f), crate::document::SCROLLBAR_ALPHA, "editor bar shown");
+        assert_eq!(pa(&f), 0, "console bar stays hidden");
     }
 
     #[test]
