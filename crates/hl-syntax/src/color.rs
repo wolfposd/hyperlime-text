@@ -379,8 +379,11 @@ fn blend(
         .ok_or("blend() percentage must end in '%'")
         .and_then(|p| number(p).map_err(|_| "invalid blend percentage"))?
         / 100.0;
+    // The percentage is the share of the *base* colour kept: `color(var(--background)
+    // blend(white 85%))` is the background with a hint of white, and 0% is the
+    // other colour alone (how Sublime's own themes and schemes use it).
     let p = p.clamp(0.0, 1.0);
-    let mix = |a: u8, b: u8| to_u8(a as f64 * (1.0 - p) + b as f64 * p);
+    let mix = |a: u8, b: u8| to_u8(a as f64 * p + b as f64 * (1.0 - p));
     Ok(Rgba::new(
         mix(base.r, other.r),
         mix(base.g, other.g),
@@ -639,7 +642,11 @@ mod tests {
     #[test]
     fn color_blend() {
         assert_eq!(p("color(black blend(white 50%))"), Rgba::rgb(128, 128, 128));
-        assert_eq!(p("color(red blend(blue 100%))"), Rgba::rgb(0, 0, 255));
+        // The percentage is how much of the base colour stays.
+        assert_eq!(p("color(red blend(blue 100%))"), Rgba::rgb(255, 0, 0));
+        assert_eq!(p("color(red blend(blue 0%))"), Rgba::rgb(0, 0, 255));
+        assert_eq!(p("color(#fff blend(#000 90%))"), Rgba::rgb(230, 230, 230));
+        assert_eq!(p("color(#000 blend(#fff 85%))"), Rgba::rgb(38, 38, 38));
         // blend keeps the base alpha, blenda mixes it.
         assert_eq!(p("color(#ff000000 blend(white 50%))").a, 0);
         assert_eq!(
