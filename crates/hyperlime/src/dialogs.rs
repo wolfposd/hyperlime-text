@@ -45,6 +45,8 @@ pub struct FileRequest {
     /// Added to the chosen name when it has no extension (save dialogs).
     pub extension: Option<String>,
     pub multi_select: bool,
+    /// Open dialogs may also choose folders (`open_dialog(allow_folders=True)`).
+    pub allow_folders: bool,
 }
 
 pub trait Dialogs {
@@ -128,6 +130,7 @@ impl Dialogs for Native {
             d = d.set_directory(dir);
         }
         match request.kind {
+            FileKind::Open if request.allow_folders => pick_files_and_folders(request),
             FileKind::Open if request.multi_select => d.pick_files().unwrap_or_default(),
             FileKind::Open => d.pick_file().into_iter().collect(),
             FileKind::Folder if request.multi_select => d.pick_folders().unwrap_or_default(),
@@ -143,6 +146,111 @@ impl Dialogs for Native {
             }
         }
     }
+}
+
+/// Picks files *and* folders in one dialog (`open_dialog(allow_folders=True)`).
+/// `rfd` cannot do that, so on macOS the chooser is an `NSOpenPanel` with both
+/// `canChooseFiles` and `canChooseDirectories` set, driven through `osascript`;
+/// elsewhere the stock file picker is used and folders cannot be chosen.
+fn pick_files_and_folders(request: &FileRequest) -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(paths) = pick_files_and_folders_macos(request) {
+            return paths;
+        }
+    }
+    let mut d = rfd::FileDialog::new();
+    if let Some(dir) = &request.directory {
+        d = d.set_directory(dir);
+    }
+    if request.multi_select {
+        d.pick_files().unwrap_or_default()
+    } else {
+        d.pick_file().into_iter().collect()
+    }
+}
+
+/// The handlers of the `NSOpenPanel` script (AppleScriptObjC). `joinPaths`
+/// turns `NSURL`s into one POSIX path per line; `POSIX path of` does not work
+/// on an `NSURL`, so the path is asked for as text.
+#[cfg(target_os = "macos")]
+const MIXED_PANEL_HANDLERS: &str = "\
+use framework \"Foundation\"
+on joinPaths(urls)
+\tset out to \"\"
+\trepeat with u in urls
+\t\tset out to out & (u's |path|() as text) & linefeed
+\tend repeat
+\treturn out
+end joinPaths
+";
+
+/// The `NSOpenPanel` script's `run` handler; `argv` is
+/// `[multi_select, directory, ext…]`. The app is activated first: a panel
+/// opened from `osascript` would otherwise stay behind the other windows.
+#[cfg(target_os = "macos")]
+const MIXED_PANEL_RUN: &str = "\
+on run argv
+\tcurrent application's NSApplication's sharedApplication()'s activateIgnoringOtherApps:true
+\tset panel to current application's NSOpenPanel's openPanel()
+\tpanel's setCanChooseFiles:true
+\tpanel's setCanChooseDirectories:true
+\tpanel's setAllowsMultipleSelection:(item 1 of argv is \"1\")
+\tif item 2 of argv is not \"\" then panel's setDirectoryURL:(current application's NSURL's fileURLWithPath:(item 2 of argv))
+\tif (count of argv) > 2 then panel's setAllowedFileTypes:(current application's NSArray's arrayWithArray:(items 3 thru -1 of argv))
+\tif panel's runModal() is current application's NSOKButton then return my joinPaths(panel's URLs())
+\treturn \"\"
+end run";
+
+/// The arguments of the panel script: `[multi_select, directory, ext…]`.
+#[cfg(any(target_os = "macos", test))]
+fn mixed_panel_args(request: &FileRequest) -> Vec<String> {
+    let mut args = vec![
+        (request.multi_select as u8).to_string(),
+        request
+            .directory
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    ];
+    for (_, exts) in &request.filters {
+        args.extend(exts.iter().map(|e| e.trim_start_matches('.').to_owned()));
+    }
+    args
+}
+
+/// Turns the script's output (one POSIX path per line) into paths.
+#[cfg(any(target_os = "macos", test))]
+fn parse_mixed_panel_output(out: &str) -> Vec<PathBuf> {
+    out.lines()
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// Runs the mixed panel; `None` when `osascript` could not be started at
+/// all, so the caller can fall back to the plain file picker. A script that
+/// fails once running gives no paths (and says why on stderr): the person has
+/// already seen a dialog, a second one would only confuse.
+#[cfg(target_os = "macos")]
+fn pick_files_and_folders_macos(request: &FileRequest) -> Option<Vec<PathBuf>> {
+    use std::process::Command;
+    let out = Command::new("osascript")
+        .arg("-e")
+        .arg(format!("{MIXED_PANEL_HANDLERS}{MIXED_PANEL_RUN}"))
+        .args(mixed_panel_args(request))
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        eprintln!(
+            "hyperlime: file and folder chooser failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        return Some(Vec::new());
+    }
+    Some(parse_mixed_panel_output(&String::from_utf8_lossy(
+        &out.stdout,
+    )))
 }
 
 /// Maps the button `rfd` reports to an [`Answer`]. Custom buttons come back
@@ -221,8 +329,101 @@ pub mod tests {
             name: None,
             extension: None,
             multi_select: false,
+            allow_folders: false,
         };
         assert!(d.pick(&r).is_empty());
+    }
+
+    #[test]
+    fn mixed_panel_args_carry_the_request() {
+        let r = FileRequest {
+            kind: FileKind::Open,
+            filters: vec![("Text".into(), vec![".txt".into(), "md".into()])],
+            directory: Some("/a b".into()),
+            name: None,
+            extension: None,
+            multi_select: true,
+            allow_folders: true,
+        };
+        assert_eq!(
+            mixed_panel_args(&r),
+            vec![
+                "1".to_string(),
+                "/a b".to_string(),
+                "txt".into(),
+                "md".into()
+            ]
+        );
+        let r = FileRequest {
+            allow_folders: true,
+            multi_select: false,
+            directory: None,
+            filters: vec![],
+            name: None,
+            extension: None,
+            kind: FileKind::Open,
+        };
+        assert_eq!(mixed_panel_args(&r), vec!["0".to_string(), String::new()]);
+    }
+
+    /// `joinPaths` against real `NSURL`s: `POSIX path of` fails on these, which
+    /// made the whole chooser fail after the person had picked something.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_panel_script_turns_nsurls_into_paths() {
+        let script = format!(
+            "{MIXED_PANEL_HANDLERS}on run argv\n\
+             return my joinPaths(current application's NSArray's arrayWithArray:\
+             {{current application's NSURL's fileURLWithPath:\"/tmp\", \
+             current application's NSURL's fileURLWithPath:\"/etc/hosts\"}})\n\
+             end run"
+        );
+        let out = std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let paths = parse_mixed_panel_output(&String::from_utf8_lossy(&out.stdout));
+        assert_eq!(
+            paths,
+            vec![PathBuf::from("/tmp"), PathBuf::from("/etc/hosts")]
+        );
+    }
+
+    /// The whole script compiles (no dialog opens).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_panel_script_compiles() {
+        let dir = std::env::temp_dir().join(format!("hl-panel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("panel.applescript");
+        std::fs::write(&src, format!("{MIXED_PANEL_HANDLERS}{MIXED_PANEL_RUN}")).unwrap();
+        let out = std::process::Command::new("osacompile")
+            .arg("-o")
+            .arg(dir.join("panel.scpt"))
+            .arg(&src)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn mixed_panel_output_is_one_path_per_line() {
+        assert_eq!(
+            parse_mixed_panel_output("/a/x.txt\n/a/y\n"),
+            vec![PathBuf::from("/a/x.txt"), PathBuf::from("/a/y")]
+        );
+        assert!(parse_mixed_panel_output("").is_empty());
     }
 
     #[test]

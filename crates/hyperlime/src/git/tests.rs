@@ -449,13 +449,77 @@ fn stage_and_unstage_single_hunks() {
     // Unstage the whole file.
     assert!(unstage_file("git", &root, &path).is_ok());
     assert_eq!(index(), base);
-    // A new file is not in the index or HEAD: whole-file staging only.
+    // A new file (not in the index) stages the chosen lines, partially.
     let n = root.join("n.txt");
-    std::fs::write(&n, "x\n").unwrap();
-    assert!(stage_hunks("git", &root, &n, "x\n", &[(0, 0)]).is_err());
+    std::fs::write(&n, "x\ny\nz\n").unwrap();
+    let r = stage_hunks("git", &root, &n, "x\ny\nz\n", &[(0, 0), (2, 2)]);
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(
+        base_text("git", &root, &n, DiffTarget::Index).unwrap(),
+        "x\nz\n"
+    );
+    // Unstaging one of those lines keeps the entry; the last one removes it
+    // (the file is not in HEAD).
+    let r = unstage_hunks("git", &root, &n, "x\ny\nz\n", &[(0, 0)]);
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(
+        base_text("git", &root, &n, DiffTarget::Index).unwrap(),
+        "z\n"
+    );
+    let r = unstage_hunks("git", &root, &n, "x\ny\nz\n", &[(2, 2)]);
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(base_text("git", &root, &n, DiffTarget::Index), None);
+    // Whole-file staging and unstaging all staged lines of a new file.
     assert!(stage_file("git", &root, &n).is_ok());
-    assert!(unstage_hunks("git", &root, &n, "x\n", &[(0, 0)]).is_err());
+    assert_eq!(
+        base_text("git", &root, &n, DiffTarget::Index).unwrap(),
+        "x\ny\nz\n"
+    );
+    let r = unstage_hunks("git", &root, &n, "x\ny\nz\n", &[(0, 2)]);
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(base_text("git", &root, &n, DiffTarget::Index), None);
     assert!(unstage_file("git", &root, &n).is_ok());
+    assert_eq!(base_text("git", &root, &n, DiffTarget::Index), None);
+}
+
+#[test]
+fn stage_and_unstage_lines_of_a_new_file() {
+    if !have_git() {
+        eprintln!("git not found; skipping");
+        return;
+    }
+    let (_t, root, _path) = repo_with("a\n");
+    let n = root.join("n.txt");
+    // Nothing staged yet: unstaging is an error, staging no lines too.
+    assert!(unstage_hunks("git", &root, &n, "x\n", &[(0, 0)]).is_err());
+    assert!(stage_hunks("git", &root, &n, "", &[(0, 0)]).is_err());
+    // Stage the middle line of a new file only.
+    std::fs::write(&n, "x\ny\nz\n").unwrap();
+    let r = stage_hunks("git", &root, &n, "x\ny\nz\n", &[(1, 1)]);
+    assert!(r.as_ref().is_ok_and(|m| m.contains("1 change")), "{r:?}");
+    assert_eq!(
+        base_text("git", &root, &n, DiffTarget::Index).unwrap(),
+        "y\n"
+    );
+    // The mode of the new entry is 100644 (not executable).
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["ls-files", "-s", "--", "n.txt"])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&out.stdout);
+    assert!(out.starts_with("100644 "), "{out:?}");
+    // A selection over several lines stages them all.
+    let r = stage_hunks("git", &root, &n, "x\ny\nz\n", &[(0, 2)]);
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(
+        base_text("git", &root, &n, DiffTarget::Index).unwrap(),
+        "x\ny\nz\n"
+    );
+    // Unstage everything at once: the entry is removed (not in HEAD).
+    let r = unstage_hunks("git", &root, &n, "x\ny\nz\n", &[(0, 2)]);
+    assert!(r.is_ok(), "{r:?}");
     assert_eq!(base_text("git", &root, &n, DiffTarget::Index), None);
 }
 

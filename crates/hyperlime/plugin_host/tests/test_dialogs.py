@@ -53,6 +53,17 @@ class DialogTests(HostTestCase):
         self.editor.dialog_paths = []
         self.assertIsNone(self.on_callback(lambda cb: sublime.open_dialog(cb, multi_select=True)))
 
+    def test_open_dialog_passes_allow_folders(self):
+        self.editor.dialog_paths = ["/a", "/proj"]
+        got = self.on_callback(lambda cb: sublime.open_dialog(
+            cb, multi_select=True, allow_folders=True))
+        self.assertEqual(got, ["/a", "/proj"])
+        kind, params = self.editor.dialogs[-1][1:]
+        self.assertEqual(kind, "open")
+        self.assertIs(params["allow_folders"], True)
+        self.on_callback(lambda cb: sublime.open_dialog(cb))
+        self.assertIs(self.editor.dialogs[-1][2]["allow_folders"], False)
+
     def test_save_dialog_passes_name_and_extension(self):
         self.editor.dialog_paths = ["/x/out.json"]
         got = self.on_callback(lambda cb: sublime.save_dialog(cb, name="out", extension="json"))
