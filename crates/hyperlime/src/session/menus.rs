@@ -23,6 +23,7 @@ impl Session {
 
     fn resolve_menu(&mut self, name: &str, dynamic: &HashMap<&str, Vec<Entry>>) -> Vec<Entry> {
         self.sync_git_flags();
+        self.sync_install_flags();
         let mut menu = Menu::default();
         menu.add_packages(&self.packages, name, self.platform);
         for e in &menu.errors {

@@ -151,6 +151,10 @@ pub struct WindowCtx {
     pub debug_stopped: bool,
     /// The debuggee runs.
     pub debug_running: bool,
+    /// Package Control is installed (`install_package_control` hides).
+    pub package_control_installed: bool,
+    /// Some Python can still be downloaded (`install_python` shows).
+    pub python_installable: bool,
 }
 
 const MIN_FONT: f32 = 6.0;
@@ -324,8 +328,6 @@ pub const EXT_COMMANDS: &[&str] = &[
     "toggle_distraction_free",
     "about",
     "check_for_updates",
-    "install_package_control",
-    "install_python",
     // session/marks.rs
     "set_mark",
     "swap_with_mark",
@@ -424,6 +426,28 @@ impl Command<WindowCtx> for GitCommand {
             "show_git_diff_all" => w.git_repo,
             "show_git_commit" => w.git_blame_view,
             _ => w.git_file,
+        }
+    }
+}
+
+/// The "Install ..." commands: they show only while there is something to
+/// install (see [`WindowCtx::package_control_installed`]).
+const INSTALL_COMMANDS: &[&str] = &["install_package_control", "install_python"];
+
+/// An [`INSTALL_COMMANDS`] entry: queues [`Request::Ext`].
+struct InstallCommand(&'static str);
+
+impl Command<WindowCtx> for InstallCommand {
+    fn run(&mut self, w: &mut WindowCtx, args: &Value) -> CommandOutcome {
+        w.requests
+            .push(Request::Ext(self.0.to_owned(), args.clone()));
+        CommandOutcome::Handled
+    }
+
+    fn is_visible(&self, w: &WindowCtx, _args: &Value) -> bool {
+        match self.0 {
+            "install_package_control" => !w.package_control_installed,
+            _ => w.python_installable,
         }
     }
 }
@@ -600,6 +624,9 @@ pub fn build_registry() -> Reg {
     }
     for &name in GIT_COMMANDS {
         reg.register_window(name, Box::new(GitCommand(name)));
+    }
+    for &name in INSTALL_COMMANDS {
+        reg.register_window(name, Box::new(InstallCommand(name)));
     }
     for &name in DEBUG_COMMANDS {
         reg.register_window(name, Box::new(DebugCommand(name)));

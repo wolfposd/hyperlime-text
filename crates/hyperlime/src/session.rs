@@ -633,6 +633,7 @@ impl Session {
     pub fn palette_entries(&mut self) -> Vec<hl_commands::PaletteEntry> {
         let pal = Palette::from_packages(&self.packages, self.platform);
         self.sync_git_flags();
+        self.sync_install_flags();
         let mut cache = HashMap::new();
         let mut out = Vec::new();
         for e in pal.entries {

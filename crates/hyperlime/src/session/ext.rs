@@ -17,6 +17,19 @@ use crate::file_format::{parse_encoding, parse_line_ending};
 use crate::window::DocId;
 
 impl Session {
+    /// Updates what the "Install ..." commands' visibility depends on (the
+    /// window context's `package_control_installed` and
+    /// `python_installable`): a few `stat`s, so it runs per palette / menu.
+    pub(super) fn sync_install_flags(&mut self) {
+        use crate::python_install as py;
+        let local = self.dirs.local();
+        self.win.package_control_installed =
+            crate::package_control::is_installed(&self.dirs.installed(), &self.dirs.packages());
+        self.win.python_installable = py::available()
+            .into_iter()
+            .any(|v| py::installed(&local, v).is_none());
+    }
+
     /// `install_python`: without `version`, a picker of the Pythons that can
     /// be downloaded; with `{"version": "3.8"}`, the download itself.
     fn install_python(&mut self, args: &Value) {
@@ -24,24 +37,27 @@ impl Session {
         let local = self.dirs.local();
         let offered = py::available();
         let Some(asked) = args.get("version").and_then(Value::as_str) else {
-            if offered.is_empty() {
-                self.messages
-                    .push("There is no Python download for this system".into());
-                return;
-            }
+            // Only the ones still to download.
             let items: Vec<Value> = offered
                 .iter()
+                .filter(|v| py::installed(&local, **v).is_none())
                 .map(|v| {
-                    let state = if py::installed(&local, *v).is_some() {
-                        "installed"
-                    } else {
-                        "download"
-                    };
                     json!({"label": format!("Python {}", v.id()),
-                           "detail": format!("{} \u{b7} {state}", v.note()),
+                           "detail": v.note(),
                            "command": "install_python", "args": {"version": v.id()}})
                 })
                 .collect();
+            if items.is_empty() {
+                self.messages.push(
+                    if offered.is_empty() {
+                        "There is no Python download for this system"
+                    } else {
+                        "Every Python is already installed"
+                    }
+                    .into(),
+                );
+                return;
+            }
             self.shell_requests.push((
                 "show_choices".into(),
                 json!({"title": "Install Python", "items": items}),
@@ -441,6 +457,61 @@ mod tests {
 
     fn titles(s: &Session) -> Vec<String> {
         s.sheet_infos().into_iter().map(|i| i.title).collect()
+    }
+
+    #[test]
+    fn install_commands_hide_once_installed() {
+        use crate::python_install as py;
+        let mut f = fx(&[("a.txt", b"a")]);
+        let shown =
+            |s: &mut Session, cmd: &str| s.palette_entries().iter().any(|e| e.command == cmd);
+        let offered = py::available();
+        assert!(shown(&mut f.s, "install_package_control"));
+        assert_eq!(shown(&mut f.s, "install_python"), !offered.is_empty());
+
+        // Package Control in place: its command goes.
+        let installed = f.s.dirs.installed();
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(installed.join(crate::package_control::FILE), b"x").unwrap();
+        assert!(!shown(&mut f.s, "install_package_control"));
+
+        // One Python of two: the picker offers the other only.
+        let local = f.s.dirs.local();
+        let fake = |v: py::Version| {
+            let exe = if cfg!(windows) {
+                local.join("Python").join(v.id()).join("python.exe")
+            } else {
+                local
+                    .join("Python")
+                    .join(v.id())
+                    .join("bin")
+                    .join(format!("python{}", v.id()))
+            };
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            std::fs::write(exe, b"x").unwrap();
+        };
+        if let [first, second, ..] = offered[..] {
+            fake(first);
+            assert!(shown(&mut f.s, "install_python"));
+            f.s.run_command("install_python", &Value::Null);
+            let reqs = f.s.take_shell_requests();
+            let (_, args) = reqs.iter().find(|(n, _)| n == "show_choices").unwrap();
+            let items = args["items"].as_array().unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0]["args"]["version"], second.id());
+        }
+        // Every Python in place: the command goes, and asking says why.
+        for v in &offered {
+            fake(*v);
+        }
+        assert!(!shown(&mut f.s, "install_python"));
+        f.s.take_shell_requests();
+        f.s.run_command("install_python", &Value::Null);
+        assert!(
+            f.s.take_shell_requests()
+                .iter()
+                .all(|(n, _)| n != "show_choices")
+        );
     }
 
     #[test]
