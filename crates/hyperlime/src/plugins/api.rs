@@ -633,24 +633,10 @@ fn sheet(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
         });
     }
     let ses = ses_of(ws, key)?;
+    if let Some(r) = sheet_read(ses, key, d, m) {
+        return r;
+    }
     match m {
-        "sheet.kind" => Ok(json!(if ses.is_html_sheet(d) {
-            "html"
-        } else if ses.is_image_sheet(d) {
-            "image"
-        } else {
-            "text"
-        })),
-        "sheet.window" => Ok(json!(key)),
-        "sheet.group" => Ok(json!(ses.window().group_of(d))),
-        "sheet.name" => Ok(ses.document(d).map_or(Value::Null, |x| json!(x.name()))),
-        "sheet.is_transient" => Ok(json!(ses.window().transient == Some(d))),
-        "sheet.is_selected" => Ok(json!(
-            ses.window()
-                .groups
-                .iter()
-                .any(|g| g.selected().contains(&d))
-        )),
         "sheet.set_name" => {
             let name = s(p, "name")?.to_owned();
             if let Some(x) = ses.document_mut(d) {
@@ -676,6 +662,31 @@ fn sheet(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
         }
         _ => Err(format!("unknown method {m}")),
     }
+}
+
+/// The read-only `sheet.*` calls on an open sheet, shared with the
+/// `is_enabled` / `is_visible` path. `None`: not one of them.
+fn sheet_read(ses: &Session, key: u64, d: crate::window::DocId, m: &str) -> Option<R> {
+    Some(match m {
+        "sheet.kind" => Ok(json!(if ses.is_html_sheet(d) {
+            "html"
+        } else if ses.is_image_sheet(d) {
+            "image"
+        } else {
+            "text"
+        })),
+        "sheet.window" => Ok(json!(key)),
+        "sheet.group" => Ok(json!(ses.window().group_of(d))),
+        "sheet.name" => Ok(ses.document(d).map_or(Value::Null, |x| json!(x.name()))),
+        "sheet.is_transient" => Ok(json!(ses.window().transient == Some(d))),
+        "sheet.is_selected" => Ok(json!(
+            ses.window()
+                .groups
+                .iter()
+                .any(|g| g.selected().contains(&d))
+        )),
+        _ => return None,
+    })
 }
 
 /// A symbol kind (`function`, `class`, ...) as Sublime's `(kind id, letter,
@@ -740,26 +751,37 @@ fn ui_state(ses: &Session) -> Value {
     })
 }
 
-fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
-    let key = window_key(ws, p)?;
+/// The read-only sheet and group queries of a window, shared with the
+/// `is_enabled` / `is_visible` path (MarkdownGlance asks for the active
+/// sheet there). `None`: not one of them.
+fn window_sheet_read(ses: &Session, key: u64, m: &str, p: &Value) -> Option<R> {
+    if !matches!(
+        m,
+        "window.active_view_in_group"
+            | "window.active_sheet_in_group"
+            | "window.views_in_group"
+            | "window.sheets_in_group"
+            | "window.image_sheets"
+            | "window.selected_sheets_in_group"
+            | "window.html_sheets"
+            | "window.get_view_index"
+            | "window.sheets"
+    ) {
+        return None;
+    }
     let vid = |d| view_id(key, d);
+    Some(window_sheet_answer(ses, m, p, &vid))
+}
+
+fn window_sheet_answer(
+    ses: &Session,
+    m: &str,
+    p: &Value,
+    vid: &dyn Fn(crate::window::DocId) -> u64,
+) -> R {
     match m {
-        // An HTML sheet is not a view: `active_view()` is `None` while one
-        // has focus.
-        "window.active_view" => {
-            let ses = ses_of(ws, key)?;
-            let d = ses.active_id();
-            Ok(json!(if ses.is_text_sheet(d) { vid(d) } else { 0 }))
-        }
-        "window.views" => {
-            let include = bool_param(p, "include_transient", false);
-            Ok(json!(super::window_view_ids(ses_of(ws, key)?, include)))
-        }
-        "window.num_groups" => Ok(json!(ses_of(ws, key)?.window().groups.len())),
-        "window.active_group" => Ok(json!(ses_of(ws, key)?.window().active_group)),
         "window.active_view_in_group" => {
             let g = u(p, "group")? as usize;
-            let ses = ses_of(ws, key)?;
             Ok(or_zero(
                 ses.group_active(g)
                     .filter(|&d| ses.is_text_sheet(d))
@@ -768,12 +790,11 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
         }
         "window.active_sheet_in_group" => {
             let g = u(p, "group")? as usize;
-            Ok(or_zero(ses_of(ws, key)?.group_active(g).map(vid)))
+            Ok(or_zero(ses.group_active(g).map(vid)))
         }
         "window.views_in_group" | "window.sheets_in_group" => {
             let g = u(p, "group")? as usize;
             let all = m == "window.sheets_in_group";
-            let ses = ses_of(ws, key)?;
             let ids: Vec<u64> = ses
                 .window()
                 .groups
@@ -788,6 +809,81 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
                 .unwrap_or_default();
             Ok(json!(ids))
         }
+        // The image sheets (image files opened in tabs), by handle.
+        "window.image_sheets" => {
+            let ids: Vec<u64> = ses
+                .window()
+                .all_docs()
+                .into_iter()
+                .filter(|&d| ses.is_image_sheet(d))
+                .map(vid)
+                .collect();
+            Ok(json!(ids))
+        }
+        "window.selected_sheets_in_group" => {
+            let g = u(p, "group")? as usize;
+            Ok(json!(
+                ses.selected_sheets_in_group(g)
+                    .into_iter()
+                    .map(vid)
+                    .collect::<Vec<_>>()
+            ))
+        }
+        // The sheets that are not text views (HTML sheets), by handle.
+        "window.html_sheets" => {
+            let ids: Vec<u64> = ses
+                .window()
+                .all_docs()
+                .into_iter()
+                .filter(|&d| ses.is_html_sheet(d))
+                .map(vid)
+                .collect();
+            Ok(json!(ids))
+        }
+        "window.get_view_index" => {
+            let (_, d) = split_view_id(u(p, "view_id")?);
+            let pos = ses
+                .window()
+                .groups
+                .iter()
+                .enumerate()
+                .find_map(|(g, gr)| gr.sheets.iter().position(|&x| x == d).map(|i| (g, i)));
+            Ok(match pos {
+                Some((g, i)) => json!([g, i]),
+                None => json!([-1, -1]),
+            })
+        }
+        "window.sheets" => Ok(json!(
+            ses.window()
+                .all_docs()
+                .iter()
+                .map(|&d| vid(d))
+                .collect::<Vec<_>>()
+        )),
+        _ => Err(format!("unknown method {m}")),
+    }
+}
+
+fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
+    let key = window_key(ws, p)?;
+    let vid = |d| view_id(key, d);
+    if let Some(r) = window_sheet_read(ses_of(ws, key)?, key, m, p) {
+        return r;
+    }
+    match m {
+        // An HTML sheet is not a view: `active_view()` is `None` while one
+        // has focus.
+        "window.active_view" => {
+            let ses = ses_of(ws, key)?;
+            let d = ses.active_id();
+            Ok(json!(if ses.is_text_sheet(d) { vid(d) } else { 0 }))
+        }
+        "window.views" => {
+            let include = bool_param(p, "include_transient", false);
+            Ok(json!(super::window_view_ids(ses_of(ws, key)?, include)))
+        }
+        "window.num_groups" => Ok(json!(ses_of(ws, key)?.window().groups.len())),
+        "window.active_group" => Ok(json!(ses_of(ws, key)?.window().active_group)),
         "window.new_html_sheet" => {
             let flags = p.get("flags").and_then(Value::as_u64).unwrap_or(0);
             let group = p
@@ -804,58 +900,11 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             st.touched.insert(key);
             Ok(json!(vid(d)))
         }
-        // The image sheets (image files opened in tabs), by handle.
-        "window.image_sheets" => {
-            let ses = ses_of(ws, key)?;
-            let ids: Vec<u64> = ses
-                .window()
-                .all_docs()
-                .into_iter()
-                .filter(|&d| ses.is_image_sheet(d))
-                .map(vid)
-                .collect();
-            Ok(json!(ids))
-        }
-        "window.selected_sheets_in_group" => {
-            let g = u(p, "group")? as usize;
-            let ses = ses_of(ws, key)?;
-            Ok(json!(
-                ses.selected_sheets_in_group(g)
-                    .into_iter()
-                    .map(vid)
-                    .collect::<Vec<_>>()
-            ))
-        }
         "window.promote_sheet" => {
             let (_, d) = split_view_id(u(p, "sheet_id")?);
             ses_of(ws, key)?.promote_sheet(d);
             st.touched.insert(key);
             Ok(Value::Null)
-        }
-        // The sheets that are not text views (HTML sheets), by handle.
-        "window.html_sheets" => {
-            let ses = ses_of(ws, key)?;
-            let ids: Vec<u64> = ses
-                .window()
-                .all_docs()
-                .into_iter()
-                .filter(|&d| ses.is_html_sheet(d))
-                .map(vid)
-                .collect();
-            Ok(json!(ids))
-        }
-        "window.get_view_index" => {
-            let (_, d) = split_view_id(u(p, "view_id")?);
-            let pos = ses_of(ws, key)?
-                .window()
-                .groups
-                .iter()
-                .enumerate()
-                .find_map(|(g, gr)| gr.sheets.iter().position(|&x| x == d).map(|i| (g, i)));
-            Ok(match pos {
-                Some((g, i)) => json!([g, i]),
-                None => json!([-1, -1]),
-            })
         }
         "window.set_view_index" | "window.set_sheet_index" => {
             let id = p.get("view_id").or_else(|| p.get("sheet_id"));
@@ -988,14 +1037,6 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             st.touched.insert(key);
             Ok(Value::Null)
         }
-        "window.sheets" => Ok(json!(
-            ses_of(ws, key)?
-                .window()
-                .all_docs()
-                .iter()
-                .map(|&d| vid(d))
-                .collect::<Vec<_>>()
-        )),
         "window.select_sheets" => {
             let ids: Vec<u64> = p
                 .get("sheet_ids")
@@ -1962,6 +2003,11 @@ pub fn serve_session(
 ) -> R {
     let key = ses.key();
     let this_window = p.get("window_id").and_then(Value::as_u64) == Some(key);
+    // The sheets and groups: what a command's `is_enabled` asks for to find
+    // the active tab (MarkdownGlance, via `Window.active_sheet()`).
+    if this_window && let Some(r) = window_sheet_read(ses, key, m, &p) {
+        return r;
+    }
     match m {
         "window.folders" if this_window => Ok(json!(ses.window().folders)),
         "window.ui_state" if this_window => Ok(ui_state(ses)),
@@ -1979,6 +2025,18 @@ pub fn serve_session(
             ses,
             bool_param(&p, "include_transient", false)
         ))),
+        _ if m.starts_with("sheet.") => {
+            let (k, d) = split_view_id(u(&p, "sheet_id")?);
+            if k == key && ses.window().contains(d) {
+                sheet_read(ses, key, d, m)
+                    .unwrap_or_else(|| Err(format!("{m} is not available in on_query_context")))
+            } else {
+                Err(format!("{m} is not available in on_query_context"))
+            }
+        }
+        "view.is_valid" if split_view_id(u(&p, "view_id")?).0 == key => Ok(json!(
+            ses.document(split_view_id(u(&p, "view_id")?).1).is_some()
+        )),
         "window.num_groups" if this_window => Ok(json!(ses.window().groups.len())),
         "window.active_group" if this_window => Ok(json!(ses.window().active_group)),
         "settings.get" | "settings.has" | "settings.to_dict"

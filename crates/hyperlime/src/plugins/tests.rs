@@ -4680,6 +4680,63 @@ fn restricted_context_answers_window_reads() {
     assert!(call("window.run_command", json!({"window_id": k, "name": "x"})).is_err());
 }
 
+/// `Window.active_sheet()` and `Sheet.view()` work from `is_enabled`
+/// (MarkdownGlance's zoom command asks for the active sheet there).
+#[test]
+fn session_query_context_reads_the_active_sheet() {
+    let mut f = fx("text\n");
+    let (k, v) = (f.key(), f.view());
+    let call = |f: &mut Fx, m: &str, p: Value| {
+        api::serve_session(&mut f.ws.shells[0].session, &mut f.st, v, m, p)
+    };
+    assert_eq!(
+        call(
+            &mut f,
+            "window.active_sheet_in_group",
+            json!({"window_id": k, "group": 0})
+        ),
+        Ok(json!(v))
+    );
+    assert_eq!(
+        call(
+            &mut f,
+            "window.sheets_in_group",
+            json!({"window_id": k, "group": 0})
+        ),
+        Ok(json!([v]))
+    );
+    assert_eq!(
+        call(&mut f, "window.html_sheets", json!({"window_id": k})),
+        Ok(json!([]))
+    );
+    assert_eq!(
+        call(&mut f, "view.is_valid", json!({"view_id": v})),
+        Ok(json!(true))
+    );
+    assert_eq!(
+        call(&mut f, "view.is_valid", json!({"view_id": v + 999})),
+        Ok(json!(false))
+    );
+    assert_eq!(
+        call(&mut f, "sheet.kind", json!({"sheet_id": v})),
+        Ok(json!("text"))
+    );
+    assert_eq!(
+        call(&mut f, "sheet.group", json!({"sheet_id": v})),
+        Ok(json!(0))
+    );
+    // Other windows and writes stay out of reach.
+    assert!(
+        call(
+            &mut f,
+            "window.active_sheet_in_group",
+            json!({"window_id": k + 1, "group": 0})
+        )
+        .is_err()
+    );
+    assert!(call(&mut f, "sheet.close", json!({"sheet_id": v})).is_err());
+}
+
 #[test]
 fn session_query_context_reads_window_and_settings_files() {
     let mut f = fx("text\n");
