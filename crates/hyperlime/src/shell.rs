@@ -1329,6 +1329,25 @@ impl Shell {
             frames.push(if g == ag || size.0 == 0 || size.1 == 0 {
                 None
             } else {
+                // The group's document measures text like the focused one
+                // does: phantom boxes (a Markdown preview) are laid out with
+                // it, and without it a fixed-pitch stand-in spaces the words.
+                if let Some(doc) = self.session.group_active(g) {
+                    let area = self
+                        .session
+                        .document(doc)
+                        .map_or(size, |d| d.text_area(size, self.scale));
+                    self.session.set_doc_layout_env(
+                        doc,
+                        Some(DocLayoutEnv {
+                            metrics: metrics.clone(),
+                            text: self.text.clone(),
+                            font: self.session.font().clone(),
+                            size_px: area,
+                            scale: self.scale,
+                        }),
+                    );
+                }
                 let mut m = metrics.borrow_mut();
                 self.session.layout_group(g, size, self.scale, &mut *m)
             });
@@ -2112,6 +2131,9 @@ impl Shell {
     /// Like [`paint`](Self::paint) for snapshots: waits for the highlighter
     /// to deliver the visible lines first.
     pub fn paint_blocking(&mut self) -> DisplayList {
+        // Input normally refreshes this; a snapshot has none.
+        self.update_layout_env();
+        self.frame = None;
         self.ensure_frame();
         let mut waited = self.session.doc.wait_highlighted();
         for g in 0..self.groups.len() {
@@ -8089,6 +8111,25 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
     fn click(f: &mut Fx, x: f32, y: f32) {
         f.s.pointer_down(x, y, MouseButton::Left, Modifiers::NONE);
         f.s.pointer_up(x, y, MouseButton::Left, Modifiers::NONE);
+    }
+
+    #[test]
+    fn a_document_in_an_unfocused_group_measures_text_like_the_focused_one() {
+        let mut f = fx(FILES, false);
+        layout(&mut f, TWO_COLS);
+        f.run("move_to_group", json!({"group": 1}));
+        f.s.paint();
+        // Focus is in group 1; the document of group 0 is parked.
+        let parked = f.s.session.group_active(0).unwrap();
+        f.s.paint();
+        assert!(
+            f.s.session
+                .document(parked)
+                .unwrap()
+                .layout_env()
+                .is_some_and(|e| e.text.is_some()),
+            "a parked document lays its phantom boxes out with the window's measurer"
+        );
     }
 
     #[test]
