@@ -402,6 +402,8 @@ fn index_mode(git: &str, root: &Path, rel: &str, path: &Path) -> String {
     {
         return first.to_owned();
     }
+    #[cfg(not(unix))]
+    let _ = path; // only Unix has an executable bit to carry over
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
