@@ -391,7 +391,10 @@ impl Widget for HtmlBox {
                 }
                 Handled::Yes
             }
-            Event::PointerDown { .. } | Event::Scroll { .. } => Handled::Yes,
+            // A press stays on the box; the wheel goes on to the view under
+            // it, so a phantom as tall as the view (a Markdown preview is
+            // one) still scrolls.
+            Event::PointerDown { .. } => Handled::Yes,
             _ => Handled::No,
         }
     }

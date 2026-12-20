@@ -395,8 +395,13 @@ fn build(
     let buf = ctx.buf;
     let n = buf.line_count();
     let lh = ctx.lh;
-    let top_row = (a.y / lh).floor() as usize;
-    let off = (a.y - top_row as f32 * lh).clamp(0.0, lh - 0.01);
+    // The anchor may lie below the first line's last row, in the space a
+    // phantom reserves there (a Markdown preview is one block as tall as the
+    // document): then that row is the first, scrolled up by more than its
+    // height.
+    let first_rows = ctx.rows(a.line).len();
+    let top_row = ((a.y / lh).floor() as usize).min(first_rows.saturating_sub(1));
+    let off = (a.y - top_row as f32 * lh).max(0.0);
     let h = ctx.p.size_px.1 as f32;
     let wanted = ((h + off) / lh).ceil() as usize + 1; // an upper bound of rows
     let hi = ctx
@@ -427,11 +432,7 @@ fn build(
         }
         let hs = line_height_scale(&mut line_sp, view.settings().dynamic_font_sizing);
         let markers: Vec<usize> = dl.markers().iter().map(|&(c, _)| c).collect();
-        let r0 = if l == a.line {
-            top_row.min(rows.len() - 1)
-        } else {
-            0
-        };
+        let r0 = if l == a.line { top_row } else { 0 };
         let first_idx = lines.len();
         let mut count = 0;
         for row in r0..rows.len() {

@@ -3393,6 +3393,55 @@ fn phantom_boxes_sit_under_their_line_on_a_hidpi_window() {
     assert!(x_px >= embed.x && x_px < embed.x + 200.0, "box x {x_px}");
 }
 
+/// The wheel over a phantom reaches the view: a block phantom as tall as the
+/// document (a Markdown preview is one) must still scroll.
+#[test]
+fn the_wheel_over_a_tall_block_phantom_scrolls_the_view() {
+    for wrap in [true, false] {
+        wheel_over_a_tall_phantom(wrap);
+    }
+}
+
+fn wheel_over_a_tall_phantom(wrap: bool) {
+    let mut f = fx("\n");
+    f.ws.shells[0].set_gfx(
+        std::rc::Rc::new(std::cell::RefCell::new(hl_ui::MonoMeasure)),
+        std::rc::Rc::new(std::cell::RefCell::new(FakeMetrics)),
+    );
+    f.ws.shells[0].resize((1000, 700), 1.0);
+    let v = f.view();
+    let tall = "<p>line</p>".repeat(200);
+    f.ok("view.set_read_only", json!({"view_id": v, "flag": true}));
+    f.ok(
+        "settings.set",
+        json!({"target": {"view": v}, "key": "word_wrap", "value": wrap}),
+    );
+    f.ok(
+        "view.add_phantom",
+        json!({"view_id": v, "key": "k", "region": [0, 0], "content": tall, "layout": 2}),
+    );
+    f.ws.shells[0].invalidate();
+    f.ws.shells[0].paint();
+    // The wheel goes over the box itself.
+    let (_, bx) = f.ws.shells[0].phantom_shown().remove(0);
+    let (wx, wy) = (bx.x + bx.w / 2.0, bx.y + 100.0);
+    let y = |f: &Fx| f.ws.shells[0].editor_frame().unwrap().1.scroll_px.1;
+    assert_eq!(y(&f), 0.0, "starts at the top (wrap: {wrap})");
+    f.ws.shells[0].scroll(wx, wy, 0.0, -120.0);
+    f.ws.shells[0].invalidate();
+    f.ws.shells[0].paint();
+    assert!(
+        (y(&f) - 120.0).abs() < 1.0,
+        "scrolled to {} (wrap: {wrap})",
+        y(&f)
+    );
+    // And on, deeper into the phantom than one line.
+    f.ws.shells[0].scroll(wx, wy, 0.0, -1000.0);
+    f.ws.shells[0].invalidate();
+    f.ws.shells[0].paint();
+    assert!(y(&f) > 1000.0, "scrolled to {} (wrap: {wrap})", y(&f));
+}
+
 #[test]
 fn phantoms_and_annotations_via_api() {
     let mut f = fx("hello world\nsecond line\n");

@@ -4665,6 +4665,21 @@ impl Shell {
     }
 
     /// True if the pointer at `(x, y)` is over the output panel's view.
+    /// When the topmost node at `pos` is a phantom or annotation box: the
+    /// embed (a group's, or the panel's) it sits over.
+    fn embed_under_phantom(&self, pos: Point) -> Option<NodeId> {
+        let hit = self.ui.hit_test(pos)?;
+        if !self.phantom_nodes.values().any(|(n, ..)| *n == hit) {
+            return None;
+        }
+        let panel = (!self.ui.is_hidden(self.n.output)).then_some(self.n.panel_embed);
+        self.groups
+            .iter()
+            .map(|g| g.embed)
+            .chain(panel)
+            .find(|&n| self.ui.rect(n).is_some_and(|r| r.contains(pos)))
+    }
+
     fn over_panel(&self, x: f32, y: f32) -> bool {
         !self.ui.is_hidden(self.n.output)
             && self.ui.hit_test(Point::new(x, y)) == Some(self.n.panel_embed)
@@ -5175,12 +5190,19 @@ impl Shell {
             delta: Point::new(-dx, -dy),
         });
         self.process_actions();
-        if !handled && self.over_panel(x, y) {
+        // A phantom box over a view lets the wheel through to the view under
+        // it (a Markdown preview is one box as tall as the view).
+        let under = self.embed_under_phantom(pos);
+        if !handled && (self.over_panel(x, y) || under == Some(self.n.panel_embed)) {
             self.scroll_panel(dx, dy);
-        } else if !handled && self.over_editor(x, y) {
+        } else if !handled
+            && (self.over_editor(x, y)
+                || under.is_some_and(|n| self.groups.iter().any(|g| g.embed == n)))
+        {
             // The group under the pointer scrolls, focused or not.
             let g = self
                 .group_at_point(pos)
+                .or_else(|| self.groups.iter().position(|g| Some(g.embed) == under))
                 .unwrap_or(self.session.window().active_group);
             self.session.scroll_group(g, dx, dy);
             self.frame = None;

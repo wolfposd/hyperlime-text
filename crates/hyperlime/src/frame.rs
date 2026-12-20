@@ -363,7 +363,16 @@ pub fn scroll_y_to_reveal(
     ex: &PhantomExtras,
 ) -> f32 {
     let top = ex.top_of(line, lh);
-    let bottom = top + ex.height_of(line, lh);
+    // Space reserved below the line counts only while it fits the view: a
+    // phantom taller than the view (a Markdown preview is one block) would
+    // otherwise pull the scroll to its end on every frame.
+    let full = ex.height_of(line, lh);
+    let bottom = top
+        + if full > height_px {
+            lh * ex.scale_of(line)
+        } else {
+            full
+        };
     if top < current {
         top
     } else if bottom > current + height_px {
