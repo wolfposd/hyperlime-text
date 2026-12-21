@@ -46,7 +46,9 @@ use std::time::Duration;
 
 use hl_buffer::{BufferSnapshot, LineSource};
 use hl_style::StyledSpan;
-use hl_syntax::{ColorScheme, Highlighter, Metadata, Symbol, SymbolList, SyntaxId, Syntaxes};
+use hl_syntax::{
+    ColorScheme, Highlighter, Metadata, OutlineNode, Symbol, SymbolList, SyntaxId, Syntaxes,
+};
 
 /// Lines parsed between two looks at the worker's inbox: a scope lookup
 /// (typing asks for one per keystroke) waits for the chunk in progress, so
@@ -114,6 +116,11 @@ enum Request {
     IndexSymbols {
         metadata: Box<Metadata>,
         reply: Sender<Answer<IndexLists>>,
+    },
+    /// The nested outline of the buffer; answered over `reply`.
+    Outline {
+        metadata: Box<Metadata>,
+        reply: Sender<Answer<Vec<OutlineNode>>>,
     },
     /// Turn background parsing past the viewport on or off.
     #[cfg_attr(not(test), allow(dead_code))] // only the benchmark turns it off
@@ -212,6 +219,13 @@ impl Worker {
             }
             Request::Symbols { metadata, reply } => {
                 let value = self.hl.symbols(&self.snap, &metadata);
+                let _ = reply.send(Answer {
+                    version: self.snap.version(),
+                    value,
+                });
+            }
+            Request::Outline { metadata, reply } => {
+                let value = self.hl.outline(&self.snap, &metadata);
                 let _ = reply.send(Answer {
                     version: self.snap.version(),
                     value,
@@ -359,6 +373,9 @@ pub type ScopeRanges = Vec<(usize, Range<usize>, String)>;
 pub type IndexLists = (Vec<Symbol>, Vec<Symbol>);
 type IndexEntry = ((u64, u64), IndexLists);
 type PendingIndex = ((u64, u64), Receiver<Answer<IndexLists>>);
+/// Cached outline: `((epoch, version), nodes)`.
+type OutlineEntry = ((u64, u64), Vec<OutlineNode>);
+type PendingOutline = ((u64, u64), Receiver<Answer<Vec<OutlineNode>>>);
 
 /// UI-side handle to the highlighter worker. See the [module docs](self).
 pub struct Highlights {
@@ -386,6 +403,10 @@ pub struct Highlights {
     /// version)`: a later call picks its answer up instead of asking again
     /// (and a caller that cannot wait finds it cached next time).
     index_pending: RefCell<Option<PendingIndex>>,
+    /// The outline of one `(epoch, version)`, and the request for it still
+    /// being worked on (see [`outline`](Self::outline)).
+    outline_cache: RefCell<Option<OutlineEntry>>,
+    outline_pending: RefCell<Option<PendingOutline>>,
 }
 
 impl std::fmt::Debug for Highlights {
@@ -444,6 +465,8 @@ impl Highlights {
             symbol_cache: RefCell::new(None),
             index_cache: RefCell::new(None),
             index_pending: RefCell::new(None),
+            outline_cache: RefCell::new(None),
+            outline_pending: RefCell::new(None),
         }
     }
 
@@ -496,6 +519,8 @@ impl Highlights {
         *self.symbol_cache.borrow_mut() = None;
         *self.index_cache.borrow_mut() = None;
         *self.index_pending.borrow_mut() = None;
+        *self.outline_cache.borrow_mut() = None;
+        *self.outline_pending.borrow_mut() = None;
         let _ = self.tx.send(Request::Reset {
             epoch: self.epoch,
             syntaxes: syntaxes.clone(),
@@ -730,6 +755,45 @@ impl Highlights {
         Some(answer.value)
     }
 
+    /// The nested outline of the buffer for `metadata`, like
+    /// [`index_symbols`](Self::index_symbols): waited for at most `timeout`
+    /// and cached until the text or syntax changes. With a zero timeout
+    /// this never blocks: `None` means the outline is being computed, and a
+    /// later call (the shell polls on its tick) picks the answer up.
+    pub fn outline(&self, metadata: &Metadata, timeout: Duration) -> Option<Vec<OutlineNode>> {
+        let key = (self.epoch, self.version);
+        if let Some((k, v)) = &*self.outline_cache.borrow()
+            && *k == key
+        {
+            return Some(v.clone());
+        }
+        let mut pending = self.outline_pending.borrow_mut();
+        if pending.as_ref().is_none_or(|(k, _)| *k != key) {
+            let (reply, rx) = mpsc::channel();
+            self.tx
+                .send(Request::Outline {
+                    metadata: Box::new(metadata.clone()),
+                    reply,
+                })
+                .ok()?;
+            *pending = Some((key, rx));
+        }
+        let answer = match pending.as_ref().map(|(_, rx)| rx.recv_timeout(timeout)) {
+            Some(Ok(a)) => a,
+            Some(Err(mpsc::RecvTimeoutError::Timeout)) => return None,
+            _ => {
+                *pending = None;
+                return None;
+            }
+        };
+        *pending = None;
+        if answer.version != self.version {
+            return None;
+        }
+        *self.outline_cache.borrow_mut() = Some((key, answer.value.clone()));
+        Some(answer.value)
+    }
+
     /// Spans already in the cache for `line` (empty if not
     /// highlighted yet), without recording a visible range or asking the
     /// worker for anything (the minimap uses this: background filling
@@ -816,6 +880,35 @@ mod tests {
         assert!(hs.index_pending.borrow().is_none());
         // Cached now: answered at once.
         assert!(hs.index_symbols(&md, Duration::ZERO).is_some());
+    }
+
+    #[test]
+    fn outline_without_waiting_fills_the_cache_later() {
+        let text = "class A:\n    def f(self):\n        pass\n\ndef g():\n    pass\n";
+        let (mut buf, mut hs, syn, _scheme, _id) = setup(text);
+        let md = syn.metadata_for_scope("source.python");
+        let end = Instant::now() + WAIT;
+        let mut got = hs.outline(&md, Duration::ZERO);
+        while got.is_none() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+            got = hs.outline(&md, Duration::ZERO);
+        }
+        let nodes = got.expect("answer arrives");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].name, "A");
+        assert_eq!(nodes[0].children.len(), 1);
+        assert_eq!(nodes[0].children[0].name, "f");
+        // Cached: answered at once, and an edit makes it stale again.
+        assert!(hs.outline(&md, Duration::ZERO).is_some());
+        edit(&mut buf, &mut hs, Region::new(0, 0), "x");
+        assert!(hs.outline(&md, Duration::ZERO).is_none());
+        let end = Instant::now() + WAIT;
+        let mut got = None;
+        while got.is_none() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+            got = hs.outline(&md, Duration::ZERO);
+        }
+        assert_eq!(got.expect("refreshed").len(), 2);
     }
 
     /// Applies an edit the way `Document` does.

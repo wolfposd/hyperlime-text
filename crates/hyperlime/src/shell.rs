@@ -91,6 +91,7 @@ use crate::theme::{self, UiTheme};
 use crate::window::{DocId, Layout, RightPanel};
 
 mod menus;
+mod outline;
 mod project;
 
 /// Logical width of the sidebar.
@@ -554,6 +555,8 @@ pub struct Shell {
     outline: Option<(String, hl_search::FindOptions)>,
     /// The document the outline was last applied to (the find target).
     outline_doc: Option<DocId>,
+    /// The right panel's Outline tab.
+    outline_tab: outline::OutlineState,
     /// The completion popup node and what it was last built from.
     popup_node: Option<NodeId>,
     popup_state: Option<(crate::language::Popup, hl_ui::Rect)>,
@@ -957,6 +960,7 @@ impl Shell {
             goto_cache: None,
             outline: None,
             outline_doc: None,
+            outline_tab: outline::OutlineState::default(),
             popup_node: None,
             popup_state: None,
             html_popup_node: None,
@@ -2639,6 +2643,12 @@ impl Shell {
         {
             next = Some(next.map_or(deadline, |n: Instant| n.min(deadline)));
         }
+        if self.outline_update(now) {
+            redraw = true;
+        }
+        if let Some(n) = self.outline_next(now) {
+            next = Some(next.map_or(n, |m: Instant| m.min(n)));
+        }
         Tick { redraw, next }
     }
 
@@ -3139,6 +3149,9 @@ impl Shell {
             "next_right_panel_tab" => self.session.window_mut().right_panel.next_tab(),
             "prev_right_panel_tab" => self.session.window_mut().right_panel.prev_tab(),
             "focus_right_panel" => self.focus_right_panel(),
+            "outline_sort" | "outline_collapse_all" | "outline_expand_all" => {
+                self.outline_command(name, args)
+            }
             "toggle_regex"
             | "toggle_case_sensitive"
             | "toggle_whole_word"
@@ -3230,6 +3243,31 @@ impl Shell {
     }
 
     fn handle_action(&mut self, a: Action) {
+        // The Outline tab's tree and filter (their ids are not the editor's).
+        if let Some(nodes) = self.outline_tab.nodes {
+            if a.source == nodes.tree {
+                if a.command == "open_file"
+                    && let Some(id) = a.args.get("id").and_then(Value::as_u64)
+                {
+                    let permanent = !a
+                        .args
+                        .get("transient")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    self.outline_activate(id, permanent);
+                }
+                return;
+            }
+            if a.source == nodes.filter && a.command == "outline_filter_changed" {
+                let text = a
+                    .args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                self.outline_set_filter(text);
+                return;
+            }
+        }
         // The right panel's tab strip only selects tabs; its drag and close
         // actions mean nothing for the editor's tabs.
         if a.source == self.n.side_tabs {
@@ -3431,6 +3469,7 @@ impl Shell {
                 self.handle_action(a);
             }
         }
+        self.outline_selection_changed();
     }
 
     /// Sends a plugin input panel's `on_change` callback when its text
@@ -5208,12 +5247,16 @@ impl Shell {
                     PanelBody,
                 )
                 .expect("right panel");
-            self.ui.add(
-                body,
-                "side_panel_label",
-                LayoutStyle::default(),
-                Label::new(format!("No {} available", t.title.to_lowercase())),
-            );
+            if t.id == "outline" {
+                self.outline_tab.nodes = Some(outline::build_body(&mut self.ui, body));
+            } else {
+                self.ui.add(
+                    body,
+                    "side_panel_label",
+                    LayoutStyle::default(),
+                    Label::new(format!("No {} available", t.title.to_lowercase())),
+                );
+            }
             self.side_bodies.push((t.id.clone(), body));
         }
         let selected = model.tabs.get(active).map(|t| t.id.clone());
@@ -5224,7 +5267,7 @@ impl Shell {
         // went away: it goes to the editor or to the selected tab's body.
         if self.right_panel_focused() {
             let target = if model.visible {
-                self.active_side_body()
+                self.outline_focus().or_else(|| self.active_side_body())
             } else {
                 None
             };
@@ -5257,8 +5300,8 @@ impl Shell {
     fn focus_right_panel(&mut self) {
         self.session.window_mut().right_panel.visible = true;
         self.sync_right_panel();
-        if let Some(body) = self.active_side_body() {
-            self.ui.set_focus(Some(body));
+        if let Some(target) = self.outline_focus().or_else(|| self.active_side_body()) {
+            self.ui.set_focus(Some(target));
         }
     }
 
@@ -5520,7 +5563,10 @@ impl Shell {
             self.session.set_find_target(None);
         }
         // A click in the right panel focuses the selected tab's body.
-        if button == MouseButton::Left && self.in_right_panel(self.ui.hit_test(pos)) {
+        if button == MouseButton::Left
+            && self.in_right_panel(self.ui.hit_test(pos))
+            && !self.right_panel_focused()
+        {
             self.focus_right_panel();
         }
         if over_editor && button == MouseButton::Right {
@@ -6200,6 +6246,17 @@ impl Shell {
         self.update_layout_env();
         let in_right_panel = self.right_panel_focused();
         self.session.set_right_panel_focus(in_right_panel);
+        let in_outline_filter = self
+            .outline_tab
+            .nodes
+            .is_some_and(|n| self.ui.focused() == Some(n.filter));
+        if in_outline_filter && press.key == Key::Escape && press.mods == Modifiers::NONE {
+            // The first Escape clears the filter, the next one leaves it.
+            if !self.outline_clear_filter() {
+                self.ui.set_focus(Some(self.n.embed));
+            }
+            return true;
+        }
         if in_right_panel && press.key == Key::Escape && press.mods == Modifiers::NONE {
             self.ui.set_focus(Some(self.n.embed));
             return true;
@@ -6623,6 +6680,256 @@ mod tests {
         f.s.paint();
         assert!(!f.s.right_panel_focused());
         assert!(f.s.editor_focused());
+    }
+
+    const PY: &str = "class Parser:\n    def parse(self):\n        pass\n\ndef main():\n    pass\n";
+
+    /// Ticks until `done` holds (the worker computes the outline).
+    fn settle_outline(f: &mut Fx, done: impl Fn(&Fx) -> bool) {
+        let end = Instant::now() + Duration::from_secs(60);
+        while !done(f) && Instant::now() < end {
+            f.s.tick(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(done(f), "outline settled");
+    }
+
+    fn outline_tree(f: &Fx) -> &TreeView {
+        let n = f.s.outline_tab.nodes.expect("outline body");
+        f.s.ui.widget::<TreeView>(n.tree).expect("tree")
+    }
+
+    /// The visible rows as `(label, depth)`.
+    fn outline_rows(f: &Fx) -> Vec<(String, usize)> {
+        let t = outline_tree(f);
+        t.visible_rows()
+            .iter()
+            .map(|&(id, d)| (t.node(id).unwrap().entry.label.clone(), d))
+            .collect()
+    }
+
+    fn outline_id(f: &Fx, label: &str) -> u64 {
+        let t = outline_tree(f);
+        t.visible_rows()
+            .iter()
+            .map(|&(id, _)| id)
+            .find(|&id| t.node(id).unwrap().entry.label == label)
+            .unwrap_or_else(|| panic!("no row {label}"))
+    }
+
+    /// A Python file with the outline panel shown on its Outline tab.
+    fn outline_fx(src: &str) -> Fx {
+        let mut f = fx(&[("m.py", src)], false);
+        f.run("show_right_panel", json!({"panel": "outline"}));
+        f.s.paint();
+        f
+    }
+
+    #[test]
+    fn outline_shows_nested_nodes_and_kinds() {
+        let mut f = outline_fx(PY);
+        settle_outline(&mut f, |f| outline_rows(f).len() == 3);
+        assert_eq!(
+            outline_rows(&f),
+            [("Parser", 0), ("parse", 1), ("main", 0)].map(|(l, d)| (l.to_string(), d))
+        );
+        let t = outline_tree(&f);
+        let class = t.node(outline_id(&f, "Parser")).unwrap();
+        assert!(class.entry.has_attr("kind_class"));
+        assert_eq!(
+            class.entry.icon_class.as_deref(),
+            Some("icon_outline_class")
+        );
+        assert!(
+            t.is_expanded(outline_id(&f, "Parser")),
+            "folders start expanded"
+        );
+        assert!(
+            outline_tree(&f)
+                .node(outline_id(&f, "parse"))
+                .unwrap()
+                .entry
+                .has_attr("kind_function")
+        );
+    }
+
+    #[test]
+    fn outline_says_so_without_symbols() {
+        let mut f = fx(FILES, false); // a.txt: no syntax symbols
+        f.run("show_right_panel", json!({"panel": "outline"}));
+        f.s.paint();
+        let empty = f.s.outline_tab.nodes.unwrap().empty;
+        settle_outline(&mut f, |f| {
+            !f.s.ui.is_hidden(f.s.outline_tab.nodes.unwrap().empty)
+        });
+        assert!(!f.s.ui.is_hidden(empty));
+        assert!(f.s.ui.is_hidden(f.s.outline_tab.nodes.unwrap().tree));
+    }
+
+    #[test]
+    fn outline_click_selects_the_symbol_and_keeps_focus() {
+        let mut f = outline_fx(PY);
+        settle_outline(&mut f, |f| outline_rows(f).len() == 3);
+        let tree = f.s.outline_tab.nodes.unwrap().tree;
+        f.s.ui.set_focus(Some(tree));
+        let id = outline_id(&f, "parse");
+        // A single click: open_file with transient, as the tree emits it.
+        f.s.handle_action(Action {
+            source: tree,
+            command: "open_file".into(),
+            args: json!({"id": id, "transient": true}),
+        });
+        f.s.process_actions();
+        let region = f.s.outline_region(id).unwrap();
+        let sel = f.s.session.doc.view().selection().last().unwrap();
+        assert_eq!((sel.a, sel.b), (region.start, region.end));
+        assert_eq!(
+            f.s.ui.focused(),
+            Some(tree),
+            "a single click keeps the focus"
+        );
+        // Arrow-key selection in the tree selects the symbol too.
+        let main_id = outline_id(&f, "main");
+        f.s.ui
+            .widget_mut::<TreeView>(tree)
+            .unwrap()
+            .select(Some(main_id));
+        f.s.process_actions();
+        let main = f.s.outline_region(outline_id(&f, "main")).unwrap();
+        let sel = f.s.session.doc.view().selection().last().unwrap();
+        assert_eq!(sel.a, main.start);
+        // Double click (or Enter): the editor gets the focus.
+        f.s.handle_action(Action {
+            source: tree,
+            command: "open_file".into(),
+            args: json!({"id": id}),
+        });
+        assert_eq!(f.s.ui.focused(), Some(f.s.n.embed));
+    }
+
+    #[test]
+    fn outline_follow_caret_selects_the_deepest_symbol_without_focus() {
+        let mut f = outline_fx(PY);
+        settle_outline(&mut f, |f| outline_rows(f).len() == 3);
+        f.s.ui.set_focus(Some(f.s.n.embed));
+        // Line 2 ("        pass") is inside parse.
+        f.s.session.goto_row_col(2, 10);
+        f.s.tick(Instant::now());
+        let t = outline_tree(&f);
+        assert_eq!(t.selected(), Some(outline_id(&f, "parse")));
+        assert_eq!(
+            f.s.ui.focused(),
+            Some(f.s.n.embed),
+            "follow keeps the focus"
+        );
+        f.s.session.goto_row_col(4, 6);
+        f.s.tick(Instant::now());
+        assert_eq!(outline_tree(&f).selected(), Some(outline_id(&f, "main")));
+    }
+
+    #[test]
+    fn outline_follow_caret_can_be_turned_off() {
+        let mut f = outline_fx(PY);
+        settle_outline(&mut f, |f| outline_rows(f).len() == 3);
+        assert!(
+            f.s.session
+                .doc
+                .settings()
+                .unwrap()
+                .get_bool("outline_follow_caret", true)
+        );
+        f.run("toggle_setting", json!({"setting": "outline_follow_caret"}));
+        assert!(
+            !f.s.session
+                .doc
+                .settings()
+                .unwrap()
+                .get_bool("outline_follow_caret", true)
+        );
+        f.s.session.goto_row_col(2, 10);
+        f.s.tick(Instant::now());
+        assert_eq!(outline_tree(&f).selected(), None);
+    }
+
+    #[test]
+    fn outline_filter_narrows_and_escape_clears_then_leaves() {
+        let mut f = outline_fx(PY);
+        settle_outline(&mut f, |f| outline_rows(f).len() == 3);
+        let filter = f.s.outline_tab.nodes.unwrap().filter;
+        f.s.ui.set_focus(Some(filter));
+        f.typ("pars");
+        assert_eq!(
+            outline_rows(&f),
+            [("Parser", 0), ("parse", 1)].map(|(l, d)| (l.to_string(), d))
+        );
+        f.key("Escape");
+        assert_eq!(outline_rows(&f).len(), 3, "first Escape clears the filter");
+        assert_eq!(f.s.ui.focused(), Some(filter));
+        f.key("Escape");
+        assert_eq!(f.s.ui.focused(), Some(f.s.n.embed), "second Escape leaves");
+    }
+
+    #[test]
+    fn outline_sort_by_name_and_back() {
+        let mut f = outline_fx("def zeta():\n    pass\n\ndef alpha():\n    pass\n");
+        settle_outline(&mut f, |f| outline_rows(f).len() == 2);
+        assert_eq!(outline_rows(&f)[0].0, "zeta");
+        f.run("outline_sort", json!({"by": "name"}));
+        assert_eq!(outline_rows(&f)[0].0, "alpha");
+        f.run("outline_sort", json!({"by": "position"}));
+        assert_eq!(outline_rows(&f)[0].0, "zeta");
+    }
+
+    #[test]
+    fn outline_refreshes_after_a_debounced_edit() {
+        let mut f = outline_fx(PY);
+        settle_outline(&mut f, |f| outline_rows(f).len() == 3);
+        f.run("insert", json!({"characters": "def added():\n    pass\n"}));
+        let t0 = Instant::now();
+        f.s.tick(t0); // notices the edit: due 300 ms later
+        f.s.tick(t0 + Duration::from_millis(100));
+        assert_eq!(
+            outline_rows(&f).len(),
+            3,
+            "not yet: the edit is still fresh"
+        );
+        f.s.tick(t0 + Duration::from_millis(400));
+        settle_outline(&mut f, |f| outline_rows(f).len() == 4);
+        assert!(
+            outline_rows(&f)
+                .iter()
+                .any(|(l, d)| l == "added" && *d == 0)
+        );
+    }
+
+    #[test]
+    fn outline_collapsed_folders_survive_a_refresh() {
+        let mut f = outline_fx(PY);
+        settle_outline(&mut f, |f| outline_rows(f).len() == 3);
+        let parser = outline_id(&f, "Parser");
+        let tree = f.s.outline_tab.nodes.unwrap().tree;
+        f.s.ui
+            .widget_mut::<TreeView>(tree)
+            .unwrap()
+            .collapse(parser);
+        assert_eq!(outline_rows(&f).len(), 2);
+        // A new symbol at the end changes the outline's shape (so the tree is
+        // rebuilt) but no earlier row's index path.
+        f.s.session.goto_row_col(99, 0);
+        f.run("insert", json!({"characters": "def added():\n    pass\n"}));
+        let t0 = Instant::now();
+        f.s.tick(t0);
+        f.s.tick(t0 + Duration::from_millis(400));
+        settle_outline(&mut f, |f| outline_rows(f).len() == 3);
+        assert!(!outline_tree(&f).is_expanded(parser), "still collapsed");
+        assert_eq!(
+            outline_rows(&f),
+            [("Parser", 0), ("main", 0), ("added", 0)].map(|(l, d)| (l.to_string(), d))
+        );
+        f.run("outline_expand_all", Value::Null);
+        assert_eq!(outline_rows(&f).len(), 4);
+        f.run("outline_collapse_all", Value::Null);
+        assert_eq!(outline_rows(&f).len(), 3);
     }
 
     #[test]

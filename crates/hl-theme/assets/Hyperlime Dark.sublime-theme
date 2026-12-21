@@ -113,6 +113,42 @@
         { "class": "side_tab_label", "fg": "var(fg_dim)" },
         { "class": "side_tab_label", "attributes": ["selected"], "fg": "var(fg)" },
 
+        // --- Outline (the right panel's Outline tab) -------------------
+        // Rows like the sidebar tree. Label colours per symbol kind come
+        // from the `kind_<kind>_fg` keys (TreeView reads `<attribute>_fg`).
+        {
+            "class": "outline_tree",
+            "content_margin": [4, 6],
+            "row_padding": [8, 4],
+            "indent": 14,
+            "hover_bg": "var(hover)",
+            "selected_bg": "var(selected_idle)",
+            "kind_function_fg": "#7aa2f7",
+            "kind_class_fg": "var(warning)",
+            "kind_struct_fg": "#d19a66",
+            "kind_enum_fg": "#c678dd",
+            "kind_trait_fg": "#56b6c2",
+            "kind_module_fg": "#98c379",
+            "kind_type_fg": "#e06c75",
+            "kind_constant_fg": "#d7ba7d",
+            "kind_section_fg": "var(accent)",
+        },
+        { "class": "outline_tree", "attributes": ["focused"], "selected_bg": "var(selected)" },
+        // The filter is a text input like the find panel's.
+        {
+            "class": "outline_filter",
+            "layer0.tint": "var(border)",
+            "layer0.radius": 6,
+            "layer1.tint": "var(field)",
+            "layer1.radius": 6,
+            "layer1.inner_margin": 1,
+            "content_margin": [9, 5],
+            "selection_bg": "color(var(accent) a(0.45))",
+        },
+        { "class": "outline_filter", "attributes": ["hover"], "layer0.tint": "var(border_strong)" },
+        { "class": "outline_filter", "attributes": ["focused"], "layer0.tint": "var(focus_ring)" },
+        { "class": "outline_empty", "fg": "var(fg_dim)", "content_margin": [10, 8] },
+
         // --- Splitters (the 1px divider between editor groups) ----------
         // Light and Adaptive extend this file and inherit these rules; their
         // `border_strong` / `accent` variables recolour them.

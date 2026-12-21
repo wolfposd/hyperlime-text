@@ -78,6 +78,9 @@
 	"fold_buttons": true,
 	// Show the minimap at the right edge of the editor (Toggle Minimap).
 	"show_minimap": true,
+	// Outline tab of the right panel: select the symbol at the caret as the
+	// caret moves (without moving the focus).
+	"outline_follow_caret": true,
 
 	// ---- Editing --------------------------------------------------------
 	// Characters that separate words, besides whitespace. Used by word

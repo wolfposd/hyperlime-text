@@ -1,6 +1,6 @@
 # Right sidebar with tabbed panels — plan
 
-> Status: Phase 1 done (branch `right-panel`) · 2026-12-21
+> Status: Phases 1–2 done (branch `right-panel`) · 2026-12-21
 
 A per-window **right panel**: a tab strip plus a content area. Each tab is a
 *panel* of one content kind. First users: a language outline (classes,
@@ -80,6 +80,19 @@ Providers: built-in Rust (Outline) and plugins (LSP outlines, agent chats, …).
    icons (`icon_outline_class`, `_method`, `_field`, …); follow caret
    (`outline_follow_caret`); sort A–Z/position, collapse all, fuzzy filter;
    expansion state per document.
+
+### Phase 2 status / follow-ups
+
+- Done: `Highlighter::outline` (scope frames, indentation and heading
+  nesting, `outlineNesting` preference); non-blocking worker request; the
+  Outline tab (filter, follow caret, sort, collapse/expand all, per-kind
+  label colours); row ids from the name path, so collapsed state survives
+  edits above a symbol.
+- Not yet: per-kind icons (the theme engine only draws folder/file glyphs
+  for tree rows; `icon_outline_<kind>` classes are already set); field
+  symbol lists for languages that lack them (`Outline.tmPreferences`);
+  grouping a Rust `struct` with its `impl`; double click on a folder row
+  only toggles it.
 
 ## Phase 3 — plugin API for panels
 

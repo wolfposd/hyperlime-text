@@ -19,7 +19,9 @@
 //! Colours come from the node's resolved [`ElementStyle`]: `fg` for labels,
 //! and optional `extra` keys `selected_bg` / `hover_bg` (a `"#rrggbb[aa]"`
 //! string or an `[r, g, b, a]` array). Without them they are derived from
-//! `fg`. Other `extra` keys (logical px): `row_padding` (a number, or
+//! `fg`. An entry attribute `a` with an `extra` key `a_fg` (say
+//! `kind_function_fg`) colours that entry's label (the first such attribute
+//! wins). Other `extra` keys (logical px): `row_padding` (a number, or
 //! `[h, v]`; vertical padding above and below the text, default 4) and
 //! `indent` (per nesting level, default 12). Every row shows an icon before
 //! its label: a folder (closed or open) or a document, drawn in `icon_fg`
@@ -91,6 +93,14 @@ pub struct Entry {
     pub icon_class: Option<String>,
     /// For folders: the children, or `None` if not loaded yet.
     pub children: Option<Vec<Entry>>,
+}
+
+/// The label colour of an entry's first attribute that has a theme colour
+/// under the extra key `<attribute>_fg` (e.g. `kind_function_fg`).
+fn attr_color(style: &ElementStyle, e: &Entry) -> Option<Rgba> {
+    e.attributes
+        .iter()
+        .find_map(|a| extra_color(style, &format!("{a}_fg")))
 }
 
 /// The git badge of an entry: its `vcs_*` attribute and default colour.
@@ -909,6 +919,9 @@ impl Widget for TreeView {
                 cx.list.rect(row_rect, hover_bg);
             }
             let mut ts = st.clone();
+            if let Some(c) = attr_color(cx.style, &node.entry) {
+                ts.color = c;
+            }
             if node.entry.has_attr("ignored") || node.entry.has_attr("vcs_ignored") {
                 ts.color = ts.color.with_alpha(ts.color.a / 2);
             }
