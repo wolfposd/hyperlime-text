@@ -1,5 +1,10 @@
 [
     { "caption": "Agents: New Chat", "command": "agents_new_chat" },
+    { "caption": "Agents: New Chat With…", "command": "agents_new_chat_with" },
+    { "caption": "Agents: New Claude Code Chat", "command": "agents_new_chat", "args": {"backend": "claude_code"} },
+    { "caption": "Agents: New Codex Chat", "command": "agents_new_chat", "args": {"backend": "codex"} },
+    { "caption": "Agents: New Gemini Chat", "command": "agents_new_chat", "args": {"backend": "gemini"} },
+    { "caption": "Agents: New Mistral Vibe Chat", "command": "agents_new_chat", "args": {"backend": "vibe"} },
     { "caption": "Agents: Stop", "command": "agents_stop" },
     { "caption": "Agents: Clear Chat", "command": "agents_clear_chat" },
     { "caption": "Agents: Set Anthropic API Key…", "command": "agents_set_api_key" }

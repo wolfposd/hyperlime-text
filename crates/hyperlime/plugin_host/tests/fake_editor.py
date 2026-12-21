@@ -603,6 +603,10 @@ class FakeEditor(object):
             self._insert_snippet(v, args or {})
         elif name == "insert":
             self._insert_text(v, (args or {}).get("characters", ""))
+        elif name == "save":  # the editor's save: a file-backed view writes its buffer
+            if v["path"]:
+                with open(v["path"], "w", encoding="utf-8", newline="") as fh:
+                    fh.write(v["text"])
         else:
             self.run_text_command(view_id, name, args)
 

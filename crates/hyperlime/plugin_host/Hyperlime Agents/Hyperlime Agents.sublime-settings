@@ -1,6 +1,9 @@
 {
-    // The model backend. "anthropic_api" calls the Anthropic Messages API
-    // directly and needs an API key (see below).
+    // The backend that "Agents: New Chat" uses:
+    //   "anthropic_api"  the Anthropic API with an API key (see below);
+    //   "claude_code", "codex", "gemini", "vibe"  the ACP agents listed in
+    //   "acp_agents" below, which use the login you already have for them.
+    // "Agents: New Chat With…" asks every time.
     "backend": "anthropic_api",
 
     // The model to ask. Any model id the API accepts.
@@ -9,8 +12,8 @@
     // The most tokens one answer may use (including thinking).
     "max_tokens": 64000,
 
-    // Reasoning effort sent as output_config.effort: "low", "medium", "high"
-    // or "max". Empty sends nothing.
+    // Reasoning effort sent as output_config.effort: "low", "medium", "high",
+    // "xhigh" or "max". Empty sends nothing.
     "effort": "medium",
 
     // Adaptive thinking. The model's reasoning summary is shown as a
@@ -29,5 +32,41 @@
     // ("Agents: Set Anthropic API Key…"). Resolution order: this setting,
     // ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN (sent as a bearer token), then
     // the keychain entry "Hyperlime Agents" / "anthropic".
-    "api_key": ""
+    "api_key": "",
+
+    // Coding agents over the Agent Client Protocol (ACP). Each runs as a
+    // subprocess of its own, in the project folder, and uses the login that
+    // agent already has; Hyperlime never sees those credentials. Each key is a
+    // backend name for "backend" above. A key you add here merges over the
+    // default of the same name, field by field (or adds a new agent).
+    //
+    // "title": the name on the chat tab. "command": the program and its
+    // arguments; the program is looked up on the PATH, which Hyperlime extends
+    // with /opt/homebrew/bin, /usr/local/bin, ~/.local/bin and the usual Node
+    // tool folders. "env": extra environment variables for the agent (optional).
+    // "login_hint": what to do when the agent asks you to log in.
+    //
+    // The first chat with an agent starts it (npx downloads it the first time).
+    "acp_agents": {
+        "claude_code": {
+            "title": "Claude Code",
+            "command": ["npx", "-y", "@agentclientprotocol/claude-agent-acp"],
+            "login_hint": "Run `claude` in a terminal and log in with /login (a Claude Pro, Max, Team or Enterprise subscription works)."
+        },
+        "codex": {
+            "title": "Codex",
+            "command": ["npx", "-y", "@agentclientprotocol/codex-acp"],
+            "login_hint": "Run `codex login` in a terminal."
+        },
+        "gemini": {
+            "title": "Gemini",
+            "command": ["npx", "-y", "@google/gemini-cli", "--acp"],
+            "login_hint": "Run `gemini` in a terminal once and sign in."
+        },
+        "vibe": {
+            "title": "Mistral Vibe",
+            "command": ["vibe-acp"],
+            "login_hint": "Run `vibe-acp --setup` in a terminal."
+        }
+    }
 }

@@ -5,23 +5,36 @@ worker thread reports events; they are handed to the editor's main thread
 with ``sublime.set_timeout``, where the transcript changes and the page is
 re-rendered. Streamed text is re-rendered at most every
 ``RENDER_INTERVAL_MS``; finished entries cache their HTML.
+
+A turn's transcript is a sequence of entries in the order they happened:
+assistant text, tool calls, a plan, permission requests. Text after one of
+the others starts a new assistant entry.
 """
 
+import json
 import os
 import re
+import threading
 import webbrowser
 
 import hyperlime
 import sublime
 
 from . import markdown
-from .backends.base import Done, Error, TextDelta
+from .backends.acp import DiskFiles
+from .backends.base import (Done, Error, Plan, PermissionRequest, TextDelta, ToolCall,
+                            ToolCallUpdate)
 
 RENDER_INTERVAL_MS = 100
 CONTEXT_CAP_BYTES = 200 * 1024
 PANEL_PREFIX = "agents.chat."
-PANEL_TITLE = "Claude"
+PANEL_TITLE = "Claude"          # for a backend without a title
 STOP_COMMAND = "agents_stop"
+OPEN_COMMAND = "agents_open_location"
+PERMISSION_COMMAND = "agents_permission"
+REPLACE_COMMAND = "agents_replace_buffer"
+EDITOR_TIMEOUT = 30.0           # seconds the agent's file access waits for the editor
+TITLE_CHARS = 200
 
 _CONTEXT_RE = re.compile(r"(?<![\w@])@(selection|file)\b")
 _chats = {}          # panel id -> ChatController
@@ -29,20 +42,30 @@ _input_views = set()  # ids of chat input views (never an editor view)
 _numbers = [0]
 _clock = [0]
 
+TOOL_ICONS = {"read": "\u25b8", "edit": "\u270e", "delete": "\u2715", "move": "\u2192",
+              "execute": "$"}
+TOOL_ICON_DEFAULT = "\u25b8"
+TOOL_STATUS_WORDS = {"pending": "pending", "in_progress": "running",
+                     "completed": "done", "failed": "failed"}
+PLAN_MARKS = {"completed": "\u2611", "in_progress": "\u25d0"}
+PLAN_MARK_DEFAULT = "\u2610"
+
 
 # ---------------------------------------------------------------------------
 # Transcript entries and rendering (no editor calls: unit-tested directly)
 # ---------------------------------------------------------------------------
 
 class Entry(object):
-    """One item of the transcript: a user message, an assistant answer, or a
-    notice (``kind`` "error", "refusal" or "info")."""
+    """One item of the transcript. ``role`` is "user", "assistant", "tool",
+    "plan", "permission" or "notice" (``kind`` "error", "refusal" or "info").
+    ``data`` holds what the other roles render."""
 
-    def __init__(self, role, text="", notes=(), kind=None):
+    def __init__(self, role, text="", notes=(), kind=None, data=None):
         self.role = role
         self.text = text
         self.notes = list(notes)
         self.kind = kind
+        self.data = dict(data or {})
         self.done = False
         self._cache = None
 
@@ -54,6 +77,10 @@ class Entry(object):
             self._cache = page
         return page
 
+    def changed(self):
+        """Call after changing ``data``: the cached HTML is stale."""
+        self._cache = None
+
 
 def _render_entry(entry):
     if entry.role == "user":
@@ -64,8 +91,15 @@ def _render_entry(entry):
         return "".join(parts)
     if entry.role == "assistant":
         if not entry.text.strip():
-            return "<p><i>thinking&hellip;</i></p>" if not entry.done else ""
-        return "<p><b>Claude</b></p>" + markdown.to_minihtml(entry.text)
+            return "<p><i>thinking\u2026</i></p>" if not entry.done else ""
+        label = entry.data.get("label") or PANEL_TITLE
+        return "<p><b>%s</b></p>" % markdown.esc(label) + markdown.to_minihtml(entry.text)
+    if entry.role == "tool":
+        return _render_tool(entry.data)
+    if entry.role == "plan":
+        return _render_plan(entry.data)
+    if entry.role == "permission":
+        return _render_permission(entry.data)
     # notice
     if entry.kind == "error":
         label = "Error"
@@ -79,18 +113,72 @@ def _render_entry(entry):
     return "<p>%s</p>" % ("<b>%s</b>: %s" % (label, text) if label else "<i>%s</i>" % text)
 
 
+def _render_tool(data):
+    title = data.get("title") or "Tool call"
+    icon = TOOL_ICONS.get(data.get("kind"), TOOL_ICON_DEFAULT)
+    parts = ["<p>%s %s" % (icon, markdown.esc(title))]
+    for label, href in data.get("locations", []):
+        if label not in title:
+            parts.append(' <a href="%s">%s</a>' % (markdown.esc(href), markdown.esc(label)))
+    status = TOOL_STATUS_WORDS.get(data.get("status"), "pending")
+    parts.append(" <i>%s</i></p>" % markdown.esc(status))
+    return "".join(parts)
+
+
+def _render_plan(data):
+    rows = []
+    for item in data.get("entries", []):
+        mark = PLAN_MARKS.get(item.get("status"), PLAN_MARK_DEFAULT)
+        rows.append("%s %s" % (mark, markdown.esc(item.get("content") or "")))
+    body = "<p>%s</p>" % "<br>".join(rows) if rows else ""
+    return "<p><b>Plan</b></p>" + body
+
+
+def _render_permission(data):
+    title = markdown.esc(data.get("title") or "")
+    if data.get("chosen") is not None:
+        return "<p><b>Permission</b> %s: <i>%s</i></p>" % (title, markdown.esc(data["chosen"]))
+    links = ['<a href="%s">%s</a>' % (markdown.esc(permission_href(
+                 data["panel"], data["request"], opt["id"])),
+                 markdown.esc(opt.get("name") or opt["id"]))
+             for opt in data.get("options", [])]
+    return "<p><b>Allow?</b> %s</p><p>%s</p>" % (title, " &nbsp; ".join(links))
+
+
 def build_page(entries, stop_href=None):
     """The minihtml page for ``entries``. ``stop_href`` adds a Stop link at the
     bottom (while a turn runs)."""
-    parts = [entry.html() for entry in entries]
+    asking = any(e.role == "permission" and e.data.get("chosen") is None for e in entries)
+    parts = [entry.html() for entry in entries
+             # no "thinking..." while the agent waits for a permission answer
+             if not (asking and entry.role == "assistant" and not entry.done
+                     and not entry.text.strip())]
     if stop_href:
         parts.append('<p><a href="%s">Stop</a></p>' % markdown.esc(stop_href))
     return "".join(parts)
 
 
+def _command_href(command, args):
+    return "subl:%s %s" % (command, json.dumps(args, separators=(",", ":"), sort_keys=True))
+
+
 def stop_href(panel_id):
     """The ``subl:`` link that stops the chat ``panel_id``."""
-    return 'subl:%s {"panel":"%s"}' % (STOP_COMMAND, panel_id)
+    return _command_href(STOP_COMMAND, {"panel": panel_id})
+
+
+def permission_href(panel_id, request_id, option_id):
+    """The ``subl:`` link that answers permission request ``request_id``."""
+    return _command_href(PERMISSION_COMMAND, {"panel": panel_id, "request": request_id,
+                                              "option": option_id})
+
+
+def open_href(path, line=None):
+    """The ``subl:`` link that opens ``path`` (at ``line`` when given)."""
+    args = {"file": path}
+    if line:
+        args["line"] = line
+    return _command_href(OPEN_COMMAND, args)
 
 
 def done_notice(event):
@@ -102,9 +190,39 @@ def done_notice(event):
         return Entry("notice", "The answer stopped at the max_tokens limit. Raise "
                      "max_tokens in the Hyperlime Agents settings for longer answers.",
                      kind="info")
+    if reason == "max_turn_requests":
+        return Entry("notice", "The agent stopped after too many steps in one turn.",
+                     kind="info")
     if reason == "cancelled":
         return Entry("notice", "Stopped.", kind="info")
     return None
+
+
+def display_path(path, cwd):
+    """``path`` relative to ``cwd`` when it is inside it, else ``path``."""
+    if cwd:
+        prefix = cwd.rstrip(os.sep) + os.sep
+        if path.startswith(prefix):
+            return path[len(prefix):]
+    return path
+
+
+def location_links(locations, cwd):
+    """``(label, href)`` for each ``{"path", "line"}`` location."""
+    links = []
+    for loc in locations:
+        path = loc.get("path")
+        if not path:
+            continue
+        line = loc.get("line")
+        label = display_path(path, cwd) + (":%d" % line if line else "")
+        links.append((label, open_href(path, line)))
+    return links
+
+
+def _shorten(text, limit=TITLE_CHARS):
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[:limit - 1] + "\u2026"
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +274,89 @@ def _size(body):
 
 
 # ---------------------------------------------------------------------------
+# The agent's view of the editor (main thread work, called from the backend)
+# ---------------------------------------------------------------------------
+
+def run_on_main(fn, timeout=EDITOR_TIMEOUT):
+    """Runs ``fn`` on the editor's main thread and returns its result. Called
+    from a backend thread; raises what ``fn`` raised, or RuntimeError when the
+    editor does not answer in ``timeout`` seconds."""
+    done = threading.Event()
+    box = {}
+
+    def task():
+        try:
+            box["result"] = fn()
+        except Exception as exc:
+            box["error"] = exc
+        finally:
+            done.set()
+    sublime.set_timeout(task, 0)
+    if not done.wait(timeout):
+        raise RuntimeError("the editor did not answer in time")
+    if "error" in box:
+        raise box["error"]
+    return box.get("result")
+
+
+def working_dir(window):
+    """The project directory the agent works in: the window's first folder,
+    else the directory of the active file, else the home directory."""
+    folders = window.folders()
+    if folders and os.path.isdir(folders[0]):
+        return folders[0]
+    view = window.active_view()
+    name = view.file_name() if view is not None else None
+    if name and os.path.isdir(os.path.dirname(name)):
+        return os.path.dirname(name)
+    return os.path.expanduser("~")
+
+
+class EditorFiles(object):
+    """The agent's file access through the editor. A file open in a view is
+    read from its buffer (unsaved edits included); a write replaces the whole
+    buffer and saves it, so the change is undoable and the disk agrees. Other
+    files are read and written on disk. Called from a backend thread."""
+
+    def __init__(self, window):
+        self.window = window
+
+    def read_text(self, path):
+        text = run_on_main(lambda: self._buffer_text(path))
+        return DiskFiles().read_text(path) if text is None else text
+
+    def write_text(self, path, content):
+        if not run_on_main(lambda: self._replace_buffer(path, content)):
+            DiskFiles().write_text(path, content)
+
+    def _view(self, path):  # main thread
+        target = _same_file_key(path)
+        for view in self.window.views():
+            name = view.file_name()
+            if name and _same_file_key(name) == target:
+                return view
+        return None
+
+    def _buffer_text(self, path):  # main thread
+        view = self._view(path)
+        if view is None:
+            return None
+        return view.substr(sublime.Region(0, view.size()))
+
+    def _replace_buffer(self, path, content):  # main thread
+        view = self._view(path)
+        if view is None:
+            return False
+        view.run_command(REPLACE_COMMAND, {"text": content})
+        view.run_command("save")
+        return True
+
+
+def _same_file_key(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+# ---------------------------------------------------------------------------
 # The controller
 # ---------------------------------------------------------------------------
 
@@ -166,10 +367,15 @@ class ChatController(object):
         self.window = window
         self.backend = backend
         self.id = panel_id
+        self.label = backend.title or PANEL_TITLE
         self.entries = []
         self.last_used = 0
         self._session = None
-        self._current = None   # the assistant entry being streamed
+        self._cwd = None
+        self._current = None   # the assistant entry being streamed (None when idle)
+        self._tools = {}       # tool call id -> tool entry
+        self._plan = None      # the plan entry of this turn
+        self._permissions = {}  # request id -> (PermissionRequest, permission entry)
         self._gen = 0          # bumped by clear(): older events are dropped
         self._render_pending = False
         self._closed = False
@@ -191,13 +397,33 @@ class ChatController(object):
     def stop(self):
         if self.busy and self._session is not None:
             self._session.cancel()
+        self._cancel_permissions()
 
     def clear(self):
         self.stop()
         self._gen += 1
-        self._session = None
+        self._close_session()
         self._current = None
         self.entries = []
+        self._tools = {}
+        self._plan = None
+        self._permissions = {}
+        self.render()
+
+    def answer_permission(self, request_id, option_id):
+        """The user chose ``option_id`` for permission request ``request_id``."""
+        pending = self._permissions.get(str(request_id))
+        if pending is None:
+            return
+        request, entry = pending
+        option = next((o for o in entry.data.get("options", []) if o["id"] == option_id), None)
+        if option is None:
+            return
+        del self._permissions[str(request_id)]
+        entry.data["chosen"] = option.get("name") or option_id
+        entry.done = True
+        entry.changed()
+        request.respond(option_id)
         self.render()
 
     def render(self):
@@ -220,13 +446,16 @@ class ChatController(object):
             if note.startswith("no "):
                 sublime.status_message("Hyperlime Agents: " + note)
         if self._session is None:
-            self._session = self.backend.start_session({})
+            self._cwd = working_dir(self.window)
+            self._session = self.backend.start_session({
+                "cwd": self._cwd, "files": EditorFiles(self.window)})
         user = Entry("user", text, notes)
         user.done = True
-        current = Entry("assistant")
+        current = self._new_assistant()
         self.entries.append(user)
         self.entries.append(current)
         self._current = current
+        self._plan = None
         self._touch()
         gen, session = self._gen, self._session
 
@@ -251,6 +480,14 @@ class ChatController(object):
             self._finish(current, None, done_notice(event))
         elif isinstance(event, Error):
             self._finish(current, event)
+        elif isinstance(event, ToolCall):
+            self._tool_started(event)
+        elif isinstance(event, ToolCallUpdate):
+            self._tool_changed(event)
+        elif isinstance(event, Plan):
+            self._plan_changed(event)
+        elif isinstance(event, PermissionRequest):
+            self._permission_asked(event)
         # Thinking: the "thinking..." line already shows while no text has come.
 
     def _finish(self, current, error=None, notice=None):
@@ -263,7 +500,84 @@ class ChatController(object):
                                       kind="error"))
         if notice is not None:
             self.entries.append(notice)
+        self._cancel_permissions()
         self.render()
+
+    def _tool_started(self, event):
+        entry = Entry("tool", data={
+            "id": event.id, "title": _shorten(event.title), "kind": event.kind,
+            "status": event.status,
+            "locations": location_links(event.locations, self._cwd)})
+        self._tools[event.id] = entry
+        self._add_block(entry)
+        self.render()
+
+    def _tool_changed(self, event):
+        entry = self._tools.get(event.id)
+        if entry is None:
+            return
+        fields = event.fields
+        if "title" in fields:
+            entry.data["title"] = _shorten(fields["title"])
+        if "kind" in fields:
+            entry.data["kind"] = fields["kind"]
+        if "status" in fields:
+            entry.data["status"] = fields["status"]
+        if "locations" in fields:
+            entry.data["locations"] = location_links(fields["locations"], self._cwd)
+        entry.done = entry.data.get("status") in ("completed", "failed")
+        entry.changed()
+        self.render()
+
+    def _plan_changed(self, event):
+        if self._plan is None:
+            self._plan = Entry("plan")
+            self._add_block(self._plan)
+        self._plan.data = {"entries": event.entries}
+        self._plan.changed()
+        self.render()
+
+    def _permission_asked(self, event):
+        entry = Entry("permission", data={
+            "panel": self.id, "request": event.id, "title": _shorten(event.title),
+            "options": [dict(o) for o in event.options], "chosen": None})
+        self._permissions[str(event.id)] = (event, entry)
+        self._add_block(entry)
+        self.render()
+
+    def _cancel_permissions(self):
+        """Answers every open permission request as cancelled."""
+        pending = list(self._permissions.values())
+        self._permissions.clear()
+        for request, entry in pending:
+            entry.data["chosen"] = "Cancelled"
+            entry.done = True
+            entry.changed()
+            request.respond(None)
+
+    def _new_assistant(self):
+        return Entry("assistant", data={"label": self.label})
+
+    def _add_block(self, entry):
+        """Adds a non-text entry in order: before the answer still being
+        streamed if that is empty, else after it (a new answer follows)."""
+        current = self._current
+        if current is None:
+            self.entries.append(entry)
+        elif not current.text.strip():
+            self.entries.insert(self._index(current), entry)
+        else:
+            current.done = True
+            self.entries.append(entry)
+            fresh = self._new_assistant()
+            self.entries.append(fresh)
+            self._current = fresh
+
+    def _index(self, entry):
+        for i, item in enumerate(self.entries):
+            if item is entry:
+                return i
+        return len(self.entries)
 
     def _schedule_render(self):
         if self._render_pending:
@@ -282,11 +596,17 @@ class ChatController(object):
     def _on_close(self):
         self._closed = True
         self.stop()
+        self._close_session()
         if _chats.get(self.id) is self:
             del _chats[self.id]
         _input_views.discard(self._input_id)
 
     # -- helpers ----------------------------------------------------------------
+
+    def _close_session(self):
+        session, self._session = self._session, None
+        if session is not None:
+            session.close()
 
     def _touch(self):
         _clock[0] += 1
@@ -311,9 +631,10 @@ class ChatController(object):
 # ---------------------------------------------------------------------------
 
 def open_chat(window, backend):
-    """A new chat panel in ``window``; returns its controller."""
+    """A new chat panel in ``window`` with ``backend``; returns its controller."""
     existing = chats_for(window)
-    title = PANEL_TITLE if not existing else "%s %d" % (PANEL_TITLE, len(existing) + 1)
+    base = backend.title or PANEL_TITLE
+    title = base if not existing else "%s %d" % (base, len(existing) + 1)
     while True:
         _numbers[0] += 1
         panel_id = "%s%d" % (PANEL_PREFIX, _numbers[0])

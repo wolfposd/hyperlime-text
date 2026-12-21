@@ -14,8 +14,17 @@ Events are small objects with an ``event_name``:
 ``Done(stop_reason, usage)``  the turn ended; ``stop_reason`` is the
                        API's value, or ``"cancelled"`` when stopped
 ``Error(message, kind)``      the turn failed; no ``Done`` follows
-``ToolCall(id, name, input)``  reserved for the ACP backend
-``PermissionRequest(id, title, options)``  reserved for the ACP backend
+``ToolCall(id, title, kind, status, locations, raw_input)``  the agent
+                       started a tool call (ACP)
+``ToolCallUpdate(id, fields)``  a tool call changed; ``fields`` holds only
+                       the changed keys (``title``, ``kind``, ``status``,
+                       ``locations``, ``raw_input``)
+``Plan(entries)``      the agent's plan; each entry is a dict with
+                       ``content``, ``priority`` and ``status``
+``PermissionRequest(id, title, options, respond)``  the agent asks to run
+                       a tool; ``options`` are dicts (``id``, ``name``,
+                       ``kind``); ``respond(option_id)`` answers it, and
+                       ``respond(None)`` answers "cancelled"
 =====================  =================================================
 
 ``Done`` or ``Error`` is the last event of a turn. ``on_event`` runs on the
@@ -81,25 +90,72 @@ class Error(Event):
 
 
 class ToolCall(Event):
-    """Reserved for the ACP backend; no backend emits it yet."""
+    """A tool call started (ACP). ``kind`` is one of ``read``, ``edit``,
+    ``delete``, ``move``, ``search``, ``execute``, ``think``, ``fetch`` or
+    ``other``; ``status`` one of ``pending``, ``in_progress``, ``completed``,
+    ``failed``. ``locations`` is a list of ``{"path", "line"}`` dicts."""
 
     event_name = "tool_call"
 
-    def __init__(self, id, name, input=None):
+    def __init__(self, id, title, kind="other", status="pending", locations=(),
+                 raw_input=None):
         self.id = id
-        self.name = name
-        self.input = input
+        self.title = title
+        self.kind = kind
+        self.status = status
+        self.locations = list(locations)
+        self.raw_input = raw_input
+
+
+class ToolCallUpdate(Event):
+    """A change to the tool call ``id``; ``fields`` has only the changed keys."""
+
+    event_name = "tool_call_update"
+
+    def __init__(self, id, fields):
+        self.id = id
+        self.fields = dict(fields)
+
+
+class Plan(Event):
+    """The agent's plan, replacing any earlier one. Entries are dicts with
+    ``content``, ``priority`` and ``status``."""
+
+    event_name = "plan"
+
+    def __init__(self, entries):
+        self.entries = [dict(entry) for entry in entries]
 
 
 class PermissionRequest(Event):
-    """Reserved for the ACP backend; no backend emits it yet."""
+    """The agent asks permission for a tool call. Options are dicts with
+    ``id``, ``name`` and ``kind``. ``respond(option_id)`` answers the agent
+    (``None`` means cancelled); only the first call counts, and it is safe
+    to call from any thread."""
 
     event_name = "permission_request"
 
-    def __init__(self, id, title, options=()):
+    def __init__(self, id, title, options=(), respond=None):
         self.id = id
         self.title = title
-        self.options = list(options)
+        self.options = [dict(option) for option in options]
+        self.respond = once(respond or (lambda option_id: None))
+
+
+def once(fn):
+    """``fn`` wrapped so that only its first call runs (thread-safe). The
+    wrapper returns True when it ran."""
+    lock = threading.Lock()
+    done = [False]
+
+    def wrapper(*args, **kwargs):
+        with lock:
+            if done[0]:
+                return False
+            done[0] = True
+        fn(*args, **kwargs)
+        return True
+    return wrapper
 
 
 class SessionBusy(RuntimeError):
@@ -207,6 +263,10 @@ class AgentSession(object):
     def _on_cancel(self):
         """Close what a running turn is blocked on (called from ``cancel``)."""
 
+    def close(self):
+        """Release what the session holds (a subprocess, say). Called when the
+        chat closes or is cleared; the session is not used afterwards."""
+
     def system_prompt(self):
         """The base editor prompt, then the ``system_prompt`` setting, then the
         session's context ``system`` text."""
@@ -221,7 +281,7 @@ class AgentSession(object):
 
 
 class AgentBackend(object):
-    """A way of talking to a model.
+    """A way of talking to a model. ``title`` is the name shown on chat tabs.
 
     ``config`` is any mapping with ``get`` (the settings object, or a dict in
     tests); it is read when a turn starts, so settings changes apply to the
@@ -229,6 +289,7 @@ class AgentBackend(object):
     """
 
     name = None
+    title = None
     defaults = {}
 
     def __init__(self, config=None):

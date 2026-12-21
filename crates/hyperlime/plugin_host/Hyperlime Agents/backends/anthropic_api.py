@@ -477,6 +477,7 @@ def _force_close(resp):
 
 class AnthropicApiBackend(AgentBackend):
     name = "anthropic_api"
+    title = "Claude"
     defaults = DEFAULTS
 
     def __init__(self, config=None, keychain=None):

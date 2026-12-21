@@ -213,9 +213,22 @@ Notes:
   controller with streaming Markdown rendering, `@selection` / `@file`,
   commands New Chat / Stop / Clear Chat / Set Anthropic API Key, settings
   file. Verified end to end in the real editor against a local fake API.
-- **4b next:** ACP client backend (Claude Code with a subscription login,
-  then Codex, Gemini CLI, Mistral Vibe): tool calls, permission requests
-  and file edits through the editor.
+- **4b done:** ACP client backend (`backends/acp.py`): one agent subprocess
+  per chat, started on the first prompt. Agents from the `acp_agents`
+  setting: Claude Code, Codex, Gemini CLI and Mistral Vibe by default. The
+  backend handles `initialize`, `session/new`, `session/prompt`,
+  `session/cancel`, `session/update` (text, thoughts, tool calls with
+  updates, plans), `session/request_permission` (links in the transcript;
+  Stop and close answer as cancelled) and `fs/read_text_file` /
+  `fs/write_text_file`. Reads and writes go through the open buffer when
+  the file is open in the window (a write replaces the buffer and saves it).
+  Login problems show the agent's `login_hint`. New commands: "Agents:
+  New Chat With…" and one palette entry per default agent. Tests:
+  `tests/test_agents_acp.py` with `tests/fake_acp_agent.py`.
+  Not done yet: the Hyperlime system prompt is not sent to ACP agents (ACP
+  has no slot for it); no terminal capability (`terminal: false`); no
+  `authenticate` flow (login happens in the agent's own terminal); the
+  agents were checked against the fake agent only, not the real adapters.
 
 ## Order and size
 

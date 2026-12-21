@@ -104,6 +104,7 @@ class EndToEndTest(unittest.TestCase):
         pushed = [m for m in self.seen if m.get("method") == "commands.changed"]
         params = dict(pushed[-1]["params"])
         params["window"] = [c for c in params["window"] if not c.startswith("agents_")]
+        params["text"] = [c for c in params["text"] if not c.startswith("agents_")]
         self.assertEqual(params, {"text": ["greet"], "window": ["exec"],
                                   "application": [], "hooks": []})
 

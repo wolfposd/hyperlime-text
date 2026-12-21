@@ -5,6 +5,9 @@ Submit and close go through the callback tokens the editor would fire.
 """
 
 import json
+import os
+import shutil
+import tempfile
 import threading
 import time
 import unittest
@@ -18,9 +21,12 @@ from tests.support import AGENTS_DIR, HostTestCase, agents
 base = agents("backends.base")
 chat = agents("chat")
 commands = agents("agents")
+markdown = agents("markdown")
 settings = agents("settings")
 
 TextDelta, Done, Error = base.TextDelta, base.Done, base.Error
+ToolCall, ToolCallUpdate, Plan = base.ToolCall, base.ToolCallUpdate, base.Plan
+PermissionRequest = base.PermissionRequest
 
 
 class FakeSession(base.AgentSession):
@@ -157,7 +163,7 @@ class RenderTests(unittest.TestCase):
     def test_waiting_line_and_stop_link(self):
         entry = chat.Entry("assistant")
         page = chat.build_page([entry], chat.stop_href("agents.chat.3"))
-        self.assertIn("thinking&hellip;", page)
+        self.assertIn("thinking\u2026", page)
         self.assertIn('<a href="subl:agents_stop {&quot;panel&quot;:&quot;agents.chat.3&quot;}">',
                       page)
 
@@ -441,6 +447,298 @@ class ChatControllerTests(HostTestCase):
             text = fh.read()
         for key in settings.DEFAULTS:
             self.assertIn('"%s"' % key, text)
+
+
+class ToolRenderingTests(unittest.TestCase):
+    """Pure rendering of the non-text entries (no editor)."""
+
+    def test_display_path_is_relative_inside_the_folder_only(self):
+        self.assertEqual(chat.display_path("/proj/src/a.py", "/proj"), "src/a.py")
+        self.assertEqual(chat.display_path("/proj2/a.py", "/proj"), "/proj2/a.py")
+        self.assertEqual(chat.display_path("/x/a.py", None), "/x/a.py")
+
+    def test_location_links_carry_the_line(self):
+        links = chat.location_links([{"path": "/proj/a.py", "line": 7}, {"path": "/proj/b.py",
+                                                                         "line": None}],
+                                    "/proj")
+        self.assertEqual(links, [("a.py:7", chat.open_href("/proj/a.py", 7)),
+                                 ("b.py", chat.open_href("/proj/b.py"))])
+        self.assertEqual(chat.open_href("/proj/a.py", 7),
+                         'subl:agents_open_location {"file":"/proj/a.py","line":7}')
+
+    def test_tool_titles_are_escaped_and_status_words_shown(self):
+        entry = chat.Entry("tool", data={"title": "Run <script>", "kind": "execute",
+                                         "status": "in_progress", "locations": []})
+        html = entry.html()
+        self.assertIn("$ Run &lt;script&gt;", html)
+        self.assertIn("<i>running</i>", html)
+        self.assertNotIn("<script", html)
+
+    def test_finished_tool_entries_are_cached(self):
+        entry = chat.Entry("tool", data={"title": "Read", "status": "completed"})
+        entry.done = True
+        first = entry.html()
+        entry.data["status"] = "failed"
+        self.assertEqual(entry.html(), first)
+        entry.changed()
+        self.assertIn("failed", entry.html())
+
+    def test_plan_marks(self):
+        entry = chat.Entry("plan", data={"entries": [
+            {"content": "Look", "status": "completed"},
+            {"content": "Edit", "status": "in_progress"},
+            {"content": "Test", "status": "pending"}]})
+        html = entry.html()
+        self.assertIn("\u2611 Look<br>\u25d0 Edit<br>\u2610 Test", html)
+
+    def test_permission_links_and_the_chosen_option(self):
+        entry = chat.Entry("permission", data={
+            "panel": "agents.chat.1", "request": "perm-1", "title": "Run <make>",
+            "options": [{"id": "yes", "name": "Allow once"}, {"id": "no", "name": "Reject"}],
+            "chosen": None})
+        html = entry.html()
+        self.assertIn("<b>Allow?</b> Run &lt;make&gt;", html)
+        self.assertIn(markdown.esc(chat.permission_href("agents.chat.1", "perm-1", "yes")), html)
+        entry.data["chosen"] = "Allow once"
+        entry.changed()
+        html = entry.html()
+        self.assertNotIn("agents_permission", html)
+        self.assertIn("<i>Allow once</i>", html)
+
+    def test_max_turn_requests_notice(self):
+        notice = chat.done_notice(Done("max_turn_requests"))
+        self.assertEqual(notice.kind, "info")
+        self.assertIn("too many steps", notice.text)
+
+
+class ToolChatTests(HostTestCase):
+    """The controller's transcript with tool calls, plans and permissions."""
+
+    def setUp(self):
+        super().setUp()
+        sublime_plugin._BUILTIN_PACKAGES["Hyperlime Agents"] = AGENTS_DIR
+        self.load()
+        self.wid = sorted(self.editor.windows)[0]
+        self.win = sublime.Window(self.wid)
+        self.backend = FakeBackend()
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="hl-chat-"))
+        self.editor.windows[self.wid]["folders"] = [self.tmp]
+
+    def tearDown(self):
+        chat._chats.clear()
+        chat._input_views.clear()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        super().tearDown()
+
+    def open(self):
+        return chat.open_chat(self.win, self.backend)
+
+    def panel(self, controller):
+        return self.editor.side_panels[(self.wid, controller.id)]
+
+    def html(self, controller):
+        return self.panel(controller)["html"]
+
+    def submit(self, controller, text):
+        self.editor.fire(self.panel(controller)["submit_token"], text)
+
+    def test_tool_calls_interleave_with_text_in_order(self):
+        def script(text, turn, session):
+            turn.emit(TextDelta("First."))
+            turn.emit(ToolCall("t1", "Read src/main.rs", kind="read", status="pending",
+                               locations=[{"path": self.tmp + "/src/main.rs", "line": 3}]))
+            turn.emit(ToolCallUpdate("t1", {"status": "completed"}))
+            turn.emit(TextDelta("Second."))
+            turn.finish(Done("end_turn", {}))
+        self.backend.script = script
+        c = self.open()
+        self.submit(c, "go")
+        self.assertTrue(wait_until(lambda: "Second." in self.html(c)))
+        self.assertEqual([e.role for e in c.entries], ["user", "assistant", "tool", "assistant"])
+        html = self.html(c)
+        self.assertLess(html.index("First."), html.index("Read src/main.rs"))
+        self.assertLess(html.index("Read src/main.rs"), html.index("Second."))
+        self.assertIn("<i>done</i>", html)
+        self.assertIn(markdown.esc(chat.open_href(self.tmp + "/src/main.rs", 3)), html)
+        self.assertIn("src/main.rs:3", html)
+        self.assertNotIn("thinking", html)
+
+    def test_a_running_tool_call_shows_running_until_it_completes(self):
+        gate = threading.Event()
+
+        def script(text, turn, session):
+            turn.emit(ToolCall("t1", "Build", kind="execute", status="in_progress"))
+            gate.wait(5)
+            turn.emit(ToolCallUpdate("t1", {"status": "failed"}))
+            turn.finish(Done("end_turn", {}))
+        self.backend.script = script
+        c = self.open()
+        self.submit(c, "go")
+        self.assertTrue(wait_until(lambda: "running" in self.html(c)))
+        gate.set()
+        self.assertTrue(wait_until(lambda: "failed" in self.html(c)))
+
+    def test_a_plan_is_one_entry_updated_in_place(self):
+        def script(text, turn, session):
+            turn.emit(Plan([{"content": "Look", "status": "pending"}]))
+            turn.emit(Plan([{"content": "Look", "status": "completed"},
+                            {"content": "Edit", "status": "in_progress"}]))
+            turn.finish(Done("end_turn", {}))
+        self.backend.script = script
+        c = self.open()
+        self.submit(c, "go")
+        self.assertTrue(wait_until(lambda: "Edit" in self.html(c)))
+        self.assertEqual([e.role for e in c.entries].count("plan"), 1)
+        self.assertIn("\u2611 Look", self.html(c))
+
+    def test_a_permission_request_offers_links_and_answers_the_agent(self):
+        respond = mock.Mock()
+        gate = threading.Event()
+
+        def script(text, turn, session):
+            turn.emit(PermissionRequest("perm-9", "Run tests", [
+                {"id": "yes", "name": "Allow once", "kind": "allow_once"},
+                {"id": "no", "name": "Reject", "kind": "reject_once"}], respond=respond))
+            gate.wait(5)
+            turn.finish(Done("end_turn", {}))
+        self.backend.script = script
+        c = self.open()
+        self.submit(c, "go")
+        self.assertTrue(wait_until(lambda: "Allow?" in self.html(c)))
+        self.assertIn(markdown.esc(chat.permission_href(c.id, "perm-9", "yes")), self.html(c))
+        self.assertNotIn("thinking", self.html(c))
+        commands.AgentsPermissionCommand(self.win).run(panel=c.id, request="perm-9",
+                                                       option="yes")
+        respond.assert_called_once_with("yes")
+        self.assertIn("Allow once", self.html(c))
+        self.assertNotIn("agents_permission", self.html(c))
+        gate.set()
+        self.assertTrue(wait_until(lambda: not c.busy))
+
+    def test_stop_answers_open_permission_requests_as_cancelled(self):
+        respond = mock.Mock()
+
+        def script(text, turn, session):
+            turn.emit(PermissionRequest("perm-1", "Write", [{"id": "yes", "name": "Allow"}],
+                                        respond=respond))
+            deadline = time.time() + 5
+            while not turn.cancelled and time.time() < deadline:
+                time.sleep(0.01)
+            turn.finish(Done("cancelled", None))
+        self.backend.script = script
+        c = self.open()
+        self.submit(c, "go")
+        self.assertTrue(wait_until(lambda: "Allow?" in self.html(c)))
+        c.stop()
+        respond.assert_called_once_with(None)
+        self.assertTrue(wait_until(lambda: not c.busy))
+        self.assertIn("Cancelled", self.html(c))
+
+    def test_text_after_a_permission_starts_a_new_answer(self):
+        def script(text, turn, session):
+            turn.emit(TextDelta("Before"))
+            turn.emit(PermissionRequest("perm-2", "Edit", [{"id": "yes", "name": "Ok"}],
+                                        respond=lambda option: None))
+            turn.emit(TextDelta("After"))
+            turn.finish(Done("end_turn", {}))
+        self.backend.script = script
+        c = self.open()
+        self.submit(c, "go")
+        self.assertTrue(wait_until(lambda: "After" in self.html(c)))
+        self.assertEqual([e.role for e in c.entries], ["user", "assistant", "permission",
+                                                      "assistant"])
+
+    def test_the_session_gets_the_folder_and_the_editor_files(self):
+        c = self.open()
+        self.submit(c, "go")
+        self.assertTrue(wait_until(lambda: self.backend.sessions))
+        context = self.backend.sessions[0].context
+        self.assertEqual(context["cwd"], self.tmp)
+        self.assertIsInstance(context["files"], chat.EditorFiles)
+
+    def test_the_answer_is_labelled_with_the_backend_title(self):
+        self.backend.title = "Codex"
+        self.backend.script = lambda text, turn, session: (
+            turn.emit(TextDelta("reply-ok")), turn.finish(Done("end_turn", {})))
+        first = self.open()
+        second = self.open()
+        self.assertEqual(self.panel(first)["title"], "Codex")
+        self.assertEqual(self.panel(second)["title"], "Codex 2")
+        self.submit(first, "go")
+        self.assertTrue(wait_until(lambda: "reply-ok" in self.html(first)))
+        self.assertIn("<b>Codex</b>", self.html(first))
+
+    def test_clear_and_closing_the_tab_close_the_session(self):
+        c = self.open()
+        self.submit(c, "go")
+        self.assertTrue(wait_until(lambda: self.backend.sessions and not c.busy))
+        session = self.backend.sessions[0]
+        with mock.patch.object(session, "close") as close:
+            c.clear()
+        close.assert_called_once_with()
+        self.submit(c, "again")
+        self.assertTrue(wait_until(lambda: len(self.backend.sessions) == 2 and not c.busy))
+        second = self.backend.sessions[1]
+        with mock.patch.object(second, "close") as close:
+            self.editor.user_close_side_panel(self.wid, c.id)
+        close.assert_called_once_with()
+
+    def test_editor_files_read_the_buffer_and_write_through_it(self):
+        path = os.path.join(self.tmp, "a.py")
+        with open(path, "w") as fh:
+            fh.write("on disk")
+        view = self.win.open_file(path)
+        self.editor.views[view.view_id]["text"] = "unsaved edit"
+        files = chat.EditorFiles(self.win)
+        self.assertEqual(files.read_text(path), "unsaved edit")
+        files.write_text(path, "agent text")
+        self.assertEqual(self.editor.views[view.view_id]["text"], "agent text")
+        with open(path) as fh:
+            self.assertEqual(fh.read(), "agent text")
+
+    def test_editor_files_use_the_disk_for_other_files(self):
+        path = os.path.join(self.tmp, "b.txt")
+        files = chat.EditorFiles(self.win)
+        files.write_text(path, "new file")
+        with open(path) as fh:
+            self.assertEqual(fh.read(), "new file")
+        self.assertEqual(files.read_text(path), "new file")
+
+    def test_open_location_command_opens_the_file_at_the_line(self):
+        with mock.patch.object(self.win, "open_file") as open_file:
+            commands.AgentsOpenLocationCommand(self.win).run("/proj/a.py", 12)
+            commands.AgentsOpenLocationCommand(self.win).run("/proj/b.py")
+        open_file.assert_has_calls([mock.call("/proj/a.py:12", sublime.ENCODED_POSITION),
+                                    mock.call("/proj/b.py")])
+
+    def test_new_chat_with_lists_the_backends_and_opens_the_chosen_one(self):
+        agents_now = {"codex": {"title": "Codex", "command": ["codex-acp"]}}
+        with mock.patch.object(commands.settings, "acp_agents", return_value=agents_now), \
+                mock.patch.object(self.win, "show_quick_panel") as panel:
+            commands.AgentsNewChatWithCommand(self.win).run()
+        items, on_select = panel.call_args[0][:2]
+        self.assertEqual(items, ["Claude", "Codex"])
+        on_select(1)
+        opened = chat.chats_for(self.win)
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(opened[0].backend.agent_key, "codex")
+        self.assertEqual(opened[0].backend.title, "Codex")
+
+    def test_new_chat_command_takes_a_backend_argument(self):
+        commands.AgentsNewChatCommand(self.win).run(backend="codex")
+        opened = chat.chats_for(self.win)
+        self.assertEqual(opened[0].backend.agent_key, "codex")
+
+    def test_new_chat_commands_are_registered(self):
+        names = [c.name() for c in sublime_plugin.window_command_classes]
+        for name in ("agents_new_chat_with", "agents_permission", "agents_open_location"):
+            self.assertIn(name, names)
+        text_names = [c.name() for c in sublime_plugin.text_command_classes]
+        self.assertIn("agents_replace_buffer", text_names)
+        with open(AGENTS_DIR + "/Default.sublime-commands") as fh:
+            captions = [c["caption"] for c in json.loads(fh.read())]
+        self.assertIn("Agents: New Chat With\u2026", captions)
+        self.assertIn("Agents: New Claude Code Chat", captions)
 
 
 if __name__ == "__main__":
