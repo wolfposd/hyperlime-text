@@ -85,7 +85,7 @@ def _blocks(lines):
 
         if _HR_RE.match(line):
             flush()
-            out.append("<hr>")
+            out.append('<div class="hr"></div>')
             i += 1
             continue
 

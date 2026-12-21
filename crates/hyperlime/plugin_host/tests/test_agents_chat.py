@@ -164,8 +164,9 @@ class RenderTests(unittest.TestCase):
         entry = chat.Entry("assistant")
         page = chat.build_page([entry], chat.stop_href("agents.chat.3"))
         self.assertIn("thinking\u2026", page)
-        self.assertIn('<a href="subl:agents_stop {&quot;panel&quot;:&quot;agents.chat.3&quot;}">',
-                      page)
+        self.assertTrue(page.startswith(chat.STYLE))
+        self.assertIn('<a class="btn" href="subl:agents_stop '
+                      '{&quot;panel&quot;:&quot;agents.chat.3&quot;}">Stop</a>', page)
 
     def test_stop_href_parses_like_the_editor(self):
         href = chat.stop_href("agents.chat.3")
@@ -204,7 +205,10 @@ class ChatControllerTests(HostTestCase):
         return self.editor.side_panels[(self.wid, controller.id)]
 
     def html(self, controller):
-        return self.panel(controller)["html"]
+        """The transcript markup, without the page's stylesheet."""
+        page = self.panel(controller)["html"]
+        self.assertTrue(page.startswith(chat.STYLE))
+        return page[len(chat.STYLE):]
 
     def submit(self, controller, text):
         self.editor.fire(self.panel(controller)["submit_token"], text)
@@ -228,9 +232,9 @@ class ChatControllerTests(HostTestCase):
         self.submit(c, "Hi <you>")
         self.assertTrue(wait_until(lambda: "<b>there</b>" in self.html(c)))
         html = self.html(c)
-        self.assertIn("<p><b>You</b></p>", html)
+        self.assertIn('<div class="role">You</div>', html)
         self.assertIn("Hi &lt;you&gt;", html)
-        self.assertIn("<b>Claude</b>", html)
+        self.assertIn('<div class="role role-ai">Claude</div>', html)
         self.assertIn("Hello", html)
         self.assertNotIn("thinking", html)
         self.assertNotIn("Stop</a>", html)
@@ -470,8 +474,8 @@ class ToolRenderingTests(unittest.TestCase):
         entry = chat.Entry("tool", data={"title": "Run <script>", "kind": "execute",
                                          "status": "in_progress", "locations": []})
         html = entry.html()
-        self.assertIn("$ Run &lt;script&gt;", html)
-        self.assertIn("<i>running</i>", html)
+        self.assertIn('<span class="tool-icon">$</span> Run &lt;script&gt;', html)
+        self.assertIn('<span class="st-running">running</span>', html)
         self.assertNotIn("<script", html)
 
     def test_finished_tool_entries_are_cached(self):
@@ -489,7 +493,7 @@ class ToolRenderingTests(unittest.TestCase):
             {"content": "Edit", "status": "in_progress"},
             {"content": "Test", "status": "pending"}]})
         html = entry.html()
-        self.assertIn("\u2611 Look<br>\u25d0 Edit<br>\u2610 Test", html)
+        self.assertIn('\u2611 <span class="plan-done">Look</span><br>\u25d0 Edit<br>\u2610 Test', html)
 
     def test_permission_links_and_the_chosen_option(self):
         entry = chat.Entry("permission", data={
@@ -497,13 +501,16 @@ class ToolRenderingTests(unittest.TestCase):
             "options": [{"id": "yes", "name": "Allow once"}, {"id": "no", "name": "Reject"}],
             "chosen": None})
         html = entry.html()
-        self.assertIn("<b>Allow?</b> Run &lt;make&gt;", html)
+        self.assertIn('<div class="card-title">Allow?</div>Run &lt;make&gt;', html)
         self.assertIn(markdown.esc(chat.permission_href("agents.chat.1", "perm-1", "yes")), html)
         entry.data["chosen"] = "Allow once"
         entry.changed()
         html = entry.html()
         self.assertNotIn("agents_permission", html)
-        self.assertIn("<i>Allow once</i>", html)
+        self.assertIn('<span class="st-done">Allow once</span>', html)
+        entry.data.update(chosen="Reject", chosen_kind="reject_once")
+        entry.changed()
+        self.assertIn('<span class="st-failed">Reject</span>', entry.html())
 
     def test_max_turn_requests_notice(self):
         notice = chat.done_notice(Done("max_turn_requests"))
@@ -537,7 +544,10 @@ class ToolChatTests(HostTestCase):
         return self.editor.side_panels[(self.wid, controller.id)]
 
     def html(self, controller):
-        return self.panel(controller)["html"]
+        """The transcript markup, without the page's stylesheet."""
+        page = self.panel(controller)["html"]
+        self.assertTrue(page.startswith(chat.STYLE))
+        return page[len(chat.STYLE):]
 
     def submit(self, controller, text):
         self.editor.fire(self.panel(controller)["submit_token"], text)
@@ -558,7 +568,7 @@ class ToolChatTests(HostTestCase):
         html = self.html(c)
         self.assertLess(html.index("First."), html.index("Read src/main.rs"))
         self.assertLess(html.index("Read src/main.rs"), html.index("Second."))
-        self.assertIn("<i>done</i>", html)
+        self.assertIn('<span class="st-done">done</span>', html)
         self.assertIn(markdown.esc(chat.open_href(self.tmp + "/src/main.rs", 3)), html)
         self.assertIn("src/main.rs:3", html)
         self.assertNotIn("thinking", html)
@@ -589,7 +599,7 @@ class ToolChatTests(HostTestCase):
         self.submit(c, "go")
         self.assertTrue(wait_until(lambda: "Edit" in self.html(c)))
         self.assertEqual([e.role for e in c.entries].count("plan"), 1)
-        self.assertIn("\u2611 Look", self.html(c))
+        self.assertIn('\u2611 <span class="plan-done">Look</span>', self.html(c))
 
     def test_a_permission_request_offers_links_and_answers_the_agent(self):
         respond = mock.Mock()
@@ -666,7 +676,7 @@ class ToolChatTests(HostTestCase):
         self.assertEqual(self.panel(second)["title"], "Codex 2")
         self.submit(first, "go")
         self.assertTrue(wait_until(lambda: "reply-ok" in self.html(first)))
-        self.assertIn("<b>Codex</b>", self.html(first))
+        self.assertIn('<div class="role role-ai">Codex</div>', self.html(first))
 
     def test_clear_and_closing_the_tab_close_the_session(self):
         c = self.open()

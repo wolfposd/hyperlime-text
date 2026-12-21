@@ -85,7 +85,7 @@ class MarkdownTests(unittest.TestCase):
                          "<p>one<br>two</p><p>three</p>")
 
     def test_horizontal_rule_and_quote(self):
-        self.assertEqual(md.to_minihtml("---"), "<hr>")
+        self.assertEqual(md.to_minihtml("---"), '<div class="hr"></div>')
         self.assertEqual(md.to_minihtml("> a\n> b"), "<blockquote><p>a<br>b</p></blockquote>")
 
     def test_nul_characters_are_dropped(self):

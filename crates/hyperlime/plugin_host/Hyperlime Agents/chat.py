@@ -82,18 +82,67 @@ class Entry(object):
         self._cache = None
 
 
+# The page's stylesheet. Colours come from the colour scheme's minihtml
+# variables, so the chat follows light and dark schemes.
+STYLE = """<style>
+html {
+  --muted: color(var(--foreground) alpha(0.55));
+  --soft: color(var(--foreground) alpha(0.06));
+  --line: color(var(--foreground) alpha(0.14));
+}
+body { padding: 2px 12px 16px 12px; line-height: 1.4; }
+.role { font-size: 0.8em; font-weight: bold; color: var(--muted); margin: 16px 0 4px 0; }
+.role-ai { color: var(--accent); }
+.bubble { background-color: var(--soft); border-radius: 8px; padding: 7px 10px; }
+.bubble p { margin: 0; }
+.note { font-size: 0.85em; color: var(--muted); margin: 4px 0 0 0; }
+.answer p { margin: 0.45em 0; }
+h1 { font-size: 1.3em; margin: 0.8em 0 0.4em 0; }
+h2 { font-size: 1.15em; margin: 0.8em 0 0.4em 0; }
+h3, h4, h5, h6 { font-size: 1.0em; margin: 0.7em 0 0.3em 0; }
+code { background-color: var(--soft); font-size: 0.9em; }
+pre { background-color: var(--soft); border: 1px solid var(--line); border-radius: 6px;
+      padding: 8px 10px; margin: 0.6em 0; white-space: pre-wrap; }
+pre code { background-color: transparent; font-size: 0.88em; }
+blockquote { border-left: 3px solid var(--line); padding: 0 0 0 10px; color: var(--muted);
+             margin: 0.5em 0; }
+.hr { border-top: 1px solid var(--line); margin: 10px 0; }
+.thinking { color: var(--muted); font-style: italic; margin: 6px 0; }
+.tool { font-size: 0.9em; color: var(--muted); border-left: 2px solid var(--line);
+        padding: 2px 0 2px 8px; margin: 6px 0; }
+.tool-icon { color: var(--foreground); }
+.st-pending { color: var(--orangish); }
+.st-running { color: var(--bluish); }
+.st-done { color: var(--greenish); }
+.st-failed { color: var(--redish); }
+.card { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 10px 0; }
+.card-title { font-size: 0.8em; font-weight: bold; color: var(--muted); margin: 0 0 4px 0; }
+.plan-done { color: var(--muted); }
+.ask { border-left: 3px solid var(--orangish); }
+.error { border-left: 3px solid var(--redish); }
+.info { color: var(--muted); font-style: italic; margin: 8px 0; }
+.buttons { margin: 8px 0 0 0; }
+.btn { display: inline-block; padding: 2px 10px; border: 1px solid var(--line);
+       border-radius: 5px; margin: 0 6px 0 0; text-decoration: none; color: var(--foreground); }
+.btn-primary { background-color: var(--accent); border-color: var(--accent);
+               color: var(--background); }
+.stop { margin: 10px 0 0 0; }
+</style>"""
+
+
 def _render_entry(entry):
     if entry.role == "user":
-        parts = ["<p><b>You</b></p>",
-                 "<p>%s</p>" % "<br>".join(markdown.esc(line)
-                                            for line in entry.text.split("\n"))]
-        parts += ["<p><i>%s</i></p>" % markdown.esc(note) for note in entry.notes]
-        return "".join(parts)
+        body = "<br>".join(markdown.esc(line) for line in entry.text.split("\n"))
+        notes = "".join('<div class="note">%s</div>' % markdown.esc(note)
+                        for note in entry.notes)
+        return ('<div class="role">You</div><div class="bubble"><p>%s</p>%s</div>'
+                % (body, notes))
     if entry.role == "assistant":
         if not entry.text.strip():
-            return "<p><i>thinking\u2026</i></p>" if not entry.done else ""
+            return '<div class="thinking">thinking\u2026</div>' if not entry.done else ""
         label = entry.data.get("label") or PANEL_TITLE
-        return "<p><b>%s</b></p>" % markdown.esc(label) + markdown.to_minihtml(entry.text)
+        return ('<div class="role role-ai">%s</div><div class="answer">%s</div>'
+                % (markdown.esc(label), markdown.to_minihtml(entry.text)))
     if entry.role == "tool":
         return _render_tool(entry.data)
     if entry.role == "plan":
@@ -101,60 +150,70 @@ def _render_entry(entry):
     if entry.role == "permission":
         return _render_permission(entry.data)
     # notice
-    if entry.kind == "error":
-        label = "Error"
-        if entry.notes:
-            label += " (%s)" % entry.notes[0]
-    elif entry.kind == "refusal":
-        label = "Declined"
-    else:
-        label = None
-    text = markdown.esc(entry.text)
-    return "<p>%s</p>" % ("<b>%s</b>: %s" % (label, text) if label else "<i>%s</i>" % text)
+    text = markdown.esc(entry.text).replace("\n", "<br>")
+    if entry.kind in ("error", "refusal"):
+        label = "Error" if entry.kind == "error" else "Declined"
+        if entry.kind == "error" and entry.notes:
+            label += " (%s)" % markdown.esc(entry.notes[0])
+        return ('<div class="card error"><div class="card-title">%s</div>%s</div>'
+                % (label, text))
+    return '<div class="info">%s</div>' % text
 
 
 def _render_tool(data):
     title = data.get("title") or "Tool call"
     icon = TOOL_ICONS.get(data.get("kind"), TOOL_ICON_DEFAULT)
-    parts = ["<p>%s %s" % (icon, markdown.esc(title))]
+    parts = ['<div class="tool"><span class="tool-icon">%s</span> %s'
+             % (icon, markdown.esc(title))]
     for label, href in data.get("locations", []):
         if label not in title:
             parts.append(' <a href="%s">%s</a>' % (markdown.esc(href), markdown.esc(label)))
     status = TOOL_STATUS_WORDS.get(data.get("status"), "pending")
-    parts.append(" <i>%s</i></p>" % markdown.esc(status))
+    parts.append(' &nbsp;<span class="st-%s">%s</span></div>'
+                 % (status, markdown.esc(status)))
     return "".join(parts)
 
 
 def _render_plan(data):
     rows = []
     for item in data.get("entries", []):
-        mark = PLAN_MARKS.get(item.get("status"), PLAN_MARK_DEFAULT)
-        rows.append("%s %s" % (mark, markdown.esc(item.get("content") or "")))
-    body = "<p>%s</p>" % "<br>".join(rows) if rows else ""
-    return "<p><b>Plan</b></p>" + body
+        status = item.get("status")
+        mark = PLAN_MARKS.get(status, PLAN_MARK_DEFAULT)
+        text = markdown.esc(item.get("content") or "")
+        if status == "completed":
+            text = '<span class="plan-done">%s</span>' % text
+        rows.append("%s %s" % (mark, text))
+    return '<div class="card"><div class="card-title">Plan</div>%s</div>' % "<br>".join(rows)
 
 
 def _render_permission(data):
     title = markdown.esc(data.get("title") or "")
     if data.get("chosen") is not None:
-        return "<p><b>Permission</b> %s: <i>%s</i></p>" % (title, markdown.esc(data["chosen"]))
-    links = ['<a href="%s">%s</a>' % (markdown.esc(permission_href(
-                 data["panel"], data["request"], opt["id"])),
-                 markdown.esc(opt.get("name") or opt["id"]))
-             for opt in data.get("options", [])]
-    return "<p><b>Allow?</b> %s</p><p>%s</p>" % (title, " &nbsp; ".join(links))
+        cls = "st-failed" if str(data.get("chosen_kind", "")).startswith("reject") else "st-done"
+        return ('<div class="tool">Permission: %s &nbsp;<span class="%s">%s</span></div>'
+                % (title, cls, markdown.esc(data["chosen"])))
+    links = []
+    for opt in data.get("options", []):
+        cls = "btn btn-primary" if opt.get("kind") == "allow_once" else "btn"
+        links.append('<a class="%s" href="%s">%s</a>' % (
+            cls, markdown.esc(permission_href(data["panel"], data["request"], opt["id"])),
+            markdown.esc(opt.get("name") or opt["id"])))
+    return ('<div class="card ask"><div class="card-title">Allow?</div>%s'
+            '<div class="buttons">%s</div></div>' % (title, "".join(links)))
 
 
 def build_page(entries, stop_href=None):
-    """The minihtml page for ``entries``. ``stop_href`` adds a Stop link at the
-    bottom (while a turn runs)."""
+    """The minihtml page for ``entries``. ``stop_href`` adds a Stop button at
+    the bottom (while a turn runs)."""
     asking = any(e.role == "permission" and e.data.get("chosen") is None for e in entries)
-    parts = [entry.html() for entry in entries
-             # no "thinking..." while the agent waits for a permission answer
-             if not (asking and entry.role == "assistant" and not entry.done
-                     and not entry.text.strip())]
+    parts = [STYLE]
+    parts += [entry.html() for entry in entries
+              # no "thinking..." while the agent waits for a permission answer
+              if not (asking and entry.role == "assistant" and not entry.done
+                      and not entry.text.strip())]
     if stop_href:
-        parts.append('<p><a href="%s">Stop</a></p>' % markdown.esc(stop_href))
+        parts.append('<div class="stop"><a class="btn" href="%s">Stop</a></div>'
+                     % markdown.esc(stop_href))
     return "".join(parts)
 
 
@@ -421,6 +480,7 @@ class ChatController(object):
             return
         del self._permissions[str(request_id)]
         entry.data["chosen"] = option.get("name") or option_id
+        entry.data["chosen_kind"] = option.get("kind") or ""
         entry.done = True
         entry.changed()
         request.respond(option_id)

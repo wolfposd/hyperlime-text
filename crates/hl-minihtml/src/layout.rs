@@ -323,6 +323,11 @@ fn layout_node(
     if let Some(mw) = s.max_width {
         cw = cw.min(mw);
     }
+    // An inline-block without a width shrinks to its content (like CSS's
+    // shrink-to-fit), so buttons and badges sit side by side.
+    if s.display == Display::InlineBlock && s.width.is_none() && node.img.is_none() {
+        cw = cw.min(children_intrinsic(&node.children, s, m).ceil());
+    }
     let cx = box_x + bw[3] + pad[3];
     let cy = box_y + bw[0] + pad[0];
     let hang = node
@@ -986,6 +991,30 @@ mod tests {
         // intrinsic width exceeds 100 → box is 100 wide
         assert!((l.size.w - 100.0).abs() < 0.01, "{}", l.size.w);
         assert_eq!(ts.len(), 8);
+    }
+
+    #[test]
+    fn inline_blocks_shrink_to_their_content_and_sit_side_by_side() {
+        let l = render_str(
+            "<p><a href=\"x\" style=\"display:inline-block;padding:0 4px\">ab</a>\
+             <a href=\"y\" style=\"display:inline-block;padding:0 4px\">cd</a></p>",
+            320.0,
+        );
+        let xs: Vec<f32> = l
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Text { text, origin, .. } if text == "ab" || text == "cd" => {
+                    Some(origin.x)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(xs.len(), 2, "{:?}", l.cmds);
+        // "ab" box: 4 + 2 chars + 4 wide; "cd" starts right after it.
+        assert!((xs[1] - xs[0] - (2.0 * 8.4 + 8.0)).abs() < 1.5, "{xs:?}");
+        assert_eq!(l.links.len(), 2);
+        assert!(l.links[0].0.w < 40.0, "{:?}", l.links);
     }
 
     #[test]
