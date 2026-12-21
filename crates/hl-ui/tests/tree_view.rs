@@ -318,6 +318,33 @@ fn folder_single_click_anywhere_toggles_double_click_does_not_undo() {
 }
 
 #[test]
+fn chevron_toggle_mode_opens_folder_rows_and_toggles_only_on_the_chevron() {
+    let (mut ui, t) = setup(300.0, sample());
+    let tree = std::mem::take(tv(&mut ui, t)).with_chevron_toggle();
+    *tv(&mut ui, t) = tree;
+    tv(&mut ui, t).set_roots(sample());
+    relayout(&mut ui);
+    // A click on the label selects and opens the folder row, transiently,
+    // without toggling it.
+    click(&mut ui, 60.0, row_y(0), 1, MouseButton::Left);
+    assert_eq!(tv(&mut ui, t).selected(), Some(1));
+    assert!(!tv(&mut ui, t).is_expanded(1));
+    let a = ui.take_actions();
+    assert_eq!(a[0].command, "open_file");
+    assert_eq!(a[0].args, json!({"id": 1, "transient": true}));
+    // A double click opens it for good, still without toggling.
+    click(&mut ui, 60.0, row_y(0), 2, MouseButton::Left);
+    assert!(!tv(&mut ui, t).is_expanded(1));
+    assert_eq!(ui.take_actions()[0].args, json!({"id": 1}));
+    // The chevron toggles on every click and emits nothing.
+    click(&mut ui, 4.0, row_y(0), 1, MouseButton::Left);
+    assert!(tv(&mut ui, t).is_expanded(1));
+    click(&mut ui, 4.0, row_y(0), 2, MouseButton::Left);
+    assert!(!tv(&mut ui, t).is_expanded(1));
+    assert!(ui.take_actions().is_empty());
+}
+
+#[test]
 fn expanding_unloaded_folder_emits_load_folder() {
     let (mut ui, t) = setup(300.0, sample());
     tv(&mut ui, t).expand(1);

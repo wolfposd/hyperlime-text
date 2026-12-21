@@ -319,6 +319,9 @@ pub struct TreeView {
     over_bar: Cell<bool>,
     /// A thumb being dragged: vertical or not, and the grab offset into it.
     drag: Option<(bool, f32)>,
+    /// Only the disclosure chevron toggles a folder; a click elsewhere on
+    /// the row opens it like a file (see [`TreeView::with_chevron_toggle`]).
+    chevron_toggle: bool,
 }
 
 impl Default for TreeView {
@@ -358,6 +361,7 @@ impl TreeView {
             bar_alpha: Cell::new(0),
             over_bar: Cell::new(false),
             drag: None,
+            chevron_toggle: false,
         }
     }
 
@@ -762,6 +766,22 @@ impl TreeView {
 
     // ---- interaction ----
 
+    /// Only the chevron toggles a folder row; a click elsewhere on it emits
+    /// `open_file` like a file row (transient on a single click). For trees
+    /// whose folders are items themselves, such as an outline's classes.
+    pub fn with_chevron_toggle(mut self) -> Self {
+        self.chevron_toggle = true;
+        self
+    }
+
+    /// Whether `x` (window px) is on the chevron of a row at `depth`: the
+    /// glyph plus padding on both sides, so it is easy to hit.
+    fn on_chevron(&self, x: f32, depth: usize, content: Rect) -> bool {
+        let m = self.metrics.get();
+        let x0 = content.x + depth as f32 * m.indent - self.scroll_x.get();
+        x >= x0 - m.pad_x && x < x0 + m.tri_w + m.pad_x
+    }
+
     fn open_args(&self, id: u64, transient: bool) -> Value {
         let mut args = json!({ "id": id });
         if let Some(p) = self.nodes.get(&id).and_then(|n| n.entry.path.as_ref()) {
@@ -929,7 +949,12 @@ impl Widget for TreeView {
             let ty = y + (m.row_h - text_h) / 2.0;
             if node.entry.kind == EntryKind::Folder {
                 let glyph = if self.is_expanded(id) { "▾" } else { "▸" };
-                cx.list.text(Point::new(x0, ty), glyph, ts.clone());
+                // A larger glyph, centred in the chevron column.
+                let mut gs = ts.clone();
+                gs.size_px = (ts.size_px * 1.3).round();
+                let gx = x0 + ((m.tri_w - gs.size_px * 0.6) / 2.0).max(0.0);
+                let gy = ty - (gs.size_px - ts.size_px) * 0.6;
+                cx.list.text(Point::new(gx, gy), glyph, gs);
             }
             let icon = node.entry.icon_class.as_deref() != Some("none");
             if icon && m.icon_w > 0.0 {
@@ -1079,11 +1104,20 @@ impl TreeView {
                 let Some(row) = self.hit_row(*pos, cx.content) else {
                     return Handled::Yes;
                 };
-                let (id, _) = self.visible[row];
+                let (id, depth) = self.visible[row];
                 let kind = self.nodes[&id].entry.kind;
                 self.selected = Some(id);
                 match button {
                     MouseButton::Left => match kind {
+                        EntryKind::Folder if self.chevron_toggle => {
+                            // Every click on the chevron toggles (quick
+                            // clicks too); the rest of the row opens it.
+                            if self.on_chevron(pos.x, depth, cx.content) {
+                                self.toggle(cx, id);
+                            } else {
+                                cx.emit("open_file", self.open_args(id, *clicks < 2));
+                            }
+                        }
                         EntryKind::Folder => {
                             // Like Sublime: a single click anywhere on the
                             // row toggles; the second click of a double click

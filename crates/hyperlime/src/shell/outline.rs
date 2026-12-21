@@ -317,7 +317,7 @@ pub(super) fn build_body(ui: &mut Ui, body: NodeId) -> Nodes {
                 clip: true,
                 ..LayoutStyle::fill(Axis::Vertical)
             },
-            TreeView::new(),
+            TreeView::new().with_chevron_toggle(),
         )
         .expect("outline body");
     let empty = ui
