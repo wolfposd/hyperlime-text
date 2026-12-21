@@ -77,6 +77,42 @@
             "layer0.tint": "var(selected)",
         },
 
+        // --- Right panel (tabbed sidebar right of the editor) -----------
+        // Same surfaces as the left sidebar. The divider on its left edge is
+        // the splitter_control below. Tabs are compact: a slimmer strip than
+        // the editor's tab bar, with the same selected and hover states.
+        { "class": "right_sidebar_container", "layer0.tint": "var(chrome)" },
+        { "class": "side_panel_content", "layer0.tint": "var(chrome)" },
+        {
+            "class": "side_tabset_control",
+            "layer0.tint": "var(chrome_deep)",
+            "content_margin": [4, 4, 4, 0],
+            "fg": "var(fg_dim)",
+            "selected_bg": "var(bg)",
+            "hover_bg": "var(hover)",
+            "tab_padding": 8,
+            "tab_padding_v": 3,
+            "tab_min_width": 60,
+            "tab_max_width": 160,
+            "tab_radius": 5,
+        },
+        { "class": "side_tabset_control", "attributes": ["focused"], "fg": "var(fg)" },
+        {
+            "class": "side_tab_control",
+            "content_margin": [8, 3],
+            "layer0.radius": 5,
+            "fg": "var(fg_dim)",
+        },
+        { "class": "side_tab_control", "attributes": ["hover"], "layer0.tint": "var(hover)" },
+        {
+            "class": "side_tab_control",
+            "attributes": ["selected"],
+            "layer0.tint": "var(bg)",
+            "fg": "var(fg)",
+        },
+        { "class": "side_tab_label", "fg": "var(fg_dim)" },
+        { "class": "side_tab_label", "attributes": ["selected"], "fg": "var(fg)" },
+
         // --- Splitters (the 1px divider between editor groups) ----------
         // Light and Adaptive extend this file and inherit these rules; their
         // `border_strong` / `accent` variables recolour them.

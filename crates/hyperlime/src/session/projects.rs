@@ -25,7 +25,7 @@ use crate::project::{self, FolderSpec, Project, Recent, RecentKind, Recents, is_
 use crate::window::{DocId, Layout};
 use crate::workspace::{
     self, BuildChoiceSnapshot, DocSnapshot, FindSnapshot, GroupSnapshot, LayoutSnapshot,
-    WindowSnapshot,
+    RightPanelSnapshot, WindowSnapshot,
 };
 
 /// The project-related state of a session.
@@ -178,6 +178,11 @@ impl Session {
             active_group: w.active_group,
             sidebar_visible: w.sidebar_visible,
             minimap: w.minimap,
+            right_panel: RightPanelSnapshot {
+                visible: w.right_panel.visible,
+                width: w.right_panel.width,
+                active: w.right_panel.active.clone(),
+            },
             find: FindSnapshot {
                 pattern: f.pattern.clone(),
                 replacement: f.replacement.clone(),
@@ -353,6 +358,17 @@ impl Session {
         self.focus_group(snap.active_group.min(n - 1));
         self.window.sidebar_visible = snap.sidebar_visible;
         self.window.minimap = snap.minimap;
+        let rp = &snap.right_panel;
+        self.window.right_panel.visible = rp.visible;
+        if rp.width.is_finite() && rp.width >= 1.0 {
+            self.window.right_panel.width = rp.width;
+        }
+        // A tab name the window does not have leaves the selection alone.
+        if let Some(a) = &rp.active
+            && self.window.right_panel.tabs.iter().any(|t| &t.id == a)
+        {
+            self.window.right_panel.active = Some(a.clone());
+        }
         let f = &snap.find;
         self.find.pattern = f.pattern.clone();
         self.find.replacement = f.replacement.clone();
@@ -1047,6 +1063,8 @@ mod tests {
             &json!({"file": "Packages/Hyperlime/Rust.sublime-build"}),
         );
         f.s.window.sidebar_visible = true;
+        f.s.window.right_panel.visible = true;
+        f.s.window.right_panel.width = 300.0;
         let snap = f.s.capture_window(true);
 
         let mut g = fx();
@@ -1056,6 +1074,8 @@ mod tests {
         assert_eq!(w.layout.cols, vec![0.0, 0.3, 1.0]);
         assert_eq!(w.active_group, 0);
         assert!(w.sidebar_visible);
+        assert!(w.right_panel.visible);
+        assert_eq!(w.right_panel.width, 300.0);
         assert_eq!(w.groups[0].sheets.len(), 1, "no stray untitled tab");
         assert_eq!(w.groups[1].sheets.len(), 2);
         let ia = doc_by_path(&g.s, &a);

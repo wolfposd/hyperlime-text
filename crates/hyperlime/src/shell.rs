@@ -5,12 +5,17 @@
 //! window (vertical)
 //! ├─ main row (horizontal)
 //! │  ├─ sidebar_container ── sidebar_tree (TreeView; hidden without folders)
-//! │  └─ editor column (vertical)
-//! │     ├─ editor_area (one absolutely placed `editor_group` per group)
-//! │     │  └─ editor_group (vertical): tabset_control (TabBar) + embed
-//! │     ├─ find_panel (FindPanel; hidden until shown)
-//! │     └─ output_panel (an output panel's document in a real editor view;
-//! │        replaces the find panel while shown)
+//! │  ├─ editor column (vertical)
+//! │  │  ├─ editor_area (one absolutely placed `editor_group` per group)
+//! │  │  │  └─ editor_group (vertical): tabset_control (TabBar) + embed
+//! │  │  ├─ find_panel (FindPanel; hidden until shown)
+//! │  │  └─ output_panel (an output panel's document in a real editor view;
+//! │  │     replaces the find panel while shown)
+//! │  ├─ right_panel_divider (Splitter; drag to resize; hidden with the panel)
+//! │  └─ right_sidebar_container (vertical; hidden unless shown)
+//! │     ├─ side_tabset_control (TabBar: one tab per right panel tab)
+//! │     └─ side_panel_content (one side_panel_body per tab; only the
+//! │        selected one is shown)
 //! ├─ status_bar
 //! └─ quick_panel (absolute overlay; only while shown)
 //! ```
@@ -63,10 +68,10 @@ use hl_ui::widgets::status_bar::StatusBar;
 use hl_ui::widgets::tab_bar::{Tab, TabBar};
 use hl_ui::widgets::text_line::TextLine;
 use hl_ui::widgets::tree_view::{Entry, TreeView};
-use hl_ui::widgets::{Container, Embed, Splitter};
+use hl_ui::widgets::{Container, Embed, Label, Splitter};
 use hl_ui::{
     Action, Axis, DisplayList, Event, KeyCode, KeyInput, LayoutEnv, LayoutStyle, Length, Mods,
-    MonoMeasure, MouseButton, NodeId, Point, Rect, Size, TextMeasure, Ui,
+    MonoMeasure, MouseButton, NodeId, Point, Rect, Size, TextMeasure, Ui, Widget, widget_any,
 };
 use serde_json::{Value, json};
 
@@ -82,13 +87,17 @@ use crate::mouse::{
 };
 use crate::session::{AppRequest, RunResult, Session};
 use crate::theme::{self, UiTheme};
-use crate::window::{DocId, Layout};
+use crate::window::{DocId, Layout, RightPanel};
 
 mod menus;
 mod project;
 
 /// Logical width of the sidebar.
 pub const SIDEBAR_WIDTH: f32 = 240.0;
+/// Logical width of the right panel when it is first shown.
+pub const RIGHT_PANEL_WIDTH: f32 = 260.0;
+/// The narrowest the right panel can be dragged to (logical px).
+const RIGHT_PANEL_MIN: f32 = 150.0;
 /// Logical UI font size.
 pub const UI_FONT_SIZE: f32 = 12.0;
 /// Most files Goto Anything lists.
@@ -153,6 +162,19 @@ const SPLITTER_GRAB: f32 = 3.0;
 /// resizes the panel.
 const PANEL_DIVIDER: f32 = 3.0;
 
+/// The body of one right panel tab. Focusable, so the keyboard can go into
+/// the panel; it paints nothing itself.
+#[derive(Debug, Default)]
+struct PanelBody;
+
+impl Widget for PanelBody {
+    fn focusable(&self) -> bool {
+        true
+    }
+
+    widget_any!();
+}
+
 /// The node ids of the permanent parts of the window.
 #[derive(Clone, Copy, Debug)]
 struct Nodes {
@@ -161,6 +183,14 @@ struct Nodes {
     tree: NodeId,
     /// The editor area holding the groups.
     area: NodeId,
+    /// The divider between the editor column and the right panel.
+    right_divider: NodeId,
+    /// The right panel (`right_sidebar_container`).
+    right_panel: NodeId,
+    /// The right panel's tab strip.
+    side_tabs: NodeId,
+    /// The right panel's content: one body per tab.
+    side_content: NodeId,
     /// The focused group's tab bar.
     tabs: NodeId,
     /// The focused group's embed.
@@ -484,6 +514,13 @@ pub struct Shell {
     panel_height: Option<f32>,
     /// The panel divider is being dragged.
     panel_drag: bool,
+    /// The right panel's divider is being dragged (its width follows the
+    /// pointer).
+    right_drag: bool,
+    /// Each right panel tab's body node, by tab id.
+    side_bodies: Vec<(String, NodeId)>,
+    /// The right panel model the nodes were last synced to.
+    applied_right: Option<RightPanel>,
     /// The visible lines of the interior splitters.
     dividers: Vec<DividerNode>,
     /// The rectangle (logical px, relative to the area) of each divider.
@@ -718,6 +755,61 @@ impl Shell {
                 Container,
             )
             .expect("column");
+        // The right panel: a divider, then the panel with its tab strip and
+        // one body per tab (see `sync_right_panel`). Hidden until shown.
+        let right_divider = ui
+            .add(
+                main_row,
+                "splitter_control",
+                LayoutStyle {
+                    axis: Axis::Vertical,
+                    width: Length::Fixed(PANEL_DIVIDER),
+                    height: Length::Fill(1.0),
+                    ..LayoutStyle::default()
+                },
+                Splitter,
+            )
+            .expect("row");
+        let right_panel = ui
+            .add(
+                main_row,
+                "right_sidebar_container",
+                LayoutStyle {
+                    axis: Axis::Vertical,
+                    width: Length::Fixed(RIGHT_PANEL_WIDTH),
+                    height: Length::Fill(1.0),
+                    clip: true,
+                    ..LayoutStyle::default()
+                },
+                Container,
+            )
+            .expect("row");
+        let side_tabs = ui
+            .add(
+                right_panel,
+                "side_tabset_control",
+                LayoutStyle {
+                    width: Length::Fill(1.0),
+                    height: Length::Fit,
+                    clip: true,
+                    ..LayoutStyle::default()
+                },
+                TabBar::new(),
+            )
+            .expect("right panel");
+        let side_content = ui
+            .add(
+                right_panel,
+                "side_panel_content",
+                LayoutStyle {
+                    clip: true,
+                    ..LayoutStyle::fill(Axis::Vertical)
+                },
+                Container,
+            )
+            .expect("right panel");
+        ui.set_hidden(right_divider, true);
+        ui.set_hidden(right_panel, true);
         let first = add_group_nodes(&mut ui, area);
         let (tabs, embed) = (first.tabs, first.embed);
         let find = FindPanel::build(&mut ui, column, FindMode::Find);
@@ -767,6 +859,10 @@ impl Shell {
             sidebar,
             tree,
             area,
+            right_divider,
+            right_panel,
+            side_tabs,
+            side_content,
             tabs,
             embed,
             find,
@@ -820,6 +916,9 @@ impl Shell {
             splitter: None,
             panel_height: None,
             panel_drag: false,
+            right_drag: false,
+            side_bodies: Vec::new(),
+            applied_right: None,
             dividers: Vec::new(),
             divider_rects: Vec::new(),
             tab_drag: None,
@@ -2237,6 +2336,7 @@ impl Shell {
         // Sidebar; no status bar in distraction free mode.
         let shown = self.session.window().sidebar_shown();
         self.ui.set_hidden(self.n.sidebar, !shown);
+        self.sync_right_panel();
         let df = self.session.window().distraction_free.is_some();
         let hide_status = df || !self.session.window().status_bar_visible;
         if self.ui.is_hidden(self.n.status) != hide_status {
@@ -3007,6 +3107,11 @@ impl Shell {
                 let w = self.session.window_mut();
                 w.sidebar_visible = !w.sidebar_visible;
             }
+            "toggle_right_panel" => self.session.window_mut().right_panel.toggle(),
+            "show_right_panel" => self.show_right_panel(args),
+            "next_right_panel_tab" => self.session.window_mut().right_panel.next_tab(),
+            "prev_right_panel_tab" => self.session.window_mut().right_panel.prev_tab(),
+            "focus_right_panel" => self.focus_right_panel(),
             "toggle_regex"
             | "toggle_case_sensitive"
             | "toggle_whole_word"
@@ -3098,6 +3203,18 @@ impl Shell {
     }
 
     fn handle_action(&mut self, a: Action) {
+        // The right panel's tab strip only selects tabs; its drag and close
+        // actions mean nothing for the editor's tabs.
+        if a.source == self.n.side_tabs {
+            if a.command == "select_tab"
+                && let Some(i) = a.args.get("id").and_then(Value::as_u64)
+                && let Some(t) = self.session.window().right_panel.tabs.get(i as usize)
+            {
+                let id = t.id.clone();
+                self.session.window_mut().right_panel.active = Some(id);
+            }
+            return;
+        }
         match a.command.as_str() {
             "quick_panel_select" => {
                 if let Some(i) = a.args.get("index").and_then(Value::as_u64) {
@@ -4957,6 +5074,9 @@ impl Shell {
         if self.panel_drag || self.panel_divider_at(x, y) {
             return Some(false);
         }
+        if self.right_drag || self.right_divider_at(x, y) {
+            return Some(true);
+        }
         let hit = self.splitter.or_else(|| self.splitter_at(x, y));
         hit.map(|(vertical, _)| vertical)
     }
@@ -5009,6 +5129,159 @@ impl Shell {
         }
     }
 
+    // ---- right panel -----------------------------------------------------------
+
+    /// Makes the right panel's nodes match the window model: visibility,
+    /// width, the tab strip and one body per tab, of which only the selected
+    /// one is shown. Does nothing when the model has not changed.
+    fn sync_right_panel(&mut self) {
+        let model = self.session.window().right_panel.clone();
+        if self.applied_right.as_ref() == Some(&model) {
+            return;
+        }
+        self.applied_right = Some(model.clone());
+        self.ui.set_hidden(self.n.right_panel, !model.visible);
+        self.ui.set_hidden(self.n.right_divider, !model.visible);
+        if let Some(l) = self.ui.layout_mut(self.n.right_panel) {
+            l.width = Length::Fixed(model.width);
+        }
+        let active = model.active_index();
+        let tabs: Vec<Tab> = model
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| Tab::new(i as u64, t.title.clone()).with_selected(i == active))
+            .collect();
+        if let Some(bar) = self.ui.widget_mut::<TabBar>(self.n.side_tabs) {
+            bar.set_tabs(tabs);
+        }
+        // Bodies of tabs that are gone go; new tabs get one.
+        let mut kept = Vec::new();
+        for (id, node) in std::mem::take(&mut self.side_bodies) {
+            if model.tabs.iter().any(|t| t.id == id) {
+                kept.push((id, node));
+            } else {
+                self.ui.remove(node);
+            }
+        }
+        self.side_bodies = kept;
+        for t in &model.tabs {
+            if self.side_bodies.iter().any(|(id, _)| *id == t.id) {
+                continue;
+            }
+            let body = self
+                .ui
+                .add(
+                    self.n.side_content,
+                    "side_panel_body",
+                    LayoutStyle::fill(Axis::Vertical),
+                    PanelBody,
+                )
+                .expect("right panel");
+            self.ui.add(
+                body,
+                "side_panel_label",
+                LayoutStyle::default(),
+                Label::new(format!("No {} available", t.title.to_lowercase())),
+            );
+            self.side_bodies.push((t.id.clone(), body));
+        }
+        let selected = model.tabs.get(active).map(|t| t.id.clone());
+        for (id, node) in &self.side_bodies {
+            self.ui.set_hidden(*node, selected.as_ref() != Some(id));
+        }
+        // Keyboard focus never stays in a panel that is hidden or whose tab
+        // went away: it goes to the editor or to the selected tab's body.
+        if self.right_panel_focused() {
+            let target = if model.visible {
+                self.active_side_body()
+            } else {
+                None
+            };
+            self.ui.set_focus(Some(target.unwrap_or(self.n.embed)));
+        }
+    }
+
+    /// True if `node` is the right panel or one of its descendants.
+    fn in_right_panel(&self, node: Option<NodeId>) -> bool {
+        std::iter::successors(node, |&n| self.ui.parent(n)).any(|n| n == self.n.right_panel)
+    }
+
+    /// True while the keyboard focus is inside the right panel.
+    fn right_panel_focused(&self) -> bool {
+        self.in_right_panel(self.ui.focused())
+    }
+
+    /// The body of the selected right panel tab.
+    fn active_side_body(&self) -> Option<NodeId> {
+        let model = &self.session.window().right_panel;
+        let id = &model.tabs.get(model.active_index())?.id;
+        self.side_bodies
+            .iter()
+            .find(|(i, _)| i == id)
+            .map(|(_, n)| *n)
+    }
+
+    /// Moves the keyboard focus to the selected tab's body (shows the panel
+    /// first when it is hidden).
+    fn focus_right_panel(&mut self) {
+        self.session.window_mut().right_panel.visible = true;
+        self.sync_right_panel();
+        if let Some(body) = self.active_side_body() {
+            self.ui.set_focus(Some(body));
+        }
+    }
+
+    /// The `show_right_panel` command: shows tab `panel` (or just the panel
+    /// when there is no `panel` argument), focusing it when `focus` is true.
+    fn show_right_panel(&mut self, args: &Value) {
+        let id = args.get("panel").and_then(Value::as_str);
+        let shown = match id {
+            Some(id) => self.session.window_mut().right_panel.show(id),
+            None => {
+                self.session.window_mut().right_panel.visible = true;
+                true
+            }
+        };
+        if !shown {
+            self.set_message(format!("No right panel tab \"{}\"", id.unwrap_or_default()));
+            return;
+        }
+        if args.get("focus").and_then(Value::as_bool).unwrap_or(false) {
+            self.focus_right_panel();
+        }
+    }
+
+    /// True over the right panel's divider (a little generous, so it is easy
+    /// to grab). False while the panel is hidden.
+    fn right_divider_at(&self, x: f32, y: f32) -> bool {
+        if self.ui.is_hidden(self.n.right_divider) {
+            return false;
+        }
+        let Some(r) = self.ui.rect(self.n.right_divider) else {
+            return false;
+        };
+        let tol = SPLITTER_GRAB * self.scale;
+        x >= r.x - tol && x <= r.right() + tol && y >= r.y && y <= r.bottom()
+    }
+
+    /// Drags the right panel's left edge to the window point `x`: the width
+    /// is the distance to the window's right edge, clamped to the minimum and
+    /// to half the window width.
+    fn drag_right_panel(&mut self, x: f32) {
+        let Some(r) = self.ui.rect(self.n.right_panel) else {
+            return;
+        };
+        let window_w = self.size_px.0 as f32 / self.scale;
+        let max = (window_w * 0.5).max(RIGHT_PANEL_MIN);
+        let width = ((r.right() - x) / self.scale).clamp(RIGHT_PANEL_MIN, max);
+        if (self.session.window().right_panel.width - width).abs() > f32::EPSILON {
+            self.session.window_mut().right_panel.width = width;
+            self.frame = None;
+            self.side_dirty = true;
+        }
+    }
+
     /// The pointer moved to `(x, y)` (physical px).
     pub fn pointer_moved(&mut self, x: f32, y: f32) {
         self.ensure_layout();
@@ -5023,8 +5296,18 @@ impl Shell {
             "hover",
             !self.panel_drag && over && hot.is_none(),
         );
+        let over_right = self.right_divider_at(x, y);
+        self.ui.set_attr(
+            self.n.right_divider,
+            "hover",
+            !self.right_drag && over_right,
+        );
         if self.panel_drag {
             self.drag_panel_divider(y);
+            return;
+        }
+        if self.right_drag {
+            self.drag_right_panel(x);
             return;
         }
         if self.splitter.is_some() {
@@ -5111,6 +5394,11 @@ impl Shell {
             self.ui.set_attr(self.n.panel_divider, "pressed", true);
             return;
         }
+        if button == MouseButton::Left && self.right_divider_at(x, y) {
+            self.right_drag = true;
+            self.ui.set_attr(self.n.right_divider, "pressed", true);
+            return;
+        }
         if button == MouseButton::Left
             && let Some(sp) = self.splitter_at(x, y)
         {
@@ -5144,6 +5432,10 @@ impl Shell {
             self.ui.set_focus(Some(self.n.panel_embed));
         } else if over_editor {
             self.session.set_find_target(None);
+        }
+        // A click in the right panel focuses the selected tab's body.
+        if button == MouseButton::Left && self.in_right_panel(self.ui.hit_test(pos)) {
+            self.focus_right_panel();
         }
         if over_editor && button == MouseButton::Right {
             self.editor_context_menu(x, y);
@@ -5199,6 +5491,8 @@ impl Shell {
             self.splitter = None;
             self.panel_drag = false;
             self.ui.set_attr(self.n.panel_divider, "pressed", false);
+            self.right_drag = false;
+            self.ui.set_attr(self.n.right_divider, "pressed", false);
             let hot = self.splitter_at(x, y);
             self.update_divider_state(hot);
             self.end_drag();
@@ -5816,6 +6110,12 @@ impl Shell {
             && self.html_popup_flags() & crate::plugins::POPUP_HIDE_ON_CHARACTER_EVENT != 0;
         self.ensure_layout();
         self.update_layout_env();
+        let in_right_panel = self.right_panel_focused();
+        self.session.set_right_panel_focus(in_right_panel);
+        if in_right_panel && press.key == Key::Escape && press.mods == Modifiers::NONE {
+            self.ui.set_focus(Some(self.n.embed));
+            return true;
+        }
         if self.panel_focused() {
             // Keys go to the shown output panel's view; Escape hides the
             // panel and returns the focus to the editor, as Sublime does.
@@ -6056,6 +6356,161 @@ mod tests {
         assert!(nf.s.editor_rect().unwrap().x < 1.0);
         f.run("toggle_side_bar", Value::Null);
         assert!(f.s.editor_rect().unwrap().x < 1.0);
+    }
+
+    /// Adds a right panel tab with a placeholder title.
+    fn add_right_tab(f: &mut Fx, id: &str) {
+        f.s.session
+            .window_mut()
+            .right_panel
+            .tabs
+            .push(crate::window::PanelTab {
+                id: id.into(),
+                title: id.into(),
+                kind: crate::window::PanelKind::Chat,
+            });
+    }
+
+    #[test]
+    fn right_panel_is_hidden_by_default_and_toggles_on_the_right() {
+        let mut f = fx(FILES, true);
+        f.s.paint();
+        assert!(f.s.ui.is_hidden(f.s.n.right_panel));
+        assert!(f.s.ui.is_hidden(f.s.n.right_divider));
+        let before = f.s.editor_rect().unwrap();
+        f.run("toggle_right_panel", Value::Null);
+        f.s.paint();
+        let panel = f.s.ui.rect(f.s.n.right_panel).unwrap();
+        assert!(!f.s.ui.is_hidden(f.s.n.right_panel));
+        assert_eq!(panel.w, RIGHT_PANEL_WIDTH);
+        assert!((panel.right() - 1000.0).abs() < 1.0, "at the right edge");
+        // The editor column gives the width up; the embed stays left of it.
+        let after = f.s.editor_rect().unwrap();
+        assert!(after.w < before.w - RIGHT_PANEL_WIDTH + 1.0, "{after:?}");
+        assert!(after.right() <= panel.x, "{after:?} {panel:?}");
+        f.run("toggle_right_panel", Value::Null);
+        f.s.paint();
+        assert!(f.s.ui.is_hidden(f.s.n.right_panel));
+        assert!((f.s.editor_rect().unwrap().w - before.w).abs() < 1.0);
+    }
+
+    #[test]
+    fn right_panel_splitter_drag_resizes_within_limits() {
+        let mut f = fx(FILES, true);
+        f.run("show_right_panel", json!({"panel": "outline"}));
+        f.s.paint();
+        let div = f.s.ui.rect(f.s.n.right_divider).unwrap();
+        let y = div.y + div.h / 2.0;
+        assert_eq!(f.s.splitter_cursor(div.x, y), Some(true));
+        assert_eq!(f.s.splitter_cursor(div.x - 100.0, y), None);
+        f.s.pointer_down(div.x, y, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_moved(700.0, y);
+        f.s.pointer_up(700.0, y, MouseButton::Left, Modifiers::NONE);
+        f.s.paint();
+        assert_eq!(f.s.session.window().right_panel.width, 300.0);
+        assert_eq!(f.s.ui.rect(f.s.n.right_panel).unwrap().w, 300.0);
+        // Clamped to half the window ...
+        f.s.pointer_down(
+            f.s.ui.rect(f.s.n.right_divider).unwrap().x,
+            y,
+            MouseButton::Left,
+            Modifiers::NONE,
+        );
+        f.s.pointer_moved(0.0, y);
+        f.s.pointer_up(0.0, y, MouseButton::Left, Modifiers::NONE);
+        assert_eq!(f.s.session.window().right_panel.width, 500.0);
+        // ... and to the minimum.
+        f.s.pointer_down(
+            f.s.ui.rect(f.s.n.right_divider).unwrap().x,
+            y,
+            MouseButton::Left,
+            Modifiers::NONE,
+        );
+        f.s.pointer_moved(990.0, y);
+        f.s.pointer_up(990.0, y, MouseButton::Left, Modifiers::NONE);
+        assert_eq!(f.s.session.window().right_panel.width, 150.0);
+        assert!(
+            f.s.session.window().active_group == 0,
+            "a drag does not click"
+        );
+    }
+
+    #[test]
+    fn right_panel_commands_select_and_focus_tabs() {
+        let mut f = fx(FILES, true);
+        add_right_tab(&mut f, "agent");
+        f.s.paint();
+        // An unknown tab changes nothing and says so.
+        f.run("show_right_panel", json!({"panel": "nope", "focus": true}));
+        assert!(!f.s.session.window().right_panel.visible);
+        assert!(f.s.status_message().is_some_and(|m| m.contains("nope")));
+        // Show the agent tab and focus it: the keyboard is in the panel.
+        f.run("show_right_panel", json!({"panel": "agent", "focus": true}));
+        f.s.paint();
+        assert_eq!(
+            f.s.session.window().right_panel.active.as_deref(),
+            Some("agent")
+        );
+        assert!(f.s.right_panel_focused());
+        assert!(!f.s.ui.is_hidden(f.s.side_bodies[1].1));
+        assert!(f.s.ui.is_hidden(f.s.side_bodies[0].1), "one body shown");
+        // Wrapping tab steps; the tab strip's own selection follows.
+        f.run("next_right_panel_tab", Value::Null);
+        f.s.paint();
+        assert_eq!(
+            f.s.session.window().right_panel.active.as_deref(),
+            Some("outline")
+        );
+        assert!(f.s.ui.is_hidden(f.s.side_bodies[1].1));
+        assert_eq!(
+            f.s.ui.widget::<TabBar>(f.s.n.side_tabs).unwrap().selected(),
+            Some(0)
+        );
+        // The strip's select action picks a tab (and nothing in the editor).
+        let doc_tab = f.s.session.active_id();
+        f.s.handle_action(Action {
+            source: f.s.n.side_tabs,
+            command: "select_tab".into(),
+            args: json!({"id": 1}),
+        });
+        assert_eq!(
+            f.s.session.window().right_panel.active.as_deref(),
+            Some("agent")
+        );
+        assert_eq!(f.s.session.active_id(), doc_tab);
+        f.run("prev_right_panel_tab", Value::Null);
+        assert_eq!(
+            f.s.session.window().right_panel.active.as_deref(),
+            Some("outline")
+        );
+        // Escape in the panel returns the focus to the editor.
+        f.run("focus_right_panel", Value::Null);
+        assert!(f.s.right_panel_focused());
+        f.key("escape");
+        assert!(!f.s.right_panel_focused());
+        assert!(f.s.editor_focused());
+        // Hiding the panel also moves the focus back to the editor.
+        f.run("focus_right_panel", Value::Null);
+        f.run("toggle_right_panel", Value::Null);
+        f.s.paint();
+        assert!(!f.s.right_panel_focused());
+        assert!(f.s.editor_focused());
+    }
+
+    #[test]
+    fn right_panel_is_hidden_by_distraction_free_and_restored() {
+        let mut f = fx(FILES, true);
+        f.run("show_right_panel", json!({"panel": "outline"}));
+        f.s.paint();
+        assert!(!f.s.ui.is_hidden(f.s.n.right_panel));
+        f.run("toggle_distraction_free", Value::Null);
+        f.s.paint();
+        assert!(f.s.ui.is_hidden(f.s.n.right_panel));
+        assert!(f.s.ui.is_hidden(f.s.n.right_divider));
+        f.run("toggle_distraction_free", Value::Null);
+        f.s.paint();
+        assert!(!f.s.ui.is_hidden(f.s.n.right_panel));
+        assert!(f.s.session.window().right_panel.visible);
     }
 
     #[test]

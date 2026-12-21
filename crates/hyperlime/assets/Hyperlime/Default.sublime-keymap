@@ -7,6 +7,14 @@
 	// the palette.
 	{ "keys": ["ctrl+tab"], "command": "next_view" },
 	{ "keys": ["ctrl+shift+tab"], "command": "prev_view" },
+	// The right panel (a tabbed sidebar on the right of the editor): Primary+K
+	// then Primary+O shows or hides it. Ctrl+PageDown / Ctrl+PageUp move between
+	// its tabs while it has focus (keymap context right_panel_focus). Primary+Alt+O
+	// shows the Outline tab on Linux and Windows (Default (Linux) / (Windows));
+	// on macOS Super+Alt+O is Toggle Overwrite.
+	{ "keys": ["primary+k", "primary+o"], "command": "toggle_right_panel" },
+	{ "keys": ["ctrl+page_down"], "command": "next_right_panel_tab", "context": [{"key": "right_panel_focus", "operator": "equal", "operand": true}] },
+	{ "keys": ["ctrl+page_up"], "command": "prev_right_panel_tab", "context": [{"key": "right_panel_focus", "operator": "equal", "operand": true}] },
 	// Tab expands a snippet whose tabTrigger is the word before the caret
 	// (not while a snippet is active or the completion popup is open).
 	{ "keys": ["tab"], "command": "expand_tab_trigger", "context": [{"key": "snippet_trigger", "operand": true}, {"key": "has_next_field", "operand": false}, {"key": "auto_complete_visible", "operand": false}] },

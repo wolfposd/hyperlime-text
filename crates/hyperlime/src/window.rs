@@ -291,6 +291,108 @@ impl Default for Layout {
     }
 }
 
+/// What a right panel tab shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelKind {
+    /// A tree (an outline, a problem list).
+    Tree,
+    /// Rendered HTML (output, a transcript). Built by plugins in Phase 3.
+    #[allow(dead_code)]
+    Html,
+    /// A transcript with an input box below it (an LLM agent). Built by
+    /// plugins in Phase 4.
+    #[allow(dead_code)]
+    Chat,
+}
+
+/// One tab of the right panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PanelTab {
+    /// Stable identity, the name `show_right_panel` uses.
+    pub id: String,
+    /// The title drawn in the tab strip.
+    pub title: String,
+    /// What the tab shows.
+    pub kind: PanelKind,
+}
+
+/// The right panel: a tab strip and the content of the selected tab, on the
+/// right edge of the window. One per window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RightPanel {
+    /// The panel is on screen (`toggle_right_panel`, `show_right_panel`).
+    pub visible: bool,
+    /// The width in logical pixels (the user may drag it).
+    pub width: f32,
+    /// The tabs, left to right.
+    pub tabs: Vec<PanelTab>,
+    /// The selected tab's id. When it names no tab the first tab is shown.
+    pub active: Option<String>,
+}
+
+impl Default for RightPanel {
+    /// Hidden, [`RIGHT_PANEL_WIDTH`](crate::shell::RIGHT_PANEL_WIDTH) wide,
+    /// with the built-in placeholder `outline` tab selected.
+    fn default() -> Self {
+        Self {
+            visible: false,
+            width: crate::shell::RIGHT_PANEL_WIDTH,
+            tabs: vec![PanelTab {
+                id: "outline".into(),
+                title: "Outline".into(),
+                kind: PanelKind::Tree,
+            }],
+            active: Some("outline".into()),
+        }
+    }
+}
+
+impl RightPanel {
+    /// Shows the panel or hides it.
+    pub fn toggle(&mut self) {
+        self.visible = !self.visible;
+    }
+
+    /// Shows the tab `id` (selecting it) and the panel. False, and nothing
+    /// changes, when there is no such tab.
+    pub fn show(&mut self, id: &str) -> bool {
+        if !self.tabs.iter().any(|t| t.id == id) {
+            return false;
+        }
+        self.active = Some(id.to_owned());
+        self.visible = true;
+        true
+    }
+
+    /// The index of the selected tab (the first one when none matches).
+    pub fn active_index(&self) -> usize {
+        self.active
+            .as_deref()
+            .and_then(|a| self.tabs.iter().position(|t| t.id == a))
+            .unwrap_or(0)
+    }
+
+    /// Selects the tab after the selected one, wrapping around.
+    pub fn next_tab(&mut self) {
+        self.step(1);
+    }
+
+    /// Selects the tab before the selected one, wrapping around.
+    pub fn prev_tab(&mut self) {
+        self.step(-1);
+    }
+
+    /// Selects the tab `delta` places away from the selected one.
+    fn step(&mut self, delta: isize) {
+        let n = self.tabs.len() as isize;
+        if n == 0 {
+            return;
+        }
+        let i = (self.active_index() as isize + delta).rem_euclid(n) as usize;
+        self.active = Some(self.tabs[i].id.clone());
+    }
+}
+
 /// The window model. See the [module docs](self).
 #[derive(Clone, Debug)]
 pub struct Window {
@@ -314,9 +416,11 @@ pub struct Window {
     /// The menu is shown (`toggle_menu`). Only recorded: the native menu bar
     /// cannot be hidden.
     pub menu_visible: bool,
-    /// While distraction free mode is on: the sidebar and minimap state to
-    /// restore when it ends (`toggle_distraction_free`).
-    pub distraction_free: Option<(bool, Option<bool>)>,
+    /// The right panel (`toggle_right_panel`, `show_right_panel`).
+    pub right_panel: RightPanel,
+    /// While distraction free mode is on: the sidebar, minimap and right
+    /// panel state to restore when it ends (`toggle_distraction_free`).
+    pub distraction_free: Option<(bool, Option<bool>, bool)>,
     /// The transient (preview) tab: replaced by the next preview, made
     /// permanent by an edit or a double click.
     pub transient: Option<DocId>,
@@ -342,6 +446,7 @@ impl Window {
             status_bar_visible: true,
             tabs_visible: true,
             menu_visible: true,
+            right_panel: RightPanel::default(),
             distraction_free: None,
             transient: None,
             next_id: 1,
@@ -831,6 +936,63 @@ mod tests {
         w.add_folder("/x".into());
         w.add_folder("/x".into());
         assert_eq!(w.folders.len(), 1);
+    }
+
+    fn tab(id: &str) -> PanelTab {
+        PanelTab {
+            id: id.into(),
+            title: id.into(),
+            kind: PanelKind::Html,
+        }
+    }
+
+    #[test]
+    fn right_panel_is_hidden_by_default_with_the_outline_tab() {
+        let p = RightPanel::default();
+        assert!(!p.visible);
+        assert_eq!(p.width, crate::shell::RIGHT_PANEL_WIDTH);
+        assert_eq!(p.tabs.len(), 1);
+        assert_eq!(p.tabs[0].id, "outline");
+        assert_eq!(p.tabs[0].kind, PanelKind::Tree);
+        assert_eq!(p.active.as_deref(), Some("outline"));
+        assert_eq!(p.active_index(), 0);
+        assert!(!Window::new().right_panel.visible);
+    }
+
+    #[test]
+    fn right_panel_toggles_and_shows_known_tabs_only() {
+        let mut p = RightPanel::default();
+        p.toggle();
+        assert!(p.visible);
+        p.toggle();
+        assert!(!p.visible);
+        assert!(!p.show("nope"), "unknown tab");
+        assert!(!p.visible);
+        p.tabs.push(tab("agent"));
+        assert!(p.show("agent"));
+        assert!(p.visible);
+        assert_eq!(p.active.as_deref(), Some("agent"));
+        assert_eq!(p.active_index(), 1);
+    }
+
+    #[test]
+    fn right_panel_tabs_wrap_around() {
+        let mut p = RightPanel::default();
+        p.tabs.push(tab("b"));
+        p.tabs.push(tab("c"));
+        p.next_tab();
+        assert_eq!(p.active.as_deref(), Some("b"));
+        p.next_tab();
+        p.next_tab();
+        assert_eq!(p.active.as_deref(), Some("outline"), "wraps forwards");
+        p.prev_tab();
+        assert_eq!(p.active.as_deref(), Some("c"), "wraps backwards");
+        // An active id that names no tab shows the first one.
+        p.active = Some("gone".into());
+        assert_eq!(p.active_index(), 0);
+        p.next_tab();
+        assert_eq!(p.active.as_deref(), Some("b"));
+        assert!(!p.visible, "stepping does not show the panel");
     }
 
     #[test]

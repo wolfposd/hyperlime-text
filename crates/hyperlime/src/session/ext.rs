@@ -105,14 +105,17 @@ impl Session {
                 // toggling again restores what was shown.
                 let w = &mut self.window;
                 match w.distraction_free.take() {
-                    Some((sidebar, minimap)) => {
+                    Some((sidebar, minimap, right_panel)) => {
                         w.sidebar_visible = sidebar;
                         w.minimap = minimap;
+                        w.right_panel.visible = right_panel;
                     }
                     None => {
-                        w.distraction_free = Some((w.sidebar_visible, w.minimap));
+                        w.distraction_free =
+                            Some((w.sidebar_visible, w.minimap, w.right_panel.visible));
                         w.sidebar_visible = false;
                         w.minimap = Some(false);
+                        w.right_panel.visible = false;
                     }
                 }
                 self.app_requests.push(AppRequest::ToggleFullScreen);
