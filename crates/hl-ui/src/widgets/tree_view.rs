@@ -48,8 +48,9 @@
 //!   expanded; the app should call [`TreeView::set_children`].
 //! - `context_menu {"id", "x", "y"}`: right click on an entry (physical px).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 use hl_style::Rgba;
@@ -57,7 +58,7 @@ use serde_json::{Value, json};
 
 use crate::event::{Button as MouseButton, Event, Handled, KeyCode};
 use crate::geom::{Point, Rect, Size};
-use crate::paint::DrawCmd;
+use crate::paint::{DrawCmd, Image};
 use crate::scrollbar::{self, Bar, Fade};
 use crate::style::ElementStyle;
 use crate::tree::{EventCx, MeasureCx, PaintCx, Widget};
@@ -219,7 +220,7 @@ impl Metrics {
         Self {
             row_h: text_h + 2.0 * pad_v * scale,
             indent: indent * scale,
-            tri_w: (text_h * 1.4).round(),
+            tri_w: (text_h * 1.25).round(),
             pad_x: 4.0 * scale,
             icon_w: if icons { (text_h * 0.8).round() } else { 0.0 },
         }
@@ -322,6 +323,43 @@ pub struct TreeView {
     /// Only the disclosure chevron toggles a folder; a click elsewhere on
     /// the row opens it like a file (see [`TreeView::with_chevron_toggle`]).
     chevron_toggle: bool,
+    /// Rendered chevrons by (size px, open, colour).
+    chevrons: RefCell<HashMap<ChevronKey, Arc<Image>>>,
+}
+
+/// A cached chevron: size (px), open, colour (RGBA).
+type ChevronKey = (u32, bool, [u8; 4]);
+
+/// A filled, anti-aliased triangle in a `size`×`size` image: pointing right
+/// (closed) or down (`open`), its bounding box centred in the image.
+fn chevron_image(size: u32, open: bool, color: Rgba) -> Option<Image> {
+    let s = size as f32;
+    // Base across, depth along the pointing direction.
+    let (base, depth) = (s * 0.62, s * 0.44);
+    let (c, half) = (s / 2.0, base / 2.0);
+    // Closed: points right. Open: the same triangle turned down.
+    let inside = |x: f32, y: f32| {
+        let (along, across) = if open { (y, x) } else { (x, y) };
+        let t = (along - (c - depth / 2.0)) / depth;
+        (0.0..=1.0).contains(&t) && (across - c).abs() <= half * (1.0 - t)
+    };
+    const N: u32 = 4;
+    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+    for py in 0..size {
+        for px in 0..size {
+            let mut hits = 0;
+            for sy in 0..N {
+                for sx in 0..N {
+                    let x = px as f32 + (sx as f32 + 0.5) / N as f32;
+                    let y = py as f32 + (sy as f32 + 0.5) / N as f32;
+                    hits += u32::from(inside(x, y));
+                }
+            }
+            let a = u32::from(color.a) * hits / (N * N);
+            rgba.extend_from_slice(&[color.r, color.g, color.b, a as u8]);
+        }
+    }
+    Image::new(size, size, rgba)
 }
 
 impl Default for TreeView {
@@ -362,6 +400,7 @@ impl TreeView {
             over_bar: Cell::new(false),
             drag: None,
             chevron_toggle: false,
+            chevrons: RefCell::default(),
         }
     }
 
@@ -782,6 +821,18 @@ impl TreeView {
         x >= x0 - m.pad_x && x < x0 + m.tri_w + m.pad_x
     }
 
+    /// The chevron image (cached): a triangle pointing right, or down when
+    /// `open`, centred in a `size`×`size` box.
+    fn chevron(&self, size: u32, open: bool, color: Rgba) -> Option<Arc<Image>> {
+        let key = (size, open, [color.r, color.g, color.b, color.a]);
+        if let Some(image) = self.chevrons.borrow().get(&key) {
+            return Some(image.clone());
+        }
+        let image = Arc::new(chevron_image(size, open, color)?);
+        self.chevrons.borrow_mut().insert(key, image.clone());
+        Some(image)
+    }
+
     fn open_args(&self, id: u64, transient: bool) -> Value {
         let mut args = json!({ "id": id });
         if let Some(p) = self.nodes.get(&id).and_then(|n| n.entry.path.as_ref()) {
@@ -948,13 +999,22 @@ impl Widget for TreeView {
             let x0 = content.x + depth as f32 * m.indent - sx;
             let ty = y + (m.row_h - text_h) / 2.0;
             if node.entry.kind == EntryKind::Folder {
-                let glyph = if self.is_expanded(id) { "▾" } else { "▸" };
-                // A larger glyph, centred in the chevron column.
-                let mut gs = ts.clone();
-                gs.size_px = (ts.size_px * 2.2).round();
-                let gx = x0 + ((m.tri_w - gs.size_px * 0.6) / 2.0).max(0.0);
-                let gy = ty - (gs.size_px - ts.size_px) * 0.6;
-                cx.list.text(Point::new(gx, gy), glyph, gs);
+                // A drawn triangle, not a font glyph: glyphs sit on the
+                // baseline and cannot be centred in the row exactly.
+                let size = text_h.round().max(4.0) as u32;
+                let side = size as f32;
+                if let Some(image) = self.chevron(size, self.is_expanded(id), ts.color) {
+                    cx.list.push(DrawCmd::Image {
+                        rect: Rect::new(
+                            (x0 + (m.tri_w - side) / 2.0).round(),
+                            (y + (m.row_h - side) / 2.0).round(),
+                            side,
+                            side,
+                        ),
+                        image,
+                        opacity: 1.0,
+                    });
+                }
             }
             let icon = node.entry.icon_class.as_deref() != Some("none");
             if icon && m.icon_w > 0.0 {

@@ -178,10 +178,10 @@ fn virtualization_paints_only_visible_rows() {
     tv(&mut ui, t).expand(1);
     assert_eq!(tv(&mut ui, t).visible_rows().len(), 100_001);
     let list = texts(&mut ui);
-    // 100 / 20.5 -> 5 rows visible; row 0 has a triangle too.
-    assert_eq!(list.len(), 6);
-    assert_eq!(list[1], "big");
-    assert_eq!(list[2], "f0");
+    // 100 / 20.5 -> 5 rows visible (row 0's chevron is an image).
+    assert_eq!(list.len(), 5);
+    assert_eq!(list[0], "big");
+    assert_eq!(list[1], "f0");
     // Scroll far down: still just a few rows, different ones.
     tv(&mut ui, t).set_scroll_offset(50_000.0 * ROW);
     let list = texts(&mut ui);
@@ -562,14 +562,22 @@ fn paint_draws_selection_hover_triangles_and_dims_ignored() {
     assert_eq!(n, 1);
     // Triangles for folders, dimmed colour for "ignored".
     let cmds = ui.paint().cmds;
-    let glyphs: Vec<&str> = cmds
+    let chevrons: Vec<(Rect, u64)> = cmds
         .iter()
         .filter_map(|c| match c {
-            DrawCmd::Text { text, .. } if text == "▾" || text == "▸" => Some(text.as_str()),
+            DrawCmd::Image { rect, image, .. } => Some((*rect, image.key)),
             _ => None,
         })
         .collect();
-    assert_eq!(glyphs, ["▾", "▸", "▸", "▸"]);
+    assert_eq!(chevrons.len(), 4, "one per folder row");
+    // The open folder's chevron differs from the closed ones'.
+    assert_ne!(chevrons[0].1, chevrons[1].1);
+    assert!(chevrons[1..].iter().all(|c| c.1 == chevrons[1].1));
+    // Centred vertically in its row.
+    for (rect, _) in &chevrons {
+        let row_mid = ((rect.y + rect.h / 2.0) / ROW).fract();
+        assert!((row_mid - 0.5).abs() < 0.1, "{rect:?}");
+    }
     let dim = cmds.iter().find_map(|c| match c {
         DrawCmd::Text { text, style, .. } if text == "b.rs" => Some(style.color),
         _ => None,
