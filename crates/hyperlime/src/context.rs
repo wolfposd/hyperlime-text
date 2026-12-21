@@ -23,7 +23,8 @@ const TEXT_CAP: usize = 65_536;
 /// [`with_popup`](Self::with_popup)), `selector` / `eol_selector` and the
 /// Hyperlime keys `snippet_trigger`, `debugger_active` and
 /// `debugger_stopped` (see [`with_debugger`](Self::with_debugger)) and
-/// `right_panel_focus` (see [`with_right_panel_focus`](Self::with_right_panel_focus));
+/// `right_panel_focus` (see [`with_right_panel_focus`](Self::with_right_panel_focus))
+/// and `side_panel_input` (see [`with_side_panel_input`](Self::with_side_panel_input));
 /// `panel_visible` and `overlay_visible` are always false.
 ///
 /// `selector` asks the highlight worker for the scope at the selection's
@@ -41,6 +42,7 @@ pub struct DocContext<'a> {
     popup: bool,
     debugger: Option<&'static str>,
     right_panel_focus: bool,
+    side_panel_input: bool,
     base: OnceCell<StandardContext<'static>>,
     with_text: OnceCell<StandardContext<'static>>,
 }
@@ -55,6 +57,7 @@ impl<'a> DocContext<'a> {
             popup: false,
             debugger: None,
             right_panel_focus: false,
+            side_panel_input: false,
             base: OnceCell::new(),
             with_text: OnceCell::new(),
         }
@@ -85,6 +88,13 @@ impl<'a> DocContext<'a> {
     /// `right_panel_focus` key).
     pub fn with_right_panel_focus(mut self, on: bool) -> Self {
         self.right_panel_focus = on;
+        self
+    }
+
+    /// Declares whether the keyboard focus is in a right panel chat input
+    /// (the `side_panel_input` key).
+    pub fn with_side_panel_input(mut self, on: bool) -> Self {
+        self.side_panel_input = on;
         self
     }
 
@@ -169,6 +179,12 @@ impl ContextQuery for DocContext<'_> {
             "right_panel_focus" => {
                 return Some(match operand {
                     Value::Bool(b) => (self.right_panel_focus == *b) != op.is_negated(),
+                    _ => false,
+                });
+            }
+            "side_panel_input" => {
+                return Some(match operand {
+                    Value::Bool(b) => (self.side_panel_input == *b) != op.is_negated(),
                     _ => false,
                 });
             }

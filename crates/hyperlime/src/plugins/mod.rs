@@ -180,6 +180,9 @@ pub struct ApiState {
     pub touched: BTreeSet<u64>,
     /// `load_settings` handles kept alive (see [`api`]).
     named: api::NamedCache,
+    /// The index of the host whose request is being served: it owns the
+    /// side panels and outline providers the request creates.
+    pub host: usize,
 }
 
 impl ApiState {
@@ -636,6 +639,7 @@ impl PluginHost {
         let Some(proc) = proc.as_mut() else {
             return Err(CallError::Closed);
         };
+        self.api.host = i;
         let api = &mut self.api;
         let r = proc.peer.call(method, params, timeout, &mut |m, p| {
             api::serve(ws, api, m, p)
@@ -685,6 +689,7 @@ impl PluginHost {
             } = p;
             if let Some(h) = proc.as_mut() {
                 for inc in h.peer.poll() {
+                    self.api.host = i;
                     handle_incoming(ws, &mut self.api, commands, hooks, &mut h.peer, inc);
                 }
                 for g in h.peer.take_garbage() {
@@ -696,6 +701,12 @@ impl PluginHost {
                     *commands = PluginCommands::default();
                     hooks.clear();
                     *died = Some(Instant::now());
+                    // The new host knows none of the old one's panels.
+                    for key in ws.window_keys() {
+                        if let Some(sh) = ws.shell(key) {
+                            sh.drop_plugin_panels(i);
+                        }
+                    }
                 }
             } else if let Some(t) = *died
                 && !*restarted
@@ -816,13 +827,14 @@ impl PluginHost {
             "name": name,
             "args": args,
         });
-        for p in &mut self.procs {
+        for (i, p) in self.procs.iter_mut().enumerate() {
             if !p.hooks.contains(event) {
                 continue;
             }
             let Some(proc) = p.proc.as_mut() else {
                 continue;
             };
+            self.api.host = i;
             let api = &mut self.api;
             let r = proc
                 .peer

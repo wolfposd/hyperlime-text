@@ -126,6 +126,71 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(self.proc.wait(timeout=10), 0)
         self.assertTrue(any("this goes to stderr" in l for l in self.stderr_lines))
 
+    def test_side_panel_round_trip(self):
+        """A plugin that imports hyperlime creates a tree panel; a select
+        callback sent back by the editor reaches its function."""
+        self.assertEqual(self.request("host.init", {
+            "packages_path": os.path.join(self.tmp, "Packages"),
+            "installed_packages_path": os.path.join(self.tmp, "Installed"),
+            "cache_path": os.path.join(self.tmp, "Cache"), "user_dir": self.tmp,
+            "platform": "linux", "arch": "x64", "version": 4200, "channel": "stable"}), {})
+        generic = {"app.windows": lambda p: []}
+        self.request("plugins.load_all", {}, generic)
+
+        path = os.path.join(self.tmp, "Packages", "Panels", "panels.py")
+        os.makedirs(os.path.dirname(path))
+        with open(path, "w") as fh:
+            fh.write(textwrap.dedent(PANEL_PLUGIN))
+        created = []
+        set_trees = []
+        status = []
+        handlers = {
+            "app.windows": lambda p: [],
+            "window.create_side_panel": lambda p: created.append(p) or p["panel_id"],
+            "side_panel.set_tree": lambda p: set_trees.append(p) or None,
+            "app.status_message": lambda p: status.append(p["message"]) or None,
+        }
+        res = self.request("plugins.reload", {"path": path}, handlers)
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(created[0]["kind"], "tree")
+        self.assertEqual(created[0]["title"], "Demo")
+        self.assertEqual(set_trees[0]["items"], [
+            {"id": "one", "label": "One", "kind": "function", "region": [0, 3]}])
+
+        # The editor answers the user selecting the row: a callback notification.
+        self.send({"method": "callback", "params": {
+            "token": created[0]["select_token"], "args": ["one", "open"]}})
+        # The callback runs on the host's main thread and reports back with a
+        # request of its own; answer requests until that one arrives.
+        while not status:
+            msg = self.inbox.get(timeout=10)
+            self.assertIsNotNone(msg, "host exited early: %s" % "".join(self.stderr_lines))
+            self.seen.append(msg)
+            if "method" in msg and "id" in msg:
+                fn = handlers.get(msg["method"])
+                if fn is None:
+                    self.send({"id": msg["id"], "error": "unhandled " + msg["method"]})
+                else:
+                    self.send({"id": msg["id"], "result": fn(msg["params"])})
+        self.assertEqual(status, ["picked one open"])
+        self.assertEqual(self.request("host.shutdown", {}), {})
+        self.assertEqual(self.proc.wait(timeout=10), 0)
+
+
+PANEL_PLUGIN = '''
+import sublime
+import hyperlime
+
+
+def picked(item_id, how):
+    sublime.status_message("picked %s %s" % (item_id, how))
+
+
+panel = hyperlime.SidePanel.create(sublime.Window(1), "demo.tree", "Demo", hyperlime.TREE,
+                                   on_select=picked)
+panel.set_tree([hyperlime.TreeItem("one", "One", kind="function", region=sublime.Region(0, 3))])
+'''
+
 
 if __name__ == "__main__":
     unittest.main()

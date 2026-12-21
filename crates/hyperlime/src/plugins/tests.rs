@@ -5762,3 +5762,418 @@ mod view_symbol_calls {
         );
     }
 }
+
+// ---- right panel plugin tabs (`window.create_side_panel` and friends) --------
+
+use hl_keymap::{Key, KeyPress, Modifiers};
+
+#[test]
+fn side_panels_create_update_and_list() {
+    let mut f = fx("abc");
+    let w = f.key();
+    assert_eq!(
+        f.ok("window.side_panels", json!({"window_id": w})),
+        json!([{"panel_id": "outline", "title": "Outline", "kind": "tree"}])
+    );
+    let create = |title: &str, kind: &str, tok: u64| json!({"window_id": w, "panel_id": "agents.tree", "title": title, "kind": kind, "select_token": tok});
+    assert_eq!(
+        f.ok("window.create_side_panel", create("Agents", "tree", 5)),
+        json!("agents.tree")
+    );
+    // Not shown by creating it.
+    assert!(!f.ws.shells[0].session.window().right_panel.visible);
+    // Creating it again updates the title and the tokens.
+    f.ok("window.create_side_panel", create("Agents 2", "tree", 6));
+    assert_eq!(
+        f.ok("window.side_panels", json!({"window_id": w})),
+        json!([
+            {"panel_id": "outline", "title": "Outline", "kind": "tree"},
+            {"panel_id": "agents.tree", "title": "Agents 2", "kind": "tree"},
+        ])
+    );
+    let tab = f.ws.shells[0]
+        .session
+        .window()
+        .right_panel
+        .tab("agents.tree")
+        .unwrap();
+    assert_eq!(tab.tokens.select, Some(6));
+    // Errors: a kind change, the reserved id, an unknown kind, another host.
+    assert!(
+        f.call("window.create_side_panel", create("x", "html", 1))
+            .is_err()
+    );
+    assert!(
+        f.call(
+            "window.create_side_panel",
+            json!({"window_id": w, "panel_id": "outline", "title": "x", "kind": "tree"})
+        )
+        .is_err()
+    );
+    assert!(
+        f.call(
+            "window.create_side_panel",
+            json!({"window_id": w, "panel_id": "p", "title": "x", "kind": "grid"})
+        )
+        .is_err()
+    );
+    f.st.host = 3;
+    assert!(
+        f.call("window.create_side_panel", create("y", "tree", 1))
+            .is_err()
+    );
+    f.st.host = 0;
+    assert!(
+        f.call("window.create_side_panel", json!({"window_id": w}))
+            .is_err()
+    );
+}
+
+#[test]
+fn side_panels_show_and_close() {
+    let mut f = fx("abc");
+    let w = f.key();
+    f.ok(
+        "window.create_side_panel",
+        json!({"window_id": w, "panel_id": "t", "title": "T", "kind": "tree"}),
+    );
+    assert!(
+        f.call(
+            "side_panel.show",
+            json!({"window_id": w, "panel_id": "nope"})
+        )
+        .is_err()
+    );
+    f.ok("side_panel.show", json!({"window_id": w, "panel_id": "t"}));
+    let rp = &f.ws.shells[0].session.window().right_panel;
+    assert!(rp.visible);
+    assert_eq!(rp.active.as_deref(), Some("t"));
+    // The built-in tab cannot be closed; a plugin tab can, and is gone.
+    assert!(
+        f.call(
+            "side_panel.close",
+            json!({"window_id": w, "panel_id": "outline"})
+        )
+        .is_err()
+    );
+    assert_eq!(
+        f.ok("side_panel.close", json!({"window_id": w, "panel_id": "t"})),
+        Value::Null
+    );
+    assert_eq!(
+        f.ok("window.side_panels", json!({"window_id": w}))
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        f.call("side_panel.show", json!({"window_id": w, "panel_id": "t"}))
+            .is_err()
+    );
+    assert!(
+        f.ws.shells[0]
+            .session
+            .window()
+            .right_panel
+            .active
+            .as_deref()
+            == Some("outline")
+    );
+}
+
+#[test]
+fn side_panels_check_kinds_and_items() {
+    let mut f = fx("abc");
+    let w = f.key();
+    f.ok(
+        "window.create_side_panel",
+        json!({"window_id": w, "panel_id": "page", "title": "P", "kind": "html"}),
+    );
+    f.ok(
+        "window.create_side_panel",
+        json!({"window_id": w, "panel_id": "tree", "title": "T", "kind": "tree"}),
+    );
+    f.ok(
+        "window.create_side_panel",
+        json!({"window_id": w, "panel_id": "chat", "title": "C", "kind": "chat"}),
+    );
+    let tree = json!([{"id": "a", "label": "A", "children": [{"id": "b", "label": "B"}]}]);
+    // set_tree is for trees only; set_html for html and chat only.
+    assert!(
+        f.call(
+            "side_panel.set_tree",
+            json!({"window_id": w, "panel_id": "page", "items": tree})
+        )
+        .is_err()
+    );
+    assert!(
+        f.call(
+            "side_panel.set_html",
+            json!({"window_id": w, "panel_id": "tree", "html": "x"})
+        )
+        .is_err()
+    );
+    assert!(
+        f.call(
+            "side_panel.input_view",
+            json!({"window_id": w, "panel_id": "page"})
+        )
+        .is_err()
+    );
+    assert!(
+        f.call(
+            "side_panel.set_html",
+            json!({"window_id": w, "panel_id": "outline", "html": "x"})
+        )
+        .is_err()
+    );
+    assert!(
+        f.call(
+            "side_panel.set_html",
+            json!({"window_id": w, "panel_id": "nope", "html": "x"})
+        )
+        .is_err()
+    );
+    // Bad items: duplicate ids, a missing label, a bad region.
+    for bad in [
+        json!([{"id": "a", "label": "A"}, {"id": "a", "label": "B"}]),
+        json!([{"id": "a"}]),
+        json!([{"id": "a", "label": "A", "region": [5, 2]}]),
+        json!({"id": "a"}),
+    ] {
+        assert!(
+            f.call(
+                "side_panel.set_tree",
+                json!({"window_id": w, "panel_id": "tree", "items": bad})
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(
+        f.ok(
+            "side_panel.set_tree",
+            json!({"window_id": w, "panel_id": "tree", "items": tree})
+        ),
+        Value::Null
+    );
+    f.ok(
+        "side_panel.set_html",
+        json!({"window_id": w, "panel_id": "page", "html": "<p>x</p>"}),
+    );
+    f.ok(
+        "side_panel.append_html",
+        json!({"window_id": w, "panel_id": "page", "html": "<p>y</p>"}),
+    );
+    f.ok(
+        "side_panel.set_html",
+        json!({"window_id": w, "panel_id": "chat", "html": "<p>t</p>"}),
+    );
+    // The chat's input is a real view that the window does not list.
+    let input = f.ok(
+        "side_panel.input_view",
+        json!({"window_id": w, "panel_id": "chat"}),
+    );
+    let v = input.as_u64().unwrap();
+    assert_eq!(f.ok("view.is_valid", json!({"view_id": v})), json!(true));
+    let views = f.ok("window.views", json!({"window_id": w}));
+    assert!(!views.as_array().unwrap().contains(&json!(v)));
+    assert_eq!(
+        f.ok(
+            "side_panel.input_view",
+            json!({"window_id": w, "panel_id": "chat"})
+        ),
+        json!(v),
+        "the same input every time"
+    );
+}
+
+#[test]
+fn side_panel_tree_and_link_callbacks() {
+    let mut f = fx("abc");
+    let w = f.key();
+    f.ok(
+        "window.create_side_panel",
+        json!({"window_id": w, "panel_id": "t", "title": "T", "kind": "tree", "select_token": 7, "close_token": 9}),
+    );
+    f.ok(
+        "side_panel.set_tree",
+        json!({"window_id": w, "panel_id": "t", "items": [
+            {"id": "cls", "label": "Cls", "kind": "class", "annotation": "1 method", "children": [
+                {"id": "m", "label": "m", "kind": "method"}]},
+            {"id": "other", "label": "other"}]}),
+    );
+    f.ok(
+        "side_panel.show",
+        json!({"window_id": w, "panel_id": "t", "focus": true}),
+    );
+    let sh = &mut f.ws.shells[0];
+    let plat = sh.session.platform();
+    // Arrow down selects a row: a preview (the class, then its method).
+    sh.key(KeyPress::parse("down", plat).unwrap(), None);
+    sh.key(KeyPress::parse("down", plat).unwrap(), None);
+    // Enter opens the selected file row (on a folder it only toggles).
+    sh.key(KeyPress::parse("enter", plat).unwrap(), None);
+    let cbs = sh.take_plugin_callbacks();
+    assert_eq!(
+        cbs,
+        vec![
+            (7, json!(["cls", "preview"])),
+            (7, json!(["m", "preview"])),
+            (7, json!(["m", "open"])),
+        ]
+    );
+    // A single click on a row opens it as a preview; a double click opens.
+    let row = crate::shell::side_panels::row_id_for_test;
+    sh.side_panel_test_action(
+        "t",
+        "open_file",
+        json!({"id": row("other"), "transient": true}),
+    );
+    sh.side_panel_test_action("t", "open_file", json!({"id": row("m")}));
+    assert_eq!(
+        sh.take_plugin_callbacks(),
+        vec![(7, json!(["other", "preview"])), (7, json!(["m", "open"]))]
+    );
+    // Links: subl: runs a command; anything else goes to navigate_token.
+    f.ok(
+        "window.create_side_panel",
+        json!({"window_id": w, "panel_id": "h", "title": "H", "kind": "html", "navigate_token": 11}),
+    );
+    f.ok(
+        "side_panel.set_html",
+        json!({"window_id": w, "panel_id": "h", "html": "<a href='x'>x</a>"}),
+    );
+    let sh = &mut f.ws.shells[0];
+    sh.side_panel_test_action(
+        "h",
+        "html_sheet_navigate",
+        json!({"href": "https://example.com/a"}),
+    );
+    sh.side_panel_test_action(
+        "h",
+        "html_sheet_navigate",
+        json!({"href": "subl:select_all"}),
+    );
+    assert_eq!(
+        sh.take_plugin_callbacks(),
+        vec![(11, json!(["https://example.com/a"]))]
+    );
+    // Closing the tab from its close button fires close_token and removes it.
+    sh.side_panel_closed_by_user("t");
+    assert_eq!(sh.take_plugin_callbacks(), vec![(9, json!([]))]);
+    assert!(
+        f.call("side_panel.show", json!({"window_id": w, "panel_id": "t"}))
+            .is_err()
+    );
+}
+
+#[test]
+fn chat_submit_goes_through_the_keymap_and_clears_the_input() {
+    let mut f = fx("abc");
+    let w = f.key();
+    f.ok(
+        "window.create_side_panel",
+        json!({"window_id": w, "panel_id": "c", "title": "C", "kind": "chat", "submit_token": 21}),
+    );
+    f.ok(
+        "side_panel.show",
+        json!({"window_id": w, "panel_id": "c", "focus": true}),
+    );
+    let input = f.ok(
+        "side_panel.input_view",
+        json!({"window_id": w, "panel_id": "c"}),
+    );
+    let doc = split_view_id(input.as_u64().unwrap()).1;
+    let sh = &mut f.ws.shells[0];
+    let plat = sh.session.platform();
+    fn type_keys(sh: &mut crate::shell::Shell, s: &str) {
+        for c in s.chars() {
+            sh.key(
+                KeyPress::new(Key::Char(c), Modifiers::NONE),
+                Some(&c.to_string()),
+            );
+        }
+    }
+    type_keys(sh, "a");
+    // Shift+Enter adds a line; Enter submits.
+    sh.key(KeyPress::parse("shift+enter", plat).unwrap(), None);
+    type_keys(sh, "b");
+    assert_eq!(
+        sh.session.document(doc).unwrap().view().buffer().text(),
+        "a\nb"
+    );
+    sh.key(KeyPress::parse("enter", plat).unwrap(), None);
+    assert_eq!(sh.take_plugin_callbacks(), vec![(21, json!(["a\nb"]))]);
+    assert_eq!(sh.session.document(doc).unwrap().view().buffer().text(), "");
+    // Blank input is not sent.
+    sh.key(KeyPress::parse("enter", plat).unwrap(), None);
+    assert!(sh.take_plugin_callbacks().is_empty());
+    // The editor is untouched by the chat's keys.
+    assert_eq!(sh.session.doc.view().buffer().text(), "abc");
+}
+
+#[test]
+fn side_panels_of_a_restarted_host_go_away() {
+    let mut f = fx("abc");
+    let w = f.key();
+    f.st.host = 1;
+    f.ok(
+        "window.create_side_panel",
+        json!({"window_id": w, "panel_id": "old", "title": "O", "kind": "tree"}),
+    );
+    f.st.host = 2;
+    f.ok(
+        "window.create_side_panel",
+        json!({"window_id": w, "panel_id": "other", "title": "X", "kind": "html"}),
+    );
+    f.st.host = 1;
+    f.ok(
+        "view.set_outline",
+        json!({"view_id": f.view(), "items": [{"id": "m", "label": "M", "region": [0, 1]}]}),
+    );
+    f.ws.shells[0].drop_plugin_panels(1);
+    let names: Vec<Value> = f
+        .ok("window.side_panels", json!({"window_id": w}))
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["panel_id"].clone())
+        .collect();
+    assert_eq!(names, vec![json!("outline"), json!("other")]);
+    assert!(f.ws.shells[0].outline_providers_for_test().is_empty());
+}
+
+#[test]
+fn view_set_outline_replaces_and_null_drops() {
+    let mut f = fx("abc\ndef\n");
+    let v = f.view();
+    f.st.host = 4;
+    assert_eq!(
+        f.ok(
+            "view.set_outline",
+            json!({"view_id": v, "items": [{"id": "a", "label": "A", "region": [0, 3]}]})
+        ),
+        Value::Null
+    );
+    assert_eq!(
+        f.ws.shells[0].outline_providers_for_test(),
+        vec![(split_view_id(v).1, 4)]
+    );
+    assert!(
+        f.call(
+            "view.set_outline",
+            json!({"view_id": 999999999, "items": []})
+        )
+        .is_err()
+    );
+    assert!(
+        f.call("view.set_outline", json!({"view_id": v, "items": 3}))
+            .is_err()
+    );
+    assert_eq!(
+        f.ok("view.set_outline", json!({"view_id": v, "items": null})),
+        Value::Null
+    );
+    assert!(f.ws.shells[0].outline_providers_for_test().is_empty());
+}

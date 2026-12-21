@@ -276,6 +276,9 @@ pub struct Session {
     /// The keyboard focus is inside the right panel (the shell tells the
     /// session before each key, for the `right_panel_focus` context key).
     right_panel_focus: bool,
+    /// The keyboard focus is in a right panel chat input (the shell tells
+    /// the session before each key, for the `side_panel_input` context key).
+    side_panel_input_focus: bool,
     /// How many `chain` commands are running inside each other.
     chain_depth: usize,
     /// Views that share their text (`clone_file`).
@@ -546,6 +549,7 @@ impl Session {
             library,
             popup: None,
             right_panel_focus: false,
+            side_panel_input_focus: false,
             chain_depth: 0,
             clones: clones::Clones::default(),
             completion_query: None,
@@ -955,6 +959,7 @@ impl Session {
                 .with_popup(self.popup.is_some())
                 .with_debugger(self.debug.state_name())
                 .with_right_panel_focus(self.right_panel_focus)
+                .with_side_panel_input(self.side_panel_input_focus)
                 .with_plugins(&q);
             self.matcher.feed(&self.keymap, press, &ctx)
         };
@@ -2784,6 +2789,12 @@ impl Session {
     /// `right_panel_focus` context key).
     pub fn set_right_panel_focus(&mut self, on: bool) {
         self.right_panel_focus = on;
+    }
+
+    /// Declares whether the keyboard focus is in a right panel chat input
+    /// (the `side_panel_input` context key).
+    pub fn set_side_panel_input_focus(&mut self, on: bool) {
+        self.side_panel_input_focus = on;
     }
 
     /// Points the find commands at document `id` (the shown output panel

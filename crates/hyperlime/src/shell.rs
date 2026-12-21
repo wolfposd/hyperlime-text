@@ -88,11 +88,12 @@ use crate::mouse::{
 };
 use crate::session::{AppRequest, RunResult, Session};
 use crate::theme::{self, UiTheme};
-use crate::window::{DocId, Layout, RightPanel};
+use crate::window::{DocId, Layout, PanelSource, RightPanel};
 
 mod menus;
 mod outline;
 mod project;
+pub(crate) mod side_panels;
 
 /// Logical width of the sidebar.
 pub const SIDEBAR_WIDTH: f32 = 240.0;
@@ -531,6 +532,8 @@ pub struct Shell {
     side_bodies: Vec<(String, NodeId)>,
     /// The right panel model the nodes were last synced to.
     applied_right: Option<RightPanel>,
+    /// The plugin tabs' content and nodes (see `side_panels`).
+    side_panels: Vec<side_panels::SidePanel>,
     /// The visible lines of the interior splitters.
     dividers: Vec<DividerNode>,
     /// The rectangle (logical px, relative to the area) of each divider.
@@ -948,6 +951,7 @@ impl Shell {
             right_drag: false,
             side_bodies: Vec::new(),
             applied_right: None,
+            side_panels: Vec::new(),
             dividers: Vec::new(),
             divider_rects: Vec::new(),
             tab_drag: None,
@@ -1507,6 +1511,7 @@ impl Shell {
         self.sync_popup();
         self.sync_html_popup();
         self.sync_html_sheets();
+        self.sync_side_panels();
         self.sync_phantoms();
         self.fade_scrollbars(Instant::now());
         self.ui.paint()
@@ -2259,6 +2264,7 @@ impl Shell {
         {
             out.push((self.n.panel_embed, f));
         }
+        out.extend(self.side_input_frames());
         out
     }
 
@@ -2298,6 +2304,7 @@ impl Shell {
         }
         self.sync_popup();
         self.sync_html_popup();
+        self.sync_side_panels();
         self.sync_phantoms();
         self.ui.paint()
     }
@@ -3149,6 +3156,7 @@ impl Shell {
             "next_right_panel_tab" => self.session.window_mut().right_panel.next_tab(),
             "prev_right_panel_tab" => self.session.window_mut().right_panel.prev_tab(),
             "focus_right_panel" => self.focus_right_panel(),
+            "side_panel_submit" => self.side_panel_submit(),
             "outline_sort" | "outline_collapse_all" | "outline_expand_all" => {
                 self.outline_command(name, args)
             }
@@ -3243,6 +3251,10 @@ impl Shell {
     }
 
     fn handle_action(&mut self, a: Action) {
+        // Plugin tabs' trees and pages.
+        if self.side_panel_action(&a) {
+            return;
+        }
         // The Outline tab's tree and filter (their ids are not the editor's).
         if let Some(nodes) = self.outline_tab.nodes {
             if a.source == nodes.tree {
@@ -3271,12 +3283,18 @@ impl Shell {
         // The right panel's tab strip only selects tabs; its drag and close
         // actions mean nothing for the editor's tabs.
         if a.source == self.n.side_tabs {
-            if a.command == "select_tab"
-                && let Some(i) = a.args.get("id").and_then(Value::as_u64)
-                && let Some(t) = self.session.window().right_panel.tabs.get(i as usize)
-            {
-                let id = t.id.clone();
-                self.session.window_mut().right_panel.active = Some(id);
+            let tab = a
+                .args
+                .get("id")
+                .and_then(Value::as_u64)
+                .and_then(|i| self.session.window().right_panel.tabs.get(i as usize))
+                .cloned();
+            match (a.command.as_str(), tab) {
+                ("select_tab", Some(t)) => {
+                    self.session.window_mut().right_panel.active = Some(t.id);
+                }
+                ("close_tab", Some(t)) => self.side_panel_closed_by_user(&t.id),
+                _ => {}
             }
             return;
         }
@@ -3470,6 +3488,7 @@ impl Shell {
             }
         }
         self.outline_selection_changed();
+        self.side_panel_selection_changed();
     }
 
     /// Sends a plugin input panel's `on_change` callback when its text
@@ -5219,7 +5238,11 @@ impl Shell {
             .tabs
             .iter()
             .enumerate()
-            .map(|(i, t)| Tab::new(i as u64, t.title.clone()).with_selected(i == active))
+            .map(|(i, t)| {
+                Tab::new(i as u64, t.title.clone())
+                    .with_selected(i == active)
+                    .with_no_close(t.source == PanelSource::Builtin)
+            })
             .collect();
         if let Some(bar) = self.ui.widget_mut::<TabBar>(self.n.side_tabs) {
             bar.set_tabs(tabs);
@@ -5234,6 +5257,7 @@ impl Shell {
             }
         }
         self.side_bodies = kept;
+        self.retain_side_panels(&model.tabs);
         for t in &model.tabs {
             if self.side_bodies.iter().any(|(id, _)| *id == t.id) {
                 continue;
@@ -5249,6 +5273,8 @@ impl Shell {
                 .expect("right panel");
             if t.id == "outline" {
                 self.outline_tab.nodes = Some(outline::build_body(&mut self.ui, body));
+            } else if t.source != PanelSource::Builtin {
+                self.build_side_panel(body, t);
             } else {
                 self.ui.add(
                     body,
@@ -5267,7 +5293,8 @@ impl Shell {
         // went away: it goes to the editor or to the selected tab's body.
         if self.right_panel_focused() {
             let target = if model.visible {
-                self.outline_focus().or_else(|| self.active_side_body())
+                self.right_panel_focus_target()
+                    .or_else(|| self.active_side_body())
             } else {
                 None
             };
@@ -5300,7 +5327,10 @@ impl Shell {
     fn focus_right_panel(&mut self) {
         self.session.window_mut().right_panel.visible = true;
         self.sync_right_panel();
-        if let Some(target) = self.outline_focus().or_else(|| self.active_side_body()) {
+        if let Some(target) = self
+            .right_panel_focus_target()
+            .or_else(|| self.active_side_body())
+        {
             self.ui.set_focus(Some(target));
         }
     }
@@ -5555,6 +5585,11 @@ impl Shell {
             mods: mods_from(mods),
         });
         self.process_actions();
+        if button == MouseButton::Left
+            && let Some(node) = self.side_input_node_at(pos)
+        {
+            self.side_input_click(node, pos);
+        }
         if over_panel {
             // Clicking the panel focuses its view; the editor regains focus
             // on a click in its own area (and the find target with it).
@@ -6246,6 +6281,8 @@ impl Shell {
         self.update_layout_env();
         let in_right_panel = self.right_panel_focused();
         self.session.set_right_panel_focus(in_right_panel);
+        let input_doc = self.side_input_focus_doc();
+        self.session.set_side_panel_input_focus(input_doc.is_some());
         let in_outline_filter = self
             .outline_tab
             .nodes
@@ -6259,6 +6296,25 @@ impl Shell {
         }
         if in_right_panel && press.key == Key::Escape && press.mods == Modifiers::NONE {
             self.ui.set_focus(Some(self.n.embed));
+            return true;
+        }
+        // A plugin's chat input takes the keys (its document, as the output
+        // panel does); a plugin page scrolls with them.
+        if let Some(doc) = input_doc {
+            let outcome = self.session.handle_press_in(doc, press);
+            if outcome == crate::session::KeyOutcome::Unbound
+                && let Some(t) = text.and_then(|t| {
+                    crate::keymap::insertable_text(self.session.platform(), press.mods, t)
+                })
+            {
+                let args = json!({ "characters": t });
+                self.session.run_command_in(doc, "insert", &args);
+            }
+            self.drain_session();
+            self.process_actions();
+            return true;
+        }
+        if self.side_page_key(&press) {
             return true;
         }
         if self.panel_focused() {
@@ -6399,7 +6455,7 @@ mod tests {
     use hl_ui::widgets::tree_view::TreeView;
 
     /// Fixed-pitch metrics: 8 px per column after a 40 px gutter, 20 px lines.
-    struct Fake;
+    pub(super) struct Fake;
     impl Metrics for Fake {
         fn x_for_col(&mut self, f: &TextViewFrame, l: &FrameLine, col: usize) -> f32 {
             40.0 + col.min(l.text.chars().count()) as f32 * 8.0 - f.scroll_px.0
@@ -6513,6 +6569,8 @@ mod tests {
                 id: id.into(),
                 title: id.into(),
                 kind: crate::window::PanelKind::Chat,
+                source: PanelSource::Builtin,
+                tokens: Default::default(),
             });
     }
 

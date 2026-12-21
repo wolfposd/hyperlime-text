@@ -106,6 +106,78 @@ Providers: built-in Rust (Outline) and plugins (LSP outlines, agent chats, …).
 3. `view.set_outline(items)`: a plugin (e.g. an LSP `documentSymbol` bridge)
    replaces the syntax outline for that view.
 
+### Phase 3 protocol contract (host → editor requests)
+
+All are Hyperlime-only; the Sublime compat surface is untouched. Callbacks
+use the existing token mechanism (`callback` notification
+`{"token", "args"}`); tokens are optional and allocated by the host.
+
+| Method | Params | Result / callbacks |
+|---|---|---|
+| `window.create_side_panel` | `window_id`, `panel_id` (str, plugin-chosen, e.g. `"agents.chat.1"`), `title`, `kind` (`"tree"` / `"html"` / `"chat"`), `select_token`?, `navigate_token`?, `submit_token`?, `close_token`? | `panel_id`. Adds a tab (after the built-in ones) without activating it. Calling it again for an existing id updates title and tokens and keeps the content. `kind` cannot change (error). The id `outline` is reserved. |
+| `window.side_panels` | `window_id` | `[{"panel_id", "title", "kind"}]`, built-in panels included (`outline`, kind `tree`). |
+| `side_panel.show` | `window_id`, `panel_id`, `focus`? (bool) | `null`. Shows the right panel and activates the tab. |
+| `side_panel.close` | `window_id`, `panel_id` | `null`. Removes a plugin tab (built-ins: error). Fires no `close_token`. |
+| `side_panel.set_tree` | `window_id`, `panel_id`, `items` | `null`. `kind` must be `tree`. |
+| `side_panel.set_html` | `window_id`, `panel_id`, `html` (minihtml) | `null`. `html` or `chat` kinds (chat: the transcript). |
+| `side_panel.append_html` | `window_id`, `panel_id`, `html` | `null`. Appends to the page; keeps the view pinned to the bottom if it was at the bottom. |
+| `side_panel.input_view` | `window_id`, `panel_id` | `view_id` of the chat input: a real Document (Markdown syntax, `is_widget`-like, not listed in `window.views()`), so plugins read/write it with the normal `view.*` API. `chat` kind only. |
+| `view.set_outline` | `view_id`, `items` (or `null` to drop) | `null`. While set, the Outline tab shows these items for that view instead of the syntax outline. Cleared when the view closes. |
+
+**Tree items** (used by `set_tree` and `view.set_outline`): `{"id": str,
+"label": str, "kind"?: str, "annotation"?: str, "region"?: [a, b] (chars,
+only meaningful for outline / with view_id), "view_id"?: int,
+"children"?: [items]}`. `kind` is one of `class`, `struct`, `enum`,
+`trait`, `function`, `method`, `field`, `variable`, `constant`, `module`,
+`section` or any string (unknown kinds render plain); it becomes the row's
+`kind_<kind>` attribute. Ids must be unique within one tree.
+
+**Callbacks**:
+- `select_token`: `[item_id, "preview" | "open"]` (single click / arrow
+  selection = `preview`; double click / Enter = `open`). Outline provider
+  items with a `region` are additionally handled by the editor (select and
+  reveal), exactly like syntax outline rows.
+- `navigate_token`: `[href]` for link clicks in html/chat pages. `subl:`
+  links are still run as commands by the editor and are not sent.
+- `submit_token`: `[text]` when the user presses Enter in a chat input
+  (Shift+Enter inserts a newline); the editor clears the input after
+  sending.
+- `close_token`: `[]` when the user closes the tab (plugin tabs show a close
+  button).
+
+**Lifetime**: plugin panels are not saved in the workspace; plugins
+recreate them (e.g. in `plugin_loaded`). If the saved active tab is a
+plugin panel that does not exist yet, the Outline tab is active. When the
+plugin host restarts, all plugin panels of the old host are removed and
+outline providers dropped.
+
+**Python API** (`plugin_host/hyperlime.py`, importable as `import
+hyperlime`):
+
+```python
+TREE, HTML, CHAT = "tree", "html", "chat"
+class SidePanel:
+    @classmethod
+    def create(cls, window, panel_id, title, kind,
+               on_select=None, on_navigate=None, on_submit=None,
+               on_close=None) -> "SidePanel"
+    @classmethod
+    def find(cls, window, panel_id) -> "SidePanel | None"
+    id: str; window: sublime.Window; kind: str
+    def title(self) -> str
+    def show(self, focus=False): ...
+    def close(self): ...
+    def set_tree(self, items): ...      # list of TreeItem or dicts
+    def set_html(self, html): ...
+    def append_html(self, html): ...
+    def input_view(self) -> sublime.View
+class TreeItem:  # (id, label, kind=None, annotation=None, region=None,
+                 #  children=()) ; region: sublime.Region or (a, b)
+    def to_json(self) -> dict
+def side_panels(window) -> list[SidePanel]
+def set_outline(view, items_or_none): ...
+```
+
 ## Phase 4 — LLM agents (Python package `Hyperlime Agents`)
 
 Core: `Chat` kind — transcript auto-scrolls on append unless the user

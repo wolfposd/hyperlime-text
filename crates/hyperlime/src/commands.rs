@@ -367,6 +367,7 @@ pub const SHELL_COMMANDS: &[&str] = &[
     "next_right_panel_tab",
     "prev_right_panel_tab",
     "focus_right_panel",
+    "side_panel_submit",
     "outline_sort",
     "outline_collapse_all",
     "outline_expand_all",

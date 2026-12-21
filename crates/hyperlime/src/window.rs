@@ -294,15 +294,57 @@ impl Default for Layout {
 /// What a right panel tab shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelKind {
-    /// A tree (an outline, a problem list).
+    /// A tree (the Outline, a plugin's item list).
     Tree,
-    /// Rendered HTML (output, a transcript). Built by plugins in Phase 3.
-    #[allow(dead_code)]
+    /// Rendered HTML (a plugin's page or a transcript).
     Html,
-    /// A transcript with an input box below it (an LLM agent). Built by
-    /// plugins in Phase 4.
-    #[allow(dead_code)]
+    /// A transcript with an input box below it (an LLM agent).
     Chat,
+}
+
+impl PanelKind {
+    /// The kind named `name` in the plugin protocol (`"tree"`, `"html"`,
+    /// `"chat"`).
+    pub fn from_name(name: &str) -> Option<PanelKind> {
+        Some(match name {
+            "tree" => PanelKind::Tree,
+            "html" => PanelKind::Html,
+            "chat" => PanelKind::Chat,
+            _ => return None,
+        })
+    }
+
+    /// The protocol name of the kind (see [`from_name`](Self::from_name)).
+    pub fn name(self) -> &'static str {
+        match self {
+            PanelKind::Tree => "tree",
+            PanelKind::Html => "html",
+            PanelKind::Chat => "chat",
+        }
+    }
+}
+
+/// Who owns a right panel tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelSource {
+    /// Built into the editor (the Outline).
+    Builtin,
+    /// Created by the plugin host with this index. Plugin tabs are not saved
+    /// in the workspace, and go away when that host restarts.
+    Plugin(usize),
+}
+
+/// The callback tokens a plugin panel gave (see the Phase 3 protocol).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PanelTokens {
+    /// `select_token`: a tree row was selected or opened.
+    pub select: Option<u64>,
+    /// `navigate_token`: a link in an html or chat page was clicked.
+    pub navigate: Option<u64>,
+    /// `submit_token`: the chat input was submitted.
+    pub submit: Option<u64>,
+    /// `close_token`: the user closed the tab.
+    pub close: Option<u64>,
 }
 
 /// One tab of the right panel.
@@ -314,7 +356,14 @@ pub struct PanelTab {
     pub title: String,
     /// What the tab shows.
     pub kind: PanelKind,
+    /// Built in or owned by a plugin host.
+    pub source: PanelSource,
+    /// The plugin's callback tokens (none for built-in tabs).
+    pub tokens: PanelTokens,
 }
+
+/// The id of the built-in Outline tab.
+pub const OUTLINE_PANEL: &str = "outline";
 
 /// The right panel: a tab strip and the content of the selected tab, on the
 /// right edge of the window. One per window.
@@ -324,7 +373,8 @@ pub struct RightPanel {
     pub visible: bool,
     /// The width in logical pixels (the user may drag it).
     pub width: f32,
-    /// The tabs, left to right.
+    /// The tabs, left to right: the built-in ones first, then plugin tabs
+    /// in the order they were created.
     pub tabs: Vec<PanelTab>,
     /// The selected tab's id. When it names no tab the first tab is shown.
     pub active: Option<String>,
@@ -338,11 +388,13 @@ impl Default for RightPanel {
             visible: false,
             width: crate::shell::RIGHT_PANEL_WIDTH,
             tabs: vec![PanelTab {
-                id: "outline".into(),
+                id: OUTLINE_PANEL.into(),
                 title: "Outline".into(),
                 kind: PanelKind::Tree,
+                source: PanelSource::Builtin,
+                tokens: PanelTokens::default(),
             }],
-            active: Some("outline".into()),
+            active: Some(OUTLINE_PANEL.into()),
         }
     }
 }
@@ -362,6 +414,88 @@ impl RightPanel {
         self.active = Some(id.to_owned());
         self.visible = true;
         true
+    }
+
+    /// The tab `id`, if there is one.
+    pub fn tab(&self, id: &str) -> Option<&PanelTab> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    /// Adds a plugin tab (after the others, not selected) or, when a plugin
+    /// tab `id` exists already, updates its title, kind and tokens. Errors:
+    /// a built-in id, a kind change, or a tab of another plugin host.
+    pub fn add_plugin_tab(
+        &mut self,
+        host: usize,
+        id: &str,
+        title: &str,
+        kind: PanelKind,
+        tokens: PanelTokens,
+    ) -> Result<(), String> {
+        match self.tab(id).map(|t| (t.source, t.kind)) {
+            Some((PanelSource::Builtin, _)) => Err(format!("side panel \"{id}\" is built in")),
+            Some((PanelSource::Plugin(owner), _)) if owner != host => {
+                Err(format!("side panel \"{id}\" belongs to another plugin"))
+            }
+            Some((_, old)) if old != kind => Err(format!(
+                "side panel \"{id}\" is a {}, not a {}",
+                old.name(),
+                kind.name()
+            )),
+            Some(_) => {
+                let t = self.tabs.iter_mut().find(|t| t.id == id).expect("found");
+                t.title = title.to_owned();
+                t.tokens = tokens;
+                Ok(())
+            }
+            None => {
+                self.tabs.push(PanelTab {
+                    id: id.to_owned(),
+                    title: title.to_owned(),
+                    kind,
+                    source: PanelSource::Plugin(host),
+                    tokens,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// Removes the plugin tab `id` (built-in tabs stay). Returns the removed
+    /// tab. When it was selected, the Outline is selected instead.
+    pub fn remove_plugin_tab(&mut self, id: &str) -> Option<PanelTab> {
+        let i = self
+            .tabs
+            .iter()
+            .position(|t| t.id == id && t.source != PanelSource::Builtin)?;
+        let tab = self.tabs.remove(i);
+        if self.active.as_deref() == Some(id) {
+            self.active = Some(OUTLINE_PANEL.into());
+        }
+        Some(tab)
+    }
+
+    /// Removes every tab of plugin host `host`; returns their ids.
+    pub fn remove_host_tabs(&mut self, host: usize) -> Vec<String> {
+        let ids: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| t.source == PanelSource::Plugin(host))
+            .map(|t| t.id.clone())
+            .collect();
+        for id in &ids {
+            self.remove_plugin_tab(id);
+        }
+        ids
+    }
+
+    /// The selected tab's id as saved in the workspace: plugin tabs are not
+    /// saved, so a plugin tab selected now saves as none (the Outline).
+    pub fn saved_active(&self) -> Option<String> {
+        let a = self.active.as_deref()?;
+        self.tab(a)
+            .is_some_and(|t| t.source == PanelSource::Builtin)
+            .then(|| a.to_owned())
     }
 
     /// The index of the selected tab (the first one when none matches).
@@ -946,6 +1080,8 @@ mod tests {
             id: id.into(),
             title: id.into(),
             kind: PanelKind::Html,
+            source: PanelSource::Plugin(0),
+            tokens: PanelTokens::default(),
         }
     }
 
@@ -976,6 +1112,49 @@ mod tests {
         assert!(p.visible);
         assert_eq!(p.active.as_deref(), Some("agent"));
         assert_eq!(p.active_index(), 1);
+    }
+
+    #[test]
+    fn plugin_tabs_are_owned_updated_removed_and_not_saved() {
+        let mut p = RightPanel::default();
+        let tokens = PanelTokens {
+            select: Some(3),
+            ..PanelTokens::default()
+        };
+        p.add_plugin_tab(1, "a", "A", PanelKind::Tree, tokens)
+            .unwrap();
+        assert_eq!(p.tabs[1].source, PanelSource::Plugin(1));
+        // Again: the title and tokens update; another host, a kind change and
+        // the built-in id are errors.
+        p.add_plugin_tab(1, "a", "A2", PanelKind::Tree, PanelTokens::default())
+            .unwrap();
+        assert_eq!(p.tab("a").unwrap().title, "A2");
+        assert!(
+            p.add_plugin_tab(2, "a", "A", PanelKind::Tree, tokens)
+                .is_err()
+        );
+        assert!(
+            p.add_plugin_tab(1, "a", "A", PanelKind::Html, tokens)
+                .is_err()
+        );
+        assert!(
+            p.add_plugin_tab(1, OUTLINE_PANEL, "x", PanelKind::Tree, tokens)
+                .is_err()
+        );
+        // A plugin tab selected saves as the Outline (none), not as itself.
+        p.show("a");
+        assert_eq!(p.saved_active(), None);
+        p.active = Some(OUTLINE_PANEL.into());
+        assert_eq!(p.saved_active().as_deref(), Some(OUTLINE_PANEL));
+        // Removing a host's tabs; a selected removed tab falls back to the Outline.
+        p.show("a");
+        assert_eq!(p.remove_host_tabs(1), vec!["a".to_owned()]);
+        assert_eq!(p.tabs.len(), 1);
+        assert_eq!(p.active.as_deref(), Some(OUTLINE_PANEL));
+        assert!(
+            p.remove_plugin_tab(OUTLINE_PANEL).is_none(),
+            "built-in tabs stay"
+        );
     }
 
     #[test]

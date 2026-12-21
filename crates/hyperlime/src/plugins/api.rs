@@ -16,6 +16,8 @@ use super::{ApiState, Workspace, split_view_id, view_id};
 use crate::dialogs::{Answer, FileKind, FileRequest, Level};
 use crate::document::Document;
 use crate::session::Session;
+use crate::shell::side_panels;
+use crate::window::{PanelKind, PanelTokens};
 
 pub type R = Result<Value, String>;
 
@@ -28,6 +30,7 @@ pub fn serve(ws: &mut dyn Workspace, st: &mut ApiState, method: &str, p: Value) 
         "window" => window(ws, st, method, &p),
         "sheet" => sheet(ws, st, method, &p),
         "view" => view(ws, st, method, &p),
+        "side_panel" => side_panel(ws, method, &p),
         _ => Err(format!("unknown method {method}")),
     }
 }
@@ -885,6 +888,27 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
         }
         "window.num_groups" => Ok(json!(ses_of(ws, key)?.window().groups.len())),
         "window.active_group" => Ok(json!(ses_of(ws, key)?.window().active_group)),
+        "window.create_side_panel" => {
+            let id = s(p, "panel_id")?.to_owned();
+            let title = s(p, "title")?.to_owned();
+            let kind = side_panel_kind(p)?;
+            let tokens = PanelTokens {
+                select: opt_token(p, "select_token"),
+                navigate: opt_token(p, "navigate_token"),
+                submit: opt_token(p, "submit_token"),
+                close: opt_token(p, "close_token"),
+            };
+            sh(ws, key)?.side_panel_create(st.host, &id, &title, kind, tokens)?;
+            Ok(json!(id))
+        }
+        "window.side_panels" => {
+            let tabs = &ses_of(ws, key)?.window().right_panel.tabs;
+            Ok(json!(
+                tabs.iter()
+                    .map(|t| json!({"panel_id": t.id, "title": t.title, "kind": t.kind.name()}))
+                    .collect::<Vec<_>>()
+            ))
+        }
         "window.new_html_sheet" => {
             let flags = p.get("flags").and_then(Value::as_u64).unwrap_or(0);
             let group = p
@@ -1171,6 +1195,44 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
     }
 }
 
+/// The `kind` of `window.create_side_panel`: `"tree"`, `"html"` or `"chat"`.
+fn side_panel_kind(p: &Value) -> Result<PanelKind, String> {
+    let name = s(p, "kind")?;
+    PanelKind::from_name(name).ok_or_else(|| format!("unknown side panel kind \"{name}\""))
+}
+
+/// An optional callback token parameter.
+fn opt_token(p: &Value, k: &str) -> Option<u64> {
+    p.get(k).and_then(Value::as_u64)
+}
+
+/// `side_panel.*`: calls on a plugin's right panel tab (`window_id`,
+/// `panel_id`). See `shell::side_panels` for what each does.
+fn side_panel(ws: &mut dyn Workspace, m: &str, p: &Value) -> R {
+    let key = window_key(ws, p)?;
+    let id = s(p, "panel_id")?.to_owned();
+    match m {
+        "side_panel.show" => {
+            sh(ws, key)?.side_panel_show(&id, bool_param(p, "focus", false))?;
+        }
+        "side_panel.close" => sh(ws, key)?.side_panel_close(&id)?,
+        "side_panel.set_tree" => {
+            let items = side_panels::parse_items(p.get("items").ok_or("missing items param")?)?;
+            sh(ws, key)?.side_panel_set_tree(&id, items)?;
+        }
+        "side_panel.set_html" | "side_panel.append_html" => {
+            let html = s(p, "html")?;
+            sh(ws, key)?.side_panel_html(&id, html, m == "side_panel.append_html")?;
+        }
+        "side_panel.input_view" => {
+            let d = sh(ws, key)?.side_panel_input_view(&id)?;
+            return Ok(json!(view_id(key, d)));
+        }
+        _ => return Err(format!("not implemented: {m}")),
+    }
+    Ok(Value::Null)
+}
+
 /// Parses `window.show_quick_panel` items: strings, `[trigger, details..]`
 /// rows and `{trigger, details, annotation, kind}` objects (as `sublime.py`
 /// sends them).
@@ -1455,6 +1517,19 @@ fn view(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
     let (key, d) = split_view_id(id);
     // Methods that need the window, not just the document.
     match m {
+        // The outline of a view from the calling host (`null` drops it).
+        "view.set_outline" => {
+            if ws.session_ref(key).is_none_or(|s| s.document(d).is_none()) {
+                return Err(format!("no view {id}"));
+            }
+            let items = match p.get("items") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(side_panels::parse_items(v)?),
+            };
+            let host = st.host;
+            sh(ws, key)?.set_outline_provider(d, host, items);
+            return Ok(Value::Null);
+        }
         "view.is_valid" => {
             return Ok(json!(
                 ws.session_ref(key).is_some_and(|s| s.document(d).is_some())

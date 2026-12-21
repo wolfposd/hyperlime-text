@@ -22,7 +22,7 @@ use super::{AppRequest, Session};
 use crate::document::Document;
 use crate::files::FileFilter;
 use crate::project::{self, FolderSpec, Project, Recent, RecentKind, Recents, is_project_file};
-use crate::window::{DocId, Layout};
+use crate::window::{DocId, Layout, OUTLINE_PANEL, PanelSource};
 use crate::workspace::{
     self, BuildChoiceSnapshot, DocSnapshot, FindSnapshot, GroupSnapshot, LayoutSnapshot,
     RightPanelSnapshot, WindowSnapshot,
@@ -182,7 +182,8 @@ impl Session {
             right_panel: RightPanelSnapshot {
                 visible: w.right_panel.visible,
                 width: w.right_panel.width,
-                active: w.right_panel.active.clone(),
+                // Plugin tabs are not saved (see `RightPanel::saved_active`).
+                active: w.right_panel.saved_active(),
             },
             find: FindSnapshot {
                 pattern: f.pattern.clone(),
@@ -367,9 +368,15 @@ impl Session {
         if rp.width.is_finite() && rp.width >= 1.0 {
             self.window.right_panel.width = rp.width;
         }
-        // A tab name the window does not have leaves the selection alone.
+        // A tab the window does not have (a plugin tab, which is not saved)
+        // selects the Outline.
+        self.window.right_panel.active = Some(OUTLINE_PANEL.to_owned());
         if let Some(a) = &rp.active
-            && self.window.right_panel.tabs.iter().any(|t| &t.id == a)
+            && self
+                .window
+                .right_panel
+                .tab(a)
+                .is_some_and(|t| t.source == PanelSource::Builtin)
         {
             self.window.right_panel.active = Some(a.clone());
         }

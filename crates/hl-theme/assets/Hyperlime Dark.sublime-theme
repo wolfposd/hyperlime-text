@@ -149,6 +149,39 @@
         { "class": "outline_filter", "attributes": ["focused"], "layer0.tint": "var(focus_ring)" },
         { "class": "outline_empty", "fg": "var(fg_dim)", "content_margin": [10, 8] },
 
+        // --- Plugin tabs of the right panel (side_panel_tree / _html /
+        // _input): a tree like the Outline; a page and a chat input box
+        // like the filter field.
+        {
+            "class": "side_panel_tree",
+            "content_margin": [4, 6],
+            "row_padding": [8, 4],
+            "indent": 14,
+            "hover_bg": "var(hover)",
+            "selected_bg": "var(selected_idle)",
+            "kind_function_fg": "#7aa2f7",
+            "kind_class_fg": "var(warning)",
+            "kind_struct_fg": "#d19a66",
+            "kind_enum_fg": "#c678dd",
+            "kind_trait_fg": "#56b6c2",
+            "kind_module_fg": "#98c379",
+            "kind_type_fg": "#e06c75",
+            "kind_constant_fg": "#d7ba7d",
+            "kind_section_fg": "var(accent)",
+        },
+        { "class": "side_panel_tree", "attributes": ["focused"], "selected_bg": "var(selected)" },
+        { "class": "side_panel_html", "content_margin": [6, 6] },
+        {
+            "class": "side_panel_input",
+            "layer0.tint": "var(border)",
+            "layer0.radius": 6,
+            "layer1.tint": "var(field)",
+            "layer1.radius": 6,
+            "layer1.inner_margin": 1,
+            "content_margin": [6, 4],
+        },
+        { "class": "side_panel_input", "attributes": ["focused"], "layer0.tint": "var(focus_ring)" },
+
         // --- Splitters (the 1px divider between editor groups) ----------
         // Light and Adaptive extend this file and inherit these rules; their
         // `border_strong` / `accent` variables recolour them.

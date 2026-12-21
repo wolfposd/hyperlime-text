@@ -55,6 +55,9 @@ pub struct Params<'a> {
     pub preedit: Option<&'a Preedit>,
     /// Reserve the gutter fold column and set the fold arrows.
     pub fold_buttons: bool,
+    /// Show the gutter (line numbers); off for `gutter`/`line_numbers`
+    /// false (chat inputs, panels).
+    pub gutter: bool,
     /// The pointer is over the gutter (open-fold arrows show).
     pub fold_hover: bool,
     /// Extra vertical space reserved below visible lines (phantoms), per
@@ -67,6 +70,7 @@ fn gutter_digits(line_count: usize) -> usize {
 }
 
 /// The width in pixels lines wrap at.
+#[allow(clippy::too_many_arguments)]
 pub fn wrap_width_px(
     metrics: &mut dyn Metrics,
     font: &FontConfig,
@@ -75,6 +79,7 @@ pub fn wrap_width_px(
     line_count: usize,
     wrap_cols: usize,
     fold_buttons: bool,
+    gutter: bool,
 ) -> f32 {
     let probe = TextViewFrame {
         size_px,
@@ -82,7 +87,7 @@ pub fn wrap_width_px(
         colors: ViewColors::default(),
         font: font.clone(),
         scroll_px: (0.0, 0.0),
-        gutter: true,
+        gutter,
         gutter_min_digits: gutter_digits(line_count),
         lines: vec![FrameLine::plain(line_count.saturating_sub(1), "")],
         fold_buttons,
@@ -104,6 +109,7 @@ pub struct RendererLayout<'a> {
 
 impl<'a> RendererLayout<'a> {
     /// A layout for a view of `size_px` showing `line_count` lines.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         metrics: &'a mut dyn Metrics,
         font: &'a FontConfig,
@@ -112,6 +118,7 @@ impl<'a> RendererLayout<'a> {
         line_count: usize,
         wrap_cols: usize,
         fold_buttons: bool,
+        gutter: bool,
     ) -> Self {
         let width_px = wrap_width_px(
             metrics,
@@ -121,6 +128,7 @@ impl<'a> RendererLayout<'a> {
             line_count,
             wrap_cols,
             fold_buttons,
+            gutter,
         );
         Self {
             metrics,
@@ -322,6 +330,7 @@ pub fn layout(
         n,
         p.wrap_cols,
         p.fold_buttons,
+        p.gutter,
     );
     let idx = view.fold_index();
     let mut ctx = Ctx {
@@ -538,7 +547,7 @@ fn build(
         colors: *ctx.p.colors,
         font: ctx.p.font.clone(),
         scroll_px: (0.0, off),
-        gutter: true,
+        gutter: ctx.p.gutter,
         gutter_min_digits: gutter_digits(n),
         lines,
         fold_buttons: false,
@@ -627,6 +636,7 @@ mod tests {
                 wrap_cols: 0,
                 preedit: self.preedit.as_ref(),
                 fold_buttons: self.fold_buttons,
+                gutter: true,
                 fold_hover: false,
                 extras: &self.extras,
             };

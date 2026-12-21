@@ -44,6 +44,7 @@ use hl_ui::{Axis, LayoutStyle, Length, NodeId, Ui};
 use serde_json::Value;
 
 use super::Shell;
+use super::side_panels::PanelItem;
 use crate::window::DocId;
 
 /// Quiet time after the last edit before the outline is recomputed.
@@ -75,7 +76,12 @@ pub(super) struct Row {
     pub id: u64,
     pub name: String,
     pub kind: Option<SymbolKind>,
-    pub region: Range<usize>,
+    /// The `kind_<attr>` of the row (a plugin's kind string, or the syntax
+    /// kind's name); none for a plugin item without a kind.
+    pub attr: Option<String>,
+    /// Where the symbol is. Rows without one (plugin items) are not
+    /// followed by the caret and select nothing.
+    pub region: Option<Range<usize>>,
     pub children: Vec<Row>,
 }
 
@@ -98,6 +104,9 @@ pub(super) struct OutlineState {
     rows: Vec<Row>,
     rows_doc: Option<DocId>,
     spots: Vec<Spot>,
+    /// Outline providers (`view.set_outline`): per document, the plugin
+    /// host that set it and its items. They replace the syntax outline.
+    pub providers: HashMap<DocId, (usize, Vec<PanelItem>)>,
     /// The state the last update saw, and the change that is due.
     seen: Option<Key>,
     due: Option<Instant>,
@@ -115,6 +124,14 @@ pub(super) struct OutlineState {
     seen_sel: Option<u64>,
 }
 
+impl OutlineState {
+    /// The next update recomputes the outline at once.
+    pub(super) fn force_refresh(&mut self) {
+        self.seen = None;
+        self.due = None;
+    }
+}
+
 /// Row ids and the outline's rows, from the worker's nodes.
 pub(super) fn rows(nodes: &[OutlineNode]) -> Vec<Row> {
     fn walk(nodes: &[OutlineNode], path: &str) -> Vec<Row> {
@@ -130,7 +147,8 @@ pub(super) fn rows(nodes: &[OutlineNode]) -> Vec<Row> {
                     id: fnv1a(here.as_bytes()),
                     name: n.name.clone(),
                     kind: n.kind,
-                    region: n.region.clone(),
+                    attr: Some(kind_name(n.kind).to_owned()),
+                    region: Some(n.region.clone()),
                     children: walk(&n.children, &here),
                 }
             })
@@ -139,8 +157,24 @@ pub(super) fn rows(nodes: &[OutlineNode]) -> Vec<Row> {
     walk(nodes, "")
 }
 
+/// The rows of a plugin's outline (`view.set_outline`): ids come from the
+/// item ids.
+pub(super) fn provider_rows(items: &[PanelItem]) -> Vec<Row> {
+    items
+        .iter()
+        .map(|it| Row {
+            id: fnv1a(it.id.as_bytes()),
+            name: it.label.clone(),
+            kind: None,
+            attr: it.kind.clone(),
+            region: it.region.clone(),
+            children: provider_rows(&it.children),
+        })
+        .collect()
+}
+
 /// FNV-1a: a hash that is the same in every run (ids are stable).
-fn fnv1a(bytes: &[u8]) -> u64 {
+pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     })
@@ -153,19 +187,23 @@ pub(super) fn same_shape(a: &[Row], b: &[Row]) -> bool {
             x.id == y.id
                 && x.name == y.name
                 && x.kind == y.kind
+                && x.attr == y.attr
                 && same_shape(&x.children, &y.children)
         })
 }
 
-/// Every row, in document order (parents before their children).
+/// Every row with a region, in document order (parents before their
+/// children).
 pub(super) fn spots(rows: &[Row]) -> Vec<Spot> {
     fn walk(rows: &[Row], depth: usize, out: &mut Vec<Spot>) {
         for r in rows {
-            out.push(Spot {
-                id: r.id,
-                region: r.region.clone(),
-                depth,
-            });
+            if let Some(region) = &r.region {
+                out.push(Spot {
+                    id: r.id,
+                    region: region.clone(),
+                    depth,
+                });
+            }
             walk(&r.children, depth + 1, out);
         }
     }
@@ -226,7 +264,12 @@ pub(super) fn sorted(mut rows: Vec<Row>, by: Sort) -> Vec<Row> {
                 .to_lowercase()
                 .cmp(&b.name.to_lowercase())
                 .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.region.start.cmp(&b.region.start))
+                .then_with(|| {
+                    a.region
+                        .as_ref()
+                        .map(|r| r.start)
+                        .cmp(&b.region.as_ref().map(|r| r.start))
+                })
         });
         for r in &mut rows {
             r.children = sorted(std::mem::take(&mut r.children), by);
@@ -281,14 +324,17 @@ pub(super) fn label(name: &str, kind: Option<SymbolKind>) -> String {
 pub(super) fn entries(rows: &[Row]) -> Vec<Entry> {
     rows.iter()
         .map(|r| {
-            let kind = kind_name(r.kind);
             let e = if r.children.is_empty() {
                 Entry::file(r.id, label(&r.name, r.kind))
             } else {
                 Entry::folder(r.id, label(&r.name, r.kind)).with_children(entries(&r.children))
             };
-            e.with_attr(format!("kind_{kind}"))
-                .with_icon_class(format!("icon_outline_{kind}"))
+            match &r.attr {
+                Some(kind) => e
+                    .with_attr(format!("kind_{kind}"))
+                    .with_icon_class(format!("icon_outline_{kind}")),
+                None => e,
+            }
         })
         .collect()
 }
@@ -364,6 +410,11 @@ impl Shell {
     /// Runs the outline's refresh and follow-caret logic. Returns whether
     /// the window needs a redraw; `next` is when to call again, if pending.
     pub(super) fn outline_update(&mut self, now: Instant) -> bool {
+        // A closed document's provider goes with it.
+        let session = &self.session;
+        self.outline_tab
+            .providers
+            .retain(|d, _| session.document(*d).is_some());
         if self.outline_tab.nodes.is_none() {
             return false;
         }
@@ -408,13 +459,18 @@ impl Shell {
 
     /// Asks for the outline; applies it if the worker has answered.
     fn outline_refresh(&mut self) -> bool {
-        let Some(nodes) = self.session.doc.outline_nonblocking() else {
-            self.outline_tab.pending = true;
-            return false;
+        let doc = self.session.active_id();
+        let rows = match self.outline_tab.providers.get(&doc) {
+            Some((_, items)) => provider_rows(items),
+            None => {
+                let Some(nodes) = self.session.doc.outline_nonblocking() else {
+                    self.outline_tab.pending = true;
+                    return false;
+                };
+                rows(&nodes)
+            }
         };
         self.outline_tab.pending = false;
-        let doc = self.session.active_id();
-        let rows = rows(&nodes);
         let shape_changed =
             self.outline_tab.shown_doc != Some(doc) || !same_shape(&rows, &self.outline_tab.rows);
         self.outline_tab.spots = spots(&rows);

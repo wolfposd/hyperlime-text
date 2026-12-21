@@ -2,6 +2,7 @@
 API). One text buffer per view, selections, settings dicts, edit tokens."""
 
 import itertools
+import json
 import re
 
 WORD = re.compile(r"\w")
@@ -25,6 +26,10 @@ class FakeEditor(object):
         self.input_panels = []
         self.popups = []
         self.html_sheets = {}
+        # (window_id, panel_id) -> plugin side panel state (see api_window_create_side_panel)
+        self.side_panels = {}
+        self.side_panel_shown = []  # (window_id, panel_id, focus) per side_panel.show
+        self.outlines = {}          # view_id -> items (a view without one shows the syntax outline)
         self.image_sheets = {}  # sheet_id -> {"window", "path", "transient"}
         self.output_panels = {}
         self.resources = {}     # "Packages/Name/file" -> text
@@ -46,6 +51,14 @@ class FakeEditor(object):
 
     def add_view(self, text="", window=None):
         wid = window or sorted(self.windows)[0]
+        vid = self._make_view(text, wid)
+        self.windows[wid]["views"].append(vid)
+        self.windows[wid]["active"] = vid
+        return vid
+
+    def _make_view(self, text, wid):
+        """A view that belongs to ``wid`` but is not listed in its tabs (widgets
+        such as a chat input)."""
         vid = next(self._ids)
         self.views[vid] = {"text": text, "sel": [[0, 0]], "settings": {}, "window": wid,
                            "regions": {}, "phantoms": {}, "status": {}, "name": None,
@@ -55,9 +68,17 @@ class FakeEditor(object):
                            "syntax": {"path": "Packages/Plain Text/Plain Text.sublime-syntax",
                                       "name": "Plain Text", "scope": "text.plain",
                                       "hidden": False}}
-        self.windows[wid]["views"].append(vid)
-        self.windows[wid]["active"] = vid
         return vid
+
+    def fire(self, token, *args):
+        """Run the host's callback for ``token``, as the editor does when the user
+        acts (a ``callback`` notification)."""
+        self.host.handle_notification("callback", {"token": token, "args": list(args)})
+
+    def user_close_side_panel(self, window_id, panel_id):
+        """The user closes a plugin tab: the tab goes and its close token fires."""
+        panel = self.side_panels.pop((window_id, panel_id))
+        self.fire(panel["close_token"])
 
     def run_text_command(self, view_id, name, args=None):
         """Issue command.run to the host like the real editor would."""
@@ -337,6 +358,87 @@ class FakeEditor(object):
                                  "open": True}
         self.windows[window_id]["active"] = sid
         return sid
+
+    # -- side panels (Hyperlime only) ---------------------------------------
+
+    BUILTIN_PANELS = ({"panel_id": "outline", "title": "Outline", "kind": "tree"},)
+    SIDE_PANEL_KINDS = ("tree", "html", "chat")
+
+    def _side_panel(self, window_id, panel_id):
+        panel = self.side_panels.get((window_id, panel_id))
+        if panel is None:
+            raise RuntimeError("no side panel %r in window %r" % (panel_id, window_id))
+        return panel
+
+    def api_window_side_panels(self, window_id):
+        out = [dict(p) for p in self.BUILTIN_PANELS]
+        for (wid, pid), p in self.side_panels.items():
+            if wid == window_id:
+                out.append({"panel_id": pid, "title": p["title"], "kind": p["kind"]})
+        return out
+
+    def api_window_create_side_panel(self, window_id, panel_id, title, kind,
+                                     select_token=None, navigate_token=None,
+                                     submit_token=None, close_token=None):
+        if kind not in self.SIDE_PANEL_KINDS:
+            raise RuntimeError("unknown side panel kind %r" % (kind,))
+        if panel_id == "outline":
+            raise RuntimeError("the side panel id 'outline' is reserved")
+        tokens = {"select_token": select_token, "navigate_token": navigate_token,
+                  "submit_token": submit_token, "close_token": close_token}
+        panel = self.side_panels.get((window_id, panel_id))
+        if panel is not None:
+            if panel["kind"] != kind:
+                raise RuntimeError("side panel %r is a %s panel; kind cannot change"
+                                   % (panel_id, panel["kind"]))
+            panel["title"] = title
+            panel.update(tokens)  # content (html, tree, input view) is kept
+        else:
+            self.side_panels[(window_id, panel_id)] = dict(
+                tokens, title=title, kind=kind, html="", tree=[], input_view=None)
+        return panel_id
+
+    def api_side_panel_show(self, window_id, panel_id, focus=False):
+        self._side_panel(window_id, panel_id)
+        self.side_panel_shown.append((window_id, panel_id, bool(focus)))
+
+    def api_side_panel_close(self, window_id, panel_id):
+        if panel_id == "outline":
+            raise RuntimeError("the built-in outline cannot be closed")
+        self._side_panel(window_id, panel_id)
+        del self.side_panels[(window_id, panel_id)]  # no close token: the plugin asked
+
+    def api_side_panel_set_tree(self, window_id, panel_id, items):
+        panel = self._side_panel(window_id, panel_id)
+        if panel["kind"] != "tree":
+            raise RuntimeError("set_tree needs a tree panel")
+        panel["tree"] = json.loads(json.dumps(items))  # JSON only, as on the wire
+
+    def api_side_panel_set_html(self, window_id, panel_id, html):
+        panel = self._side_panel(window_id, panel_id)
+        if panel["kind"] not in ("html", "chat"):
+            raise RuntimeError("set_html needs an html or chat panel")
+        panel["html"] = html
+
+    def api_side_panel_append_html(self, window_id, panel_id, html):
+        panel = self._side_panel(window_id, panel_id)
+        if panel["kind"] not in ("html", "chat"):
+            raise RuntimeError("append_html needs an html or chat panel")
+        panel["html"] += html
+
+    def api_side_panel_input_view(self, window_id, panel_id):
+        panel = self._side_panel(window_id, panel_id)
+        if panel["kind"] != "chat":
+            raise RuntimeError("input_view needs a chat panel")
+        if panel["input_view"] is None:
+            panel["input_view"] = self._make_view("", window_id)
+        return panel["input_view"]
+
+    def api_view_set_outline(self, view_id, items=None):
+        if items is None:
+            self.outlines.pop(view_id, None)
+        else:
+            self.outlines[view_id] = json.loads(json.dumps(items))
 
     def api_sheet_kind(self, sheet_id):
         if sheet_id in self.image_sheets:
@@ -1023,6 +1125,7 @@ class FakeEditor(object):
                 self.windows[v["window"]]["views"][0]
                 if self.windows[v["window"]]["views"] else 0)
         del self.views[view_id]
+        self.outlines.pop(view_id, None)
         return True
 
     def api_view_sheet(self, view_id):

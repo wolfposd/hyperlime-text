@@ -95,6 +95,9 @@ pub struct Tab {
     pub selected: bool,
     /// Selected along with the selected tab (multi-select).
     pub also_selected: bool,
+    /// No close button: the tab cannot be closed by its close area (a
+    /// built-in tab of the right panel).
+    pub no_close: bool,
 }
 
 impl Tab {
@@ -134,6 +137,12 @@ impl Tab {
     /// Set the multi-selection flag.
     pub fn with_also_selected(mut self, also: bool) -> Self {
         self.also_selected = also;
+        self
+    }
+
+    /// Hides the close button (the tab cannot be closed from the strip).
+    pub fn with_no_close(mut self, no_close: bool) -> Self {
+        self.no_close = no_close;
         self
     }
 }
@@ -399,7 +408,7 @@ impl TabBar {
         for i in 0..self.tabs.len() {
             let w = self.width(i);
             if x >= left && x < left + w {
-                return Some(if x >= left + w - self.close_w {
+                return Some(if x >= left + w - self.close_w && !self.tabs[i].no_close {
                     TabHit::Close(i)
                 } else {
                     TabHit::Tab(i)
@@ -574,7 +583,7 @@ impl Widget for TabBar {
                 cx.list
                     .text(Point::new(rect.x + self.pad_x, ty), title.clone(), ts);
             }
-            let glyph = if hovered {
+            let glyph = if hovered && !self.tabs[i].no_close {
                 Some(("×", self.cross_w, fg))
             } else if self.tabs[i].dirty {
                 Some(("●", self.dot_w, dirty_fg))
