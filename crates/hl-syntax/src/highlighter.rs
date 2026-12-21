@@ -41,7 +41,7 @@ use hl_buffer::LineSource;
 use hl_style::{Rgba, StyledSpan};
 use hl_text::Change;
 use syntect::highlighting as sh;
-use syntect::parsing::{LineOps, MAX_BACKTRACK_LINES, ParseState, ScopeStack};
+use syntect::parsing::{LineOps, MAX_BACKTRACK_LINES, ParseState, Scope, ScopeStack};
 
 use crate::scheme::{ColorScheme, convert_style};
 use crate::selector::Selector;
@@ -374,7 +374,7 @@ impl Highlighter {
     /// `f(line, text, ops, path)` for each line of `lines` (clamped to the
     /// buffer) once its ops are final, in order; `path` is the scope stack
     /// at the line's start. Nothing is cached.
-    fn replay(
+    pub(crate) fn replay(
         &self,
         buf: &dyn LineSource,
         lines: Range<usize>,
@@ -590,8 +590,13 @@ pub(crate) fn line_text(buf: &dyn LineSource, line: usize) -> String {
 
 /// Sublime-style scope name: elements separated by spaces, trailing space.
 pub(crate) fn scope_string(path: &ScopeStack) -> String {
+    scopes_string(path.as_slice())
+}
+
+/// [`scope_string`] for a plain slice of scopes.
+pub(crate) fn scopes_string(scopes: &[Scope]) -> String {
     let mut s = String::new();
-    for sc in path.as_slice() {
+    for sc in scopes {
         s.push_str(&sc.build_string());
         s.push(' ');
     }

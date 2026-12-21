@@ -6,7 +6,7 @@ use std::ops::Range;
 use hl_buffer::LineSource;
 use syntect::parsing::Scope;
 
-use crate::highlighter::{Highlighter, scope_string};
+use crate::highlighter::{Highlighter, scopes_string};
 use crate::metadata::{Metadata, SymbolList, Transform};
 
 /// Coarse classification of a symbol, derived from its `entity.name.*` scope.
@@ -83,7 +83,8 @@ struct Resolved<'a> {
     scope: String,
 }
 
-struct Run<'a> {
+/// A symbol run being extended over adjacent pieces of one line.
+struct Run<'a, E> {
     name: String,
     line: usize,
     /// Byte offset where the run ends in its line.
@@ -93,6 +94,147 @@ struct Run<'a> {
     transform: Option<&'a Transform>,
     kind: Option<SymbolKind>,
     scope: String,
+    extra: E,
+}
+
+/// Turns the pieces of text (one scope stack each, in buffer order) into
+/// symbols: runs of adjacent pieces on one line whose scope stack the
+/// metadata's symbol rules show, transformed and trimmed. `E` is extra data
+/// recorded with each symbol, taken from the run's first piece.
+pub(crate) struct RunCollector<'a, E> {
+    buf: &'a dyn LineSource,
+    metadata: &'a Metadata,
+    lists: Vec<SymbolList>,
+    cache: HashMap<Vec<Scope>, Vec<Resolved<'a>>>,
+    runs: Vec<Option<Run<'a, E>>>,
+    out: Vec<Vec<(Symbol, E)>>,
+}
+
+impl<'a, E> RunCollector<'a, E> {
+    pub(crate) fn new(
+        buf: &'a dyn LineSource,
+        metadata: &'a Metadata,
+        lists: &[SymbolList],
+    ) -> Self {
+        RunCollector {
+            buf,
+            metadata,
+            lists: lists.to_vec(),
+            cache: HashMap::new(),
+            runs: lists.iter().map(|_| None).collect(),
+            out: lists.iter().map(|_| Vec::new()).collect(),
+        }
+    }
+
+    /// Adds the piece `bytes` of `text` (line `line`, newline included) whose
+    /// scope stack is `scopes`. `extra` is called only if the piece starts a
+    /// run.
+    pub(crate) fn piece(
+        &mut self,
+        line: usize,
+        text: &str,
+        bytes: Range<usize>,
+        scopes: &[Scope],
+        extra: &dyn Fn() -> E,
+    ) {
+        if !self.cache.contains_key(scopes) {
+            let strings: Vec<String> = scopes.iter().map(|s| s.build_string()).collect();
+            let refs: Vec<&str> = strings.iter().map(String::as_str).collect();
+            let metadata = self.metadata;
+            let resolved = self
+                .lists
+                .iter()
+                .map(|&list| {
+                    let (shown, transform) = metadata.resolve_symbol(&refs, list);
+                    Resolved {
+                        shown,
+                        transform,
+                        kind: if shown { kind_of(&strings) } else { None },
+                        scope: if shown {
+                            scopes_string(scopes)
+                        } else {
+                            String::new()
+                        },
+                    }
+                })
+                .collect();
+            self.cache.insert(scopes.to_vec(), resolved);
+        }
+        let Self {
+            buf,
+            cache,
+            runs,
+            out,
+            ..
+        } = self;
+        let content_end = bytes
+            .end
+            .min(text.strip_suffix('\n').map_or(text.len(), str::len));
+        for (i, res) in cache[scopes].iter().enumerate() {
+            let run = &mut runs[i];
+            let continues = run
+                .as_ref()
+                .is_some_and(|r| r.line == line && r.end == bytes.start);
+            if !res.shown || !continues {
+                close(run.take(), &mut out[i]);
+            }
+            if !res.shown || bytes.start >= content_end {
+                continue;
+            }
+            let piece = &text[bytes.start..content_end];
+            match run.as_mut() {
+                Some(r) => {
+                    r.name.push_str(piece);
+                    r.end = bytes.end;
+                    r.chars += piece.chars().count();
+                }
+                None => {
+                    let line_start = buf.full_line_region(line).begin();
+                    *run = Some(Run {
+                        name: piece.to_owned(),
+                        line,
+                        end: bytes.end,
+                        char_start: line_start + text[..bytes.start].chars().count(),
+                        chars: piece.chars().count(),
+                        transform: res.transform,
+                        kind: res.kind,
+                        scope: res.scope.clone(),
+                        extra: extra(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Closes the open runs and returns, per list, its symbols in position
+    /// order.
+    pub(crate) fn finish(self) -> Vec<Vec<(Symbol, E)>> {
+        let mut out = self.out;
+        for (i, run) in self.runs.into_iter().enumerate() {
+            close(run, &mut out[i]);
+        }
+        out
+    }
+}
+
+fn close<E>(run: Option<Run<'_, E>>, out: &mut Vec<(Symbol, E)>) {
+    let Some(r) = run else { return };
+    let name = match r.transform {
+        Some(t) => t.apply(&r.name),
+        None => r.name,
+    };
+    let name = name.trim().to_owned();
+    if !name.is_empty() {
+        out.push((
+            Symbol {
+                name,
+                region: r.char_start..r.char_start + r.chars,
+                kind: r.kind,
+                scope: r.scope,
+            },
+            r.extra,
+        ));
+    }
 }
 
 impl Highlighter {
@@ -137,90 +279,14 @@ impl Highlighter {
         metadata: &Metadata,
         lists: &[SymbolList],
     ) -> Vec<Vec<Symbol>> {
-        let mut cache: HashMap<Vec<Scope>, Vec<Resolved<'_>>> = HashMap::new();
-        let mut out: Vec<Vec<Symbol>> = vec![Vec::new(); lists.len()];
-        let mut runs: Vec<Option<Run<'_>>> = (0..lists.len()).map(|_| None).collect();
-
-        let finish = |run: Option<Run<'_>>, out: &mut Vec<Symbol>| {
-            let Some(r) = run else { return };
-            let name = match r.transform {
-                Some(t) => t.apply(&r.name),
-                None => r.name,
-            };
-            let name = name.trim().to_owned();
-            if !name.is_empty() {
-                out.push(Symbol {
-                    name,
-                    region: r.char_start..r.char_start + r.chars,
-                    kind: r.kind,
-                    scope: r.scope,
-                });
-            }
-        };
-
+        let mut collector = RunCollector::new(buf, metadata, lists);
         self.scan(buf, 0..buf.line_count(), |line, text, bytes, path| {
-            let key = path.as_slice();
-            if !cache.contains_key(key) {
-                let strings: Vec<String> = key.iter().map(|s| s.build_string()).collect();
-                let refs: Vec<&str> = strings.iter().map(String::as_str).collect();
-                let resolved = lists
-                    .iter()
-                    .map(|&list| {
-                        let (shown, transform) = metadata.resolve_symbol(&refs, list);
-                        Resolved {
-                            shown,
-                            transform,
-                            kind: if shown { kind_of(&strings) } else { None },
-                            scope: if shown {
-                                scope_string(path)
-                            } else {
-                                String::new()
-                            },
-                        }
-                    })
-                    .collect();
-                cache.insert(key.to_vec(), resolved);
-            }
-            let content_end = bytes
-                .end
-                .min(text.strip_suffix('\n').map_or(text.len(), str::len));
-            for (i, res) in cache[key].iter().enumerate() {
-                let run = &mut runs[i];
-                let continues = run
-                    .as_ref()
-                    .is_some_and(|r| r.line == line && r.end == bytes.start);
-                if !res.shown || !continues {
-                    finish(run.take(), &mut out[i]);
-                }
-                if !res.shown || bytes.start >= content_end {
-                    continue;
-                }
-                let piece = &text[bytes.start..content_end];
-                match run.as_mut() {
-                    Some(r) => {
-                        r.name.push_str(piece);
-                        r.end = bytes.end;
-                        r.chars += piece.chars().count();
-                    }
-                    None => {
-                        let line_start = buf.full_line_region(line).begin();
-                        *run = Some(Run {
-                            name: piece.to_owned(),
-                            line,
-                            end: bytes.end,
-                            char_start: line_start + text[..bytes.start].chars().count(),
-                            chars: piece.chars().count(),
-                            transform: res.transform,
-                            kind: res.kind,
-                            scope: res.scope.clone(),
-                        });
-                    }
-                }
-            }
+            collector.piece(line, text, bytes, path.as_slice(), &|| ());
         });
-        for (i, run) in runs.into_iter().enumerate() {
-            finish(run, &mut out[i]);
-        }
-        out
+        collector
+            .finish()
+            .into_iter()
+            .map(|v| v.into_iter().map(|(sym, ())| sym).collect())
+            .collect()
     }
 }
