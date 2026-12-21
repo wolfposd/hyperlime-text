@@ -97,10 +97,15 @@ class EndToEndTest(unittest.TestCase):
         res = self.request("plugins.load_all", {}, generic)
         # Library folders (Package Control installs into Lib/python38).
         self.assertTrue(os.path.isdir(os.path.join(self.tmp, "Lib", "python38")))
+        # The built-in "Hyperlime Agents" package loads too; the test's own
+        # plugins are what is checked here.
+        res["loaded"] = [m for m in res["loaded"] if not m.startswith("Hyperlime Agents.")]
         self.assertEqual(res, {"loaded": ["Greeter.greet"], "errors": [], "hooks": [], "wants_newer": []})
         pushed = [m for m in self.seen if m.get("method") == "commands.changed"]
-        self.assertEqual(pushed[-1]["params"], {"text": ["greet"], "window": ["exec"],
-                                                "application": [], "hooks": []})
+        params = dict(pushed[-1]["params"])
+        params["window"] = [c for c in params["window"] if not c.startswith("agents_")]
+        self.assertEqual(params, {"text": ["greet"], "window": ["exec"],
+                                  "application": [], "hooks": []})
 
         inserted = []
         statuses = []

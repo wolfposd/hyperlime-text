@@ -8,6 +8,8 @@
 //!   Hyperlime's own (`edit_settings`).
 //!
 //! * `Hyperlime Snippets`: the bundled snippets of `hl-snippets`.
+//! * `Hyperlime Agents`: the LLM chat's commands and settings (its Python
+//!   lives in `plugin_host/Hyperlime Agents`).
 //!
 //! All are registered with the lowest precedence (see
 //! [`PackageSet::add_embedded`]): a loose or zipped file with the same path
@@ -136,6 +138,21 @@ pub fn register(set: &mut PackageSet) {
         ],
     );
     set.add_embedded("Hyperlime Snippets", hl_snippets::builtin_files());
+    // The LLM chat's resources; its Python files ship with the plugin host
+    // (see build.rs).
+    set.add_embedded(
+        "Hyperlime Agents",
+        &[
+            (
+                "Default.sublime-commands",
+                include_bytes!("../plugin_host/Hyperlime Agents/Default.sublime-commands"),
+            ),
+            (
+                "Hyperlime Agents.sublime-settings",
+                include_bytes!("../plugin_host/Hyperlime Agents/Hyperlime Agents.sublime-settings"),
+            ),
+        ],
+    );
 }
 
 #[cfg(test)]
@@ -172,12 +189,19 @@ mod tests {
             "Packages/Default/Delete to Hard BOL.sublime-macro",
             "Packages/Default/Delete to Hard EOL.sublime-macro",
             "Packages/Hyperlime/Default.sublime-keymap",
+            "Packages/Hyperlime Agents/Default.sublime-commands",
+            "Packages/Hyperlime Agents/Hyperlime Agents.sublime-settings",
         ] {
             assert!(!s.load_resource(r).unwrap().is_empty(), "{r}");
         }
         assert_eq!(
             s.package_names().collect::<Vec<_>>(),
-            ["Default", "Hyperlime", "Hyperlime Snippets"]
+            [
+                "Default",
+                "Hyperlime",
+                "Hyperlime Agents",
+                "Hyperlime Snippets"
+            ]
         );
     }
 

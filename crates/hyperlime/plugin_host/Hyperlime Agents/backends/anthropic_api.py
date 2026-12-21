@@ -1,0 +1,601 @@
+"""The direct Anthropic Messages API backend (key-based), standard library only.
+
+It POSTs to ``<base>/v1/messages`` with ``stream: true`` and reads the server
+sent events itself. Pieces, each usable on its own:
+
+* :class:`SSEDecoder`: bytes in, ``(event, data)`` out.
+* :class:`StreamAccumulator`: stream events in, backend events out; keeps the
+  assistant's content blocks (thinking blocks with their signatures included)
+  so the next turn can send them back.
+* :func:`describe_http_error`: an HTTP error status and body in, a message,
+  an error kind and whether to retry.
+* :func:`resolve_credentials`: the API key, from settings, the environment
+  or the macOS keychain. The key is never logged or put in a message.
+* :class:`AnthropicApiBackend` and :class:`AnthropicSession`.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.request
+import ssl
+
+from .base import AgentBackend, AgentSession, Done, Error, TextDelta, Thinking
+
+ANTHROPIC_VERSION = "2026-10-21"
+DEFAULT_BASE_URL = "https://api.anthropic.com"
+KEYCHAIN_SERVICE = "Hyperlime Agents"
+KEYCHAIN_ACCOUNT = "anthropic"
+MAX_RETRIES = 2            # retries after the first attempt
+MAX_RETRY_WAIT = 60.0      # seconds; caps a server's retry-after
+SOCKET_TIMEOUT = 120.0     # seconds without any bytes before we give up
+NO_KEY_HELP = (
+    "No Anthropic API key is set. Set the ANTHROPIC_API_KEY environment variable "
+    "and restart Hyperlime, or store the key in the macOS keychain with "
+    "'Agents: Set Anthropic API Key' (or: security add-generic-password -s "
+    "\"Hyperlime Agents\" -a anthropic -w <key>)."
+)
+
+DEFAULTS = {
+    "model": "claude-opus-5-5",
+    "max_tokens": 64000,
+    "effort": "medium",
+    "thinking": True,
+    "base_url": "",
+    "api_key": "",
+}
+
+
+# ---------------------------------------------------------------------------
+# Server-sent events
+# ---------------------------------------------------------------------------
+
+class SSEDecoder(object):
+    """Turns SSE bytes into ``(event, data)`` pairs. Chunks may split lines
+    anywhere; comments and events without data are skipped; an event still
+    incomplete at the end of the stream is dropped, as the SSE spec says."""
+
+    def __init__(self):
+        self._buf = b""
+        self._event = None
+        self._data = []
+
+    def feed(self, chunk):
+        self._buf += chunk
+        out = []
+        while True:
+            idx = self._buf.find(b"\n")
+            if idx < 0:
+                break
+            line = self._buf[:idx]
+            self._buf = self._buf[idx + 1:]
+            if line.endswith(b"\r"):
+                line = line[:-1]
+            if not line:
+                if self._data:
+                    out.append((self._event or "message", "\n".join(self._data)))
+                self._event = None
+                self._data = []
+                continue
+            if line.startswith(b":"):
+                continue
+            field, _, value = line.partition(b":")
+            if value.startswith(b" "):
+                value = value[1:]
+            text = value.decode("utf-8", "replace")
+            if field == b"event":
+                self._event = text
+            elif field == b"data":
+                self._data.append(text)
+        return out
+
+
+def iter_sse(read_chunk):
+    """Yields ``(event, data)`` from ``read_chunk()`` (returns bytes, b"" at
+    the end)."""
+    decoder = SSEDecoder()
+    while True:
+        chunk = read_chunk()
+        if not chunk:
+            return
+        for pair in decoder.feed(chunk):
+            yield pair
+
+
+# ---------------------------------------------------------------------------
+# Stream accumulation
+# ---------------------------------------------------------------------------
+
+class StreamAccumulator(object):
+    """Feed it the stream's events; it returns the backend events to report
+    and keeps what the next turn needs.
+
+    After ``feed`` returns an :class:`Error` the stream is over and nothing
+    more is accepted. ``message_done`` is true once ``message_stop`` arrived.
+    """
+
+    def __init__(self):
+        self._blocks = {}  # index -> content block (dict)
+        self.stop_reason = None
+        self.usage = {}
+        self.message_done = False
+        self.error = None
+
+    def feed(self, event, data):
+        if self.error is not None or self.message_done:
+            return []
+        try:
+            payload = json.loads(data) if data else {}
+        except ValueError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        handler = self._HANDLERS.get(event)
+        if handler is None:  # ping, unknown events
+            return []
+        return handler(self, payload)
+
+    # -- handlers -----------------------------------------------------------
+
+    def _message_start(self, payload):
+        message = payload.get("message") or {}
+        self._merge_usage(message.get("usage"))
+        return []
+
+    def _content_block_start(self, payload):
+        block = payload.get("content_block")
+        if not isinstance(block, dict):
+            return []
+        block = dict(block)
+        kind = block.get("type")
+        if kind == "text":
+            block.setdefault("text", "")
+        elif kind == "thinking":
+            block.setdefault("thinking", "")
+            block.setdefault("signature", "")
+        self._blocks[payload.get("index", len(self._blocks))] = block
+        return []
+
+    def _content_block_delta(self, payload):
+        delta = payload.get("delta") or {}
+        kind = delta.get("type")
+        index = payload.get("index", 0)
+        if kind == "text_delta":
+            block = self._block(index, "text")
+            text = delta.get("text") or ""
+            block["text"] = block.get("text", "") + text
+            return [TextDelta(text)] if text else []
+        if kind == "thinking_delta":
+            block = self._block(index, "thinking")
+            text = delta.get("thinking") or ""
+            block["thinking"] = block.get("thinking", "") + text
+            return [Thinking(text)] if text else []
+        if kind == "signature_delta":
+            # Stored with the thinking block so it can be sent back; not reported.
+            block = self._block(index, "thinking")
+            block["signature"] = delta.get("signature") or ""
+            return []
+        return []  # input_json_delta, citations_delta, unknown
+
+    def _content_block_stop(self, payload):
+        return []
+
+    def _message_delta(self, payload):
+        delta = payload.get("delta") or {}
+        if delta.get("stop_reason") is not None:
+            self.stop_reason = delta.get("stop_reason")
+        self._merge_usage(payload.get("usage"))
+        return []
+
+    def _message_stop(self, payload):
+        self.message_done = True
+        return []
+
+    def _error(self, payload):
+        err = payload.get("error") or {}
+        self.error = Error(str(err.get("message") or "The API reported an error."),
+                           str(err.get("type") or "api_error"))
+        return [self.error]
+
+    _HANDLERS = {
+        "message_start": _message_start,
+        "content_block_start": _content_block_start,
+        "content_block_delta": _content_block_delta,
+        "content_block_stop": _content_block_stop,
+        "message_delta": _message_delta,
+        "message_stop": _message_stop,
+        "error": _error,
+    }
+
+    # -- helpers ------------------------------------------------------------
+
+    def _block(self, index, kind):
+        block = self._blocks.get(index)
+        if block is None:
+            block = {"type": kind, kind: ""}
+            if kind == "thinking":
+                block["signature"] = ""
+            self._blocks[index] = block
+        return block
+
+    def _merge_usage(self, usage):
+        if isinstance(usage, dict):
+            self.usage.update(usage)
+
+    def has_text(self):
+        return any(b.get("type") == "text" and b.get("text") for b in self._blocks.values())
+
+    def assistant_content(self):
+        """The content blocks to send back in the next request, in order:
+        text blocks that have text, thinking blocks (with their signature),
+        redacted thinking blocks. Other kinds are dropped."""
+        out = []
+        for index in sorted(self._blocks, key=_sort_key):
+            block = self._blocks[index]
+            kind = block.get("type")
+            if kind == "text" and block.get("text"):
+                out.append({"type": "text", "text": block["text"]})
+            elif kind == "thinking" and block.get("signature"):
+                out.append({"type": "thinking", "thinking": block.get("thinking", ""),
+                            "signature": block["signature"]})
+            elif kind == "redacted_thinking" and block.get("data"):
+                out.append({"type": "redacted_thinking", "data": block["data"]})
+        return out
+
+
+def _sort_key(index):
+    return (0, index) if isinstance(index, int) else (1, str(index))
+
+
+# ---------------------------------------------------------------------------
+# HTTP errors
+# ---------------------------------------------------------------------------
+
+class Failure(object):
+    """A failed request: what to tell the user, and whether to try again."""
+
+    def __init__(self, kind, message, retryable=False, retry_after=None):
+        self.kind = kind
+        self.message = message
+        self.retryable = retryable
+        self.retry_after = retry_after
+
+    def __repr__(self):
+        return "Failure(%r, %r, retryable=%r)" % (self.kind, self.message, self.retryable)
+
+
+def parse_retry_after(value):
+    """Seconds from a ``retry-after`` header (HTTP-date values are ignored), or None."""
+    if value is None:
+        return None
+    try:
+        seconds = float(str(value).strip())
+    except ValueError:
+        return None
+    if seconds != seconds or seconds < 0:  # NaN or negative
+        return None
+    return min(seconds, MAX_RETRY_WAIT)
+
+
+def _error_body(body):
+    if not body:
+        return {}
+    try:
+        data = json.loads(body.decode("utf-8", "replace"))
+    except ValueError:
+        return {}
+    err = data.get("error") if isinstance(data, dict) else None
+    return err if isinstance(err, dict) else {}
+
+
+def describe_http_error(status, body, headers=None):
+    """A :class:`Failure` for an HTTP error response. ``body`` is the raw
+    bytes, ``headers`` any mapping with ``get`` (for ``retry-after``)."""
+    err = _error_body(body)
+    api_type = err.get("type")
+    api_msg = err.get("message")
+    details = err.get("details") if isinstance(err.get("details"), dict) else {}
+    error_code = details.get("error_code")
+    retry_after = parse_retry_after(headers.get("retry-after") if headers else None)
+
+    if status == 401:
+        summary, kind, retry = ("The API key was rejected. Check the key in the "
+                                "settings, the environment or the keychain."), \
+            "authentication_error", False
+    elif status == 403:
+        summary, kind, retry = ("This key is not allowed to use this model or "
+                                "feature."), "permission_error", False
+    elif status == 402:
+        summary, kind, retry = "Billing problem with the Anthropic account.", \
+            "billing_error", False
+    elif status == 429 and error_code == "enforced_spend_limit_reached":
+        summary, kind, retry = ("Monthly spend limit reached. Raise the limit in the "
+                                "Anthropic console to continue."), \
+            "rate_limit_error", False
+    elif status == 429:
+        summary, kind, retry = "Rate limited by the Anthropic API.", \
+            "rate_limit_error", True
+    elif status == 529:
+        summary, kind, retry = "The Anthropic API is overloaded right now.", \
+            "overloaded_error", True
+    elif status >= 500:
+        summary, kind, retry = "The Anthropic API had a server error.", \
+            str(api_type or "api_error"), True
+    else:
+        summary, kind, retry = "The request failed.", str(api_type or "http_error"), False
+
+    message = "%s (HTTP %d%s)" % (summary, status, ", " + str(api_type) if api_type else "")
+    if api_msg:
+        message += ": " + str(api_msg)
+    return Failure(kind, message, retryable=retry, retry_after=retry_after)
+
+
+# ---------------------------------------------------------------------------
+# Credentials
+# ---------------------------------------------------------------------------
+
+class Credentials(object):
+    """How to authenticate: an ``x-api-key`` or a bearer token."""
+
+    def __init__(self, header, value, source):
+        self.header = header  # "x-api-key" or "Authorization"
+        self.value = value
+        self.source = source  # "setting", "environment", "keychain": for messages only
+
+    def headers(self):
+        if self.header == "Authorization":
+            return {"Authorization": "Bearer " + self.value}
+        return {"x-api-key": self.value}
+
+
+def keychain_read():
+    """The key stored by ``keychain_store`` on macOS, or None. Runs ``security``
+    as a subprocess (no shell)."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        proc = subprocess.run(
+            ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE,
+             "-a", KEYCHAIN_ACCOUNT, "-w"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    key = proc.stdout.decode("utf-8", "replace").strip()
+    return key or None
+
+
+def keychain_store(key):
+    """Stores ``key`` in the macOS keychain (replacing an earlier one). Raises
+    RuntimeError with the reason when that fails."""
+    if sys.platform != "darwin":
+        raise RuntimeError("the keychain is only used on macOS")
+    try:
+        proc = subprocess.run(
+            ["security", "add-generic-password", "-U", "-s", KEYCHAIN_SERVICE,
+             "-a", KEYCHAIN_ACCOUNT, "-w", key],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("could not run security: %s" % (exc,))
+    if proc.returncode != 0:
+        raise RuntimeError("security failed: %s" % (
+            proc.stderr.decode("utf-8", "replace").strip() or proc.returncode,))
+
+
+def resolve_credentials(config, environ=None, keychain=None):
+    """The credentials to use, or None. Order: the ``api_key`` setting (not
+    recommended), ``ANTHROPIC_API_KEY``, ``ANTHROPIC_AUTH_TOKEN`` (sent as a
+    bearer token), then the keychain (``keychain`` is a callable returning the
+    key or None; it defaults to :func:`keychain_read`)."""
+    env = os.environ if environ is None else environ
+    setting = str(config.get("api_key", "") or "").strip() if config is not None else ""
+    if setting:
+        return Credentials("x-api-key", setting, "setting")
+    key = (env.get("ANTHROPIC_API_KEY") or "").strip()
+    if key:
+        return Credentials("x-api-key", key, "environment")
+    token = (env.get("ANTHROPIC_AUTH_TOKEN") or "").strip()
+    if token:
+        return Credentials("Authorization", token, "environment")
+    key = (keychain or keychain_read)()
+    if key:
+        return Credentials("x-api-key", key, "keychain")
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Request
+# ---------------------------------------------------------------------------
+
+def build_request_body(messages, system, config):
+    """The JSON body for ``POST /v1/messages``. Sampling parameters are never
+    sent (the newer models reject them)."""
+    body = {
+        "model": str(_opt(config, "model")),
+        "max_tokens": int(_opt(config, "max_tokens")),
+        "stream": True,
+        "messages": messages,
+        "system": system,
+    }
+    if _truthy(_opt(config, "thinking")):
+        body["thinking"] = {"type": "adaptive", "display": "summarized"}
+    effort = str(_opt(config, "effort") or "").strip()
+    if effort:
+        body["output_config"] = {"effort": effort}
+    return body
+
+
+def _opt(config, key):
+    value = config.get(key, DEFAULTS[key])
+    return DEFAULTS[key] if value is None else value
+
+
+def _truthy(value):
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "false", "0", "no", "off")
+    return bool(value)
+
+
+def endpoint(config, environ=None):
+    env = os.environ if environ is None else environ
+    base = str(config.get("base_url", "") or "").strip() or \
+        (env.get("ANTHROPIC_BASE_URL") or "").strip() or DEFAULT_BASE_URL
+    return base.rstrip("/") + "/v1/messages"
+
+
+def _reader(resp):
+    """A ``read_chunk`` for :func:`iter_sse`: returns what has arrived (read1
+    hands back data as soon as any is available, instead of waiting for 8 KiB)."""
+    read1 = getattr(resp, "read1", None)
+    if read1 is not None:
+        return lambda: read1(8192)
+    return lambda: resp.read(8192)
+
+
+def _force_close(resp):
+    """Closes a response another thread may be blocked reading. Shutting the
+    socket down wakes the reader; the attribute path is CPython's, so every
+    step is optional."""
+    try:
+        sock = resp.fp.raw._sock
+        sock.shutdown(2)  # SHUT_RDWR
+    except Exception:
+        pass
+    try:
+        resp.close()
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Backend and session
+# ---------------------------------------------------------------------------
+
+class AnthropicApiBackend(AgentBackend):
+    name = "anthropic_api"
+    defaults = DEFAULTS
+
+    def __init__(self, config=None, keychain=None):
+        AgentBackend.__init__(self, config)
+        self._keychain = keychain  # for tests; None uses the real keychain
+
+    def start_session(self, context=None):
+        return AnthropicSession(self, context)
+
+    def credentials(self, environ=None):
+        return resolve_credentials(self.config, environ=environ, keychain=self._keychain)
+
+
+class AnthropicSession(AgentSession):
+    def __init__(self, backend, context=None):
+        AgentSession.__init__(self, backend, context)
+        self._response = None
+        self._response_lock = threading.Lock()
+        self._ssl = ssl.create_default_context()
+
+    def _on_cancel(self):
+        self._cancel.set()  # wakes a retry wait
+        with self._response_lock:
+            resp = self._response
+        if resp is not None:
+            _force_close(resp)
+
+    def run_turn(self, text, turn):
+        backend = self.backend
+        creds = backend.credentials()
+        if creds is None:
+            turn.finish(Error(NO_KEY_HELP, "no_api_key"))
+            return
+        user_msg = {"role": "user", "content": text}
+        messages = self.history + [user_msg]
+        body = build_request_body(messages, self.system_prompt(), backend.config)
+        data = json.dumps(body).encode("utf-8")
+
+        resp = self._connect(data, creds, endpoint(backend.config), turn)
+        if resp is None:
+            return
+        acc = StreamAccumulator()
+        error = None
+        try:
+            with self._response_lock:
+                self._response = resp
+            if turn.cancelled:
+                turn.finish(Done("cancelled"))
+                return
+            for event_name, data_text in iter_sse(_reader(resp)):
+                if turn.cancelled:
+                    break
+                for ev in acc.feed(event_name, data_text):
+                    if isinstance(ev, Error):
+                        error = ev
+                    else:
+                        turn.emit(ev)
+                if error is not None or acc.message_done:
+                    break
+        except Exception as exc:
+            if not turn.cancelled:
+                turn.finish(Error("The connection to the API broke: %s" % (exc,), "network"))
+                return
+        finally:
+            with self._response_lock:
+                self._response = None
+            _force_close(resp)
+
+        if turn.cancelled:
+            turn.finish(Done("cancelled"))
+            return
+        if error is not None:
+            turn.finish(error)  # not retried: the answer had started
+            return
+        if not acc.message_done:
+            turn.finish(Error("The answer was cut off before it finished. Try again.",
+                              "stream_incomplete"))
+            return
+        # Only a completed answer with text becomes history.
+        if acc.has_text():
+            self.history.append(user_msg)
+            self.history.append({"role": "assistant", "content": acc.assistant_content()})
+        turn.finish(Done(acc.stop_reason, dict(acc.usage)))
+
+    def _connect(self, data, creds, url, turn):
+        """Opens the streaming response, retrying 429/529/5xx with backoff.
+        Returns the response, or None after finishing the turn."""
+        headers = {
+            "content-type": "application/json",
+            "accept": "text/event-stream",
+            "anthropic-version": ANTHROPIC_VERSION,
+        }
+        headers.update(creds.headers())
+        attempt = 0
+        while True:
+            if turn.cancelled:
+                turn.finish(Done("cancelled"))
+                return None
+            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+            try:
+                return urllib.request.urlopen(req, timeout=SOCKET_TIMEOUT, context=self._ssl)
+            except urllib.error.HTTPError as exc:
+                try:
+                    body = exc.read()
+                except Exception:
+                    body = b""
+                failure = describe_http_error(exc.code, body, exc.headers)
+                exc.close()
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                reason = getattr(exc, "reason", exc)
+                turn.finish(Error("Could not reach the Anthropic API: %s" % (reason,), "network"))
+                return None
+            if not failure.retryable or attempt >= MAX_RETRIES:
+                turn.finish(Error(failure.message, failure.kind))
+                return None
+            delay = failure.retry_after
+            if delay is None:
+                delay = min(2.0 ** attempt, MAX_RETRY_WAIT)
+            if self._cancel.wait(delay):
+                turn.finish(Done("cancelled"))
+                return None
+            attempt += 1

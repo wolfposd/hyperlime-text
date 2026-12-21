@@ -1,0 +1,6 @@
+[
+    { "caption": "Agents: New Chat", "command": "agents_new_chat" },
+    { "caption": "Agents: Stop", "command": "agents_stop" },
+    { "caption": "Agents: Clear Chat", "command": "agents_clear_chat" },
+    { "caption": "Agents: Set Anthropic API Key…", "command": "agents_set_api_key" }
+]

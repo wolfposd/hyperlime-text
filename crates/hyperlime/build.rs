@@ -1,5 +1,6 @@
 //! Embeds the plugin host's Python files (`plugin_host/*.py` and the
-//! built-in `plugin_host/Default/*.py`, not its tests) as a generated table,
+//! built-in packages `plugin_host/Default/*.py` and `plugin_host/Hyperlime
+//! Agents/**.py`, not the tests) as a generated table,
 //! `$OUT_DIR/plugin_host_files.rs`.
 
 use std::fmt::Write as _;
@@ -8,7 +9,12 @@ use std::path::Path;
 fn main() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin_host");
     let mut names = Vec::new();
-    for sub in ["", "Default"] {
+    for sub in [
+        "",
+        "Default",
+        "Hyperlime Agents",
+        "Hyperlime Agents/backends",
+    ] {
         let d = dir.join(sub);
         println!("cargo:rerun-if-changed={}", d.display());
         let Ok(rd) = std::fs::read_dir(&d) else {

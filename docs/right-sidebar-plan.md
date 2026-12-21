@@ -1,6 +1,6 @@
 # Right sidebar with tabbed panels — plan
 
-> Status: Phases 1–2 done (branch `right-panel`) · 2026-12-21
+> Status: Phases 1–3 and 4a done (branch `right-panel`) · 2026-12-21
 
 A per-window **right panel**: a tab strip plus a content area. Each tab is a
 *panel* of one content kind. First users: a language outline (classes,
@@ -203,6 +203,19 @@ Notes:
   permission requests through the existing window/view API; writes require
   confirmation in the transcript.
 - Each conversation is its own closable panel tab; transcripts can be saved.
+
+### Phase 4 status
+
+- **4a done:** bundled package `Hyperlime Agents`
+  (`crates/hyperlime/plugin_host/Hyperlime Agents/`): `AgentBackend`
+  interface (`backends/base.py`), Anthropic Messages API backend over
+  stdlib HTTP (the embedded Python 3.8 host cannot use the SDK), chat
+  controller with streaming Markdown rendering, `@selection` / `@file`,
+  commands New Chat / Stop / Clear Chat / Set Anthropic API Key, settings
+  file. Verified end to end in the real editor against a local fake API.
+- **4b next:** ACP client backend (Claude Code with a subscription login,
+  then Codex, Gemini CLI, Mistral Vibe): tool calls, permission requests
+  and file edits through the editor.
 
 ## Order and size
 

@@ -1,0 +1,33 @@
+{
+    // The model backend. "anthropic_api" calls the Anthropic Messages API
+    // directly and needs an API key (see below).
+    "backend": "anthropic_api",
+
+    // The model to ask. Any model id the API accepts.
+    "model": "claude-opus-5-5",
+
+    // The most tokens one answer may use (including thinking).
+    "max_tokens": 64000,
+
+    // Reasoning effort sent as output_config.effort: "low", "medium", "high"
+    // or "max". Empty sends nothing.
+    "effort": "medium",
+
+    // Adaptive thinking. The model's reasoning summary is shown as a
+    // "thinking..." line. false omits the thinking parameter.
+    "thinking": true,
+
+    // API base URL, without "/v1". Empty uses ANTHROPIC_BASE_URL or
+    // https://api.anthropic.com.
+    "base_url": "",
+
+    // Extra instructions added to the editor's own system prompt.
+    "system_prompt": "",
+
+    // The API key. Discouraged: it is stored in plain text in your settings.
+    // Prefer the ANTHROPIC_API_KEY environment variable, or the macOS keychain
+    // ("Agents: Set Anthropic API Key…"). Resolution order: this setting,
+    // ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN (sent as a bearer token), then
+    // the keychain entry "Hyperlime Agents" / "anthropic".
+    "api_key": ""
+}
