@@ -23,20 +23,25 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use hl_render::TextViewFrame;
+use hl_selection::Selection;
 use hl_text::Region;
-use hl_ui::widgets::Embed;
 use hl_ui::widgets::tree_view::{Entry, TreeView};
-use hl_ui::{Action, Axis, LayoutStyle, Length, MonoMeasure, NodeId, Point, TextMeasure};
+use hl_ui::widgets::{Container, Embed};
+use hl_ui::{Action, Axis, LayoutStyle, Length, Mods, MonoMeasure, NodeId, Point, TextMeasure};
 use serde_json::{Value, json};
 
 use super::outline::fnv1a;
 use super::{Shell, UI_FONT_SIZE};
 use crate::document::LayoutEnv as DocLayoutEnv;
 use crate::html_sheet::{HtmlSheetView, SHEET_PAD, parse_subl_href, render_sheet};
+use crate::mouse::Drag;
 use crate::window::{DocId, PanelKind, PanelSource, PanelTab, PanelTokens};
 
 /// The height of a chat's input box, in logical pixels (about four lines).
 pub const SIDE_INPUT_HEIGHT: f32 = 90.0;
+
+/// The hint drawn in an empty chat input.
+pub const SIDE_INPUT_HINT: &str = "Message… (Enter to send)";
 
 /// One item of a plugin tree or outline (see the Phase 3 protocol).
 #[derive(Clone, Debug, PartialEq)]
@@ -145,15 +150,27 @@ fn folder_rows(items: &[PanelItem]) -> Vec<u64> {
     out
 }
 
-/// A chat's input box: the hidden document and its embed.
+/// What a chat input's frame was laid out for: the document's change
+/// count, the embed's size, the scale and the selection.
+type InputSig = (u64, (u32, u32), u32, Vec<Region>);
+
+/// A chat's input box: the hidden document and its embed. The box (a themed
+/// container, `side_panel_input`) insets the embed by its `content_margin`;
+/// a divider line sits above the box.
 #[derive(Debug)]
 pub(super) struct ChatInput {
     pub doc: DocId,
     pub name: String,
+    /// The embed the document is drawn in (focusable; the keyboard focus).
     pub node: NodeId,
+    /// The box around the embed (its frame, focus ring and padding).
+    pub box_node: NodeId,
     pub frame: Option<TextViewFrame>,
-    /// What `frame` was laid out for: `(change count, size, scale)`.
-    sig: Option<(u64, (u32, u32), u32)>,
+    /// What `frame` was laid out for: `(change count, size, scale, selection)`.
+    sig: Option<InputSig>,
+    /// Whether the next layout keeps the caret in view. A wheel scroll
+    /// clears it, so the view stays where the user scrolled it.
+    follow: bool,
 }
 
 /// One plugin tab's content and nodes.
@@ -450,10 +467,21 @@ impl Shell {
                         }
                         d.apply_settings();
                     }
-                    let embed = Embed {
-                        bg: Some(colors.background),
-                    };
-                    let node = self
+                    self.ui
+                        .add(
+                            body,
+                            "side_panel_input_divider",
+                            LayoutStyle {
+                                width: Length::Fill(1.0),
+                                height: Length::Fixed(1.0),
+                                ..LayoutStyle::default()
+                            },
+                            Container,
+                        )
+                        .expect("side panel body");
+                    // The box's content margin insets the embed: the text
+                    // keeps clear of the panel's edges.
+                    let box_node = self
                         .ui
                         .add(
                             body,
@@ -464,15 +492,32 @@ impl Shell {
                                 clip: true,
                                 ..LayoutStyle::default()
                             },
-                            embed,
+                            Container,
                         )
                         .expect("side panel body");
+                    // Drawn over the box's background: the field colour
+                    // shows around and behind the text.
+                    let embed = Embed {
+                        bg: None,
+                        hint: Some(SIDE_INPUT_HINT.to_owned()),
+                    };
+                    let node = self
+                        .ui
+                        .add(
+                            box_node,
+                            "side_panel_input_text",
+                            LayoutStyle::fill(Axis::Vertical),
+                            embed,
+                        )
+                        .expect("side panel input");
                     p.input = Some(ChatInput {
                         doc,
                         name,
                         node,
+                        box_node,
                         frame: None,
                         sig: None,
+                        follow: true,
                     });
                 }
             }
@@ -590,6 +635,8 @@ impl Shell {
         let Some(input) = p.input.as_mut() else {
             return;
         };
+        let focused = self.ui.focused() == Some(input.node);
+        self.ui.set_attr(input.box_node, "focused", focused);
         let Some(r) = self
             .ui
             .rect(input.node)
@@ -601,12 +648,22 @@ impl Shell {
             return;
         };
         let size = (r.w.round() as u32, r.h.round() as u32);
-        let cc = self
-            .session
-            .document(input.doc)
-            .map_or(0, |d| d.view().buffer().change_count());
-        let key = (cc, size, self.scale.to_bits());
-        if input.sig == Some(key) && input.frame.is_some() {
+        // The selection is part of the layout: a caret move follows it.
+        let (cc, empty, sel) =
+            self.session
+                .document(input.doc)
+                .map_or((0, true, Vec::new()), |d| {
+                    let v = d.view();
+                    let b = v.buffer();
+                    (
+                        b.change_count(),
+                        b.is_empty(),
+                        v.selection().iter().collect(),
+                    )
+                });
+        self.ui.set_attr(input.node, "empty", empty);
+        let key: InputSig = (cc, size, self.scale.to_bits(), sel);
+        if input.sig.as_ref() == Some(&key) && input.frame.is_some() {
             return;
         }
         let area = self
@@ -623,10 +680,11 @@ impl Shell {
                 scale: self.scale,
             }),
         );
+        let follow = std::mem::replace(&mut input.follow, true);
         let mut m = metrics.borrow_mut();
         input.frame = self
             .session
-            .layout_doc(input.doc, size, self.scale, false, &mut *m);
+            .layout_doc(input.doc, size, self.scale, follow, &mut *m);
         drop(m);
         input.sig = Some(key);
     }
@@ -669,48 +727,136 @@ impl Shell {
             .find_map(|p| p.input.as_ref().filter(|i| i.node == f).map(|i| i.doc))
     }
 
-    /// The chat input's node under the window point `pos`, if any.
+    /// The chat input's embed under the window point `pos`: the point may be
+    /// on the embed or on its box (the padding around it).
     pub(super) fn side_input_node_at(&self, pos: Point) -> Option<NodeId> {
         let hit = self.ui.hit_test(pos)?;
         self.side_panels
             .iter()
             .filter_map(|p| p.input.as_ref())
+            .find(|i| hit == i.node || hit == i.box_node)
             .map(|i| i.node)
-            .find(|n| *n == hit)
     }
 
-    /// A click in chat input `node` at window point `pos`: focuses it and
-    /// puts the caret at the point (a drag does not select).
-    pub(super) fn side_input_click(&mut self, node: NodeId, pos: Point) {
-        let Some(r) = self.ui.rect(node) else {
-            return;
-        };
-        let Some(metrics) = self.metrics.clone() else {
-            return;
-        };
-        let Some(input) = self
-            .side_panels
+    /// The document of chat input `node`.
+    fn side_input_doc_of(&self, node: NodeId) -> Option<DocId> {
+        self.side_panels
             .iter()
             .filter_map(|p| p.input.as_ref())
             .find(|i| i.node == node)
-        else {
-            return;
-        };
-        let doc = input.doc;
-        if let Some(frame) = input.frame.as_ref() {
-            let y = (pos.y - r.y).clamp(0.0, frame.size_px.1 as f32 - 1.0);
-            let hit = metrics.borrow_mut().hit_test(frame, pos.x - r.x, y);
-            if let Some(d) = self.session.document_mut(doc) {
-                let buf = d.view().buffer();
-                let at = match hit {
-                    Some((i, col)) => buf.line_region(frame.lines[i].number).a + col,
-                    None => buf.len(),
-                };
-                d.view_mut()
-                    .set_selection(hl_selection::Selection::from_regions([Region::point(at)]));
+            .map(|i| i.doc)
+    }
+
+    /// Marks chat input `node` for layout (its selection or scroll changed).
+    fn invalidate_side_input(&mut self, node: NodeId, follow: bool) {
+        for input in self.side_panels.iter_mut().filter_map(|p| p.input.as_mut()) {
+            if input.node == node {
+                input.sig = None;
+                input.follow = follow;
             }
         }
+    }
+
+    /// The buffer offset under the window point `pos` in chat input `node`,
+    /// clamped to the input's text area (a drag past its edge selects up to
+    /// it). Mirrors the editor's `point_at`.
+    fn side_input_point(&self, node: NodeId, pos: (f32, f32)) -> Option<usize> {
+        let r = self.ui.rect(node)?;
+        let metrics = self.metrics.clone()?;
+        let doc = self.side_input_doc_of(node)?;
+        let frame = self
+            .side_panels
+            .iter()
+            .filter_map(|p| p.input.as_ref())
+            .find(|i| i.node == node)?
+            .frame
+            .as_ref()?;
+        let x = (pos.0 - r.x).clamp(0.0, (r.w - 1.0).max(0.0));
+        let y = (pos.1 - r.y).clamp(0.0, frame.size_px.1 as f32 - 1.0);
+        let hit = metrics.borrow_mut().hit_test(frame, x, y);
+        let buf = self.session.document(doc)?.view().buffer();
+        Some(match hit {
+            Some((i, col)) => buf.line_region(frame.lines[i].number).a + col,
+            None => buf.len(),
+        })
+    }
+
+    /// A press in chat input `node` at window point `pos`: focuses it and
+    /// starts a selection like the editor's (a click places the caret, a
+    /// second click selects a word, a third a line, shift extends).
+    pub(super) fn side_input_press(&mut self, node: NodeId, pos: Point, mods: Mods, count: u32) {
         self.ui.set_focus(Some(node));
+        let Some(p) = self.side_input_point(node, (pos.x, pos.y)) else {
+            return;
+        };
+        let Some(doc) = self.side_input_doc_of(node) else {
+            return;
+        };
+        let (drag, regions) = {
+            let Some(d) = self.session.document(doc) else {
+                return;
+            };
+            let v = d.view();
+            let seps = v.settings().word_separators.clone();
+            let existing: Vec<Region> = v.selection().iter().collect();
+            let drag = Drag::for_press(
+                v.buffer(),
+                &seps,
+                count,
+                mods.primary(),
+                mods.shift,
+                existing,
+                p,
+            );
+            let regions = drag.regions_at(v.buffer(), &seps, p);
+            (drag, regions)
+        };
+        self.ed.drag = Some(drag);
+        self.ed.drag_side = Some(node);
+        if let Some(d) = self.session.document_mut(doc) {
+            d.view_mut().set_selection(Selection::from_regions(regions));
+        }
+        self.invalidate_side_input(node, true);
+    }
+
+    /// Extends the selection of the chat input drag that started in `node`
+    /// to the pointer.
+    pub(super) fn side_input_drag(&mut self, node: NodeId) {
+        let Some(drag) = self.ed.drag.clone() else {
+            return;
+        };
+        let Some(p) = self.side_input_point(node, self.ed.mouse_pos) else {
+            return;
+        };
+        let Some(doc) = self.side_input_doc_of(node) else {
+            return;
+        };
+        let Some(d) = self.session.document(doc) else {
+            return;
+        };
+        let v = d.view();
+        let regions = drag.regions_at(v.buffer(), &v.settings().word_separators, p);
+        if regions == v.selection().iter().collect::<Vec<_>>() {
+            return;
+        }
+        if let Some(d) = self.session.document_mut(doc) {
+            d.view_mut().set_selection(Selection::from_regions(regions));
+        }
+        self.invalidate_side_input(node, true);
+    }
+
+    /// Scrolls chat input `node` by `dy` px (positive: towards its end, as
+    /// the wheel). The view then stays put instead of following the caret.
+    pub(super) fn scroll_side_input(&mut self, node: NodeId, dy: f32) {
+        let Some(doc) = self.side_input_doc_of(node) else {
+            return;
+        };
+        // The scroll is a delta the next layout folds into the view (a
+        // wrapped view keeps its place in an anchor), and clamps to the text.
+        let mut sc = self.session.scroll_of(doc);
+        sc.1 -= dy;
+        self.session.set_scroll_of(doc, sc);
+        self.invalidate_side_input(node, false);
     }
 
     /// Keys for a plugin html page that has the keyboard focus (scrolling,
@@ -927,14 +1073,241 @@ mod tests {
     use std::rc::Rc;
     use std::time::Instant;
 
-    use hl_ui::MonoMeasure;
+    use hl_keymap::{Key, KeyPress, Modifiers};
     use hl_ui::widgets::tree_view::TreeView;
+    use hl_ui::{DrawCmd, MonoMeasure, MouseButton, Rect};
     use serde_json::json;
 
     use super::*;
     use crate::paths::DataDirs;
     use crate::session::Session;
     use crate::window::PanelTokens;
+
+    /// A shell with a chat tab shown and laid out.
+    fn chat_shell() -> (tempfile::TempDir, Shell) {
+        let (t, mut sh) = shell();
+        sh.side_panel_create(0, "chat", "Chat", PanelKind::Chat, PanelTokens::default())
+            .unwrap();
+        sh.side_panel_show("chat", false).unwrap();
+        sh.side_panel_html("chat", "<p>hello</p>", false).unwrap();
+        sh.paint();
+        (t, sh)
+    }
+
+    /// The chat input's embed node and its box, after a paint.
+    fn input_nodes(sh: &Shell) -> (NodeId, NodeId) {
+        let p = sh.side_panels.iter().find(|p| p.id == "chat").unwrap();
+        let input = p.input.as_ref().unwrap();
+        (input.node, input.box_node)
+    }
+
+    /// Replaces the chat input's text and lays it out again.
+    fn set_input_text(sh: &mut Shell, text: &str) {
+        let doc = sh.side_input_doc("chat").unwrap();
+        let d = sh.session.document_mut(doc).unwrap();
+        let len = d.view().buffer().len();
+        d.view_mut().edit_replace(Region::new(0, len), text);
+        // The caret ends up after the text, as typing leaves it.
+        let end = d.view().buffer().len();
+        d.view_mut()
+            .set_selection(Selection::from_regions([Region::point(end)]));
+        sh.paint();
+    }
+
+    /// The window x of column `col` of the chat input's first line (the
+    /// test metrics put a 40 px gutter in front of 8 px columns).
+    fn col_x(sh: &Shell, col: usize) -> f32 {
+        let (embed, _) = input_nodes(sh);
+        sh.ui.rect(embed).unwrap().x + 40.0 + 8.0 * col as f32
+    }
+
+    /// A point on the chat input's first text line.
+    fn first_line_y(sh: &Shell) -> f32 {
+        let (embed, _) = input_nodes(sh);
+        sh.ui.rect(embed).unwrap().y + 2.0
+    }
+
+    /// The chat input's selection.
+    fn input_selection(sh: &Shell) -> Vec<Region> {
+        let doc = sh.side_input_doc("chat").unwrap();
+        sh.session
+            .document(doc)
+            .unwrap()
+            .view()
+            .selection()
+            .iter()
+            .collect()
+    }
+
+    /// One left click at `(x, y)`.
+    fn click(sh: &mut Shell, x: f32, y: f32) {
+        sh.pointer_down(x, y, MouseButton::Left, Modifiers::NONE);
+        sh.pointer_up(x, y, MouseButton::Left, Modifiers::NONE);
+    }
+
+    #[test]
+    fn the_chat_input_has_a_divider_and_an_inset_text_area() {
+        let (_t, mut sh) = chat_shell();
+        let (embed, box_node) = input_nodes(&sh);
+        let body = sh.side_panels.iter().find(|p| p.id == "chat").unwrap().body;
+        let page = sh
+            .side_panels
+            .iter()
+            .find(|p| p.id == "chat")
+            .unwrap()
+            .page
+            .unwrap();
+        let divider = sh
+            .ui
+            .children(body)
+            .iter()
+            .copied()
+            .find(|c| sh.ui.class(*c) == Some("side_panel_input_divider"))
+            .expect("a divider in the chat body");
+        let (page, d, boxed, text): (Rect, Rect, Rect, Rect) = (
+            sh.ui.rect(page).unwrap(),
+            sh.ui.rect(divider).unwrap(),
+            sh.ui.rect(box_node).unwrap(),
+            sh.ui.rect(embed).unwrap(),
+        );
+        // Transcript, then a 1px line, then the box.
+        assert!(page.y + page.h <= d.y + 0.5, "divider below the transcript");
+        assert!(d.y + d.h <= boxed.y + 0.5, "divider above the box");
+        assert!((d.h - sh.scale).abs() < 0.5, "divider is {} px", d.h);
+        assert!((d.w - boxed.w).abs() < 0.5, "divider spans the box");
+        // The text is inset from the box by the theme's content margin
+        // (6 px across, 4 px down, logical).
+        let s = sh.scale;
+        assert!(text.x - boxed.x >= 5.0 * s, "text inset on the left");
+        assert!(
+            boxed.x + boxed.w - (text.x + text.w) >= 5.0 * s,
+            "and right"
+        );
+        assert!(text.y - boxed.y >= 3.0 * s, "text inset at the top");
+        assert!(
+            boxed.y + boxed.h - (text.y + text.h) >= 3.0 * s,
+            "and bottom"
+        );
+        // A click in the top padding (clear of the panel's own splitter at
+        // its left edge) still focuses the input.
+        sh.pointer_down(
+            boxed.x + boxed.w - 2.0,
+            boxed.y + 1.0,
+            MouseButton::Left,
+            Modifiers::NONE,
+        );
+        assert_eq!(sh.ui.focused(), Some(embed));
+    }
+
+    #[test]
+    fn the_chat_hint_shows_only_while_the_input_is_empty() {
+        let (_t, mut sh) = chat_shell();
+        let (embed, _) = input_nodes(&sh);
+        let hint_drawn = |sh: &mut Shell| {
+            sh.paint()
+                .cmds
+                .iter()
+                .any(|c| matches!(c, DrawCmd::Text { text, .. } if text == SIDE_INPUT_HINT))
+        };
+        let empty = |sh: &Shell| sh.ui.attrs(embed).is_some_and(|a| a.has("empty"));
+        assert!(empty(&sh) && hint_drawn(&mut sh), "hinted when empty");
+        set_input_text(&mut sh, "hi");
+        assert!(!empty(&sh) && !hint_drawn(&mut sh), "no hint with text");
+        set_input_text(&mut sh, "");
+        assert!(
+            empty(&sh) && hint_drawn(&mut sh),
+            "hinted again once cleared"
+        );
+    }
+
+    #[test]
+    fn a_drag_in_the_chat_input_selects_text() {
+        let (_t, mut sh) = chat_shell();
+        set_input_text(&mut sh, "hello world");
+        let y = first_line_y(&sh);
+        let (x0, x5) = (col_x(&sh, 0), col_x(&sh, 5));
+        sh.pointer_down(x0, y, MouseButton::Left, Modifiers::NONE);
+        sh.pointer_moved(x5, y);
+        sh.pointer_up(x5, y, MouseButton::Left, Modifiers::NONE);
+        assert_eq!(input_selection(&sh), vec![Region::new(0, 5)]);
+    }
+
+    #[test]
+    fn double_and_triple_clicks_select_a_word_and_a_line() {
+        let (_t, mut sh) = chat_shell();
+        set_input_text(&mut sh, "hello world");
+        let (x, y) = (col_x(&sh, 7), first_line_y(&sh));
+        click(&mut sh, x, y);
+        assert_eq!(input_selection(&sh), vec![Region::point(7)]);
+        click(&mut sh, x, y);
+        assert_eq!(input_selection(&sh), vec![Region::new(6, 11)], "word");
+        click(&mut sh, x, y);
+        assert_eq!(input_selection(&sh), vec![Region::new(0, 11)], "line");
+    }
+
+    #[test]
+    fn shift_click_extends_the_chat_input_selection() {
+        let (_t, mut sh) = chat_shell();
+        set_input_text(&mut sh, "hello world");
+        let y = first_line_y(&sh);
+        let (x2, x8) = (col_x(&sh, 2), col_x(&sh, 8));
+        click(&mut sh, x2, y);
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        };
+        sh.pointer_down(x8, y, MouseButton::Left, shift);
+        sh.pointer_up(x8, y, MouseButton::Left, Modifiers::NONE);
+        assert_eq!(input_selection(&sh), vec![Region::new(2, 8)]);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_a_chat_input_with_more_lines_than_fit() {
+        let (_t, mut sh) = chat_shell();
+        let lines: Vec<String> = (1..=12).map(|i| format!("line {i}")).collect();
+        set_input_text(&mut sh, &lines.join("\n"));
+        let (embed, _) = input_nodes(&sh);
+        let at = sh.ui.rect(embed).unwrap();
+        // Typing leaves the caret at the end, and the view follows it.
+        let end = first_line(&sh);
+        // Up to the top, and no further.
+        sh.scroll(at.x + 10.0, at.y + 10.0, 0.0, 10_000.0);
+        sh.paint();
+        let top = first_line(&sh);
+        assert!(end > top, "the view shows the caret at the end");
+        sh.scroll(at.x + 10.0, at.y + 10.0, 0.0, 10_000.0);
+        sh.paint();
+        assert_eq!(first_line(&sh), top, "no further than the top");
+        // Down again; the next layout keeps the view where the wheel left it.
+        sh.scroll(at.x + 10.0, at.y + 10.0, 0.0, -10_000.0);
+        sh.paint();
+        let bottom = first_line(&sh);
+        assert!(bottom > top, "the wheel scrolls down");
+        sh.paint();
+        assert_eq!(first_line(&sh), bottom, "kept after layout");
+    }
+
+    /// The first buffer line the chat input shows.
+    fn first_line(sh: &Shell) -> usize {
+        let p = sh.side_panels.iter().find(|p| p.id == "chat").unwrap();
+        p.input.as_ref().unwrap().frame.as_ref().unwrap().lines[0].number
+    }
+
+    #[test]
+    fn escape_in_the_chat_input_returns_focus_to_the_editor() {
+        let (_t, mut sh) = chat_shell();
+        let (embed, _) = input_nodes(&sh);
+        let editor = sh.groups[sh.session.window().active_group].embed;
+        let at = sh.ui.rect(embed).unwrap();
+        click(&mut sh, at.x + 1.0, at.y + 1.0);
+        assert_eq!(sh.ui.focused(), Some(embed));
+        let press = KeyPress {
+            key: Key::Escape,
+            mods: Modifiers::NONE,
+        };
+        assert!(sh.key(press, None));
+        assert_eq!(sh.ui.focused(), Some(editor));
+    }
 
     /// A shell over a two-line file in a temporary folder.
     fn shell() -> (tempfile::TempDir, Shell) {
@@ -970,6 +1343,7 @@ mod tests {
         let p = sh.side_panels.iter().find(|p| p.id == "chat").unwrap();
         let page = sh.ui.rect(p.page.unwrap()).expect("transcript laid out");
         let input_node = p.input.as_ref().unwrap().node;
+        let box_node = p.input.as_ref().unwrap().box_node;
         let input = sh.ui.rect(input_node).expect("input laid out");
         assert!(page.h > 0.0 && input.h > 0.0);
         assert!(
@@ -980,8 +1354,14 @@ mod tests {
         let (x, y) = (input.x + 5.0, input.y + 5.0);
         sh.pointer_down(x, y, hl_ui::MouseButton::Left, hl_keymap::Modifiers::NONE);
         assert_eq!(sh.ui.focused(), Some(input_node));
+        // The box is the four-line height; the embed sits inside its padding.
+        let box_rect = sh.ui.rect(box_node).unwrap();
         let expect = (SIDE_INPUT_HEIGHT * sh.scale).round();
-        assert!((input.h - expect).abs() <= 1.0, "input is {} px", input.h);
+        assert!(
+            (box_rect.h - expect).abs() <= 1.0,
+            "box is {} px",
+            box_rect.h
+        );
         // The input has a frame to draw, and it is a real document.
         assert!(sh.editor_frames().iter().any(|(n, _)| *n == input_node));
         let doc = sh.side_input_doc("chat").expect("input document");

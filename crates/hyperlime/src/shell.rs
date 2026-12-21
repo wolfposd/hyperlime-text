@@ -83,9 +83,7 @@ use crate::frame::{self, Metrics};
 use crate::html_popup::{self, HtmlPopup};
 use crate::input_panel;
 use crate::menu_model::Entry as MenuEntry;
-use crate::mouse::{
-    AUTOSCROLL_TICK, ClickTracker, Drag, Granularity, autoscroll_delta, overshoot, unit_at,
-};
+use crate::mouse::{AUTOSCROLL_TICK, ClickTracker, Drag, autoscroll_delta, overshoot};
 use crate::session::{AppRequest, RunResult, Session};
 use crate::theme::{self, UiTheme};
 use crate::window::{DocId, Layout, PanelSource, RightPanel};
@@ -457,6 +455,8 @@ struct EditorInput {
     drag: Option<Drag>,
     /// The drag started in the output panel (it selects there).
     drag_panel: bool,
+    /// The drag started in a chat input (the embed node selects there).
+    drag_side: Option<NodeId>,
     autoscroll_last: Option<Instant>,
     last_ime: Option<(i32, i32)>,
     /// A drag that started on the minimap.
@@ -925,6 +925,7 @@ impl Shell {
                 clicks: ClickTracker::default(),
                 drag: None,
                 drag_panel: false,
+                drag_side: None,
                 autoscroll_last: None,
                 last_ime: None,
                 minimap_drag: false,
@@ -5588,7 +5589,7 @@ impl Shell {
         if button == MouseButton::Left
             && let Some(node) = self.side_input_node_at(pos)
         {
-            self.side_input_click(node, pos);
+            self.side_input_press(node, pos, mods_from(mods), u32::from(clicks));
         }
         if over_panel {
             // Clicking the panel focuses its view; the editor regains focus
@@ -5674,6 +5675,7 @@ impl Shell {
         self.set_tab_drop(None);
         self.ed.drag = None;
         self.ed.drag_panel = false;
+        self.ed.drag_side = None;
         self.ed.minimap_drag = false;
         let h = self.ed.hscrollbar_grab.take().is_some();
         if self.ed.scrollbar_grab.take().is_some() || h {
@@ -5696,7 +5698,9 @@ impl Shell {
         // A phantom box over a view lets the wheel through to the view under
         // it (a Markdown preview is one box as tall as the view).
         let under = self.embed_under_phantom(pos);
-        if !handled && (self.over_panel(x, y) || under == Some(self.n.panel_embed)) {
+        if !handled && let Some(node) = self.side_input_node_at(pos) {
+            self.scroll_side_input(node, dy);
+        } else if !handled && (self.over_panel(x, y) || under == Some(self.n.panel_embed)) {
             self.scroll_panel(dx, dy);
         } else if !handled
             && (self.over_editor(x, y)
@@ -6020,31 +6024,18 @@ impl Shell {
         self.set_preedit(None);
         let (x, y) = self.local(self.ed.mouse_pos);
         let Some(p) = self.point_at(x, y) else { return };
-        let gran = Granularity::for_count(count);
         let view = self.session.doc.view();
         let seps = view.settings().word_separators.clone();
         let existing: Vec<Region> = view.selection().iter().collect();
-        let drag = if mods.primary() {
-            Drag {
-                base: existing,
-                anchor: unit_at(view.buffer(), &seps, gran, p),
-                gran,
-            }
-        } else if mods.shift && count == 1 && !existing.is_empty() {
-            let mut base = existing;
-            let last = base.pop().expect("non-empty");
-            Drag {
-                base,
-                anchor: Region::point(last.a),
-                gran,
-            }
-        } else {
-            Drag {
-                base: Vec::new(),
-                anchor: unit_at(view.buffer(), &seps, gran, p),
-                gran,
-            }
-        };
+        let drag = Drag::for_press(
+            view.buffer(),
+            &seps,
+            count,
+            mods.primary(),
+            mods.shift,
+            existing,
+            p,
+        );
         let regions = drag.regions_at(view.buffer(), &seps, p);
         self.ed.drag = Some(drag);
         self.set_regions(regions);
@@ -6061,6 +6052,10 @@ impl Shell {
     fn mouse_drag(&mut self) {
         if self.ed.drag_panel {
             self.panel_mouse_drag();
+            return;
+        }
+        if let Some(node) = self.ed.drag_side {
+            self.side_input_drag(node);
             return;
         }
         let Some(drag) = self.ed.drag.clone() else {
@@ -6112,7 +6107,6 @@ impl Shell {
         let Some(p) = self.panel_point_at(x, y) else {
             return;
         };
-        let gran = Granularity::for_count(count);
         let Some(doc) = self.shown_doc() else { return };
         let (drag, regions, line) = {
             let Some(d) = self.session.document(doc) else {
@@ -6122,27 +6116,7 @@ impl Shell {
             let buf = v.buffer();
             let seps = v.settings().word_separators.clone();
             let existing: Vec<Region> = v.selection().iter().collect();
-            let drag = if mods.primary() {
-                Drag {
-                    base: existing,
-                    anchor: unit_at(buf, &seps, gran, p),
-                    gran,
-                }
-            } else if mods.shift && count == 1 && !existing.is_empty() {
-                let mut base = existing;
-                let last = base.pop().expect("non-empty");
-                Drag {
-                    base,
-                    anchor: Region::point(last.a),
-                    gran,
-                }
-            } else {
-                Drag {
-                    base: Vec::new(),
-                    anchor: unit_at(buf, &seps, gran, p),
-                    gran,
-                }
-            };
+            let drag = Drag::for_press(buf, &seps, count, mods.primary(), mods.shift, existing, p);
             let regions = drag.regions_at(buf, &seps, p);
             (drag, regions, buf.line_of(p))
         };
@@ -6192,6 +6166,14 @@ impl Shell {
             let (x, y) = self.panel_local(self.ed.mouse_pos);
             return (overshoot(x, 0.0, r.w), overshoot(y, 0.0, r.h));
         }
+        if let Some(node) = self.ed.drag_side {
+            let Some(r) = self.ui.rect(node) else {
+                return (0.0, 0.0);
+            };
+            let x = self.ed.mouse_pos.0 - r.x;
+            let y = self.ed.mouse_pos.1 - r.y;
+            return (overshoot(x, 0.0, r.w), overshoot(y, 0.0, r.h));
+        }
         let gutter = self.gutter_width();
         let (w, h) = self.editor_size();
         let (x, y) = self.local(self.ed.mouse_pos);
@@ -6216,6 +6198,11 @@ impl Shell {
             // The panel scrolls, not the editor above it.
             self.scroll_panel(-sx, -sy);
             self.panel_mouse_drag();
+            return;
+        }
+        if let Some(node) = self.ed.drag_side {
+            self.scroll_side_input(node, -sy);
+            self.side_input_drag(node);
             return;
         }
         self.session.scroll.0 += sx;

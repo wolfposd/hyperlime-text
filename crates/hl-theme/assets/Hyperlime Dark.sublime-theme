@@ -171,16 +171,22 @@
         },
         { "class": "side_panel_tree", "attributes": ["focused"], "selected_bg": "var(selected)" },
         { "class": "side_panel_html", "content_margin": [6, 6] },
+        // The box under the divider: a field fill (a shade off the chrome),
+        // inset from the panel's edges by its content margin.
+        { "class": "side_panel_input", "layer0.tint": "var(field)", "content_margin": [6, 4] },
+        // Focused: a 1px focus ring round the field.
         {
             "class": "side_panel_input",
-            "layer0.tint": "var(border)",
-            "layer0.radius": 6,
+            "attributes": ["focused"],
+            "layer0.tint": "var(focus_ring)",
             "layer1.tint": "var(field)",
-            "layer1.radius": 6,
             "layer1.inner_margin": 1,
-            "content_margin": [6, 4],
         },
-        { "class": "side_panel_input", "attributes": ["focused"], "layer0.tint": "var(focus_ring)" },
+        // The 1px line between the transcript and the box, as a splitter.
+        { "class": "side_panel_input_divider", "layer0.tint": "var(border_strong)" },
+        // The hint starts where the text does: the renderer insets text by
+        // 4 px from the embed's edge.
+        { "class": "side_panel_input_text", "fg": "var(fg_dim)", "content_margin": [4, 0] },
 
         // --- Splitters (the 1px divider between editor groups) ----------
         // Light and Adaptive extend this file and inherit these rules; their

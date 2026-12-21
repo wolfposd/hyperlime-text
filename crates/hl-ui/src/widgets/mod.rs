@@ -75,12 +75,21 @@ impl Widget for Splitter {
 pub struct Embed {
     /// Background drawn under the embedded content.
     pub bg: Option<Rgba>,
+    /// Placeholder text, drawn at the top left while the node has the
+    /// attribute `empty` (under the embedded content, which is then empty).
+    pub hint: Option<String>,
 }
 
 impl Widget for Embed {
     fn paint(&self, cx: &mut PaintCx<'_>) {
         if let Some(bg) = self.bg {
             cx.list.rect(cx.rect, bg);
+        }
+        if cx.attrs.has("empty")
+            && let Some(hint) = &self.hint
+        {
+            let origin = Point::new(cx.content.x, cx.content.y);
+            cx.list.text(origin, hint.clone(), cx.text_style());
         }
         cx.list.push(DrawCmd::Embed {
             node: cx.id,

@@ -151,6 +151,43 @@ pub struct Drag {
 }
 
 impl Drag {
+    /// The drag a press at offset `p` starts. A plain press selects the
+    /// unit (character, word or line, by the click `count`) at `p`. With
+    /// `primary` that unit is added to `existing`; with `shift` on a single
+    /// click the selection extends from the last existing region to `p`.
+    pub fn for_press(
+        buf: &Buffer,
+        seps: &str,
+        count: u32,
+        primary: bool,
+        shift: bool,
+        existing: Vec<Region>,
+        p: usize,
+    ) -> Drag {
+        let gran = Granularity::for_count(count);
+        if primary {
+            Drag {
+                base: existing,
+                anchor: unit_at(buf, seps, gran, p),
+                gran,
+            }
+        } else if shift && count == 1 && !existing.is_empty() {
+            let mut base = existing;
+            let last = base.pop().expect("non-empty");
+            Drag {
+                base,
+                anchor: Region::point(last.a),
+                gran,
+            }
+        } else {
+            Drag {
+                base: Vec::new(),
+                anchor: unit_at(buf, seps, gran, p),
+                gran,
+            }
+        }
+    }
+
     /// The dragged region when the pointer is at `p`.
     pub fn region_at(&self, buf: &Buffer, seps: &str, p: usize) -> Region {
         let unit = unit_at(buf, seps, self.gran, p);
