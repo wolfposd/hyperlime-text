@@ -219,7 +219,7 @@ impl Metrics {
         Self {
             row_h: text_h + 2.0 * pad_v * scale,
             indent: indent * scale,
-            tri_w: (text_h * 1.15).round(),
+            tri_w: (text_h * 1.4).round(),
             pad_x: 4.0 * scale,
             icon_w: if icons { (text_h * 0.8).round() } else { 0.0 },
         }
@@ -951,7 +951,7 @@ impl Widget for TreeView {
                 let glyph = if self.is_expanded(id) { "▾" } else { "▸" };
                 // A larger glyph, centred in the chevron column.
                 let mut gs = ts.clone();
-                gs.size_px = (ts.size_px * 1.7).round();
+                gs.size_px = (ts.size_px * 2.2).round();
                 let gx = x0 + ((m.tri_w - gs.size_px * 0.6) / 2.0).max(0.0);
                 let gy = ty - (gs.size_px - ts.size_px) * 0.6;
                 cx.list.text(Point::new(gx, gy), glyph, gs);
