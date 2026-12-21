@@ -177,6 +177,7 @@ impl Session {
             }),
             active_group: w.active_group,
             sidebar_visible: w.sidebar_visible,
+            sidebar_width: w.sidebar_width,
             minimap: w.minimap,
             right_panel: RightPanelSnapshot {
                 visible: w.right_panel.visible,
@@ -357,6 +358,9 @@ impl Session {
         }
         self.focus_group(snap.active_group.min(n - 1));
         self.window.sidebar_visible = snap.sidebar_visible;
+        if snap.sidebar_width.is_finite() && snap.sidebar_width >= 1.0 {
+            self.window.sidebar_width = snap.sidebar_width;
+        }
         self.window.minimap = snap.minimap;
         let rp = &snap.right_panel;
         self.window.right_panel.visible = rp.visible;
@@ -1063,6 +1067,7 @@ mod tests {
             &json!({"file": "Packages/Hyperlime/Rust.sublime-build"}),
         );
         f.s.window.sidebar_visible = true;
+        f.s.window.sidebar_width = 180.0;
         f.s.window.right_panel.visible = true;
         f.s.window.right_panel.width = 300.0;
         let snap = f.s.capture_window(true);
@@ -1074,6 +1079,7 @@ mod tests {
         assert_eq!(w.layout.cols, vec![0.0, 0.3, 1.0]);
         assert_eq!(w.active_group, 0);
         assert!(w.sidebar_visible);
+        assert_eq!(w.sidebar_width, 180.0);
         assert!(w.right_panel.visible);
         assert_eq!(w.right_panel.width, 300.0);
         assert_eq!(w.groups[0].sheets.len(), 1, "no stray untitled tab");

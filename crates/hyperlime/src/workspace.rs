@@ -156,7 +156,7 @@ pub struct WindowSnapshot {
     pub active_group: usize,
     /// Sidebar shown.
     pub sidebar_visible: bool,
-    /// Sidebar width in logical pixels (informational: the width is fixed).
+    /// Sidebar width in logical pixels (the user may drag it).
     pub sidebar_width: f32,
     /// `toggle_minimap` state.
     pub minimap: Option<bool>,

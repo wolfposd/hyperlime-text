@@ -407,6 +407,8 @@ pub struct Window {
     /// Whether the sidebar is shown. Off for a window without folders,
     /// on once a folder is added; `toggle_side_bar` flips it.
     pub sidebar_visible: bool,
+    /// The sidebar's width in logical pixels (the user may drag it).
+    pub sidebar_width: f32,
     /// `toggle_minimap` state; `None` follows the `show_minimap` setting.
     pub minimap: Option<bool>,
     /// The status bar is shown (`toggle_status_bar`, `show_status_bar`).
@@ -442,6 +444,7 @@ impl Window {
             active_group: 0,
             folders: Vec::new(),
             sidebar_visible: false,
+            sidebar_width: crate::shell::SIDEBAR_WIDTH,
             minimap: None,
             status_bar_visible: true,
             tabs_visible: true,

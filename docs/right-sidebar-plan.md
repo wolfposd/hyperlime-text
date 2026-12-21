@@ -1,6 +1,6 @@
 # Right sidebar with tabbed panels — plan
 
-> Status: Phase 1 in progress · 2026-12-21
+> Status: Phase 1 done (branch `right-panel`) · 2026-12-21
 
 A per-window **right panel**: a tab strip plus a content area. Each tab is a
 *panel* of one content kind. First users: a language outline (classes,
@@ -18,8 +18,8 @@ methods, fields, functions — like Eclipse's Outline view) and LLM agent chats.
 ## Current state (what we build on)
 
 - `Shell::new` (`crates/hyperlime/src/shell.rs`) lays out
-  `main_row = [sidebar_container (fixed 240px), editor_column]`. The sidebar
-  width is a constant; `WindowSnapshot.sidebar_width` is stored but unused.
+  `main_row = [sidebar_container, editor_column]`. Before Phase 1 the sidebar
+  width was a fixed 240px; Phase 1 made it resizable and persisted.
 - Reusable `hl-ui` widgets: `TabBar`, `TreeView`, `TextLine`, `Embed` (a real
   editor view, as the output panel uses), `Splitter`; plus `HtmlSheetView`
   (`crates/hyperlime/src/html_sheet.rs`, scrollable minihtml with links and

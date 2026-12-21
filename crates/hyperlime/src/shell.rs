@@ -5,6 +5,7 @@
 //! window (vertical)
 //! ├─ main row (horizontal)
 //! │  ├─ sidebar_container ── sidebar_tree (TreeView; hidden without folders)
+//! │  ├─ sidebar_divider (Splitter; drag to resize; hidden with the sidebar)
 //! │  ├─ editor column (vertical)
 //! │  │  ├─ editor_area (one absolutely placed `editor_group` per group)
 //! │  │  │  └─ editor_group (vertical): tabset_control (TabBar) + embed
@@ -98,6 +99,8 @@ pub const SIDEBAR_WIDTH: f32 = 240.0;
 pub const RIGHT_PANEL_WIDTH: f32 = 260.0;
 /// The narrowest the right panel can be dragged to (logical px).
 const RIGHT_PANEL_MIN: f32 = 150.0;
+/// The narrowest the sidebar can be dragged to (logical px).
+const SIDEBAR_MIN: f32 = 120.0;
 /// Logical UI font size.
 pub const UI_FONT_SIZE: f32 = 12.0;
 /// Most files Goto Anything lists.
@@ -183,6 +186,8 @@ struct Nodes {
     tree: NodeId,
     /// The editor area holding the groups.
     area: NodeId,
+    /// The divider between the sidebar and the editor column.
+    sidebar_divider: NodeId,
     /// The divider between the editor column and the right panel.
     right_divider: NodeId,
     /// The right panel (`right_sidebar_container`).
@@ -514,6 +519,10 @@ pub struct Shell {
     panel_height: Option<f32>,
     /// The panel divider is being dragged.
     panel_drag: bool,
+    /// The sidebar's divider is being dragged (its width follows the pointer).
+    sidebar_drag: bool,
+    /// The sidebar width the sidebar node was last synced to.
+    applied_sidebar_width: Option<f32>,
     /// The right panel's divider is being dragged (its width follows the
     /// pointer).
     right_drag: bool,
@@ -736,6 +745,20 @@ impl Shell {
                 TreeView::new(),
             )
             .expect("sidebar");
+        let sidebar_divider = ui
+            .add(
+                main_row,
+                "splitter_control",
+                LayoutStyle {
+                    axis: Axis::Vertical,
+                    width: Length::Fixed(PANEL_DIVIDER),
+                    height: Length::Fill(1.0),
+                    ..LayoutStyle::default()
+                },
+                Splitter,
+            )
+            .expect("row");
+        ui.set_hidden(sidebar_divider, true);
         let column = ui
             .add(
                 main_row,
@@ -859,6 +882,7 @@ impl Shell {
             sidebar,
             tree,
             area,
+            sidebar_divider,
             right_divider,
             right_panel,
             side_tabs,
@@ -916,6 +940,8 @@ impl Shell {
             splitter: None,
             panel_height: None,
             panel_drag: false,
+            sidebar_drag: false,
+            applied_sidebar_width: None,
             right_drag: false,
             side_bodies: Vec::new(),
             applied_right: None,
@@ -2336,6 +2362,7 @@ impl Shell {
         // Sidebar; no status bar in distraction free mode.
         let shown = self.session.window().sidebar_shown();
         self.ui.set_hidden(self.n.sidebar, !shown);
+        self.sync_sidebar(shown);
         self.sync_right_panel();
         let df = self.session.window().distraction_free.is_some();
         let hide_status = df || !self.session.window().status_bar_visible;
@@ -5074,6 +5101,9 @@ impl Shell {
         if self.panel_drag || self.panel_divider_at(x, y) {
             return Some(false);
         }
+        if self.sidebar_drag || self.sidebar_divider_at(x, y) {
+            return Some(true);
+        }
         if self.right_drag || self.right_divider_at(x, y) {
             return Some(true);
         }
@@ -5255,14 +5285,55 @@ impl Shell {
     /// True over the right panel's divider (a little generous, so it is easy
     /// to grab). False while the panel is hidden.
     fn right_divider_at(&self, x: f32, y: f32) -> bool {
-        if self.ui.is_hidden(self.n.right_divider) {
+        self.vertical_divider_at(self.n.right_divider, x, y)
+    }
+
+    /// True over the sidebar's divider (a little generous, so it is easy to
+    /// grab). False while the sidebar is hidden.
+    fn sidebar_divider_at(&self, x: f32, y: f32) -> bool {
+        self.vertical_divider_at(self.n.sidebar_divider, x, y)
+    }
+
+    /// True over the vertical divider `node` when it is shown.
+    fn vertical_divider_at(&self, node: NodeId, x: f32, y: f32) -> bool {
+        if self.ui.is_hidden(node) {
             return false;
         }
-        let Some(r) = self.ui.rect(self.n.right_divider) else {
+        let Some(r) = self.ui.rect(node) else {
             return false;
         };
         let tol = SPLITTER_GRAB * self.scale;
         x >= r.x - tol && x <= r.right() + tol && y >= r.y && y <= r.bottom()
+    }
+
+    /// Makes the sidebar's nodes match the window model: the divider is
+    /// shown with the sidebar, and the sidebar takes the model's width.
+    fn sync_sidebar(&mut self, shown: bool) {
+        self.ui.set_hidden(self.n.sidebar_divider, !shown);
+        let width = self.session.window().sidebar_width;
+        if self.applied_sidebar_width != Some(width) {
+            self.applied_sidebar_width = Some(width);
+            if let Some(l) = self.ui.layout_mut(self.n.sidebar) {
+                l.width = Length::Fixed(width);
+            }
+        }
+    }
+
+    /// Drags the sidebar's right edge to the window point `x`: the width is
+    /// the distance to the window's left edge, clamped to the minimum and to
+    /// half the window width.
+    fn drag_sidebar(&mut self, x: f32) {
+        let Some(r) = self.ui.rect(self.n.sidebar) else {
+            return;
+        };
+        let window_w = self.size_px.0 as f32 / self.scale;
+        let max = (window_w * 0.5).max(SIDEBAR_MIN);
+        let width = ((x - r.x) / self.scale).clamp(SIDEBAR_MIN, max);
+        if (self.session.window().sidebar_width - width).abs() > f32::EPSILON {
+            self.session.window_mut().sidebar_width = width;
+            self.frame = None;
+            self.side_dirty = true;
+        }
     }
 
     /// Drags the right panel's left edge to the window point `x`: the width
@@ -5296,6 +5367,12 @@ impl Shell {
             "hover",
             !self.panel_drag && over && hot.is_none(),
         );
+        let over_sidebar = self.sidebar_divider_at(x, y);
+        self.ui.set_attr(
+            self.n.sidebar_divider,
+            "hover",
+            !self.sidebar_drag && over_sidebar,
+        );
         let over_right = self.right_divider_at(x, y);
         self.ui.set_attr(
             self.n.right_divider,
@@ -5304,6 +5381,10 @@ impl Shell {
         );
         if self.panel_drag {
             self.drag_panel_divider(y);
+            return;
+        }
+        if self.sidebar_drag {
+            self.drag_sidebar(x);
             return;
         }
         if self.right_drag {
@@ -5392,6 +5473,11 @@ impl Shell {
         if button == MouseButton::Left && self.panel_divider_at(x, y) {
             self.panel_drag = true;
             self.ui.set_attr(self.n.panel_divider, "pressed", true);
+            return;
+        }
+        if button == MouseButton::Left && self.sidebar_divider_at(x, y) {
+            self.sidebar_drag = true;
+            self.ui.set_attr(self.n.sidebar_divider, "pressed", true);
             return;
         }
         if button == MouseButton::Left && self.right_divider_at(x, y) {
@@ -5491,6 +5577,8 @@ impl Shell {
             self.splitter = None;
             self.panel_drag = false;
             self.ui.set_attr(self.n.panel_divider, "pressed", false);
+            self.sidebar_drag = false;
+            self.ui.set_attr(self.n.sidebar_divider, "pressed", false);
             self.right_drag = false;
             self.ui.set_attr(self.n.right_divider, "pressed", false);
             let hot = self.splitter_at(x, y);
@@ -6433,6 +6521,46 @@ mod tests {
             f.s.session.window().active_group == 0,
             "a drag does not click"
         );
+    }
+
+    #[test]
+    fn sidebar_splitter_drag_resizes_within_limits() {
+        let mut f = fx(FILES, true);
+        f.s.paint();
+        assert_eq!(f.s.session.window().sidebar_width, SIDEBAR_WIDTH);
+        assert!(!f.s.ui.is_hidden(f.s.n.sidebar_divider));
+        let div = f.s.ui.rect(f.s.n.sidebar_divider).unwrap();
+        let y = div.y + div.h / 2.0;
+        assert!((div.x - SIDEBAR_WIDTH).abs() < 1.0, "{div:?}");
+        assert_eq!(f.s.splitter_cursor(div.x, y), Some(true));
+        assert_eq!(f.s.splitter_cursor(div.x + 100.0, y), None);
+        // A drag to 400 px sets the width to the pointer's distance from the
+        // sidebar's left edge, and the editor column moves right with it.
+        f.s.pointer_down(div.x, y, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_moved(400.0, y);
+        f.s.pointer_up(400.0, y, MouseButton::Left, Modifiers::NONE);
+        f.s.paint();
+        assert_eq!(f.s.session.window().sidebar_width, 400.0);
+        assert_eq!(f.s.ui.rect(f.s.n.sidebar).unwrap().w, 400.0);
+        let div = f.s.ui.rect(f.s.n.sidebar_divider).unwrap();
+        assert!((div.x - 400.0).abs() < 1.0, "{div:?}");
+        assert!(f.s.editor_rect().unwrap().x >= 400.0 - 1.0);
+        // Clamped to half the window ...
+        f.s.pointer_down(div.x, y, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_moved(990.0, y);
+        f.s.pointer_up(990.0, y, MouseButton::Left, Modifiers::NONE);
+        assert_eq!(f.s.session.window().sidebar_width, 500.0);
+        // ... and to the minimum.
+        let div = f.s.ui.rect(f.s.n.sidebar_divider).unwrap();
+        f.s.pointer_down(div.x, y, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_moved(0.0, y);
+        f.s.pointer_up(0.0, y, MouseButton::Left, Modifiers::NONE);
+        assert_eq!(f.s.session.window().sidebar_width, SIDEBAR_MIN);
+        // Hidden with the sidebar: no divider to grab.
+        f.run("toggle_side_bar", Value::Null);
+        f.s.paint();
+        assert!(f.s.ui.is_hidden(f.s.n.sidebar_divider));
+        assert_eq!(f.s.splitter_cursor(SIDEBAR_MIN, y), None);
     }
 
     #[test]
