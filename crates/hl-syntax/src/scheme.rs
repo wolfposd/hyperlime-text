@@ -389,8 +389,11 @@ impl ColorScheme {
             };
             out.insert(key, v.clone());
         }
+        // Only colours with a hue take part: greys (the foreground, comments)
+        // have none, and counting them as 0deg made black the "redish" one.
         let fgs: Vec<Rgba> = std::iter::once(self.view.foreground)
             .chain(self.rule_foregrounds.iter().copied())
+            .filter(|c| chroma_of(*c) >= MIN_CHROMA)
             .collect();
         const ISH: [(&str, f32, &str); 9] = [
             ("--accent", 210.0, "#0a66d0"),
@@ -407,6 +410,7 @@ impl ColorScheme {
             if out.contains_key(name) {
                 continue;
             }
+            // The closest hue, if it is close enough to pass for the name.
             let pick = fgs
                 .iter()
                 .min_by(|a, b| {
@@ -414,7 +418,8 @@ impl ColorScheme {
                         .partial_cmp(&hue_dist(hue_of(**b), target))
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
-                .copied();
+                .copied()
+                .filter(|c| hue_dist(hue_of(*c), target) <= MAX_HUE_DIST);
             out.insert(
                 name.to_string(),
                 pick.map_or_else(|| default.to_string(), hex),
@@ -422,6 +427,19 @@ impl ColorScheme {
         }
         out
     }
+}
+
+/// Colours with less chroma (max - min channel, 0..1) count as grey when
+/// picking the `--*ish` minihtml colours.
+const MIN_CHROMA: f32 = 0.12;
+/// How far (in hue degrees) a scheme colour may be from an `--*ish` name's
+/// hue to stand for it; otherwise the name's default is used.
+const MAX_HUE_DIST: f32 = 45.0;
+
+/// The chroma of `c`: its largest channel minus its smallest, 0..1.
+fn chroma_of(c: Rgba) -> f32 {
+    let [r, g, b] = [c.r, c.g, c.b].map(|v| v as f32 / 255.0);
+    r.max(g).max(b) - r.min(g).min(b)
 }
 
 /// The HSL hue of `c`, in degrees `[0, 360)`.
@@ -579,6 +597,28 @@ mod tests {
         ] {
             assert!(v.contains_key(name), "{name}");
         }
+    }
+
+    #[test]
+    fn minihtml_ish_colours_ignore_greys_and_far_hues() {
+        // A black foreground and grey comments have no hue: --redish must not
+        // become black. With no colour near red, the default is used.
+        let cs = ColorScheme::from_sublime_color_scheme(
+            r##"{
+            "globals": { "background": "#ffffff", "foreground": "#000000" },
+            "rules": [
+                { "scope": "comment", "foreground": "#808080" },
+                { "scope": "keyword", "foreground": "#0000ff" },
+                { "scope": "string", "foreground": "#008000" }
+            ]
+        }"##,
+        )
+        .unwrap();
+        let v = cs.minihtml_vars();
+        assert_eq!(v["--redish"], "#c03030");
+        assert_eq!(v["--orangish"], "#c07020");
+        assert_eq!(v["--bluish"], "#0000ff");
+        assert_eq!(v["--greenish"], "#008000");
     }
 
     #[test]

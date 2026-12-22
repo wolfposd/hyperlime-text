@@ -79,6 +79,28 @@ class TempDirTestCase(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class HelperTests(unittest.TestCase):
+    def test_tool_call_content_text_and_diffs(self):
+        # Shapes as the Claude Code adapter sends them.
+        update = {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed",
+                  "content": [
+                      {"type": "content", "content": {"type": "text",
+                                                      "text": "```console\ntotal 8\n```"}},
+                      {"type": "diff", "path": "/p/a.py", "oldText": "a\n", "newText": "b\n"},
+                      {"type": "diff", "path": "/p/new.py", "oldText": None, "newText": "x"},
+                      {"type": "terminal", "terminalId": "term-1"},
+                      {"type": "content", "content": {"type": "image", "data": "..."}}]}
+        [event] = acp.events_for_update(update)
+        self.assertEqual(event.fields["content"], [
+            {"type": "text", "text": "```console\ntotal 8\n```"},
+            {"type": "diff", "path": "/p/a.py", "old": "a\n", "new": "b\n"},
+            {"type": "diff", "path": "/p/new.py", "old": None, "new": "x"}])
+        started = acp.events_for_update({"sessionUpdate": "tool_call", "toolCallId": "t2",
+                                         "title": "Edit", "kind": "edit", "content": []})
+        self.assertEqual(started[0].content, [])
+        no_content = acp.events_for_update({"sessionUpdate": "tool_call_update",
+                                            "toolCallId": "t2", "title": "Edit a.py"})
+        self.assertNotIn("content", no_content[0].fields)
+
     def test_extended_path_adds_tool_dirs_once_and_keeps_order(self):
         with mock.patch.dict(os.environ, {"HOME": "/Users/tester"}):
             path = acp.extended_path("/usr/bin:/bin:/opt/homebrew/bin")

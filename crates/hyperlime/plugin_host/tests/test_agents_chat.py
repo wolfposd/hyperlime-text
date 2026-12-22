@@ -454,6 +454,73 @@ class ChatControllerTests(HostTestCase):
 
 
 class ToolRenderingTests(unittest.TestCase):
+    def tool(self, **data):
+        base_data = {"id": "t1", "panel": "agents.chat.1", "title": "Tool", "kind": "execute",
+                     "status": "completed", "locations": []}
+        base_data.update(data)
+        return chat.Entry("tool", data=base_data).html()
+
+    def test_unfence_strips_one_fence_around_everything(self):
+        self.assertEqual(chat.unfence("```console\na\nb\n```"), "a\nb")
+        self.assertEqual(chat.unfence("```\nx\n```\n"), "x")
+        self.assertEqual(chat.unfence("text ```a```"), "text ```a```")
+        self.assertEqual(chat.unfence("```\na\n```\nmore\n```\nb\n```"),
+                         "a\n```\nmore\n```\nb")
+
+    def test_diff_lines(self):
+        old = "".join("l%d\n" % i for i in range(1, 11))
+        new = old.replace("l5\n", "L5\n")
+        rows = chat.diff_lines(old, new)
+        self.assertEqual(rows, [("hunk", "3"), ("ctx", "l3"), ("ctx", "l4"), ("del", "l5"),
+                                ("add", "L5"), ("ctx", "l6"), ("ctx", "l7")])
+        self.assertEqual(chat.diff_lines(None, "a\nb"), [("add", "a"), ("add", "b")])
+        self.assertEqual(chat.diff_lines("same", "same"), [])
+
+    def test_command_output_is_shown_unfenced_and_escaped(self):
+        html = self.tool(content=[{"type": "text", "text": "```console\n<b>ok</b>\n\nend\n```"}])
+        self.assertIn('<div class="out"><div class="o-line">&lt;b&gt;ok&lt;/b&gt;</div>'
+                      '<div class="o-line">&nbsp;</div><div class="o-line">end</div></div>', html)
+        self.assertNotIn("```", html)
+        self.assertNotIn("Show all", html)
+
+    def test_long_output_shows_its_tail_and_a_show_all_link(self):
+        text = "\n".join("line %d" % i for i in range(1, 31))
+        html = self.tool(content=[{"type": "text", "text": text}])
+        self.assertNotIn(">line 18<", html)
+        self.assertIn(">line 19<", html)
+        self.assertIn(">line 30<", html)
+        self.assertIn("Show all (18 more lines)", html)
+        self.assertIn(markdown.esc(chat._command_href(chat.TOGGLE_COMMAND, {
+            "panel": "agents.chat.1", "tool": "t1"})), html)
+        full = self.tool(content=[{"type": "text", "text": text}], expanded=True)
+        self.assertIn(">line 1<", full)
+        self.assertIn("Show less", full)
+
+    def test_a_read_hides_the_file_unless_it_failed(self):
+        content = [{"type": "text", "text": "```\n1\tsecret contents\n```"}]
+        self.assertNotIn("secret", self.tool(kind="read", content=content))
+        failed = self.tool(kind="read", status="failed",
+                           content=[{"type": "text", "text": "```\nFile does not exist.\n```"}])
+        self.assertIn('<div class="o-err">File does not exist.</div>', failed)
+
+    def test_an_edit_shows_a_coloured_diff(self):
+        html = self.tool(kind="edit", content=[{"type": "diff", "path": "/p/g.py",
+                                                "old": 'x = "hi"\n', "new": 'x = "hello"\n'}])
+        self.assertIn('<div class="d-hunk">\u22ef line 1</div>', html)
+        self.assertIn('<div class="d-del">- x = &quot;hi&quot;</div>', html)
+        self.assertIn('<div class="d-add">+ x = &quot;hello&quot;</div>', html)
+        new_file = self.tool(kind="edit", content=[{"type": "diff", "path": "/p/n.py",
+                                                    "old": None, "new": "a\nb"}])
+        self.assertIn('<div class="d-add">+ a</div><div class="d-add">+ b</div>', new_file)
+
+    def test_a_long_diff_is_cut_with_a_link(self):
+        new = "\n".join("row %d" % i for i in range(100))
+        html = self.tool(kind="edit", content=[{"type": "diff", "path": "/p/n.py",
+                                                "old": None, "new": new}])
+        self.assertIn("+ row 39<", html)
+        self.assertNotIn("+ row 40<", html)
+        self.assertIn("Show all (60 more lines)", html)
+
     """Pure rendering of the non-text entries (no editor)."""
 
     def test_display_path_is_relative_inside_the_folder_only(self):
@@ -572,6 +639,24 @@ class ToolChatTests(HostTestCase):
         self.assertIn(markdown.esc(chat.open_href(self.tmp + "/src/main.rs", 3)), html)
         self.assertIn("src/main.rs:3", html)
         self.assertNotIn("thinking", html)
+
+    def test_tool_output_arrives_by_update_and_show_all_toggles(self):
+        text = "\n".join("out %d" % i for i in range(40))
+
+        def script(text_in, turn, session):
+            turn.emit(ToolCall("t1", "make", kind="execute", status="pending"))
+            turn.emit(ToolCallUpdate("t1", {"status": "completed",
+                                            "content": [{"type": "text", "text": text}]}))
+            turn.finish(Done("end_turn", {}))
+        self.backend.script = script
+        c = self.open()
+        self.submit(c, "go")
+        self.assertTrue(wait_until(lambda: "out 39" in self.html(c)))
+        self.assertNotIn(">out 0<", self.html(c))
+        commands.AgentsToggleToolCommand(self.win).run(panel=c.id, tool="t1")
+        self.assertIn(">out 0<", self.html(c))
+        commands.AgentsToggleToolCommand(self.win).run(panel=c.id, tool="t1")
+        self.assertNotIn(">out 0<", self.html(c))
 
     def test_a_running_tool_call_shows_running_until_it_completes(self):
         gate = threading.Event()

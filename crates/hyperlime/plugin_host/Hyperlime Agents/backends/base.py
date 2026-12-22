@@ -93,22 +93,27 @@ class ToolCall(Event):
     """A tool call started (ACP). ``kind`` is one of ``read``, ``edit``,
     ``delete``, ``move``, ``search``, ``execute``, ``think``, ``fetch`` or
     ``other``; ``status`` one of ``pending``, ``in_progress``, ``completed``,
-    ``failed``. ``locations`` is a list of ``{"path", "line"}`` dicts."""
+    ``failed``. ``locations`` is a list of ``{"path", "line"}`` dicts.
+    ``content`` is what the tool produced: ``{"type": "text", "text"}`` and
+    ``{"type": "diff", "path", "old", "new"}`` items (``old`` is None for a
+    new file)."""
 
     event_name = "tool_call"
 
     def __init__(self, id, title, kind="other", status="pending", locations=(),
-                 raw_input=None):
+                 raw_input=None, content=()):
         self.id = id
         self.title = title
         self.kind = kind
         self.status = status
         self.locations = list(locations)
         self.raw_input = raw_input
+        self.content = list(content)
 
 
 class ToolCallUpdate(Event):
-    """A change to the tool call ``id``; ``fields`` has only the changed keys."""
+    """A change to the tool call ``id``; ``fields`` has only the changed keys
+    (``content``, when present, replaces the earlier content)."""
 
     event_name = "tool_call_update"
 

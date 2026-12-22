@@ -421,7 +421,8 @@ def events_for_update(update):
                          kind=_choice(update.get("kind"), TOOL_KINDS, "other"),
                          status=_choice(update.get("status"), TOOL_STATUSES, "pending"),
                          locations=locations_of(update.get("locations")),
-                         raw_input=update.get("rawInput"))]
+                         raw_input=update.get("rawInput"),
+                         content=content_of(update.get("content")))]
     if kind == "tool_call_update":
         fields = {}
         if isinstance(update.get("title"), str):
@@ -434,6 +435,8 @@ def events_for_update(update):
             fields["locations"] = locations_of(update.get("locations"))
         if "rawInput" in update:
             fields["raw_input"] = update["rawInput"]
+        if isinstance(update.get("content"), list):
+            fields["content"] = content_of(update["content"])
         return [ToolCallUpdate(_text(update.get("toolCallId")), fields)]
     if kind == "plan":
         return [Plan(plan_entries(update.get("entries")))]
@@ -451,6 +454,26 @@ def locations_of(raw):
         if not isinstance(line, int) or isinstance(line, bool) or line < 1:
             line = None
         out.append({"path": item["path"], "line": line})
+    return out
+
+
+def content_of(raw):
+    """ACP tool call content as ``{"type": "text", "text"}`` and ``{"type":
+    "diff", "path", "old", "new"}`` items; other kinds (images, terminals)
+    are dropped."""
+    out = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "content":
+            text = _chunk_text(item.get("content"))
+            if text:
+                out.append({"type": "text", "text": text})
+        elif item.get("type") == "diff" and isinstance(item.get("newText"), str):
+            old = item.get("oldText")
+            out.append({"type": "diff", "path": _text(item.get("path")),
+                        "old": old if isinstance(old, str) else None,
+                        "new": item["newText"]})
     return out
 
 

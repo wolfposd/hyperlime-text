@@ -11,6 +11,7 @@ assistant text, tool calls, a plan, permission requests. Text after one of
 the others starts a new assistant entry.
 """
 
+import difflib
 import json
 import os
 import re
@@ -127,6 +128,14 @@ blockquote { border-left: 3px solid var(--line); padding: 0 0 0 10px; color: var
 .btn-primary { background-color: var(--accent); border-color: var(--accent);
                color: var(--background); }
 .stop { margin: 10px 0 0 0; }
+.out { font-family: monospace; font-size: 0.9em; color: var(--foreground);
+       background-color: var(--soft); border-radius: 4px; padding: 4px 0; margin: 4px 0 0 0; }
+.out div { white-space: pre-wrap; padding: 0 8px; }
+.o-err { color: var(--redish); }
+.d-add { background-color: color(var(--greenish) alpha(0.16)); }
+.d-del { background-color: color(var(--redish) alpha(0.16)); }
+.d-hunk { color: var(--muted); }
+.more { font-size: 0.9em; margin: 2px 0 0 0; }
 .header { font-size: 0.8em; color: var(--muted); margin: 8px 0 0 0; }
 </style>"""
 
@@ -161,6 +170,98 @@ def _render_entry(entry):
     return '<div class="info">%s</div>' % text
 
 
+TOOL_TEXT_LINES = 12     # output lines shown before "Show all"
+TOOL_DIFF_LINES = 40     # diff lines shown before "Show all"
+TOOL_MAX_LINES = 2000    # never more than this, even when shown in full
+TOGGLE_COMMAND = "agents_toggle_tool"
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})[^\n]*\n(.*?)\n?\1\s*$", re.S)
+
+
+def unfence(text):
+    """``text`` without one fence around all of it (agents send command
+    output as a fenced block)."""
+    m = _FENCE_RE.match(text)
+    return m.group(2) if m else text
+
+
+def diff_lines(old, new):
+    """``(kind, text)`` rows of a compact diff from ``old`` (None: a new file)
+    to ``new``; kind is "add", "del", "ctx" or "hunk" (text: the new line
+    number)."""
+    if old is None:
+        return [("add", line) for line in new.splitlines()]
+    rows = []
+    for line in difflib.unified_diff(old.splitlines(), new.splitlines(), n=2, lineterm=""):
+        if line.startswith(("---", "+++")):
+            continue
+        if line.startswith("@@"):
+            m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)", line)
+            rows.append(("hunk", m.group(1) if m else ""))
+        elif line.startswith("+"):
+            rows.append(("add", line[1:]))
+        elif line.startswith("-"):
+            rows.append(("del", line[1:]))
+        else:
+            rows.append(("ctx", line[1:]))
+    return rows
+
+
+def _rows_html(rows, limit, tail, toggle):
+    """``rows`` of ``(css class, text)`` in an output box, cut to ``limit``
+    rows (the last ones when ``tail``) with a "Show all" link (``toggle``)."""
+    hidden = 0
+    if limit is not None and len(rows) > limit:
+        hidden = len(rows) - limit
+        rows = rows[-limit:] if tail else rows[:limit]
+    elif len(rows) > TOOL_MAX_LINES:
+        rows = rows[:TOOL_MAX_LINES]
+    body = "".join('<div class="%s">%s</div>' % (cls, markdown.esc(text) or "&nbsp;")
+                   for cls, text in rows)
+    more = ""
+    if hidden and toggle:
+        more = '<div class="more"><a href="%s">Show all (%d more line%s)</a></div>' % (
+            markdown.esc(toggle), hidden, "" if hidden == 1 else "s")
+    elif toggle:
+        more = '<div class="more"><a href="%s">Show less</a></div>' % markdown.esc(toggle)
+    return '<div class="out">%s</div>%s' % (body, more)
+
+
+def _render_tool_content(data):
+    """The output and diffs of a tool call. A read's text (the file itself)
+    is left out unless the read failed."""
+    kind, failed = data.get("kind"), data.get("status") == "failed"
+    expanded = data.get("expanded", False)
+    toggle = None
+    if data.get("panel") and data.get("id"):
+        toggle = _command_href(TOGGLE_COMMAND, {"panel": data["panel"], "tool": data["id"]})
+    parts = []
+    for item in data.get("content") or []:
+        if item.get("type") == "diff":
+            rows = []
+            for row_kind, text in diff_lines(item.get("old"), item.get("new") or ""):
+                if row_kind == "hunk":
+                    rows.append(("d-hunk", "\u22ef line %s" % text))
+                else:
+                    mark = {"add": "+", "del": "-", "ctx": " "}[row_kind]
+                    rows.append(("d-" + row_kind, mark + " " + text))
+            if not rows:
+                continue
+            limit = None if expanded else TOOL_DIFF_LINES
+            parts.append(_rows_html(rows, limit, False,
+                                    toggle if len(rows) > TOOL_DIFF_LINES else None))
+        elif item.get("type") == "text":
+            if kind in ("read", "think") and not failed:
+                continue
+            text = unfence(item.get("text") or "").rstrip("\n")
+            if not text.strip():
+                continue
+            rows = [("o-err" if failed else "o-line", line) for line in text.split("\n")]
+            limit = None if expanded else TOOL_TEXT_LINES
+            parts.append(_rows_html(rows, limit, True,
+                                    toggle if len(rows) > TOOL_TEXT_LINES else None))
+    return "".join(parts)
+
+
 def _render_tool(data):
     title = data.get("title") or "Tool call"
     icon = TOOL_ICONS.get(data.get("kind"), TOOL_ICON_DEFAULT)
@@ -170,8 +271,10 @@ def _render_tool(data):
         if label not in title:
             parts.append(' <a href="%s">%s</a>' % (markdown.esc(href), markdown.esc(label)))
     status = TOOL_STATUS_WORDS.get(data.get("status"), "pending")
-    parts.append(' &nbsp;<span class="st-%s">%s</span></div>'
+    parts.append(' &nbsp;<span class="st-%s">%s</span>'
                  % (status, markdown.esc(status)))
+    parts.append(_render_tool_content(data))
+    parts.append("</div>")
     return "".join(parts)
 
 
@@ -583,7 +686,8 @@ class ChatController(object):
     def _tool_started(self, event):
         entry = Entry("tool", data={
             "id": event.id, "title": _shorten(event.title), "kind": event.kind,
-            "status": event.status,
+            "status": event.status, "panel": self.id,
+            "content": list(getattr(event, "content", []) or []),
             "locations": location_links(event.locations, self._cwd)})
         self._tools[event.id] = entry
         self._add_block(entry)
@@ -602,7 +706,18 @@ class ChatController(object):
             entry.data["status"] = fields["status"]
         if "locations" in fields:
             entry.data["locations"] = location_links(fields["locations"], self._cwd)
+        if "content" in fields:
+            entry.data["content"] = list(fields["content"])
         entry.done = entry.data.get("status") in ("completed", "failed")
+        entry.changed()
+        self.render()
+
+    def toggle_tool(self, tool_id):
+        """Shows all of a tool call's output and diffs, or the short form again."""
+        entry = self._tools.get(str(tool_id))
+        if entry is None:
+            return
+        entry.data["expanded"] = not entry.data.get("expanded", False)
         entry.changed()
         self.render()
 

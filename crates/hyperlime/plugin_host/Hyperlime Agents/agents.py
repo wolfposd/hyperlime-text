@@ -13,6 +13,8 @@ Commands (palette entries are in ``Default.sublime-commands``):
 * ``agents_permission {"panel", "request", "option"}``: answer a permission
   request (the links in the transcript).
 * ``agents_open_location {"file", "line"}``: open a file from a tool call link.
+* ``agents_toggle_tool {"panel", "tool"}``: show all of a tool call's output
+  and diffs, or the short form again (the "Show all" link).
 * ``agents_replace_buffer {"text"}``: text command used for agent file writes.
 * ``agents_set_api_key``: store the Anthropic API key in the macOS keychain.
 
@@ -161,6 +163,15 @@ class AgentsPermissionCommand(sublime_plugin.WindowCommand):
             sublime.status_message("Hyperlime Agents: no chat for that request")
             return
         controller.answer_permission(request, option)
+
+
+class AgentsToggleToolCommand(sublime_plugin.WindowCommand):
+    """Shows all of a tool call's output, or the short form (transcript link)."""
+
+    def run(self, panel=None, tool=None):
+        controller = chat.resolve(self.window, panel)
+        if controller is not None:
+            controller.toggle_tool(tool)
 
 
 class AgentsOpenLocationCommand(sublime_plugin.WindowCommand):

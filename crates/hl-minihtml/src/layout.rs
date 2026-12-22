@@ -647,7 +647,11 @@ fn flush_line<'a>(
                 href,
             } => {
                 let iy = *line_y + (*line_h - h) / 2.0;
-                if let Some(bg) = style.background {
+                // A block's own text sits on the block's background already;
+                // only inline elements (`code`, `span`, ...) paint one per word.
+                if let Some(bg) = style.background
+                    && !std::ptr::eq(style, fallback)
+                {
                     out.push(DrawCmd::Rect {
                         rect: Rect::new(x, *line_y, w, *line_h),
                         color: bg,
@@ -1015,6 +1019,22 @@ mod tests {
         assert!((xs[1] - xs[0] - (2.0 * 8.4 + 8.0)).abs() < 1.5, "{xs:?}");
         assert_eq!(l.links.len(), 2);
         assert!(l.links[0].0.w < 40.0, "{:?}", l.links);
+    }
+
+    #[test]
+    fn a_blocks_text_does_not_repaint_the_blocks_background() {
+        let l = render_str(
+            "<div style=\"background-color:#00ff00\">a b <span style=\"background-color:#0000ff\">c</span></div>",
+            320.0,
+        );
+        let fills = |r: u8, g: u8, b: u8| {
+            l.cmds
+                .iter()
+                .filter(|c| matches!(c, DrawCmd::Rect { color, .. } if *color == Rgba::new(r, g, b, 255)))
+                .count()
+        };
+        assert_eq!(fills(0, 255, 0), 1, "{:?}", l.cmds);
+        assert_eq!(fills(0, 0, 255), 1, "{:?}", l.cmds);
     }
 
     #[test]
