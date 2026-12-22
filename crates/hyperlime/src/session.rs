@@ -3330,6 +3330,25 @@ mod tests {
         assert!(f.s.doc.plugin_regions_mapped("mark").is_empty());
     }
 
+    /// Tests run in parallel: a kill in another one must not be yanked here.
+    #[test]
+    fn a_test_does_not_see_what_other_threads_kill() {
+        let kill = |text: &str| {
+            let mut f = fx();
+            f.s.run_command("insert", &json!({"characters": text}));
+            put_carets(&mut f, &[0]);
+            f.s.run_command("add_to_kill_ring", &json!({"forward": true}));
+        };
+        marks::reset_kill_ring();
+        kill("mine");
+        std::thread::scope(|s| {
+            s.spawn(|| kill("other"));
+        });
+        let mut f = fx();
+        f.s.run_command("yank", &Value::Null);
+        assert_eq!(f.text(), "mine");
+    }
+
     #[test]
     fn kill_ring_extends_and_yanks() {
         marks::reset_kill_ring();

@@ -16,8 +16,6 @@
 //!   `select_all_bookmarks`, `clear_bookmarks {name?}` (`name: "mark"`
 //!   clears the mark).
 
-use std::sync::Mutex;
-
 use hl_selection::Selection;
 use hl_text::Region;
 use serde_json::{Value, json};
@@ -33,7 +31,7 @@ pub const BOOKMARKS_KEY: &str = "bookmarks";
 const KILL_RING_SIZE: usize = 16;
 
 /// The process-wide kill ring.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct KillRing {
     /// Newest last; one text per selection region of the kill.
     entries: Vec<Vec<String>>,
@@ -42,13 +40,31 @@ struct KillRing {
     last: Option<(u64, Vec<usize>)>,
 }
 
-static KILL_RING: Mutex<KillRing> = Mutex::new(KillRing {
-    entries: Vec::new(),
-    last: None,
-});
+impl KillRing {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            last: None,
+        }
+    }
+}
 
-fn kill_ring() -> std::sync::MutexGuard<'static, KillRing> {
-    KILL_RING.lock().unwrap_or_else(|e| e.into_inner())
+/// Runs `f` on the kill ring.
+#[cfg(not(test))]
+fn with_kill_ring<R>(f: impl FnOnce(&mut KillRing) -> R) -> R {
+    static RING: std::sync::Mutex<KillRing> = std::sync::Mutex::new(KillRing::new());
+    f(&mut RING.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// In tests every thread has its own kill ring: tests run in parallel, and
+/// another one's kill would end up in the middle of this one's.
+#[cfg(test)]
+fn with_kill_ring<R>(f: impl FnOnce(&mut KillRing) -> R) -> R {
+    use std::cell::RefCell;
+    thread_local! {
+        static RING: RefCell<KillRing> = const { RefCell::new(KillRing::new()) };
+    }
+    RING.with(|ring| f(&mut ring.borrow_mut()))
 }
 
 impl Session {
@@ -200,38 +216,38 @@ impl Session {
             })
             .collect();
         let before: Vec<usize> = sel.iter().map(|r| r.b).collect();
-        let mut ring = kill_ring();
-        let extend = ring
-            .last
-            .as_ref()
-            .is_some_and(|(k, c)| *k == doc_key && *c == before)
-            && ring.entries.last().is_some_and(|e| e.len() == texts.len());
-        if extend {
-            let top = ring.entries.last_mut().expect("checked above");
-            for (old, new) in top.iter_mut().zip(texts) {
-                if forward {
-                    old.push_str(&new);
-                } else {
-                    *old = new + old;
+        with_kill_ring(|ring| {
+            let extend = ring
+                .last
+                .as_ref()
+                .is_some_and(|(k, c)| *k == doc_key && *c == before)
+                && ring.entries.last().is_some_and(|e| e.len() == texts.len());
+            if extend {
+                let top = ring.entries.last_mut().expect("checked above");
+                for (old, new) in top.iter_mut().zip(texts) {
+                    if forward {
+                        old.push_str(&new);
+                    } else {
+                        *old = new + old;
+                    }
+                }
+            } else {
+                ring.entries.push(texts);
+                if ring.entries.len() > KILL_RING_SIZE {
+                    ring.entries.remove(0);
                 }
             }
-        } else {
-            ring.entries.push(texts);
-            if ring.entries.len() > KILL_RING_SIZE {
-                ring.entries.remove(0);
-            }
-        }
-        ring.last = Some((doc_key, after));
+            ring.last = Some((doc_key, after));
+        });
     }
 
     /// `yank`: inserts the newest kill, one text per caret when the counts
     /// match, else all of it at every caret.
     fn yank(&mut self) {
-        let entry = {
-            let mut ring = kill_ring();
+        let entry = with_kill_ring(|ring| {
             ring.last = None;
             ring.entries.last().cloned()
-        };
+        });
         let Some(entry) = entry else { return };
         let n = self.carets().len();
         if entry.len() == n && n > 1 {
@@ -298,5 +314,5 @@ impl Session {
 
 #[cfg(test)]
 pub(super) fn reset_kill_ring() {
-    *kill_ring() = KillRing::default();
+    with_kill_ring(|ring| *ring = KillRing::new());
 }
