@@ -5,8 +5,8 @@ Commands (palette entries are in ``Default.sublime-commands``):
 * ``agents_new_chat {"backend": name, "cwd": folder}``: a new chat tab
   (default: the ``backend`` setting). A coding agent (ACP) works in a folder:
   the window's only folder, else a picker of its folders, else a menu asking
-  where to start (the current file's folder, home, a folder dialog, a typed
-  path). ``cwd`` skips the question.
+  where to start (the current file's folder, home, a folder browser in a
+  quick panel, a folder dialog, a typed path). ``cwd`` skips the question.
 * ``agents_new_chat_with``: pick the backend from a menu first.
 * ``agents_stop {"panel": id}``: stop the answer in flight (also the Stop link).
 * ``agents_clear_chat {"panel": id}``: empty the transcript and forget the history.
@@ -88,7 +88,7 @@ def choose_working_dir(window, title, on_done):
 
     One project folder: that folder. Several: a quick panel of them. None:
     a quick panel offering the active file's folder, the home folder, a
-    folder dialog and a typed path."""
+    folder browser, a folder dialog and a typed path."""
     folders = [f for f in window.folders() if os.path.isdir(f)]
     if len(folders) == 1:
         on_done(folders[0])
@@ -119,6 +119,9 @@ def _ask_where(window, title, on_done):
                         lambda: on_done(file_dir)))
     options.append(([u"Home folder", "~"], lambda: on_done(home)))
 
+    options.append(([u"Browse folders\u2026", "Type to filter, Enter to open a folder"],
+                    lambda: browse_folders(window, start, on_done)))
+
     def dialog():
         sublime.select_folder_dialog(lambda folder: folder and on_done(folder),
                                      directory=start)
@@ -133,14 +136,73 @@ def _ask_where(window, title, on_done):
                             placeholder="No folder is open: where should %s start?" % title)
 
 
+def subfolders(folder):
+    """The names of the folders in ``folder``, hidden ones last. Raises
+    ``OSError`` when it cannot be read."""
+    names = []
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            try:
+                if entry.is_dir():
+                    names.append(entry.name)
+            except OSError:
+                pass  # e.g. a link that cannot be followed
+    return sorted(names, key=lambda n: (n.startswith("."), n.lower(), n))
+
+
+def browse_folders(window, folder, on_done, select=""):
+    """Walks the folders in a quick panel, starting in ``folder``: the first
+    row takes the shown folder, the others open the parent or a subfolder.
+    Typing filters the names. ``select`` starts on that subfolder, or the
+    first one whose name begins with it."""
+    folder = os.path.abspath(folder)
+    try:
+        names = subfolders(folder)
+    except OSError as exc:
+        names = []
+        sublime.status_message("Hyperlime Agents: cannot list %s: %s"
+                               % (folder, exc.strerror or exc))
+    parent = os.path.dirname(folder)
+    # (caption, the folder it opens, the subfolder to select there)
+    rows = [("Start in %s" % chat.home_path(folder), None, "")]
+    if parent != folder:
+        rows.append(("..", parent, os.path.basename(folder)))
+    first = len(rows)
+    rows.extend((name + os.sep, os.path.join(folder, name), "") for name in names)
+
+    selected = 0
+    if select:
+        want = select.lower()
+        matches = [i for i, name in enumerate(names) if name.lower().startswith(want)]
+        if select in names:
+            selected = first + names.index(select)
+        elif matches:
+            selected = first + matches[0]
+
+    def picked(index):
+        if index < 0:
+            return
+        _, target, back = rows[index]
+        if target is None:
+            on_done(folder)
+        else:
+            browse_folders(window, target, on_done, back)
+    window.show_quick_panel([row[0] for row in rows], picked, selected_index=selected,
+                            placeholder="Folder in %s" % chat.home_path(folder))
+
+
 def _ask_path(window, initial, on_done):
     def done(text):
         folder = os.path.abspath(os.path.expanduser((text or "").strip()))
         if os.path.isdir(folder):
             on_done(folder)
-        else:
-            sublime.status_message("Hyperlime Agents: no such folder: %s" % folder)
-            _ask_path(window, text, on_done)
+            return
+        # Not there, or typed in part: go on from the last folder that exists.
+        sublime.status_message("Hyperlime Agents: no such folder: %s" % folder)
+        rest = ""
+        while not os.path.isdir(folder) and os.path.dirname(folder) != folder:
+            folder, rest = os.path.split(folder)
+        browse_folders(window, folder, on_done, rest)
     window.show_input_panel("Agent folder:", chat.home_path(initial) if initial else "",
                             done, None, None)
 

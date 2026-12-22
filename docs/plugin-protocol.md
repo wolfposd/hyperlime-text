@@ -606,7 +606,7 @@ Requests (Hyperlime only):
 | `side_panel.show` | `window_id`, `panel_id`, `focus`? (bool) | `null`. Shows the right panel and activates the tab. |
 | `side_panel.close` | `window_id`, `panel_id` | `null`. Removes a plugin tab (the built-in one is an error). Fires no `close_token`. |
 | `side_panel.set_tree` | `window_id`, `panel_id`, `items` | `null`. `tree` panels only. Replaces all rows. |
-| `side_panel.set_html` | `window_id`, `panel_id`, `html` (minihtml) | `null`. `html` and `chat` panels (for `chat`, the transcript). |
+| `side_panel.set_html` | `window_id`, `panel_id`, `html` (minihtml) | `null`. `html` and `chat` panels (for `chat`, the transcript, which stays pinned to the bottom if it was at the bottom). |
 | `side_panel.append_html` | `window_id`, `panel_id`, `html` | `null`. Appends to the page. The view stays pinned to the bottom if it was at the bottom. |
 | `side_panel.input_view` | `window_id`, `panel_id` | `view_id` of the chat input. It is a real document with Markdown syntax that is not listed in `window.views()`, so plugins read and write it with the normal `view.*` API. `chat` panels only. |
 | `view.set_outline` | `view_id`, `items` (or `null` to drop them) | `null`. While set, the Outline tab shows these items for the view instead of the syntax outline. An empty list shows an empty outline. Cleared when the view closes. |

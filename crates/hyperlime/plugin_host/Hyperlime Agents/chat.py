@@ -29,6 +29,7 @@ from .backends.base import (READY, STARTING, Done, Error, Plan, PermissionReques
 from .settings import desired_options, remember_option
 
 RENDER_INTERVAL_MS = 100
+WORKING_INTERVAL_MS = 1000      # how often the "Working for ..." line counts on
 CONTEXT_CAP_BYTES = 200 * 1024
 PANEL_PREFIX = "agents.chat."
 PANEL_TITLE = "Claude"          # for a backend without a title
@@ -134,6 +135,7 @@ blockquote { border-left: 3px solid var(--line); padding: 0 0 0 10px; color: var
 .btn-primary { background-color: var(--accent); border-color: var(--accent);
                color: var(--background); }
 .stop { margin: 10px 0 0 0; }
+.working { font-size: 0.85em; color: var(--muted); }
 .out { font-family: monospace; font-size: 0.9em; color: var(--foreground);
        background-color: var(--soft); border-radius: 4px; padding: 4px 0; margin: 4px 0 0 0; }
 .out div { white-space: pre-wrap; padding: 0 8px; }
@@ -345,9 +347,20 @@ def option_bar(panel_id, options, pending=(), starting=None, status=None):
     return '<div class="bar">%s</div>' % "".join(buttons)
 
 
-def build_page(entries, stop_href=None, header=None, bar=None):
+def duration(seconds):
+    """``seconds`` as "8s", "1m 10s" or "1h 2m"."""
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "%ds" % seconds
+    if seconds < 3600:
+        return "%dm %ds" % divmod(seconds, 60)
+    return "%dh %dm" % (seconds // 3600, seconds % 3600 // 60)
+
+
+def build_page(entries, stop_href=None, header=None, bar=None, elapsed=None):
     """The minihtml page for ``entries``. ``bar`` (see ``option_bar``) comes
-    first; ``stop_href`` adds a Stop button at the bottom (while a turn runs);
+    first; ``stop_href`` adds a Stop button at the bottom (while a turn runs),
+    with how long the turn has run (``elapsed`` seconds) next to it;
     ``header`` is a muted line at the top."""
     asking = any(e.role == "permission" and e.data.get("chosen") is None for e in entries)
     parts = [STYLE]
@@ -360,8 +373,12 @@ def build_page(entries, stop_href=None, header=None, bar=None):
               if not (asking and entry.role == "assistant" and not entry.done
                       and not entry.text.strip())]
     if stop_href:
-        parts.append('<div class="stop"><a class="btn" href="%s">Stop</a></div>'
-                     % markdown.esc(stop_href))
+        working = ""
+        if elapsed is not None:
+            text = ("Waiting for your answer (%s)" if asking else "Working for %s\u2026")
+            working = '<span class="working">%s</span>' % (text % duration(elapsed))
+        parts.append('<div class="stop"><a class="btn" href="%s">Stop</a>%s</div>'
+                     % (markdown.esc(stop_href), working))
     return "".join(parts)
 
 
@@ -607,6 +624,8 @@ class ChatController(object):
         self._session = None
         self._cwd = cwd        # the agent's working directory (None: chosen on first use)
         self._current = None   # the assistant entry being streamed (None when idle)
+        self._started = 0.0    # when the turn in flight began (time.monotonic)
+        self._turn = 0         # counts turns: an older turn's ticks stop
         self._tools = {}       # tool call id -> tool entry
         self._plan = None      # the plan entry of this turn
         self._permissions = {}  # request id -> (PermissionRequest, permission entry)
@@ -737,7 +756,15 @@ class ChatController(object):
         header = None
         if self._cwd and getattr(self.backend, "name", None) == "acp":
             header = "Working in %s" % home_path(self._cwd)
-        self.panel.set_html(build_page(self.entries, href, header, self._bar_html()))
+        elapsed = time.monotonic() - self._started if self.busy else None
+        self.panel.set_html(build_page(self.entries, href, header, self._bar_html(), elapsed))
+
+    def _tick(self, turn):
+        """Counts the "Working for ..." line on while turn ``turn`` runs."""
+        if self._closed or not self.busy or turn != self._turn:
+            return
+        self.render()
+        sublime.set_timeout(lambda: self._tick(turn), WORKING_INTERVAL_MS)
 
     def _bar_html(self):
         session = self._session
@@ -823,6 +850,9 @@ class ChatController(object):
         self.entries.append(user)
         self.entries.append(current)
         self._current = current
+        self._started = time.monotonic()
+        self._turn += 1
+        turn = self._turn
         self._plan = None
         self._touch()
         gen = self._gen
@@ -835,7 +865,7 @@ class ChatController(object):
         except Exception as exc:  # e.g. SessionBusy after a race; show it, keep going
             self._finish(current, Error(str(exc), "busy"))
             return
-        self.render()
+        self._tick(turn)
 
     # -- / and @ completion (main thread) -----------------------------------------
 

@@ -195,7 +195,7 @@ pub(super) struct SidePanel {
     html: String,
     version: u64,
     page_sig: Option<(u64, (u32, u32), u32)>,
-    /// Scroll to the end after the next render (an append while at the end).
+    /// Scroll to the end after the next render (the page grew while at the end).
     pin: bool,
     pub input: Option<ChatInput>,
 }
@@ -280,16 +280,18 @@ impl Shell {
     }
 
     /// `side_panel.set_html` (replaces the page or transcript) and
-    /// `side_panel.append_html` (adds to it, keeping the end in view when it
-    /// was in view). Html and chat tabs only.
+    /// `side_panel.append_html` (adds to it). An append, and any new
+    /// transcript of a chat, keeps the end in view when it was in view. Html
+    /// and chat tabs only.
     pub(crate) fn side_panel_html(
         &mut self,
         id: &str,
         html: &str,
         append: bool,
     ) -> Result<(), String> {
-        let pinned = append && self.side_page_at_bottom(id);
+        let at_bottom = self.side_page_at_bottom(id);
         let p = self.side_panel_mut(id, &[PanelKind::Html, PanelKind::Chat])?;
+        let pinned = at_bottom && (append || p.kind == PanelKind::Chat);
         if append {
             p.html.push_str(html);
         } else {
@@ -1247,6 +1249,27 @@ mod tests {
             empty(&sh) && hint_drawn(&mut sh),
             "hinted again once cleared"
         );
+    }
+
+    #[test]
+    fn a_new_transcript_follows_the_end_unless_scrolled_up() {
+        let (_t, mut sh) = chat_shell();
+        let set = |sh: &mut Shell, n: usize| {
+            let html: String = (0..n).map(|i| format!("<p>line {i}</p>")).collect();
+            sh.side_panel_html("chat", &html, false).unwrap();
+            sh.paint();
+        };
+        set(&mut sh, 200);
+        assert!(sh.side_page_at_bottom("chat"));
+        set(&mut sh, 300);
+        assert!(sh.side_page_at_bottom("chat"), "follows the end");
+        let page = sh.side_panels.iter().find(|p| p.id == "chat").unwrap().page;
+        let r = sh.ui.rect(page.unwrap()).unwrap();
+        sh.scroll(r.x + 20.0, r.y + 20.0, 0.0, 500.0);
+        sh.paint();
+        assert!(!sh.side_page_at_bottom("chat"));
+        set(&mut sh, 400);
+        assert!(!sh.side_page_at_bottom("chat"), "stays where it was read");
     }
 
     #[test]

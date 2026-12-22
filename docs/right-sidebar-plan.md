@@ -246,6 +246,17 @@ Notes:
   `set_option(id, value, done)`, `refresh_choices(id, done)` and listeners for `ready`, `failed` and
   `options`. Tests: `tests/test_agents_options.py`, and the `config` and
   `legacy` scenarios of `tests/fake_acp_agent.py`.
+- **Working line (done):** while a turn runs, the end of the transcript
+  shows "Working for 1m 10s…" next to Stop, or "Waiting for your answer"
+  while a permission request is open; it counts every second. A chat's page
+  follows its end unless scrolled up, and a selection survives updates
+  that only change what comes after it.
+- **Working folder (done, `agents.py`):** a window with several folders
+  gives a picker of them. Without a folder, a menu offers the current
+  file's folder, home, "Browse folders…" (`browse_folders`: a quick panel
+  that walks the disk, type to filter), the system dialog and a typed
+  path; a path that does not exist goes on in the browser at its last
+  existing folder.
 - **`/` and `@` completion (done, `completion.py`):** the chat panel asks
   for the triggers `/@` (`trigger_token`), so the editor reports those
   characters as typed, whatever the keyboard layout; no global

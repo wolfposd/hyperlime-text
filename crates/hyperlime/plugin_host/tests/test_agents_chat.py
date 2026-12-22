@@ -168,6 +168,19 @@ class RenderTests(unittest.TestCase):
         self.assertIn('<a class="btn" href="subl:agents_stop '
                       '{&quot;panel&quot;:&quot;agents.chat.3&quot;}">Stop</a>', page)
 
+    def test_a_running_turn_shows_how_long_it_has_worked(self):
+        self.assertEqual([chat.duration(s) for s in (0, 8.9, 60, 70, 3599, 3600, 7384)],
+                         ["0s", "8s", "1m 0s", "1m 10s", "59m 59s", "1h 0m", "2h 3m"])
+        entry = chat.Entry("assistant")
+        page = chat.build_page([entry], chat.stop_href("p"), elapsed=70.4)
+        self.assertIn("Working for 1m 10s\u2026", page)
+        self.assertNotIn("Working for", chat.build_page([entry]))
+        ask = chat.Entry("permission", data={"panel": "p", "request": "1", "title": "Run",
+                                             "options": [], "chosen": None})
+        page = chat.build_page([ask, entry], chat.stop_href("p"), elapsed=5)
+        self.assertIn("Waiting for your answer (5s)", page)
+        self.assertNotIn("Working for", page)
+
     def test_stop_href_parses_like_the_editor(self):
         href = chat.stop_href("agents.chat.3")
         rest = href[len("subl:"):].strip()
@@ -256,6 +269,26 @@ class ChatControllerTests(HostTestCase):
         self.assertTrue(wait_until(lambda: "answer" in self.html(c)))
         self.assertNotIn("thinking", self.html(c))
         self.assertNotIn("Stop</a>", self.html(c))
+
+    def test_the_working_line_counts_without_events_and_goes_when_done(self):
+        gate = threading.Event()
+
+        def script(text, turn, session):
+            gate.wait(5)
+            turn.finish(Done("end_turn", {}))
+        self.backend.script = script
+        c = self.open()
+        with mock.patch.object(chat, "WORKING_INTERVAL_MS", 10):
+            self.submit(c, "q")
+            self.assertTrue(wait_until(lambda: "Working for 0s" in self.html(c)))
+            c._started -= 70
+            self.assertTrue(wait_until(lambda: "Working for 1m 10s" in self.html(c)))
+            gate.set()
+            self.assertTrue(wait_until(lambda: not c.busy))
+            self.assertNotIn("Working for", self.html(c))
+            with mock.patch.object(c, "render") as render:  # the ticks stop
+                time.sleep(0.05)
+            render.assert_not_called()
 
     def test_second_submit_while_busy_is_not_sent(self):
         gate = threading.Event()
@@ -891,20 +924,79 @@ class ToolChatTests(HostTestCase):
         [c] = chat.chats_for(self.win)
         self.assertEqual(c._cwd, target)
 
-    def test_a_typed_path_must_be_a_folder(self):
+    def _where(self, caption):
+        """Picks ``caption`` in the menu of a window without folders."""
         self.editor.windows[self.wid]["folders"] = []
-        target = self._dirs(1)[0]
         with self._agents(), mock.patch.object(self.win, "show_quick_panel") as panel:
             commands.open_new_chat(self.win, "codex")
         items, on_select = panel.call_args[0][:2]
+        on_select([i[0] for i in items].index(caption))
+
+    def _tree(self):
+        root = os.path.join(self.tmp, "tree")
+        for path in ("beta/inner", "Alpha", ".hidden"):
+            os.makedirs(os.path.join(root, *path.split("/")))
+        with open(os.path.join(root, "file.txt"), "w"):
+            pass
+        return root
+
+    def test_folders_can_be_browsed_down_and_up_in_a_quick_panel(self):
+        root = self._tree()
+        done = []
+        with mock.patch.object(self.win, "show_quick_panel") as panel:
+            def shown():
+                return panel.call_args[0][0]
+
+            def pick(caption):
+                panel.call_args[0][1](shown().index(caption))
+            commands.browse_folders(self.win, root, done.append)
+            start = "Start in %s" % chat.home_path(root)
+            # folders only, hidden ones last
+            self.assertEqual(shown(), [start, "..", "Alpha" + os.sep, "beta" + os.sep,
+                                       ".hidden" + os.sep])
+            pick("beta" + os.sep)
+            inner = os.path.join(root, "beta")
+            self.assertEqual(shown(), ["Start in %s" % chat.home_path(inner), "..",
+                                       "inner" + os.sep])
+            self.assertEqual(panel.call_args[1]["selected_index"], 0)
+            pick("..")  # back up, on the folder it came from
+            self.assertEqual(shown()[panel.call_args[1]["selected_index"]], "beta" + os.sep)
+            panel.call_args[0][1](-1)
+            self.assertEqual(done, [])
+            pick(start)
+        self.assertEqual(done, [root])
+
+    def test_browsing_a_folder_that_cannot_be_read_still_offers_the_way_up(self):
+        with mock.patch.object(self.win, "show_quick_panel") as panel, \
+                mock.patch.object(commands.os, "scandir", side_effect=PermissionError(13, "denied")):
+            commands.browse_folders(self.win, self.tmp, lambda folder: None)
+        self.assertEqual(panel.call_args[0][0][1:], [".."])
+
+    def test_the_browser_is_offered_when_no_folder_is_open(self):
+        with mock.patch.object(commands, "browse_folders") as browse:
+            self._where("Browse folders\u2026")
+        browse.call_args[0][2](self.tmp)
+        [c] = chat.chats_for(self.win)
+        self.assertEqual(c._cwd, self.tmp)
+
+    def test_a_typed_folder_opens_the_chat(self):
+        target = self._dirs(1)[0]
         with mock.patch.object(self.win, "show_input_panel") as ask:
-            on_select([i[0] for i in items].index("Enter a path\u2026"))
-            ask.call_args[0][2](os.path.join(target, "missing"))
-            self.assertEqual(ask.call_count, 2)  # asked again
-            self.assertEqual(chat.chats_for(self.win), [])
-            ask.call_args[0][2](target)
+            self._where("Enter a path\u2026")
+        ask.call_args[0][2](target)
         [c] = chat.chats_for(self.win)
         self.assertEqual(c._cwd, target)
+
+    def test_a_path_typed_in_part_goes_on_in_the_browser(self):
+        root = self._tree()
+        with mock.patch.object(self.win, "show_input_panel") as ask:
+            self._where("Enter a path\u2026")
+        for typed, selected in (("be", "beta" + os.sep), ("alp/x/y", "Alpha" + os.sep),
+                                ("nope", "Start in %s" % chat.home_path(root))):
+            with mock.patch.object(self.win, "show_quick_panel") as panel:
+                ask.call_args[0][2](os.path.join(root, typed))
+            self.assertEqual(panel.call_args[0][0][panel.call_args[1]["selected_index"]], selected)
+        self.assertEqual(chat.chats_for(self.win), [])
 
     def test_home_is_offered_and_the_api_backend_never_asks(self):
         self.editor.windows[self.wid]["folders"] = []

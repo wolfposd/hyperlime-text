@@ -87,14 +87,23 @@ impl HtmlSheetView {
     }
 
     /// Replaces the rendered page and the chrome; the scroll offset is kept
-    /// (and clamped when painting). The selection is dropped (its positions
-    /// belong to the old page).
+    /// (and clamped when painting). The selection is kept if the text up to
+    /// its end is the same (a transcript that grew), else dropped: its
+    /// positions belong to the old page.
     pub fn set_layout(&mut self, layout: hl_minihtml::Layout, bg: Rgba, pad: f32) {
+        let kept = self.sel.filter(|&(a, b)| {
+            let (start, end) = (TextPos::default(), a.max(b));
+            self.layout
+                .as_ref()
+                .is_some_and(|old| old.text_between(start, end) == layout.text_between(start, end))
+        });
+        if kept.is_none() {
+            self.dragging = false;
+        }
+        self.sel = kept;
         self.layout = Some(layout);
         self.bg = bg;
         self.pad = pad;
-        self.sel = None;
-        self.dragging = false;
     }
 
     /// The colour the selection is highlighted with.
@@ -438,6 +447,22 @@ mod tests {
             v.key(key(KeyCode::Char('x'), none), 200.0),
             SheetKey::Ignored
         );
+    }
+
+    #[test]
+    fn a_selection_survives_a_page_that_only_changed_after_it() {
+        let mut v = HtmlSheetView::new(Rgba::BLACK);
+        let set = |v: &mut HtmlSheetView, src| v.set_layout(page(src), Rgba::BLACK, SHEET_PAD);
+        set(&mut v, "<p>one two</p><p>1s</p>");
+        // The second word, dragged backwards.
+        v.sel = Some((TextPos::new(1, 3), TextPos::new(1, 0)));
+        v.dragging = true;
+        set(&mut v, "<p>one two</p><p>2s</p><p>more</p>");
+        assert_eq!(v.selected_text(), "two");
+        assert!(v.dragging, "a drag goes on");
+        set(&mut v, "<p>new</p><p>one two</p>");
+        assert_eq!(v.selected_text(), "", "the text before it changed");
+        assert!(!v.dragging);
     }
 
     #[test]
