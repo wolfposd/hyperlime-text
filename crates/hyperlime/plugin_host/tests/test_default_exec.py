@@ -92,6 +92,27 @@ class ExecTests(HostTestCase):
         self.assertNotIn("first", self.panel_text())
         self.assertIn("second", self.panel_text())
 
+    def test_a_process_made_without_start_reports_nothing_until_started(self):
+        got = []
+
+        class Listener(object):
+            def on_data(self, proc, data):
+                got.append(data)
+
+            def on_finished(self, proc):
+                got.append(None)
+
+        proc = self.mod.AsyncProcess(None, "echo early", None, Listener(), start=False)
+        time.sleep(0.3)
+        self.assertEqual(got, [])
+        proc.start()
+        proc.start()  # a second start is ignored
+        deadline = time.monotonic() + 10
+        while None not in got and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertIn(b"early", b"".join(d for d in got if d))
+        self.assertEqual(got[-1], None)
+
     def test_a_missing_program_is_reported_in_the_panel(self):
         self.run_exec(cmd=["/nonexistent/program-hl"])
         self.assertIn("[Error:", self.panel_text())

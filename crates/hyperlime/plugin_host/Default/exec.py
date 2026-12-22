@@ -49,7 +49,8 @@ class AsyncProcess(object):
     ``PATH``. stderr is merged into stdout so the output keeps its order.
     """
 
-    def __init__(self, cmd, shell_cmd, env, listener, path="", shell=False, cwd=None):
+    def __init__(self, cmd, shell_cmd, env, listener, path="", shell=False, cwd=None,
+                 start=True):
         if not shell_cmd and not cmd:
             raise ValueError("shell_cmd or cmd is required")
         if shell_cmd and not isinstance(shell_cmd, str):
@@ -94,7 +95,15 @@ class AsyncProcess(object):
             stderr=subprocess.STDOUT, env=proc_env, shell=shell, cwd=cwd or None, **kwargs)
         self._reader = threading.Thread(target=self._read, name="exec-reader")
         self._reader.daemon = True
-        self._reader.start()
+        if start:
+            self.start()
+
+    def start(self):
+        """Starts reading the output. With ``start=False`` the caller does this
+        once it has stored the process, so no output arrives before it can
+        tell this run from an old one."""
+        if self._reader.ident is None:
+            self._reader.start()
 
     def kill(self):
         """Stops the process and what it started."""
@@ -206,7 +215,11 @@ class ExecCommand(sublime_plugin.WindowCommand, ProcessListener):
         self.start_time = time.time()
         try:
             self.proc = AsyncProcess(cmd, shell_cmd, env, self, path=kwargs.get("path", ""),
-                                     shell=kwargs.get("shell", False), cwd=working_dir or None)
+                                     shell=kwargs.get("shell", False), cwd=working_dir or None,
+                                     start=False)
+            # Read only now: output that came before self.proc was set would
+            # look like an old run's and be dropped.
+            self.proc.start()
         except Exception as exc:  # the command could not even start
             self.proc = None
             self.append_string(None, "[Error: %s]\n" % exc)

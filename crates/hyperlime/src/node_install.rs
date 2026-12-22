@@ -298,6 +298,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn sha_of(p: &Path) -> String {
         let mut hash = Sha256::new();
         io::copy(&mut File::open(p).unwrap(), &mut hash).unwrap();
@@ -305,6 +306,7 @@ mod tests {
     }
 
     /// The `node` of a fake distribution: a script printing `banner`.
+    #[cfg(unix)]
     fn node_script(banner: &str) -> String {
         format!("#!/bin/sh\necho '{banner}'\n")
     }
