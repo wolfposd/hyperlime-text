@@ -35,6 +35,7 @@ mod menu_model;
 mod menus;
 mod minimap;
 mod mouse;
+mod node_install;
 mod package_control;
 mod paths;
 #[cfg(test)]

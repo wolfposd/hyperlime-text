@@ -53,6 +53,9 @@ INTERNAL_ERROR = -32603
 
 EXTRA_PATH_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "~/.local/bin",
                    "~/.npm-global/bin", "~/.volta/bin", "~/.bun/bin")
+NODE_TOOLS = ("npx", "npm", "node")   # commands that need Node.js
+MIN_NODE_MAJOR = 22                    # the ACP adapters need Node.js 22+
+NODE_CHECK_TIMEOUT = 10.0              # seconds `node --version` may take
 INSTALL_HINTS = {
     "npx": "It comes with Node.js: install Node.js, then restart Hyperlime.",
     "npm": "It comes with Node.js: install Node.js, then restart Hyperlime.",
@@ -97,6 +100,72 @@ def child_env(extra=None):
     for key, value in (extra or {}).items():
         env[str(key)] = str(value)
     return env
+
+
+# ---------------------------------------------------------------------------
+# Which Node.js runs an npx agent
+# ---------------------------------------------------------------------------
+
+_node_versions = {}   # node path -> major version (None: did not run)
+
+
+def node_major(node):
+    """The major version of the ``node`` program at ``node``, or None when it
+    does not run. Remembered per path."""
+    if node not in _node_versions:
+        major = None
+        try:
+            out = subprocess.run([node, "--version"], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 timeout=NODE_CHECK_TIMEOUT, check=False).stdout
+            text = out.decode("ascii", "replace").strip().lstrip("v")
+            major = int(text.split(".")[0])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        _node_versions[node] = major
+    return _node_versions[node]
+
+
+class NodeChoice(object):
+    """How to run an agent whose command is ``npx``, ``npm`` or ``node``:
+    ``bin`` is a folder to put first on its PATH (the Node.js that "Install
+    Node.js" downloaded) or None for the user's own, and ``env`` the extra
+    environment (npm's cache for the downloaded one)."""
+
+    def __init__(self, bin=None, env=None):
+        self.bin = bin
+        self.env = dict(env or {})
+
+
+def choose_node(path, installed):
+    """Picks the Node.js for an npx agent. ``path`` is the PATH searched;
+    ``installed`` what ``hyperlime.node_path()`` says (or None outside the
+    editor). The user's ``node`` wins when it is version 22 or newer, then
+    the downloaded one. Raises ``AcpLaunchError("no_node")`` when there is
+    neither."""
+    own = resolve_command("node", path)
+    major = node_major(own) if own else None
+    if major is not None and major >= MIN_NODE_MAJOR:
+        return NodeChoice()
+    info = installed if isinstance(installed, dict) else {}
+    bin_dir = info.get("bin")
+    if bin_dir and os.path.isdir(bin_dir):
+        env = {"npm_config_cache": info["npm_cache"]} if info.get("npm_cache") else {}
+        return NodeChoice(bin_dir, env)
+    if own is None:
+        found = "Node.js was not found"
+    elif major is None:
+        found = "`%s` does not run" % own
+    else:
+        found = "Node.js %d is too old (at %s)" % (major, own)
+    if info.get("installable"):
+        hint = ("Run \u201cInstall Node.js\u201d to download Node.js %s for Hyperlime, "
+                "or install Node.js %d or newer yourself." % (info.get("version") or "",
+                                                              MIN_NODE_MAJOR))
+    else:
+        hint = "Install Node.js %d or newer, then try again." % MIN_NODE_MAJOR
+    raise AcpLaunchError("no_node", "This agent needs Node.js %d or newer: %s. %s"
+                         % (MIN_NODE_MAJOR, found, hint))
 
 
 def _not_found_message(name):
@@ -165,7 +234,8 @@ class AcpConnection(object):
     params)`` runs on the reader thread, so it must not block.
     """
 
-    def __init__(self, command, cwd=None, env=None, on_request=None, on_notification=None):
+    def __init__(self, command, cwd=None, env=None, on_request=None, on_notification=None,
+                 node=None):
         if not isinstance(command, (list, tuple)) or not command \
                 or not all(isinstance(arg, str) for arg in command):
             raise AcpLaunchError("config", "The agent's \"command\" must be a non-empty list "
@@ -174,6 +244,7 @@ class AcpConnection(object):
         self.cwd = cwd
         self.env = dict(env or {})
         self.exited = False
+        self._node = node  # () -> hyperlime.node_path(), for npx agents
         self._on_request = on_request
         self._on_notification = on_notification
         self._proc = None
@@ -191,13 +262,22 @@ class AcpConnection(object):
     def start(self):
         """Starts the process. Raises :class:`AcpLaunchError`."""
         name = self.command[0]
-        path = resolve_command(name, extended_path())
+        search = extended_path()
+        env = dict(self.env or {})
+        if os.path.basename(name) in NODE_TOOLS and not os.path.isabs(name):
+            choice = choose_node(search, self._node() if self._node else None)
+            if choice.bin:
+                search = os.pathsep.join([choice.bin, search])
+                env = dict(choice.env, **env)
+                env["PATH"] = os.pathsep.join([choice.bin,
+                                               env.get("PATH") or extended_path()])
+        path = resolve_command(name, search)
         if path is None:
             raise AcpLaunchError("not_found", _not_found_message(name))
         try:
             self._proc = subprocess.Popen(
                 [path] + self.command[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, cwd=self.cwd, env=child_env(self.env),
+                stderr=subprocess.PIPE, cwd=self.cwd, env=child_env(env),
                 start_new_session=(os.name == "posix"))
         except OSError as exc:
             raise AcpLaunchError("launch", "Could not start `%s`: %s" % (name, exc))
@@ -799,6 +879,7 @@ class AcpSession(AgentSession):
         if conn is None:
             conn = AcpConnection(self.backend.agent.get("command"), cwd=self._cwd(),
                                  env=self.backend.agent.get("env"),
+                                 node=self.context.get("node"),
                                  on_request=self._on_request,
                                  on_notification=self._on_notification)
             conn.start()

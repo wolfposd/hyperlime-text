@@ -225,6 +225,7 @@ Every method answers a JSON value. `view.*` take `view_id`, `window.*` take
 | `app.find_syntax_for_file` | `path`, `first_line`? | `{...}` (first line, then extension; `Plain Text` as fallback) |
 | `app.syntax_from_path` | `path` | `{...}` (by file name / extension only) |
 | `app.ui_info` | — | `{"system": "osx"/"linux"/"windows", "theme": <str>, "color_scheme": <str>}` (`sublime.ui_info()`) |
+| `app.node_path` | — | `{"bin": <str or null>, "npm_cache": <str>, "version": <str>, "installable": <bool>}`: the Node.js "Install Node.js" downloads into `Local/Node/` (`bin` is null until it is installed). Hyperlime only: `hyperlime.node_path()`. |
 
 **Settings**
 

@@ -120,6 +120,15 @@ def _safe(what, fn):
     return run
 
 
+def node_path():
+    """The Node.js that "Install Node.js" downloads, for plugins that run
+    npm tools: a dict with ``bin`` (the folder with ``node`` and ``npx``, or
+    None while it is not installed), ``npm_cache`` (a cache folder for npm),
+    ``version`` (the version it installs) and ``installable`` (there is a
+    download for this system)."""
+    return dict(_hl_ipc.call("app.node_path") or {})
+
+
 class SidePanel(object):
     """A tab of the window's right panel. Create with :meth:`create`, look up
     with :meth:`find`; instances are shared per (window, id)."""

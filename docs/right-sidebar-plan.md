@@ -256,6 +256,14 @@ Notes:
   included), 200 KB at most. A quick panel opened from a chat input gives
   the focus back to it when it closes. Tests:
   `tests/test_agents_completion.py`.
+- **Install Node.js (done, `src/node_install.rs`):** the palette command
+  downloads the pinned Node.js LTS from nodejs.org (SHA-256 per platform,
+  tar.gz or zip) into `Local/Node/<version>/`. An agent whose command is
+  `npx` / `npm` / `node` runs on the user's own Node.js when it is 22 or
+  newer, else on the downloaded one (first on its PATH, with npm's cache in
+  `Local/Node/npm-cache`); with neither, the chat's error card has an
+  "Install Node.js" button. Plugins see it through `app.node_path`.
+  Tests: `tests/test_agents_node.py`, `node_install` in Rust.
 
 ## Order and size
 

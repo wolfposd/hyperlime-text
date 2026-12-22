@@ -155,6 +155,8 @@ pub struct WindowCtx {
     pub package_control_installed: bool,
     /// Some Python can still be downloaded (`install_python` shows).
     pub python_installable: bool,
+    /// Node.js can still be downloaded (`install_node` shows).
+    pub node_installable: bool,
 }
 
 const MIN_FONT: f32 = 6.0;
@@ -441,7 +443,7 @@ impl Command<WindowCtx> for GitCommand {
 
 /// The "Install ..." commands: they show only while there is something to
 /// install (see [`WindowCtx::package_control_installed`]).
-const INSTALL_COMMANDS: &[&str] = &["install_package_control", "install_python"];
+const INSTALL_COMMANDS: &[&str] = &["install_package_control", "install_python", "install_node"];
 
 /// An [`INSTALL_COMMANDS`] entry: queues [`Request::Ext`].
 struct InstallCommand(&'static str);
@@ -456,6 +458,7 @@ impl Command<WindowCtx> for InstallCommand {
     fn is_visible(&self, w: &WindowCtx, _args: &Value) -> bool {
         match self.0 {
             "install_package_control" => !w.package_control_installed,
+            "install_node" => w.node_installable,
             _ => w.python_installable,
         }
     }

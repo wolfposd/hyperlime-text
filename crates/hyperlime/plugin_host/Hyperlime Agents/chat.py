@@ -128,6 +128,7 @@ blockquote { border-left: 3px solid var(--line); padding: 0 0 0 10px; color: var
 .error { border-left: 3px solid var(--redish); }
 .info { color: var(--muted); font-style: italic; margin: 8px 0; }
 .buttons { margin: 8px 0 0 0; }
+.actions { margin-top: 6px; }
 .btn { display: inline-block; padding: 2px 10px; border: 1px solid var(--line);
        border-radius: 5px; margin: 0 6px 0 0; text-decoration: none; color: var(--foreground); }
 .btn-primary { background-color: var(--accent); border-color: var(--accent);
@@ -175,6 +176,10 @@ def _render_entry(entry):
         label = "Error" if entry.kind == "error" else "Declined"
         if entry.kind == "error" and entry.notes:
             label += " (%s)" % markdown.esc(entry.notes[0])
+        if entry.kind == "error" and entry.notes and entry.notes[0] == "no_node" \
+                and "Install Node.js" in entry.text:
+            text += ('<div class="actions"><a class="btn" href="subl:install_node">'
+                     'Install Node.js</a></div>')
         return ('<div class="card error"><div class="card-title">%s</div>%s</div>'
                 % (label, text))
     return '<div class="info">%s</div>' % text
@@ -523,6 +528,16 @@ def working_dir(window):
     return os.path.expanduser("~")
 
 
+def installed_node():
+    """What ``hyperlime.node_path()`` says (the Node.js "Install Node.js"
+    downloaded), asked on the main thread; None when the editor does not
+    answer. Called from a backend thread."""
+    try:
+        return run_on_main(hyperlime.node_path, timeout=5.0)
+    except Exception:
+        return None
+
+
 class EditorFiles(object):
     """The agent's file access through the editor. A file open in a view is
     read from its buffer (unsaved edits included); a write replaces the whole
@@ -723,7 +738,8 @@ class ChatController(object):
         if self._session is None:
             if self._cwd is None:
                 self._cwd = working_dir(self.window)
-            context = {"cwd": self._cwd, "files": EditorFiles(self.window)}
+            context = {"cwd": self._cwd, "files": EditorFiles(self.window),
+                       "node": installed_node}
             if settings.get("editor_mcp"):
                 window = self.window
                 context["mcp_servers"] = lambda caps: editor_mcp.acp_mcp_servers(window, caps)

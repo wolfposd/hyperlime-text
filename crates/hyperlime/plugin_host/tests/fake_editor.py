@@ -201,6 +201,13 @@ class FakeEditor(object):
     def api_app_syntax_from_path(self, path):
         return self._fake_syntax_for(path)
 
+    # What app.node_path answers (tests change it).
+    node_info = {"bin": None, "npm_cache": "/data/Local/Node/npm-cache",
+                 "version": "26.15.1", "installable": True}
+
+    def api_app_node_path(self):
+        return dict(self.node_info)
+
     def api_app_ui_info(self):
         return {"system": "linux", "theme": "", "color_scheme": ""}
 

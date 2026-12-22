@@ -297,6 +297,16 @@ fn app(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
                 "color_scheme": ses.scheme_name(),
             }))
         }
+        "app.node_path" => {
+            // The Node.js "Install Node.js" downloaded, for the coding agents.
+            let local = any_session(ws)?.dirs().local();
+            Ok(json!({
+                "bin": crate::node_install::installed(&local),
+                "npm_cache": crate::node_install::npm_cache(&local),
+                "version": crate::node_install::VERSION,
+                "installable": crate::node_install::available(),
+            }))
+        }
         "app.find_resources" => {
             let pat = s(p, "pattern")?;
             Ok(json!(any_session(ws)?.packages().find_resources(pat)))
