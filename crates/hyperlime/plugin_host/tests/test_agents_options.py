@@ -33,6 +33,24 @@ READY, STARTING, FAILED = base.READY, base.STARTING, base.FAILED
 STATE_FILE = settings.STATE_FILE
 
 
+# What the fake model list says: the four models the tests expect.
+LISTED = [("claude-opus-5-5", "Opus 5.5"), ("claude-sonnet-5-5", "Sonnet 5.5"),
+          ("claude-haiku-5-5", "Haiku 5.5"), ("claude-fable-5-2", "Fable 5.2")]
+
+
+class ListedModels(object):
+    """A ``ModelList`` that already has ``models`` (no network)."""
+
+    def __init__(self, models=LISTED):
+        self.models = list(models)
+
+    def cached(self, config, creds):
+        return self.models
+
+    def load(self, config, creds, done):
+        raise AssertionError("a cached list is not fetched again")
+
+
 def wait_until(predicate, timeout=10.0):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -203,7 +221,8 @@ class SettingsBarTests(unittest.TestCase):
         bar = chat.option_bar("agents.chat.1", options)
         self.assertEqual(bar.count('class="opt"'), 2)
         self.assertIn("&lt;Model&gt;: &lt;Opus &amp; co&gt; \u25be", bar)
-        self.assertIn('href="subl:agents_chat_option {&quot;option&quot;:&quot;model&quot;,'
+        self.assertIn('href="subl:agents_chat_option {&quot;near_pointer&quot;:true,'
+                      '&quot;option&quot;:&quot;model&quot;,'
                       '&quot;panel&quot;:&quot;agents.chat.1&quot;}"', bar)
         self.assertNotIn("<Model>", bar)
 
@@ -248,6 +267,17 @@ class ApiOptionTests(unittest.TestCase):
         model = anthropic.local_options({"model": "claude-x-1"})[0]
         self.assertEqual(model["choices"][0], {"value": "claude-x-1", "name": "claude-x-1",
                                                "description": "From the settings"})
+
+    def test_listed_models_replace_the_built_in_ones_and_name_them(self):
+        listed = [("claude-test-9", "Test 9"), ("claude-opus-5-5", "Opus 5.5")]
+        model = anthropic.local_options({"model": "claude-test-9"}, listed=listed)[0]
+        self.assertEqual([(c["value"], c["name"]) for c in model["choices"]],
+                         [("claude-test-9", "Test 9"), ("claude-opus-5-5", "Opus 5.5")])
+        # A non-empty api_models setting still wins, with the listed names.
+        model = anthropic.local_options({"api_models": ["claude-test-9"],
+                                         "model": "claude-test-9"}, listed=listed)[0]
+        self.assertEqual([(c["value"], c["name"]) for c in model["choices"]],
+                         [("claude-test-9", "Test 9")])
 
     def test_api_models_setting_replaces_the_list(self):
         model = anthropic.local_options({"api_models": ["claude-haiku-5-5"]})[0]
@@ -521,10 +551,10 @@ class ChatSettingsTests(HostTestCase):
         cfg.update(config)
         return acp.AcpBackend("fake", cfg)
 
-    def api(self, **config):
+    def api(self, models=None, **config):
         cfg = {"api_key": "sk-test", "model": "claude-opus-5-5", "effort": "medium"}
         cfg.update(config)
-        return anthropic.AnthropicApiBackend(cfg)
+        return anthropic.AnthropicApiBackend(cfg, models=models or ListedModels())
 
     def remember(self, value):
         sublime.load_settings(STATE_FILE).set("last_options", value)
@@ -538,7 +568,8 @@ class ChatSettingsTests(HostTestCase):
         self.assertIn('<div class="bar">', html)
         self.assertIn("Model: Opus 5.5 \u25be", html)
         self.assertIn("Effort: Medium \u25be", html)
-        self.assertIn('href="subl:agents_chat_option {&quot;option&quot;:&quot;effort&quot;,'
+        self.assertIn('href="subl:agents_chat_option {&quot;near_pointer&quot;:true,'
+                      '&quot;option&quot;:&quot;effort&quot;,'
                       '&quot;panel&quot;:&quot;%s&quot;}"' % c.id, html)
         self.assertNotIn("claude-opus-5-5 \u25be", html)  # ids are not shown
 
@@ -637,6 +668,52 @@ class ChatSettingsTests(HostTestCase):
         with mock.patch.object(self.win, "show_quick_panel") as panel:
             commands.AgentsChatOptionCommand(self.win).run(panel=c.id, option="model")
         self.assertEqual(panel.call_args[0][0][0][0], "Opus 5.5")
+
+    def test_a_click_on_a_button_opens_its_choices_near_the_pointer(self):
+        c = chat.open_chat(self.win, self.api())
+        self.editor.quick_panels.clear()
+        commands.AgentsChatOptionCommand(self.win).run(panel=c.id, option="effort",
+                                                       near_pointer=True)
+        shown = self.editor.quick_panels[-1]
+        self.assertEqual(shown["place"], "pointer")
+        self.assertEqual(shown["placeholder"], "Effort")
+        # From the keyboard (Chat Settings) it stays a plain quick panel.
+        commands.AgentsChatOptionCommand(self.win).run(panel=c.id, option="effort")
+        self.assertNotIn("place", self.editor.quick_panels[-1])
+
+    def test_the_model_choices_are_fetched_before_the_first_picker(self):
+        fetched = threading.Event()
+        calls = []
+
+        def fetch(config, creds):
+            calls.append(creds.value)
+            fetched.wait(5)
+            return [("claude-test-9", "Test 9"), ("claude-opus-5-5", "Opus 5.5")]
+        c = chat.open_chat(self.win, self.api(models=anthropic.ModelList(fetch)))
+        self.assertIn("Model: Opus 5.5 \u25be", self.html(c))
+        with mock.patch.object(self.win, "show_quick_panel") as panel:
+            c.choose_option("model")
+            time.sleep(0.1)
+            panel.assert_not_called()  # it waits for the list
+            fetched.set()
+            self.assertTrue(wait_until(lambda: panel.called))
+        self.assertEqual([i[0] for i in panel.call_args[0][0]], ["Test 9", "Opus 5.5"])
+        self.assertEqual(calls, ["sk-test"])
+        # The list is kept: the next picker shows at once, without a fetch.
+        with mock.patch.object(self.win, "show_quick_panel") as again:
+            c.choose_option("model")
+        self.assertEqual(again.call_args[0][0][0][0], "Test 9")
+        self.assertEqual(calls, ["sk-test"])
+
+    def test_a_failed_model_fetch_still_shows_the_known_models(self):
+        def fetch(config, creds):
+            raise RuntimeError("Could not reach the Anthropic API: offline")
+        c = chat.open_chat(self.win, self.api(models=anthropic.ModelList(fetch)))
+        with mock.patch.object(self.win, "show_quick_panel") as panel:
+            c.choose_option("model")
+            self.assertTrue(wait_until(lambda: panel.called))
+        self.assertEqual([i[0] for i in panel.call_args[0][0]],
+                         ["Opus 5.5", "Sonnet 5.5", "Haiku 5.5", "Fable 5.2"])
 
     def test_the_commands_and_the_palette_entry_exist(self):
         names = [cmd.name() for cmd in sublime_plugin.window_command_classes]

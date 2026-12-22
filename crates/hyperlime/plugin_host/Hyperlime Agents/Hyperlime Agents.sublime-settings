@@ -9,9 +9,11 @@
     // The model to ask. Any model id the API accepts.
     "model": "claude-opus-5-5",
 
-    // The models the chat's Model button offers for the API backend. Any
-    // model ids the API accepts; the names shown are known for the four below.
-    "api_models": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"],
+    // The models the chat's Model button offers for the API backend. Empty
+    // asks the API which models your key can use (GET /v1/models, when the
+    // button is first clicked, again after six hours); a list of model ids
+    // offers exactly those.
+    "api_models": [],
 
     // The most tokens one answer may use (including thinking).
     "max_tokens": 64000,

@@ -740,6 +740,18 @@ impl Shell {
             .map(|i| i.node)
     }
 
+    /// The box (frame) of the chat input that has the keyboard focus, in
+    /// window px, or None when the focus is elsewhere.
+    pub(super) fn focused_input_box(&self) -> Option<hl_ui::Rect> {
+        let focus = self.ui.focused()?;
+        let input = self
+            .side_panels
+            .iter()
+            .filter_map(|p| p.input.as_ref())
+            .find(|i| i.node == focus)?;
+        self.ui.rect(input.box_node)
+    }
+
     /// The document of chat input `node`.
     pub(super) fn side_input_doc_of(&self, node: NodeId) -> Option<DocId> {
         self.side_panels
@@ -1391,6 +1403,57 @@ mod tests {
         sh.run_command("show_overlay", &json!({"overlay": "command_palette"}));
         assert!(sh.key(escape, None));
         assert_eq!(sh.ui.focused(), Some(editor));
+    }
+
+    #[test]
+    fn a_plugin_menu_for_the_chat_input_opens_above_it_and_grows_upward() {
+        use crate::shell::PanelPlace;
+        use hl_ui::widgets::quick_panel::{QuickPanel, QuickPanelItem};
+        let (_t, mut sh) = chat_shell();
+        let (embed, _) = input_nodes(&sh);
+        let at = sh.ui.rect(embed).unwrap();
+        click(&mut sh, at.x + 1.0, at.y + 1.0);
+        let input_box = sh.focused_input_box().unwrap();
+        let items: Vec<_> = ["alpha", "beta", "gamma", "delta"]
+            .iter()
+            .map(|t| QuickPanelItem::new(*t))
+            .collect();
+        sh.open_plugin_quick_panel(items, -1, "Files", 7, None, PanelPlace::AboveInput);
+        let panel = sh.overlay.as_ref().unwrap().panel;
+        sh.ensure_layout();
+        let full = sh.ui.rect(panel).unwrap();
+        let gap = input_box.y - (full.y + full.h);
+        assert!((0.0..=8.0).contains(&gap), "{full:?} above {input_box:?}");
+        assert!(full.w >= input_box.w - 1.0, "{full:?}");
+        // Filtering shrinks it toward the input, not away from it.
+        let input = sh.ui.children(panel)[0];
+        sh.ui
+            .widget_mut::<hl_ui::widgets::text_line::TextLine>(input)
+            .unwrap()
+            .set_text("alp");
+        QuickPanel::sync(&mut sh.ui, panel);
+        sh.ensure_layout();
+        let small = sh.ui.rect(panel).unwrap();
+        assert!(small.h < full.h, "{small:?} {full:?}");
+        assert!(
+            (small.y + small.h - (full.y + full.h)).abs() < 1.0,
+            "{small:?} {full:?}"
+        );
+        // The focus is in the panel and goes back to the input after it.
+        assert_ne!(sh.ui.focused(), Some(embed));
+        let escape = KeyPress {
+            key: Key::Escape,
+            mods: Modifiers::NONE,
+        };
+        assert!(sh.key(escape, None));
+        assert_eq!(sh.ui.focused(), Some(embed));
+        // Without a focused chat input it opens at the top centre.
+        sh.ui.set_focus(None);
+        let items = vec![QuickPanelItem::new("x")];
+        sh.open_plugin_quick_panel(items, -1, "Files", 8, None, PanelPlace::AboveInput);
+        sh.ensure_layout();
+        let top = sh.ui.rect(sh.overlay.as_ref().unwrap().panel).unwrap();
+        assert!(top.y < input_box.y / 2.0, "{top:?}");
     }
 
     /// A shell over a two-line file in a temporary folder.

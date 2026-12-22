@@ -188,12 +188,12 @@ class AgentsOpenLocationCommand(sublime_plugin.WindowCommand):
 
 
 class AgentsChatOptionCommand(sublime_plugin.WindowCommand):
-    def run(self, panel=None, option=None):
+    def run(self, panel=None, option=None, near_pointer=False):
         controller = chat.resolve(self.window, panel)
         if controller is None:
             sublime.status_message("Hyperlime Agents: no chat for that setting")
             return
-        controller.choose_option(option)
+        controller.choose_option(option, near_pointer=bool(near_pointer))
 
 
 class AgentsChatSettingsCommand(sublime_plugin.WindowCommand):

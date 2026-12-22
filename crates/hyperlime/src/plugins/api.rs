@@ -1153,6 +1153,13 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             let placeholder = p.get("placeholder").and_then(Value::as_str).unwrap_or("");
             let token = u(p, "token")?;
             let highlight = p.get("highlight_token").and_then(Value::as_u64);
+            // Hyperlime only: "pointer" (where the mouse last went down) or
+            // "input" (above the focused chat input); else the top centre.
+            let place = match p.get("place").and_then(Value::as_str) {
+                Some("pointer") => crate::shell::PanelPlace::Pointer,
+                Some("input") => crate::shell::PanelPlace::AboveInput,
+                _ => crate::shell::PanelPlace::Top,
+            };
             // MONOSPACE_FONT and KEEP_OPEN_ON_FOCUS_LOST are accepted but
             // not rendered / needed yet.
             sh(ws, key)?.open_plugin_quick_panel(
@@ -1161,6 +1168,7 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
                 placeholder,
                 token,
                 highlight,
+                place,
             );
             st.touched.insert(key);
             Ok(Value::Null)

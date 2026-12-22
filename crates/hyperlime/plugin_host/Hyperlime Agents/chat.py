@@ -338,7 +338,8 @@ def option_bar(panel_id, options, pending=(), starting=None, status=None):
                            % markdown.esc(option["name"]))
             continue
         text = "%s: %s \u25be" % (option["name"], choice_name(option))
-        href = _command_href(OPTION_COMMAND, {"panel": panel_id, "option": option["id"]})
+        href = _command_href(OPTION_COMMAND, {"panel": panel_id, "option": option["id"],
+                                              "near_pointer": True})
         buttons.append('<a class="opt" href="%s">%s</a>'
                        % (markdown.esc(href), markdown.esc(text)))
     return '<div class="bar">%s</div>' % "".join(buttons)
@@ -649,9 +650,26 @@ class ChatController(object):
         self._ensure_session()
         self.render()
 
-    def choose_option(self, option_id):
+    def choose_option(self, option_id, near_pointer=False):
         """Shows the choices of option ``option_id`` in a quick panel; the
-        chosen one is set."""
+        chosen one is set. ``near_pointer``: as a dropdown at the click that
+        asked for it (the settings bar's buttons). The session may first
+        fetch the choices (the API's model list); the picker shows then."""
+        session = self._session
+        if session is not None:
+            def refreshed(error):  # any thread
+                if error:
+                    print("Hyperlime Agents: could not list the choices of %s: %s"
+                          % (option_id, error))
+                sublime.set_timeout(lambda: self._show_choices(option_id, near_pointer), 0)
+            if not session.refresh_choices(option_id, refreshed):
+                sublime.status_message("Hyperlime Agents: listing the choices\u2026")
+                return
+        self._show_choices(option_id, near_pointer)
+
+    def _show_choices(self, option_id, near_pointer):
+        if self._closed:
+            return
         option = self._option(option_id)
         if option is None:
             sublime.status_message("Hyperlime Agents: no such setting in this chat")
@@ -663,8 +681,12 @@ class ChatController(object):
         def picked(index):
             if index >= 0 and choices[index]["value"] != option["value"]:
                 self.set_option(option_id, choices[index]["value"])
-        self.window.show_quick_panel(items, picked, selected_index=selected,
-                                     placeholder=option["name"])
+        if near_pointer:
+            hyperlime.show_menu(self.window, items, picked, selected_index=selected,
+                                placeholder=option["name"], at=hyperlime.POINTER)
+        else:
+            self.window.show_quick_panel(items, picked, selected_index=selected,
+                                         placeholder=option["name"])
 
     def settings_menu(self):
         """A quick panel of the chat's options; the chosen one's choices follow."""
@@ -849,7 +871,8 @@ class ChatController(object):
             if 0 <= index < len(texts):
                 view.run_command("insert", {"characters": texts[index]})
 
-        self.window.show_quick_panel(rows, picked, placeholder=placeholder)
+        hyperlime.show_menu(self.window, rows, picked, placeholder=placeholder,
+                            at=hyperlime.INPUT)
 
     def _open_paths(self):
         """The window's open files, the one @file means first."""

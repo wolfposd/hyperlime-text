@@ -197,6 +197,9 @@ pub struct QuickPanel {
     /// Rows changed in place: refit the height without refiltering.
     needs_fit: bool,
     last_highlight: Option<usize>,
+    /// Keep the bottom edge here (logical px) as the height changes: the
+    /// panel grows upward, like a menu opened above its anchor.
+    bottom: Option<f32>,
     scroll_acc: f32,
     scale: f32,
     metrics: HashMap<usize, RowMetrics>,
@@ -274,12 +277,20 @@ impl QuickPanel {
             dirty: true,
             needs_fit: false,
             last_highlight: None,
+            bottom: None,
             scroll_acc: 0.0,
             scale: 1.0,
             metrics: HashMap::new(),
         };
         p.set_items(items);
         p
+    }
+
+    /// Keep the panel's bottom edge at `y` (logical px, in its parent): it
+    /// opens above `y` and grows and shrinks upward (never above 0).
+    pub fn with_bottom_at(mut self, y: f32) -> Self {
+        self.bottom = Some(y);
+        self
     }
 
     /// Show at most `n` rows (at least 1).
@@ -562,10 +573,10 @@ impl QuickPanel {
         if !pending {
             return None;
         }
-        let (content_h, scale, hl) = {
+        let (content_h, scale, hl, bottom) = {
             let p = ui.widget_mut::<QuickPanel>(panel)?;
             p.apply(&text, generation);
-            (p.content_height(), p.scale, p.take_highlight())
+            (p.content_height(), p.scale, p.take_highlight(), p.bottom)
         };
         let chrome = match (ui.rect(panel), ui.content_rect(panel)) {
             (Some(r), Some(c)) => (r.h - c.h) / scale,
@@ -576,6 +587,9 @@ impl QuickPanel {
             && let Position::Absolute(r) = &mut l.position
         {
             r.h = h;
+            if let Some(b) = bottom {
+                r.y = (b - h).max(0.0);
+            }
         }
         hl.map(|index| Action {
             source: panel,

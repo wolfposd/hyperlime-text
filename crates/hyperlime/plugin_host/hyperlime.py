@@ -120,6 +120,24 @@ def _safe(what, fn):
     return run
 
 
+POINTER = "pointer"
+INPUT = "input"
+
+
+def show_menu(window, items, on_select, selected_index=-1, placeholder=None,
+              on_highlight=None, at=POINTER):
+    """``window.show_quick_panel`` shown as a menu instead of at the top of
+    the window. ``at``: ``POINTER``, like a dropdown where the mouse last went
+    down (for pickers opened by clicking a link or button; opened from the
+    keyboard it would show wherever the last click was), or ``INPUT``, just
+    above the chat input that has the focus, growing upward (for completions
+    typed there; the top of the window when no chat input has the focus).
+    Items, callbacks and ``selected_index`` are as for ``show_quick_panel``."""
+    if at not in (POINTER, INPUT):
+        raise ValueError("at must be hyperlime.POINTER or hyperlime.INPUT")
+    window._quick_panel(items, on_select, 0, selected_index, on_highlight, placeholder, at)
+
+
 def node_path():
     """The Node.js that "Install Node.js" downloads, for plugins that run
     npm tools: a dict with ``bin`` (the folder with ``node`` and ``npx``, or

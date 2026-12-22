@@ -233,12 +233,13 @@ class ChatCompletionTests(HostTestCase):
         c = self.open(acp.AcpBackend("fake", {"title": "Fake",
                                               "command": fake_command("config")}))
         self.assertTrue(wait_until(lambda: c._session.commands))
-        with mock.patch.object(self.win, "show_quick_panel") as panel:
+        with mock.patch.object(self.win, "_quick_panel") as panel:
             self.type(c, "/")
         rows, on_select = panel.call_args[0][:2]
         self.assertEqual([r[0] for r in rows],
                          ["/clear", "/compact <optional instructions>", "/init"])
-        self.assertEqual(panel.call_args[1]["placeholder"], "Command")
+        # (items, on_select, flags, selected_index, on_highlight, placeholder, place)
+        self.assertEqual(panel.call_args[0][5:], ("Command", "input"))
         on_select(1)
         self.assertEqual(self.text(c), "/compact ")
 
@@ -250,13 +251,13 @@ class ChatCompletionTests(HostTestCase):
 
     def test_a_slash_or_at_inside_a_word_opens_nothing(self):
         c = self.open()
-        with mock.patch.object(self.win, "show_quick_panel") as panel:
+        with mock.patch.object(self.win, "_quick_panel") as panel:
             self.type(c, "src/a me@x a/")
         panel.assert_not_called()
 
     def test_a_cancelled_list_inserts_nothing(self):
         c = self.open()
-        with mock.patch.object(self.win, "show_quick_panel") as panel:
+        with mock.patch.object(self.win, "_quick_panel") as panel:
             self.type(c, "/")
             self.assertTrue(wait_until(lambda: panel.called))
         self.assertEqual([r[0] for r in panel.call_args[0][0]], ["/clear"])
@@ -268,7 +269,7 @@ class ChatCompletionTests(HostTestCase):
         self.write("README.md", "# hi")
         self.win.open_file(os.path.join(self.tmp, "src", "main.rs"))
         c = self.open()
-        with mock.patch.object(self.win, "show_quick_panel") as panel:
+        with mock.patch.object(self.win, "_quick_panel") as panel:
             self.type(c, "look at @")
             self.assertTrue(wait_until(lambda: panel.called))
         self.assertEqual(panel.call_count, 1)  # only the @ opened it

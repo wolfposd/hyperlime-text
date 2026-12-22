@@ -10,15 +10,13 @@ edits.
 
 import sublime
 
-from .backends.anthropic_api import API_MODELS
-
 SETTINGS_FILE = "Hyperlime Agents.sublime-settings"
 STATE_FILE = "Hyperlime Agents State.sublime-settings"
 
 DEFAULTS = {
     "backend": "anthropic_api",
     "model": "claude-opus-5-5",
-    "api_models": list(API_MODELS),
+    "api_models": [],
     "max_tokens": 64000,
     "effort": "medium",
     "thinking": True,

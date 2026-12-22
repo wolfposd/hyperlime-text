@@ -247,6 +247,19 @@ enum OverlayKind {
     Plugin(PluginQuick),
 }
 
+/// Where a plugin quick panel (`window.show_quick_panel`) opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelPlace {
+    /// At the top centre, like the command palette.
+    Top,
+    /// Like a dropdown where the mouse last went down (the click that
+    /// asked for it).
+    Pointer,
+    /// Just above the focused chat input, growing upward, like a completion
+    /// menu (the top centre when no chat input has the focus).
+    AboveInput,
+}
+
 /// The callback tokens of a plugin quick panel (`window.show_quick_panel`):
 /// `select_token` gets `[index]` on accept and `[-1]` on cancel,
 /// `highlight_token` (if the plugin gave one) `[index]` per highlight.
@@ -451,6 +464,9 @@ const OPEN_FILES: u64 = 1 << 62;
 /// Editor-side input state (mouse, scroll, caret following).
 struct EditorInput {
     mouse_pos: (f32, f32),
+    /// Where the last mouse button went down (physical px): a plugin menu
+    /// opened by that click shows there.
+    press_pos: (f32, f32),
     clicks: ClickTracker,
     drag: Option<Drag>,
     /// The drag started in the output panel (it selects there).
@@ -926,6 +942,7 @@ impl Shell {
             tree: TreeState::default(),
             ed: EditorInput {
                 mouse_pos: (0.0, 0.0),
+                press_pos: (0.0, 0.0),
                 clicks: ClickTracker::default(),
                 drag: None,
                 drag_panel: false,
@@ -4842,6 +4859,7 @@ impl Shell {
     /// cancelled (including by a newer overlay opening); `highlight_token`,
     /// if any, `[index]` per highlight change. `selected_index` is the
     /// initially highlighted original item index (`-1`: the first).
+    /// `place` says where it opens.
     pub fn open_plugin_quick_panel(
         &mut self,
         items: Vec<QuickPanelItem>,
@@ -4849,12 +4867,38 @@ impl Shell {
         placeholder: &str,
         select_token: u64,
         highlight_token: Option<u64>,
+        place: PanelPlace,
     ) {
+        // Where the chat input is, before hiding anything moves the focus.
+        let input_box = match place {
+            PanelPlace::AboveInput => self.focused_input_box(),
+            _ => None,
+        };
         // Only one overlay at a time: this cancels the previous one (its
         // select token fires with -1).
         self.hide_overlay();
         self.session.hide_popup();
-        self.open_overlay(
+        let details = items.iter().map(|i| i.details.len()).max().unwrap_or(0);
+        let row_h = 26.0 + details as f32 * 18.0;
+        let rows = items.len();
+        let mut panel = QuickPanel::new(items);
+        let rect = match (place, input_box) {
+            (PanelPlace::Pointer, _) => {
+                let (x, y) = self.ed.press_pos;
+                self.menu_rect(x, y, rows, row_h)
+            }
+            (PanelPlace::AboveInput, Some(b)) => {
+                let win_w = self.size_px.0 as f32 / self.scale;
+                let (bx, by, bw) = (b.x / self.scale, b.y / self.scale, b.w / self.scale);
+                let w = bw.max(menus::menu_width()).min(win_w);
+                let x = bx.min(win_w - w).max(0.0);
+                let bottom = (by - 4.0).max(0.0);
+                panel = panel.with_bottom_at(bottom);
+                Rect::new(x, (bottom - 28.0).max(0.0), w, 28.0)
+            }
+            _ => QuickPanel::top_centre(self.size_px.0 as f32 / self.scale),
+        };
+        self.open_overlay_at(
             Overlay {
                 kind: OverlayKind::Plugin(PluginQuick {
                     select_token,
@@ -4871,7 +4915,8 @@ impl Shell {
                 previewed: false,
                 input: None,
             },
-            QuickPanel::new(items),
+            panel,
+            rect,
             "",
             placeholder,
         );
@@ -5547,6 +5592,7 @@ impl Shell {
     pub fn pointer_down(&mut self, x: f32, y: f32, button: MouseButton, mods: Modifiers) {
         self.ensure_layout();
         self.ed.mouse_pos = (x, y);
+        self.ed.press_pos = (x, y);
         let pos = Point::new(x, y);
         let clicks = self.ed.clicks.register(Instant::now(), (x, y)).min(255) as u8;
         if self.overlay.is_some() && !self.in_overlay(pos) {
@@ -7128,9 +7174,35 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_quick_panel_near_the_pointer_opens_where_the_mouse_went_down() {
+        let mut f = fx(FILES, true);
+        let rect = |f: &mut Fx| {
+            f.s.ensure_layout();
+            let panel = f.s.overlay.as_ref().unwrap().panel;
+            f.s.ui.rect(panel).unwrap()
+        };
+        f.s.ed.press_pos = (300.0, 120.0);
+        f.s.open_plugin_quick_panel(plugin_items(), -1, "pick", 51, None, PanelPlace::Pointer);
+        let r = rect(&mut f);
+        assert_eq!((r.x, r.y), (300.0, 120.0));
+        // Near the window's right and bottom edges it moves in to fit.
+        f.key("escape");
+        f.s.ed.press_pos = (990.0, 690.0);
+        f.s.open_plugin_quick_panel(plugin_items(), -1, "pick", 52, None, PanelPlace::Pointer);
+        let r = rect(&mut f);
+        assert!(r.x + r.w <= 1000.0 && r.y + r.h <= 700.0, "{r:?}");
+        assert!(r.x < 990.0 && r.y < 690.0, "{r:?}");
+        // Without near_pointer it stays at the top centre.
+        f.key("escape");
+        f.s.open_plugin_quick_panel(plugin_items(), -1, "pick", 53, None, PanelPlace::Top);
+        let r = rect(&mut f);
+        assert!((r.x + r.w / 2.0 - 500.0).abs() < 1.0, "{r:?}");
+    }
+
+    #[test]
     fn plugin_quick_panel_highlight_select_and_cancel() {
         let mut f = fx(FILES, true);
-        f.s.open_plugin_quick_panel(plugin_items(), 1, "pick one", 11, Some(12));
+        f.s.open_plugin_quick_panel(plugin_items(), 1, "pick one", 11, Some(12), PanelPlace::Top);
         assert!(f.s.overlay_visible());
         assert_eq!(f.s.overlay_rows(), ["alpha", "beta", "gamma"]);
         // The initial highlight (selected_index = 1) is reported once the
@@ -7148,18 +7220,18 @@ mod tests {
         assert!(!f.s.overlay_visible());
         assert_eq!(f.s.take_plugin_callbacks(), vec![(11, json!([0]))]);
         // Escape cancels: the select token fires with -1.
-        f.s.open_plugin_quick_panel(plugin_items(), -1, "pick", 21, None);
+        f.s.open_plugin_quick_panel(plugin_items(), -1, "pick", 21, None, PanelPlace::Top);
         f.key("escape");
         assert!(!f.s.overlay_visible());
         assert_eq!(f.s.take_plugin_callbacks(), vec![(21, json!([-1]))]);
         // Opening a new panel cancels the open one (its token fires -1).
-        f.s.open_plugin_quick_panel(plugin_items(), -1, "pick", 31, None);
-        f.s.open_plugin_quick_panel(plugin_items(), -1, "pick", 32, None);
+        f.s.open_plugin_quick_panel(plugin_items(), -1, "pick", 31, None, PanelPlace::Top);
+        f.s.open_plugin_quick_panel(plugin_items(), -1, "pick", 32, None, PanelPlace::Top);
         assert_eq!(f.s.take_plugin_callbacks(), vec![(31, json!([-1]))]);
         f.key("escape");
         assert_eq!(f.s.take_plugin_callbacks(), vec![(32, json!([-1]))]);
         // A native overlay cancels a plugin panel the same way.
-        f.s.open_plugin_quick_panel(plugin_items(), -1, "pick", 41, None);
+        f.s.open_plugin_quick_panel(plugin_items(), -1, "pick", 41, None, PanelPlace::Top);
         f.run("show_overlay", json!({"overlay": "command_palette"}));
         assert!(f.s.overlay_visible());
         assert_eq!(f.s.take_plugin_callbacks(), vec![(41, json!([-1]))]);

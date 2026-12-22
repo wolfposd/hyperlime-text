@@ -338,6 +338,14 @@ class AgentSession(object):
         self._set_state(READY)
         self._notify("ready")
 
+    def refresh_choices(self, option_id, done):
+        """Brings the choices of option ``option_id`` up to date before they
+        are shown. Returns True when they already are (``done`` is not
+        called); otherwise ``done(error)`` is called once, later and possibly
+        on another thread, with None or a message saying why the choices could
+        not be refreshed (the old ones stay). The default: always up to date."""
+        return True
+
     def set_option(self, option_id, value, done=None):
         """Changes option ``option_id`` to ``value``. ``done(error)`` is called
         once, with None or an ``Error``, when it is done (possibly on another

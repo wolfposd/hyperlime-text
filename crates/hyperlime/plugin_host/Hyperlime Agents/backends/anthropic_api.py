@@ -11,17 +11,21 @@ sent events itself. Pieces, each usable on its own:
   an error kind and whether to retry.
 * :func:`resolve_credentials`: the API key, from settings, the environment
   or the macOS keychain. The key is never logged or put in a message.
-* :func:`local_options`: the chat's Model and Effort, from the settings and
-  the chat's own choices (no network).
+* :func:`fetch_models`: the models the key can use (``GET /v1/models``).
+* :func:`local_options`: the chat's Model and Effort, from the settings, the
+  listed models and the chat's own choices (no network).
 * :class:`AnthropicApiBackend` and :class:`AnthropicSession`.
 """
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import ssl
 
@@ -42,10 +46,14 @@ NO_KEY_HELP = (
     "\"Hyperlime Agents\" -a anthropic -w <key>)."
 )
 
-# The models the chat's Model option offers (the ``api_models`` setting).
+# The models the chat's Model option offers when the API cannot list them
+# (``GET /v1/models``) and the ``api_models`` setting does not name any.
 API_MODELS = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2")
 MODEL_NAMES = {"claude-opus-5-5": "Opus 5.5", "claude-sonnet-5-5": "Sonnet 5.5",
                "claude-haiku-5-5": "Haiku 5.5", "claude-fable-5-2": "Fable 5.2"}
+MODELS_TTL = 6 * 3600.0   # seconds a model list is used before it is asked again
+MODELS_TIMEOUT = 10.0     # seconds to wait for a page of the model list
+MODELS_MAX_PAGES = 20
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 EFFORT_NAMES = {"low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra high",
                 "max": "Max"}
@@ -435,19 +443,23 @@ class _Overlay(object):
         return self._base.get(key, default)
 
 
-def local_options(config, overrides=None):
-    """The chat's options: Model (the ``api_models`` choices, the current model
-    named) and Effort. ``overrides`` are the chat's own values for ``model`` and
-    ``effort``; the settings give the rest."""
+def local_options(config, overrides=None, listed=None):
+    """The chat's options: Model and Effort. The models are the ``api_models``
+    setting's when it names any, else ``listed`` (``[(id, name)]`` from
+    :func:`fetch_models`), else :data:`API_MODELS`; the current model is
+    always among them. ``overrides`` are the chat's own values for ``model``
+    and ``effort``; the settings give the rest."""
     overrides = overrides or {}
+    names = dict(MODEL_NAMES)
+    names.update(listed or ())
     models = config.get("api_models")
     if not isinstance(models, (list, tuple)) or not models \
             or not all(isinstance(m, str) and m for m in models):
-        models = API_MODELS
+        models = [m for m, _ in listed] if listed else API_MODELS
     model = overrides["model"] if "model" in overrides else _opt(config, "model")
-    model_choices = [make_choice(m, MODEL_NAMES.get(m, m), m) for m in models]
+    model_choices = [make_choice(m, names.get(m, m), m) for m in models]
     if model not in models:
-        model_choices.insert(0, make_choice(model, MODEL_NAMES.get(model, model),
+        model_choices.insert(0, make_choice(model, names.get(model, model),
                                             "From the settings"))
     effort = overrides["effort"] if "effort" in overrides \
         else str(_opt(config, "effort") or "")
@@ -492,11 +504,122 @@ def _truthy(value):
     return bool(value)
 
 
-def endpoint(config, environ=None):
+def base_url(config, environ=None):
+    """The API's base URL: the ``base_url`` setting, ``ANTHROPIC_BASE_URL`` or
+    the public API; no trailing slash."""
     env = os.environ if environ is None else environ
     base = str(config.get("base_url", "") or "").strip() or \
         (env.get("ANTHROPIC_BASE_URL") or "").strip() or DEFAULT_BASE_URL
-    return base.rstrip("/") + "/v1/messages"
+    return base.rstrip("/")
+
+
+def endpoint(config, environ=None):
+    return base_url(config, environ) + "/v1/messages"
+
+
+# ---------------------------------------------------------------------------
+# Models
+# ---------------------------------------------------------------------------
+
+def fetch_models(config, creds, environ=None, timeout=MODELS_TIMEOUT, ssl_context=None):
+    """The models ``creds`` can use, newest first, as ``[(id, display name)]``:
+    ``GET /v1/models``, every page. Raises RuntimeError with a message (never
+    the key) when the list cannot be had."""
+    first = base_url(config, environ) + "/v1/models?limit=1000"
+    headers = {"anthropic-version": ANTHROPIC_VERSION, "accept": "application/json"}
+    headers.update(creds.headers())
+    out = []
+    after = None
+    for _ in range(MODELS_MAX_PAGES):
+        url = first if after is None else first + "&after_id=" + urllib.parse.quote(after)
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=ssl_context) as resp:
+                page = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                body = exc.read()
+            except Exception:
+                body = b""
+            failure = describe_http_error(exc.code, body, exc.headers)
+            exc.close()
+            raise RuntimeError(failure.message)
+        except (urllib.error.URLError, OSError) as exc:
+            raise RuntimeError("Could not reach the Anthropic API: %s"
+                               % (getattr(exc, "reason", exc),))
+        except ValueError:
+            raise RuntimeError("The Anthropic API sent a model list that is not JSON.")
+        if not isinstance(page, dict):
+            raise RuntimeError("The Anthropic API sent a model list of the wrong shape.")
+        for model in page.get("data") or ():
+            if isinstance(model, dict) and isinstance(model.get("id"), str) and model["id"]:
+                name = model.get("display_name")
+                out.append((model["id"], name if isinstance(name, str) and name
+                            else model["id"]))
+        after = page.get("last_id")
+        if not page.get("has_more") or not isinstance(after, str) or not after:
+            break
+    if not out:
+        raise RuntimeError("The Anthropic API listed no models.")
+    return out
+
+
+class ModelList(object):
+    """The model lists already fetched, one per API and key (the key's hash,
+    not the key, is kept), each used for :data:`MODELS_TTL` seconds."""
+
+    def __init__(self, fetch=fetch_models, clock=time.monotonic):
+        self._fetch = fetch
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._lists = {}     # key -> (fetched at, [(id, name)])
+        self._waiting = {}   # key -> [done, ...] while a fetch runs
+
+    @staticmethod
+    def _key(config, creds):
+        digest = hashlib.sha256(creds.value.encode("utf-8")).hexdigest()[:16]
+        return (base_url(config), creds.header, digest)
+
+    def cached(self, config, creds):
+        """The fresh list for this API and key, or None."""
+        if creds is None:
+            return None
+        with self._lock:
+            entry = self._lists.get(self._key(config, creds))
+        if entry is None or self._clock() - entry[0] > MODELS_TTL:
+            return None
+        return entry[1]
+
+    def load(self, config, creds, done):
+        """Fetches the list on a worker thread; ``done(error)`` is called
+        there once, with None or a message. Calls for the same API and key
+        while a fetch runs share it."""
+        key = self._key(config, creds)
+        with self._lock:
+            if key in self._waiting:
+                self._waiting[key].append(done)
+                return
+            self._waiting[key] = [done]
+
+        def run():
+            error = None
+            try:
+                models = self._fetch(config, creds)
+                with self._lock:
+                    self._lists[key] = (self._clock(), list(models))
+            except Exception as exc:  # RuntimeError, or a bug: the old list stays
+                error = str(exc) or exc.__class__.__name__
+            with self._lock:
+                waiting = self._waiting.pop(key, [])
+            for fn in waiting:
+                fn(error)
+
+        thread = threading.Thread(target=run, name="anthropic-models")
+        thread.daemon = True
+        thread.start()
+
+
+_model_list = ModelList()
 
 
 def _reader(resp):
@@ -532,9 +655,10 @@ class AnthropicApiBackend(AgentBackend):
     title = "Claude"
     defaults = DEFAULTS
 
-    def __init__(self, config=None, keychain=None):
+    def __init__(self, config=None, keychain=None, models=None):
         AgentBackend.__init__(self, config)
         self._keychain = keychain  # for tests; None uses the real keychain
+        self.models = models or _model_list  # a ModelList; tests give their own
 
     def start_session(self, context=None):
         return AnthropicSession(self, context)
@@ -550,12 +674,50 @@ class AnthropicSession(AgentSession):
         self._response_lock = threading.Lock()
         self._ssl = ssl.create_default_context()
         self._overrides = {}  # this chat's Model and Effort, once changed
+        # The listed models ([(id, name)]); looked up in the cache once (the
+        # key may come from the keychain, a subprocess), then on refreshes.
+        self._listed = None
+        self._listed_looked = False
 
     @property
     def options(self):
         with self._opt_lock:
             overrides = dict(self._overrides)
-        return local_options(self.backend.config, overrides)
+        backend = self.backend
+        with self._opt_lock:
+            looked, self._listed_looked = self._listed_looked, True
+        if not looked:
+            listed = backend.models.cached(backend.config, backend.credentials())
+            with self._opt_lock:
+                self._listed = listed
+        with self._opt_lock:
+            listed = self._listed
+        return local_options(backend.config, overrides, listed)
+
+    def refresh_choices(self, option_id, done):
+        """The Model choices come from ``GET /v1/models``, fetched when they
+        are first shown and again after :data:`MODELS_TTL`."""
+        backend = self.backend
+        if option_id != "model":
+            return True
+        creds = backend.credentials()
+        if creds is None:
+            return True
+        listed = backend.models.cached(backend.config, creds)
+        if listed is not None:
+            with self._opt_lock:
+                self._listed, self._listed_looked = listed, True
+            return True
+
+        def loaded(error):
+            if error is None:
+                with self._opt_lock:
+                    self._listed = backend.models.cached(backend.config, creds)
+                    self._listed_looked = True
+                self._notify("options", self.options)
+            done(error)
+        backend.models.load(backend.config, creds, loaded)
+        return False
 
     def set_option(self, option_id, value, done=None):
         error = None

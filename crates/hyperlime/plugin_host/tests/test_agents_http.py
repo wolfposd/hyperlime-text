@@ -38,20 +38,25 @@ def make_handler(script):
         def log_message(self, *args):
             pass
 
+        def do_GET(self):
+            self.do_POST()
+
         def do_POST(self):
             length = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(length)
             script.requests.append({
+                "method": self.command,
                 "path": self.path,
                 "headers": {k.lower(): v for k, v in self.headers.items()},
-                "body": json.loads(raw.decode("utf-8")),
+                "body": json.loads(raw.decode("utf-8")) if raw else None,
             })
             spec = script.responses.pop(0) if script.responses else {
                 "status": 500,
                 "body": b'{"type":"error","error":{"type":"api_error","message":"no script"}}'}
             status = spec.get("status", 200)
             self.send_response(status)
-            self.send_header("Content-Type", "text/event-stream" if status == 200
+            self.send_header("Content-Type", "text/event-stream"
+                             if status == 200 and self.command == "POST"
                              else "application/json")
             for k, v in spec.get("headers", {}).items():
                 self.send_header(k, v)
@@ -367,6 +372,80 @@ class AnthropicHttpTests(unittest.TestCase):
         self.assertEqual(events[-1].kind, "network")
         self.assertIsInstance(events[-1], base.Error)
 
+
+
+def models_page(models, has_more=False):
+    data = [{"type": "model", "id": i, "display_name": n, "created_at": "2026-01-01T00:00:00Z"}
+            for i, n in models]
+    return {"status": 200, "headers": {}, "body": json.dumps({
+        "data": data, "has_more": has_more,
+        "first_id": data[0]["id"] if data else None,
+        "last_id": data[-1]["id"] if data else None}).encode("utf-8")}
+
+
+class ModelListTests(unittest.TestCase):
+    def creds(self, key="sk-test-123"):
+        return api.Credentials("x-api-key", key, "setting")
+
+    def test_fetches_every_page_with_the_key_and_version(self):
+        script = Script(models_page([("claude-b", "B"), ("claude-a", "A")], has_more=True),
+                        models_page([("claude-old", "")]))
+        with LocalServer(script) as server:
+            models = api.fetch_models({"base_url": server.url + "/"}, self.creds())
+        self.assertEqual(models, [("claude-b", "B"), ("claude-a", "A"),
+                                  ("claude-old", "claude-old")])
+        first, second = script.requests
+        self.assertEqual((first["method"], first["path"]), ("GET", "/v1/models?limit=1000"))
+        self.assertEqual(second["path"], "/v1/models?limit=1000&after_id=claude-a")
+        self.assertEqual(first["headers"]["x-api-key"], "sk-test-123")
+        self.assertEqual(first["headers"]["anthropic-version"], api.ANTHROPIC_VERSION)
+
+    def test_errors_say_why_without_the_key(self):
+        rejected = {"status": 401, "headers": {}, "body": json.dumps({
+            "type": "error", "error": {"type": "authentication_error",
+                                       "message": "invalid x-api-key"}}).encode("utf-8")}
+        for response, words in ((rejected, "rejected"),
+                                (models_page([]), "listed no models"),
+                                ({"status": 200, "headers": {}, "body": b"<html>"}, "not JSON")):
+            with LocalServer(Script(response)) as server:
+                with self.assertRaises(RuntimeError) as cm:
+                    api.fetch_models({"base_url": server.url}, self.creds("sk-secret-9"))
+            self.assertIn(words, str(cm.exception))
+            self.assertNotIn("sk-secret-9", str(cm.exception))
+
+    def test_the_list_is_kept_per_api_and_key_for_a_while(self):
+        now = [1000.0]
+        calls = []
+
+        def fetch(config, creds):
+            calls.append(creds.value)
+            return [("claude-" + creds.value, "M")]
+        models = api.ModelList(fetch, clock=lambda: now[0])
+        config = {"base_url": "http://x"}
+        self.assertIsNone(models.cached(config, self.creds("k1")))
+        done = threading.Event()
+        errors = []
+        models.load(config, self.creds("k1"), lambda e: (errors.append(e), done.set()))
+        self.assertTrue(done.wait(5))
+        self.assertEqual(errors, [None])
+        self.assertEqual(models.cached(config, self.creds("k1")), [("claude-k1", "M")])
+        self.assertIsNone(models.cached(config, self.creds("k2")))  # another key
+        self.assertIsNone(models.cached({"base_url": "http://y"}, self.creds("k1")))
+        self.assertIsNone(models.cached(config, None))
+        now[0] += api.MODELS_TTL + 1
+        self.assertIsNone(models.cached(config, self.creds("k1")))  # too old
+        self.assertEqual(calls, ["k1"])
+
+    def test_a_failed_fetch_reports_and_keeps_nothing(self):
+        def fetch(config, creds):
+            raise RuntimeError("offline")
+        models = api.ModelList(fetch)
+        done = threading.Event()
+        errors = []
+        models.load({}, self.creds(), lambda e: (errors.append(e), done.set()))
+        self.assertTrue(done.wait(5))
+        self.assertEqual(errors, ["offline"])
+        self.assertIsNone(models.cached({}, self.creds()))
 
 if __name__ == "__main__":
     unittest.main()

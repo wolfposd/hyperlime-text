@@ -38,6 +38,11 @@ use crate::sidebar_ops;
 
 /// Logical width of a popup menu.
 const MENU_WIDTH: f32 = 320.0;
+
+/// The width of a popup menu (logical px): plugin menus use it too.
+pub(super) fn menu_width() -> f32 {
+    MENU_WIDTH
+}
 /// Rows a popup menu shows before it scrolls (see `open_overlay_at`).
 const MENU_ROWS: usize = 10;
 
@@ -105,6 +110,23 @@ impl Shell {
 
     // ---- popup menus -----------------------------------------------------
 
+    /// Where a menu of `rows` rows (`row_h` logical px each) goes: its
+    /// top-left corner near `(x, y)` (physical px), moved left and up as far
+    /// as needed to stay inside the window. The height is the panel's
+    /// starting one; it fits itself to its rows.
+    pub(super) fn menu_rect(&self, x: f32, y: f32, rows: usize, row_h: f32) -> Rect {
+        let (win_w, win_h) = (
+            self.size_px.0 as f32 / self.scale,
+            self.size_px.1 as f32 / self.scale,
+        );
+        let w = MENU_WIDTH.min(win_w);
+        // Input row + rows + chrome, as the panel will size itself.
+        let est_h = 42.0 + rows.min(MENU_ROWS) as f32 * row_h;
+        let rx = (x / self.scale).min(win_w - w).max(0.0);
+        let ry = (y / self.scale).min(win_h - est_h - 4.0).max(0.0);
+        Rect::new(rx, ry, w, 28.0)
+    }
+
     /// Shows `entries` as a popup menu with its top-left corner near the
     /// window position `(x, y)` (physical px), kept inside the window.
     /// Separators are not shown.
@@ -137,15 +159,7 @@ impl Shell {
         if items.is_empty() {
             return;
         }
-        let (win_w, win_h) = (
-            self.size_px.0 as f32 / self.scale,
-            self.size_px.1 as f32 / self.scale,
-        );
-        let w = MENU_WIDTH.min(win_w);
-        // Input row + rows + chrome, as the panel will size itself.
-        let est_h = 42.0 + items.len().min(MENU_ROWS) as f32 * 26.0;
-        let rx = (x / self.scale).min(win_w - w).max(0.0);
-        let ry = (y / self.scale).min(win_h - est_h - 4.0).max(0.0);
+        let rect = self.menu_rect(x, y, items.len(), 26.0);
         let overlay = Overlay {
             kind: OverlayKind::Menu,
             panel: self.n.root,
@@ -159,13 +173,7 @@ impl Shell {
             previewed: false,
             input: None,
         };
-        self.open_overlay_at(
-            overlay,
-            QuickPanel::new(items),
-            Rect::new(rx, ry, w, 28.0),
-            "",
-            "Filter",
-        );
+        self.open_overlay_at(overlay, QuickPanel::new(items), rect, "", "Filter");
     }
 
     /// The editor's context menu at `(x, y)` (window px): the buffer

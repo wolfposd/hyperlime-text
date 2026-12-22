@@ -232,16 +232,18 @@ Notes:
 - **Chat settings (done):** each chat has a settings bar above its header:
   one button per option (Model, Effort, and for ACP agents the permission
   mode and the other `configOptions` the agent offers, or the legacy
-  `modes`/`models`). A click opens its choices in a quick panel; "Agents:
-  Chat Settings…" lists them. An ACP chat starts its agent as it opens
+  `modes`/`models`). A click opens its choices as a dropdown at the
+  button (`hyperlime.show_menu`, `at=POINTER`); "Agents: Chat Settings…" lists them. An ACP chat starts its agent as it opens
   (the bar shows "Starting…"); a failed start shows its error and the next
   message retries it. The API backend's Model and Effort are local: a chat's
   values override the `model` and `effort` settings for its requests
-  (`api_models` lists the Model choices). The last value chosen per backend
+  (the Model choices are the models `GET /v1/models` lists for the key,
+  fetched when the button is first clicked and kept six hours per API and
+  key; a non-empty `api_models` lists them instead). The last value chosen per backend
   and option is remembered in `Hyperlime Agents State.sublime-settings`
   and applied to new chats; `acp_agents.<key>.options` wins over it. The
   session interface (`backends/base.py`): `options`, `state`, `start()`,
-  `set_option(id, value, done)` and listeners for `ready`, `failed` and
+  `set_option(id, value, done)`, `refresh_choices(id, done)` and listeners for `ready`, `failed` and
   `options`. Tests: `tests/test_agents_options.py`, and the `config` and
   `legacy` scenarios of `tests/fake_acp_agent.py`.
 - **`/` and `@` completion (done, `completion.py`):** the chat panel asks
@@ -253,8 +255,10 @@ Notes:
   after a space lists `@selection`, `@file`, the open files and the files
   under the chat's folder. On send, every `@path` naming a file is appended
   as a `<file path>` element with the buffer text (unsaved edits
-  included), 200 KB at most. A quick panel opened from a chat input gives
-  the focus back to it when it closes. Tests:
+  included), 200 KB at most. Both lists open just above the chat input
+  and grow upward (`hyperlime.show_menu(at=INPUT)`), not at the top like
+  the command palette. A quick panel opened from a chat input gives the
+  focus back to it when it closes. Tests:
   `tests/test_agents_completion.py`.
 - **Install Node.js (done, `src/node_install.rs`):** the palette command
   downloads the pinned Node.js LTS from nodejs.org (SHA-256 per platform,

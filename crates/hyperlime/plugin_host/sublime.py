@@ -2209,6 +2209,14 @@ class Window(object):
                          on_highlight=None, placeholder=None):
         """Show a quick panel. ``on_select(index)`` runs on the main thread
         with ``-1`` when cancelled."""
+        self._quick_panel(items, on_select, flags, selected_index, on_highlight,
+                          placeholder, None)
+
+    def _quick_panel(self, items, on_select, flags, selected_index, on_highlight,
+                     placeholder, place):
+        """``show_quick_panel``; ``place`` (Hyperlime only, see
+        ``hyperlime.show_menu``) is where it opens: None (the top centre),
+        ``"pointer"`` or ``"input"``."""
         group = []
         select_token = _new_token(lambda *a: on_select(*a) if on_select else None, group, True)
         params = {
@@ -2218,6 +2226,8 @@ class Window(object):
             "placeholder": placeholder,
             "token": select_token,
         }
+        if place:
+            params["place"] = place
         if on_highlight is not None:
             params["highlight_token"] = _new_token(on_highlight, group, False)
         self._c("window.show_quick_panel", **params)
