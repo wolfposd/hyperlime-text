@@ -5,7 +5,14 @@ over the agent subprocess's stdin and stdout; its stderr is logs. This
 backend starts the agent named in the ``acp_agents`` setting (Claude Code,
 Codex, Gemini CLI, Mistral Vibe, ...) and uses the login that agent already
 has, so the editor never handles those credentials. One subprocess serves
-one chat; it starts on the first prompt, so opening a chat is instant.
+one chat; it starts in the background when the chat opens (and again on a
+prompt if that start failed), so the agent's options are known early.
+
+The session starts in the background when the chat opens (``start``), so the
+agent's options (model, effort, permission mode, ...) are known before the
+first message. They come from ``configOptions`` of ``session/new`` (and its
+``session/update`` changes); an agent without those gets the legacy ``modes``
+and ``models`` as the options "mode" and "model".
 
 Pieces, each usable on its own:
 
@@ -14,6 +21,8 @@ Pieces, each usable on its own:
 * :class:`AcpConnection`: the process and JSON-RPC framing (requests and
   their replies, notifications, incoming requests, the stderr tail).
 * :func:`events_for_update`: a ``session/update`` payload in backend events.
+* :func:`config_options`, :func:`mode_option`, :func:`model_option`: the
+  agent's options in the shape of ``base.make_option``.
 * :class:`AcpBackend` and :class:`AcpSession`.
 * :class:`DiskFiles`: the file access the agent gets without an editor.
 """
@@ -27,12 +36,14 @@ import signal
 import subprocess
 import threading
 
-from .base import (AgentBackend, AgentSession, Done, Error, Plan, PermissionRequest,
-                   TextDelta, Thinking, ToolCall, ToolCallUpdate, once)
+from .base import (FAILED, IDLE, READY, STARTING, AgentBackend, AgentSession, Done, Error,
+                   Plan, PermissionRequest, TextDelta, Thinking, ToolCall, ToolCallUpdate,
+                   make_choice, make_option, once)
 
 PROTOCOL_VERSION = 1
 STARTUP_TIMEOUT = 120.0    # seconds; npx may download the agent on its first run
 STOP_WAIT = 1.0            # seconds between terminate and kill
+OPTION_TIMEOUT = 60.0      # seconds for a set-option request
 STDERR_LINES = 50          # kept for error messages
 TAIL_LINES = 12            # shown in an error message
 AUTH_ERROR = -32000        # the agent's "login required" reply to session/new
@@ -487,6 +498,70 @@ def plan_entries(raw):
     return out
 
 
+def config_options(raw):
+    """The ``type: "select"`` entries of an agent's ``configOptions`` as options
+    (other kinds are not settings this editor shows). Grouped choices are
+    flattened."""
+    out = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict) or item.get("type") != "select":
+            continue
+        option_id = item.get("id")
+        if not isinstance(option_id, str) or not option_id:
+            continue
+        out.append(make_option(option_id, _text(item.get("name")), _text(item.get("category")),
+                               item.get("currentValue"), _choices(item.get("options"))))
+    return out
+
+
+def _choices(raw):
+    out = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        if "value" not in item and isinstance(item.get("options"), list):
+            out.extend(_choices(item["options"]))  # a group of choices
+        elif isinstance(item.get("value"), str):
+            out.append(make_choice(item["value"], _text(item.get("name")),
+                                   _text(item.get("description"))))
+    return out
+
+
+def mode_option(modes):
+    """The legacy ``modes`` (``currentModeId``, ``availableModes``) as the
+    option "mode", or None."""
+    if not isinstance(modes, dict):
+        return None
+    return make_option("mode", "Mode", "mode", _text(modes.get("currentModeId")),
+                       _legacy_choices(modes.get("availableModes"), "id"))
+
+
+def model_option(models):
+    """The legacy ``models`` (``currentModelId``, ``availableModels``) as the
+    option "model", or None."""
+    if not isinstance(models, dict):
+        return None
+    return make_option("model", "Model", "model", _text(models.get("currentModelId")),
+                       _legacy_choices(models.get("availableModels"), "modelId"))
+
+
+def _legacy_choices(raw, key):
+    out = []
+    for item in raw if isinstance(raw, list) else []:
+        if isinstance(item, dict) and isinstance(item.get(key), str):
+            out.append(make_choice(item[key], _text(item.get("name")),
+                                   _text(item.get("description"))))
+    return out
+
+
+def _with_value(config, option_id, value):
+    """``configOptions`` with the current value of ``option_id`` replaced."""
+    if config is None:
+        return None
+    return [dict(o, currentValue=value) if isinstance(o, dict) and o.get("id") == option_id
+            else o for o in config]
+
+
 def _chunk_text(content):
     if isinstance(content, dict) and content.get("type") == "text":
         return _text(content.get("text"))
@@ -553,6 +628,14 @@ class AcpBackend(AgentBackend):
         self.agent = dict(agent_config or {})
         self.title = self.agent.get("title") or agent_key
 
+    @property
+    def key(self):
+        return self.agent_key
+
+    def explicit_options(self):
+        options = self.agent.get("options")
+        return dict(options) if isinstance(options, dict) else {}
+
     def start_session(self, context=None):
         return AcpSession(self, context)
 
@@ -570,8 +653,41 @@ class AcpSession(AgentSession):
         self._turn = None
         self._permissions = {}  # request id -> PermissionRequest
         self._state_lock = threading.Lock()
+        self._start_lock = threading.Lock()   # one start at a time
+        self._option_lock = threading.Lock()  # one option change at a time
+        # The agent's option data, as it last said (under _opt_lock):
+        self._config = None   # configOptions, or None for an agent without them
+        self._modes = None    # the legacy modes object
+        self._models = None   # the legacy models object
+        self._methods = {}    # option id -> "config", "mode" or "model"
 
     # -- AgentSession ---------------------------------------------------------
+
+    def start(self):
+        """Starts the agent in the background (initialize, session/new). The
+        listeners hear ``ready`` or ``failed``; a failed start is retried by
+        the next prompt."""
+        with self._opt_lock:
+            if self._state != IDLE:
+                return
+            self._state = STARTING
+        threading.Thread(target=self._start_in_background, name="hl-acp-start",
+                         daemon=True).start()
+
+    def set_option(self, option_id, value, done=None):
+        """Sends the change of option ``option_id`` to the agent (on a worker
+        thread). ``done(error)`` follows; the options update from the agent's
+        answer."""
+        def work():
+            error = None
+            try:
+                self._change_option(option_id, value)
+            except AcpError as exc:
+                error = Error("Could not change %s: %s" % (self._option_name(option_id),
+                                                           exc.message), "protocol")
+            if done is not None:
+                done(error)
+        threading.Thread(target=work, name="hl-acp-option", daemon=True).start()
 
     def run_turn(self, text, turn):
         with self._state_lock:
@@ -630,7 +746,31 @@ class AcpSession(AgentSession):
 
     # -- starting the agent -------------------------------------------------
 
+    def _start_in_background(self):
+        try:
+            self._ensure_started()
+        except AcpError as exc:
+            self._drop_connection()
+            error = self._error_for(exc)
+        except Exception as exc:
+            self._drop_connection()
+            error = Error("Unexpected error: %s" % (exc,), "internal")
+        else:
+            return
+        with self._state_lock:
+            closed = self._closed
+        if not closed:
+            self._notify("failed", error)
+
     def _ensure_started(self):
+        with self._start_lock:
+            try:
+                return self._start_locked()
+            except AcpError:
+                self._set_state(FAILED)
+                raise
+
+    def _start_locked(self):
         with self._state_lock:
             conn, sid = self._conn, self._session_id
             if conn is not None and conn.exited:
@@ -649,19 +789,23 @@ class AcpSession(AgentSession):
                     conn.close()
                     raise AcpError(None, "The chat was closed.")
                 self._conn = conn
-        conn.request("initialize", {
+        init = conn.request("initialize", {
             "protocolVersion": PROTOCOL_VERSION,
             "clientCapabilities": {"fs": {"readTextFile": True, "writeTextFile": True},
                                    "terminal": False},
             "clientInfo": {"name": "hyperlime", "version": _client_version()},
         }, timeout=STARTUP_TIMEOUT)
-        result = conn.request("session/new", {"cwd": self._cwd(), "mcpServers": []},
+        result = conn.request("session/new", {"cwd": self._cwd(),
+                                              "mcpServers": self._mcp_servers(init)},
                               timeout=STARTUP_TIMEOUT)
         sid = result.get("sessionId") if isinstance(result, dict) else None
         if not isinstance(sid, str) or not sid:
             raise AcpError(None, "The agent did not start a session.")
         with self._state_lock:
             self._session_id = sid
+        self._adopt(result)
+        self._set_state(READY)
+        self._notify("ready")
         return conn, sid
 
     def _drop_connection(self, conn=None):
@@ -677,6 +821,106 @@ class AcpSession(AgentSession):
                 target = conn
         if target is not None:
             target.close()
+
+    def _adopt(self, result):
+        """Takes the option data of a ``session/new`` result."""
+        result = result if isinstance(result, dict) else {}
+        config = result.get("configOptions")
+        modes = result.get("modes")
+        models = result.get("models")
+        with self._opt_lock:
+            self._config = config if isinstance(config, list) else None
+            self._modes = dict(modes) if isinstance(modes, dict) else None
+            self._models = dict(models) if isinstance(models, dict) else None
+        self._rebuild_options()
+
+    def _rebuild_options(self):
+        """The options from the agent's data: its configOptions, then the legacy
+        mode and model for those it does not list."""
+        with self._opt_lock:
+            options = config_options(self._config)
+            methods = dict((o["id"], "config") for o in options)
+            for option, method in ((mode_option(self._modes), "mode"),
+                                   (model_option(self._models), "model")):
+                if option is not None and option["id"] not in methods:
+                    options.append(option)
+                    methods[option["id"]] = method
+            self._methods = methods
+        self._set_options(options)
+
+    def _change_option(self, option_id, value):
+        with self._option_lock:
+            conn, sid = self._live()
+            with self._opt_lock:
+                method = self._methods.get(option_id)
+            if method is None:
+                raise AcpError(INVALID_PARAMS, "There is no setting %s." % option_id)
+            if method == "config":
+                result = conn.request("session/set_config_option", {
+                    "sessionId": sid, "configId": option_id, "value": value},
+                    timeout=OPTION_TIMEOUT)
+                config = result.get("configOptions") if isinstance(result, dict) else None
+                with self._opt_lock:
+                    self._config = config if isinstance(config, list) \
+                        else _with_value(self._config, option_id, value)
+            elif method == "mode":
+                conn.request("session/set_mode", {"sessionId": sid, "modeId": value},
+                             timeout=OPTION_TIMEOUT)
+                with self._opt_lock:
+                    self._modes = dict(self._modes or {}, currentModeId=value)
+            else:
+                conn.request("session/set_model", {"sessionId": sid, "modelId": value},
+                             timeout=OPTION_TIMEOUT)
+                with self._opt_lock:
+                    self._models = dict(self._models or {}, currentModelId=value)
+        self._rebuild_options()
+
+    def _option_name(self, option_id):
+        return next((o["name"] for o in self.options if o["id"] == option_id), option_id)
+
+    def _live(self):
+        with self._state_lock:
+            conn, sid = self._conn, self._session_id
+        if conn is None or sid is None or conn.exited:
+            raise AcpError(None, "The agent is not running yet.")
+        return conn, sid
+
+    def _option_update(self, update):
+        """``config_option_update`` and ``current_mode_update``, which the agent
+        may send at any time."""
+        kind = update.get("sessionUpdate")
+        if kind == "config_option_update":
+            config = update.get("configOptions")
+            if not isinstance(config, list):
+                return
+            with self._opt_lock:
+                self._config = config
+            self._rebuild_options()
+        elif kind == "current_mode_update":
+            mode = update.get("currentModeId")
+            if not isinstance(mode, str):
+                return
+            with self._opt_lock:
+                if self._modes is not None:
+                    self._modes = dict(self._modes, currentModeId=mode)
+                self._config = _with_value(self._config, "mode", mode)
+            self._rebuild_options()
+
+    def _mcp_servers(self, init):
+        """The ``mcpServers`` for ``session/new``: from the context's
+        ``mcp_servers(agent_capabilities)`` callable (the editor's own MCP
+        server), or none. A failure there must not stop the chat."""
+        make = self.context.get("mcp_servers")
+        if make is None:
+            return []
+        caps = init.get("agentCapabilities") if isinstance(init, dict) else None
+        try:
+            servers = make(caps if isinstance(caps, dict) else {})
+        except Exception as exc:
+            if self._conn is not None:
+                self._conn._log("editor MCP server unavailable: %s" % (exc,))
+            return []
+        return list(servers or [])
 
     def _cwd(self):
         cwd = self.context.get("cwd")
@@ -710,10 +954,12 @@ class AcpSession(AgentSession):
     def _on_notification(self, method, params):
         if method != "session/update":
             return
+        update = params.get("update") if isinstance(params, dict) else None
+        if isinstance(update, dict):
+            self._option_update(update)
         turn = self._current_turn()
         if turn is None:
             return
-        update = params.get("update") if isinstance(params, dict) else None
         for event in events_for_update(update):
             turn.emit(event)
 

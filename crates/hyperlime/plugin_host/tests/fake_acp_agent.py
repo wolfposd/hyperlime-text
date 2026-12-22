@@ -13,9 +13,20 @@ that matters:
 * ``unknown``: sends a request the client does not know; echoes its error code.
 * ``hang``: says "waiting" and then waits for ``session/cancel``.
 * ``cwd``: answers with the directory given in ``session/new``.
+* ``mcp``: says it supports MCP over HTTP; answers with the ``mcpServers``
+  given in ``session/new`` (as JSON).
 * ``crash``: exits during initialize, after writing to stderr.
 * ``crash_prompt``: exits during the first prompt, after writing to stderr.
 * ``auth``: ``session/new`` fails with the login-required error (-32000).
+* ``config``: ``session/new`` answers ``configOptions`` and ``modes``.
+  ``session/set_config_option`` and ``session/set_mode`` change them (the
+  effort choices depend on the model); setting ``ultracode`` sends a
+  ``config_option_update``. The prompt ``notify`` sends a
+  ``current_mode_update`` (to "plan") during the turn.
+* ``legacy``: ``session/new`` answers only ``modes`` and ``models``;
+  ``session/set_mode`` and ``session/set_model`` change them.
+* ``flaky``: the first ``session/new`` fails (-32603) and later ones work; the
+  first one leaves a marker file at the path in $HL_FAKE_MARKER.
 """
 
 import itertools
@@ -27,6 +38,24 @@ import threading
 SCENARIO = sys.argv[1] if len(sys.argv) > 1 else "basic"
 SESSION = "sess-1"
 CWD = [None]
+MCP = [None]
+MODES = [
+    {"id": "default", "name": "Manual", "description": "Always ask before making changes"},
+    {"id": "acceptEdits", "name": "Accept edits", "description": "Edits without asking"},
+    {"id": "plan", "name": "Plan", "description": "Plan only, no edits"},
+    {"id": "auto", "name": "Auto", "description": "The agent decides"},
+    {"id": "bypassPermissions", "name": "Bypass permissions", "description": "Never ask"},
+]
+MODELS = [
+    {"value": "default", "name": "Default (recommended)", "description": "Opus 5.5"},
+    {"value": "opus", "name": "Opus 5.5", "description": "Most capable"},
+    {"value": "sonnet", "name": "Sonnet 5.5", "description": "Balanced"},
+    {"value": "haiku", "name": "Haiku 5.5", "description": "Fastest"},
+]
+EFFORTS_OPUS = ["default", "low", "medium", "high", "xhigh", "max"]
+EFFORTS_OTHER = ["default", "low", "medium", "high"]
+STATE = {"model": "sonnet", "effort": "default", "ultracode": "off", "mode": "auto"}
+LEGACY = {"model": "sonnet", "mode": "auto"}
 _out_lock = threading.Lock()
 _waiting = {}                       # request id -> (Event, box)
 _waiting_lock = threading.Lock()
@@ -68,6 +97,70 @@ def call(method, params):
     return box["message"]
 
 
+def effort_values(model):
+    return EFFORTS_OPUS if model in ("opus", "default") else EFFORTS_OTHER
+
+
+def config_options():
+    model = STATE["model"]
+    return [
+        {"id": "model", "name": "Model", "description": "AI model to use", "category": "model",
+         "type": "select", "currentValue": model, "options": MODELS},
+        {"id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+         "currentValue": STATE["effort"],
+         "options": [{"value": v, "name": v.capitalize()} for v in effort_values(model)]},
+        {"id": "ultracode", "name": "Ultracode", "category": "model_config", "type": "select",
+         "currentValue": STATE["ultracode"],
+         "options": [{"value": "on", "name": "On"}, {"value": "off", "name": "Off"}]},
+        {"id": "mode", "name": "Mode", "category": "mode", "type": "select",
+         "currentValue": STATE["mode"],
+         "options": [{"value": m["id"], "name": m["name"], "description": m["description"]}
+                     for m in MODES]},
+        {"id": "notes", "name": "Notes", "type": "text", "currentValue": "not a select"},
+    ]
+
+
+def legacy_modes(current):
+    return {"currentModeId": current, "availableModes": MODES}
+
+
+def legacy_models(current):
+    return {"currentModelId": current,
+            "availableModels": [{"modelId": m["value"], "name": m["name"],
+                                 "description": m["description"]} for m in MODELS]}
+
+
+def new_session_result():
+    result = {"sessionId": SESSION}
+    if SCENARIO == "config":
+        result["configOptions"] = config_options()
+        result["modes"] = legacy_modes(STATE["mode"])
+    elif SCENARIO == "legacy":
+        result["modes"] = legacy_modes(LEGACY["mode"])
+        result["models"] = legacy_models(LEGACY["model"])
+    return result
+
+
+def set_config_option(rid, params):
+    config_id, value = params.get("configId"), params.get("value")
+    if SCENARIO != "config" or config_id not in STATE:
+        reply(rid, error={"code": -32602, "message": "Unknown config option: %s" % config_id})
+        return
+    valid = {"model": [m["value"] for m in MODELS],
+             "effort": effort_values(STATE["model"]),
+             "ultracode": ["on", "off"],
+             "mode": [m["id"] for m in MODES]}[config_id]
+    if value not in valid:
+        reply(rid, error={"code": -32602, "message": "Invalid value: %s" % value})
+        return
+    STATE[config_id] = value
+    if config_id == "model" and STATE["effort"] not in effort_values(value):
+        STATE["effort"] = "default"
+    if config_id == "ultracode":
+        update({"sessionUpdate": "config_option_update", "configOptions": config_options()})
+    reply(rid, {"configOptions": config_options()})
+
+
 def handle(msg):
     method, rid = msg["method"], msg["id"]
     params = msg.get("params") or {}
@@ -76,15 +169,40 @@ def handle(msg):
             sys.stderr.write("fatal: the agent cannot start\n")
             sys.stderr.flush()
             os._exit(3)
-        reply(rid, {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": []})
+        caps = {"mcpCapabilities": {"http": True}} if SCENARIO == "mcp" else {}
+        reply(rid, {"protocolVersion": 1, "agentCapabilities": caps, "authMethods": []})
     elif method == "session/new":
         CWD[0] = params.get("cwd")
+        MCP[0] = params.get("mcpServers")
+        marker = os.environ.get("HL_FAKE_MARKER")
         if SCENARIO == "auth":
             reply(rid, error={"code": -32000, "message": "Authentication required"})
+        elif SCENARIO == "flaky" and marker and not os.path.exists(marker):
+            open(marker, "w").close()
+            reply(rid, error={"code": -32603, "message": "Warming up"})
         else:
-            reply(rid, {"sessionId": SESSION})
+            reply(rid, new_session_result())
     elif method == "session/prompt":
         run_prompt(rid, params)
+    elif method == "session/set_config_option":
+        set_config_option(rid, params)
+    elif method == "session/set_mode" and SCENARIO in ("config", "legacy"):
+        mode = params.get("modeId")
+        if mode not in [m["id"] for m in MODES]:
+            reply(rid, error={"code": -32602, "message": "Invalid mode: %s" % mode})
+            return
+        if SCENARIO == "config":
+            STATE["mode"] = mode
+        else:
+            LEGACY["mode"] = mode
+        reply(rid, {})
+    elif method == "session/set_model" and SCENARIO == "legacy":
+        model = params.get("modelId")
+        if model not in [m["value"] for m in MODELS]:
+            reply(rid, error={"code": -32602, "message": "Invalid model: %s" % model})
+            return
+        LEGACY["model"] = model
+        reply(rid, {})
     else:
         reply(rid, error={"code": -32601, "message": "Method not found: " + method})
 
@@ -97,7 +215,12 @@ def run_prompt(rid, params):
         sys.stderr.write("fatal: lost the model\n")
         sys.stderr.flush()
         os._exit(4)
-    if SCENARIO == "basic":
+    if SCENARIO == "config" and text == "notify":
+        STATE["mode"] = "plan"
+        update({"sessionUpdate": "current_mode_update", "currentModeId": "plan"})
+        say("notified")
+        reply(rid, {"stopReason": "end_turn"})
+    elif SCENARIO in ("basic", "flaky"):
         say("Hello")
         say(" world")
         reply(rid, {"stopReason": "end_turn"})
@@ -152,6 +275,9 @@ def run_prompt(rid, params):
         say("waiting")
         _cancelled.wait(10)
         reply(rid, {"stopReason": "cancelled"})
+    elif SCENARIO == "mcp":
+        say(json.dumps(MCP[0]))
+        reply(rid, {"stopReason": "end_turn"})
     elif SCENARIO == "cwd":
         say(CWD[0] or "")
         reply(rid, {"stopReason": "end_turn"})

@@ -2,21 +2,30 @@
 
 Every key has a default here; the settings file documents them. Values are
 read when a turn starts, so a change applies to the next message.
+
+The options a user chose in a chat (model, effort, mode, ...) are remembered
+per backend in ``STATE_FILE``, a file of its own: it is not a setting the user
+edits.
 """
 
 import sublime
 
+from .backends.anthropic_api import API_MODELS
+
 SETTINGS_FILE = "Hyperlime Agents.sublime-settings"
+STATE_FILE = "Hyperlime Agents State.sublime-settings"
 
 DEFAULTS = {
     "backend": "anthropic_api",
     "model": "claude-opus-5-5",
+    "api_models": list(API_MODELS),
     "max_tokens": 64000,
     "effort": "medium",
     "thinking": True,
     "base_url": "",
     "system_prompt": "",
     "api_key": "",
+    "editor_mcp": True,
     "acp_agents": {
         "claude_code": {
             "title": "Claude Code",
@@ -63,3 +72,36 @@ def acp_agents():
             if isinstance(entry, dict):
                 agents.setdefault(key, {}).update(entry)
     return agents
+
+
+# ---------------------------------------------------------------------------
+# Remembered options
+# ---------------------------------------------------------------------------
+
+def remembered_options(key):
+    """The option values last chosen in a chat of the backend ``key``:
+    ``{option id: value}``."""
+    last = sublime.load_settings(STATE_FILE).get("last_options")
+    entry = last.get(key) if isinstance(last, dict) else None
+    return dict(entry) if isinstance(entry, dict) else {}
+
+
+def remember_option(key, option_id, value):
+    """Remembers ``value`` for option ``option_id`` of the backend ``key``."""
+    state = sublime.load_settings(STATE_FILE)
+    last = state.get("last_options")
+    last = dict(last) if isinstance(last, dict) else {}
+    entry = dict(last.get(key) or {}) if isinstance(last.get(key), dict) else {}
+    entry[option_id] = value
+    last[key] = entry
+    state.set("last_options", last)
+    sublime.save_settings(STATE_FILE)
+
+
+def desired_options(backend):
+    """The option values a new chat with ``backend`` starts with: the remembered
+    ones, then the backend's explicit ones (the ``options`` of its
+    ``acp_agents`` entry), which win."""
+    values = remembered_options(backend.key)
+    values.update(backend.explicit_options())
+    return values

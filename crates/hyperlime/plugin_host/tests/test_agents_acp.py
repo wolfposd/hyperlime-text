@@ -493,6 +493,24 @@ class SessionTests(TempDirTestCase):
         rec = self.run_turn(self.session("cwd"), "where")
         self.assertEqual(rec.texts(), self.tmp)
 
+    def test_the_editor_mcp_servers_are_offered_with_the_agents_capabilities(self):
+        seen = []
+
+        def servers(caps):
+            seen.append(caps)
+            return [{"type": "http", "name": "hyperlime", "url": "http://127.0.0.1:1/mcp",
+                     "headers": []}]
+        rec = self.run_turn(self.session("mcp", {"mcp_servers": servers}), "which")
+        self.assertEqual(seen, [{"mcpCapabilities": {"http": True}}])
+        self.assertEqual(json.loads(rec.texts())[0]["name"], "hyperlime")
+
+    def test_a_failing_mcp_server_list_still_starts_the_chat(self):
+        def servers(caps):
+            raise RuntimeError("no port")
+        rec = self.run_turn(self.session("mcp", {"mcp_servers": servers}), "which")
+        self.assertEqual(json.loads(rec.texts()), [])
+        self.assertEqual(json.loads(self.run_turn(self.session("mcp"), "x").texts()), [])
+
     def test_file_read_comes_from_disk(self):
         with open(self.path("notes.txt"), "w") as fh:
             fh.write("hello\nworld\n")

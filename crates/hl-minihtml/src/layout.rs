@@ -326,7 +326,7 @@ fn layout_node(
     // An inline-block without a width shrinks to its content (like CSS's
     // shrink-to-fit), so buttons and badges sit side by side.
     if s.display == Display::InlineBlock && s.width.is_none() && node.img.is_none() {
-        cw = cw.min(children_intrinsic(&node.children, s, m).ceil());
+        cw = cw.min(children_intrinsic(&node.children, s, m));
     }
     let cx = box_x + bw[3] + pad[3];
     let cy = box_y + bw[0] + pad[0];
@@ -349,7 +349,9 @@ fn layout_node(
         &mut tmp_links,
     );
     let content_h = content_h.max(s.height.unwrap_or(0.0));
-    let box_w = cw + extras_w;
+    // The border box: margins sit outside it (they are added to the size
+    // returned below, not to what is painted).
+    let box_w = cw + extras_w - mar[1] - mar[3];
     let box_h = content_h + pad[0] + pad[2] + bw[0] + bw[2];
 
     if let Some(bg) = s.background {
@@ -733,7 +735,24 @@ fn flush_inline(
             }
             InlineItem::Box(node, href) => {
                 // Lay the inline-block out at the current position; wrap
-                // first if it does not fit the rest of the line.
+                // first if it does not fit the rest of the line (at its
+                // natural width: it would otherwise shrink into the gap).
+                if line_has && line_x + intrinsic(node, m) > right + 0.001 {
+                    flush_line(
+                        &mut placed,
+                        &mut line_y,
+                        &mut line_h,
+                        &mut line_x,
+                        &mut line_has,
+                        x,
+                        hang,
+                        true,
+                        fallback,
+                        m,
+                        out,
+                        links,
+                    );
+                }
                 let avail = (right - line_x).max(0.0);
                 let mut tmp = Vec::new();
                 let mut tmp_links = Vec::new();
@@ -1035,6 +1054,69 @@ mod tests {
         };
         assert_eq!(fills(0, 255, 0), 1, "{:?}", l.cmds);
         assert_eq!(fills(0, 0, 255), 1, "{:?}", l.cmds);
+    }
+
+    #[test]
+    fn inline_blocks_with_margins_and_several_words_share_a_line() {
+        let html = "<style>.opt { display: inline-block; padding: 1px 8px; \
+                    border: 1px solid #cccccc; margin-right: 6px }</style>\
+                    <div><a class=\"opt\" href=\"a\">Model: Opus</a>\
+                    <a class=\"opt\" href=\"b\">Effort: High</a></div>";
+        let l = render_str(html, 400.0);
+        let ys: Vec<f32> = l
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Text { origin, .. } => Some(origin.y),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ys.len(), 4, "{:?}", l.cmds);
+        assert!(ys.iter().all(|y| (*y - ys[0]).abs() < 0.01), "{ys:?}");
+    }
+
+    #[test]
+    fn an_inline_block_that_does_not_fit_moves_to_the_next_line_whole() {
+        // 10 + 11 chars of 8.4px: the second box does not fit beside the first
+        // in 150px, so it wraps as a whole instead of wrapping its words.
+        let html = "<div><span style=\"display:inline-block\">aaaa bbbbb</span>\
+                    <span style=\"display:inline-block\">cccc dddddd</span></div>";
+        let l = render_str(html, 150.0);
+        let pos: Vec<(String, f32, f32)> = l
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Text { text, origin, .. } => Some((text.clone(), origin.x, origin.y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pos.len(), 4, "{pos:?}");
+        assert_eq!(pos[2].1, 0.0, "{pos:?}");
+        assert!((pos[2].2 - pos[3].2).abs() < 0.01, "{pos:?}");
+        assert!(pos[2].2 > pos[0].2, "{pos:?}");
+    }
+
+    #[test]
+    fn a_margin_is_outside_the_painted_box() {
+        let l = render_str(
+            "<div style=\"background-color:#00ff00; margin: 0 10px; width: 50px\">x</div>",
+            320.0,
+        );
+        let rect = l
+            .cmds
+            .iter()
+            .find_map(|c| match c {
+                DrawCmd::Rect { rect, color, .. } if *color == Rgba::new(0, 255, 0, 255) => {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            (rect.x - 10.0).abs() < 0.01 && (rect.w - 50.0).abs() < 0.01,
+            "{rect:?}"
+        );
+        assert!((l.size.w - 70.0).abs() < 0.01, "{}", l.size.w);
     }
 
     #[test]

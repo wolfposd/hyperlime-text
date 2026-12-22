@@ -21,10 +21,11 @@ import webbrowser
 import hyperlime
 import sublime
 
-from . import markdown
+from . import editor_mcp, markdown, settings
 from .backends.acp import DiskFiles
-from .backends.base import (Done, Error, Plan, PermissionRequest, TextDelta, ToolCall,
-                            ToolCallUpdate)
+from .backends.base import (READY, STARTING, Done, Error, Plan, PermissionRequest, TextDelta,
+                            ToolCall, ToolCallUpdate, apply_options, choice_name)
+from .settings import desired_options, remember_option
 
 RENDER_INTERVAL_MS = 100
 CONTEXT_CAP_BYTES = 200 * 1024
@@ -33,6 +34,7 @@ PANEL_TITLE = "Claude"          # for a backend without a title
 STOP_COMMAND = "agents_stop"
 OPEN_COMMAND = "agents_open_location"
 PERMISSION_COMMAND = "agents_permission"
+OPTION_COMMAND = "agents_chat_option"
 REPLACE_COMMAND = "agents_replace_buffer"
 EDITOR_TIMEOUT = 30.0           # seconds the agent's file access waits for the editor
 TITLE_CHARS = 200
@@ -137,6 +139,11 @@ blockquote { border-left: 3px solid var(--line); padding: 0 0 0 10px; color: var
 .d-hunk { color: var(--muted); }
 .more { font-size: 0.9em; margin: 2px 0 0 0; }
 .header { font-size: 0.8em; color: var(--muted); margin: 8px 0 0 0; }
+.bar { margin: 0 0 8px 0; }
+.opt { font-size: 0.85em; display: inline-block; padding: 1px 8px; border: 1px solid var(--line);
+       border-radius: 8px; margin-right: 6px; color: var(--foreground); text-decoration: none; }
+.opt-busy { color: var(--muted); }
+.starting { font-size: 0.85em; color: var(--muted); font-style: italic; }
 </style>"""
 
 
@@ -306,11 +313,37 @@ def _render_permission(data):
             '<div class="buttons">%s</div></div>' % (title, "".join(links)))
 
 
-def build_page(entries, stop_href=None, header=None):
-    """The minihtml page for ``entries``. ``stop_href`` adds a Stop button at
-    the bottom (while a turn runs); ``header`` is a muted line at the top."""
+def option_bar(panel_id, options, pending=(), starting=None):
+    """The settings bar: a button per option (its name and current value), or
+    "Starting <starting>..." while the agent starts. ``pending`` are the ids
+    of options being changed (shown without a link). None when there is
+    nothing to show."""
+    if starting is not None:
+        return '<div class="bar"><span class="starting">Starting %s\u2026</span></div>' % (
+            markdown.esc(starting))
+    if not options:
+        return None
+    buttons = []
+    for option in options:
+        if option["id"] in pending:
+            buttons.append('<span class="opt opt-busy">%s: \u2026</span>'
+                           % markdown.esc(option["name"]))
+            continue
+        text = "%s: %s \u25be" % (option["name"], choice_name(option))
+        href = _command_href(OPTION_COMMAND, {"panel": panel_id, "option": option["id"]})
+        buttons.append('<a class="opt" href="%s">%s</a>'
+                       % (markdown.esc(href), markdown.esc(text)))
+    return '<div class="bar">%s</div>' % "".join(buttons)
+
+
+def build_page(entries, stop_href=None, header=None, bar=None):
+    """The minihtml page for ``entries``. ``bar`` (see ``option_bar``) comes
+    first; ``stop_href`` adds a Stop button at the bottom (while a turn runs);
+    ``header`` is a muted line at the top."""
     asking = any(e.role == "permission" and e.data.get("chosen") is None for e in entries)
     parts = [STYLE]
+    if bar:
+        parts.append(bar)
     if header:
         parts.append('<div class="header">%s</div>' % markdown.esc(header))
     parts += [entry.html() for entry in entries
@@ -555,12 +588,14 @@ class ChatController(object):
         self._render_pending = False
         self._closed = False
         self._last_source_id = None
+        self._pending_options = set()  # ids of options being changed
         self.panel = hyperlime.SidePanel.create(
             window, panel_id, title, hyperlime.CHAT,
             on_submit=self._on_submit, on_navigate=self._on_navigate,
             on_close=self._on_close)
         self._input_id = self.panel.input_view().id()
         _input_views.add(self._input_id)
+        self._ensure_session()  # an agent starts now, so its settings are known
         self.render()
 
     @property
@@ -583,7 +618,51 @@ class ChatController(object):
         self._tools = {}
         self._plan = None
         self._permissions = {}
+        self._pending_options = set()
+        self._ensure_session()
         self.render()
+
+    def choose_option(self, option_id):
+        """Shows the choices of option ``option_id`` in a quick panel; the
+        chosen one is set."""
+        option = self._option(option_id)
+        if option is None:
+            sublime.status_message("Hyperlime Agents: no such setting in this chat")
+            return
+        choices = option.get("choices", [])
+        items = [[c["name"], c.get("description") or ""] for c in choices]
+        selected = next((i for i, c in enumerate(choices) if c["value"] == option["value"]), 0)
+
+        def picked(index):
+            if index >= 0 and choices[index]["value"] != option["value"]:
+                self.set_option(option_id, choices[index]["value"])
+        self.window.show_quick_panel(items, picked, selected_index=selected,
+                                     placeholder=option["name"])
+
+    def settings_menu(self):
+        """A quick panel of the chat's options; the chosen one's choices follow."""
+        options = self._session.options if self._session is not None else []
+        if not options:
+            sublime.status_message("Hyperlime Agents: this chat has no settings yet")
+            return
+        items = ["%s \u2014 %s" % (o["name"], choice_name(o)) for o in options]
+
+        def picked(index):
+            if index >= 0:
+                self.choose_option(options[index]["id"])
+        self.window.show_quick_panel(items, picked, placeholder="Chat settings")
+
+    def set_option(self, option_id, value):
+        """Sets option ``option_id`` to ``value`` in the agent (or locally)."""
+        session = self._session
+        if session is None or self._closed:
+            return
+        self._pending_options.add(option_id)
+        self.render()
+
+        def done(error):  # any thread
+            sublime.set_timeout(lambda: self._option_done(option_id, value, error), 0)
+        session.set_option(option_id, value, done)
 
     def answer_permission(self, request_id, option_id):
         """The user chose ``option_id`` for permission request ``request_id``."""
@@ -609,7 +688,63 @@ class ChatController(object):
         header = None
         if self._cwd and getattr(self.backend, "name", None) == "acp":
             header = "Working in %s" % home_path(self._cwd)
-        self.panel.set_html(build_page(self.entries, href, header))
+        self.panel.set_html(build_page(self.entries, href, header, self._bar_html()))
+
+    def _bar_html(self):
+        session = self._session
+        if session is None:
+            return None
+        if session.state == STARTING:
+            return option_bar(self.id, [], starting=self.backend.title or PANEL_TITLE)
+        return option_bar(self.id, session.options, pending=self._pending_options)
+
+    def _option(self, option_id):
+        if self._session is None:
+            return None
+        return next((o for o in self._session.options if o["id"] == option_id), None)
+
+    def _option_done(self, option_id, value, error):  # main thread
+        self._pending_options.discard(option_id)
+        if self._closed:
+            return
+        if error is None:
+            remember_option(self.backend.key, option_id, value)
+        else:
+            self._add_block(Entry("notice", error.message, notes=[error.kind], kind="error"))
+        self.render()
+
+    def _ensure_session(self):
+        """The session of this chat, made (and started) when there is none."""
+        if self._session is None:
+            if self._cwd is None:
+                self._cwd = working_dir(self.window)
+            context = {"cwd": self._cwd, "files": EditorFiles(self.window)}
+            if settings.get("editor_mcp"):
+                window = self.window
+                context["mcp_servers"] = lambda caps: editor_mcp.acp_mcp_servers(window, caps)
+            session = self.backend.start_session(context)
+            session.add_listener(self._listener_for(session))
+            self._session = session
+            session.start()
+        return self._session
+
+    def _listener_for(self, session):
+        def listener(kind, payload):  # backend thread
+            sublime.set_timeout(lambda: self._on_session_event(session, kind, payload), 0)
+        return listener
+
+    def _on_session_event(self, session, kind, payload):  # main thread
+        if self._closed or session is not self._session:
+            return
+        if kind == "ready":
+            apply_options(session, desired_options(self.backend))
+            self.render()
+        elif kind == "failed":
+            self._add_block(Entry("notice", payload.message, notes=[payload.kind],
+                                  kind="error"))
+            self.render()
+        elif kind == "options":
+            self.render()
 
     # -- panel callbacks (main thread) ------------------------------------------
 
@@ -624,11 +759,7 @@ class ChatController(object):
         for note in notes:
             if note.startswith("no "):
                 sublime.status_message("Hyperlime Agents: " + note)
-        if self._session is None:
-            if self._cwd is None:
-                self._cwd = working_dir(self.window)
-            self._session = self.backend.start_session({
-                "cwd": self._cwd, "files": EditorFiles(self.window)})
+        session = self._ensure_session()
         user = Entry("user", text, notes)
         user.done = True
         current = self._new_assistant()
@@ -637,7 +768,7 @@ class ChatController(object):
         self._current = current
         self._plan = None
         self._touch()
-        gen, session = self._gen, self._session
+        gen = self._gen
 
         def on_event(event):  # worker thread
             sublime.set_timeout(lambda: self._on_event(gen, event), 0)
@@ -824,7 +955,8 @@ class ChatController(object):
 
 def open_chat(window, backend, cwd=None):
     """A new chat panel in ``window`` with ``backend``; returns its controller.
-    ``cwd`` is the agent's working directory (default: see ``working_dir``)."""
+    ``cwd`` is the agent's working directory (default: see ``working_dir``).
+    The chat's session starts at once (see ``ChatController``)."""
     existing = chats_for(window)
     base = backend.title or PANEL_TITLE
     title = base if not existing else "%s %d" % (base, len(existing) + 1)

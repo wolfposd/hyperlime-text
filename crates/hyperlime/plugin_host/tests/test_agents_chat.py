@@ -929,11 +929,13 @@ class ToolChatTests(HostTestCase):
         self.assertEqual(chat.chats_for(self.win)[0]._cwd, folders[0])
 
     def test_the_chosen_folder_reaches_the_session(self):
-        c = chat.open_chat(self.win, self.backend, cwd=self.tmp)
         with mock.patch.object(self.backend, "start_session",
                                wraps=self.backend.start_session) as start:
-            self.submit(c, "hi")
+            c = chat.open_chat(self.win, self.backend, cwd=self.tmp)
+        # the session is made when the chat opens, so its options are known
         self.assertEqual(start.call_args[0][0]["cwd"], self.tmp)
+        self.submit(c, "hi")
+        self.assertEqual(start.call_count, 1)
 
 
 if __name__ == "__main__":

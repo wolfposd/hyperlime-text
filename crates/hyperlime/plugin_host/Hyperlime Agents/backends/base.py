@@ -29,8 +29,16 @@ Events are small objects with an ``event_name``:
 
 ``Done`` or ``Error`` is the last event of a turn. ``on_event`` runs on the
 backend's thread: the chat controller marshals to the editor's main thread.
+
+Settings of a chat (model, effort, permission mode, ...) are *options*: dicts
+with ``id``, ``name``, ``category``, ``value`` (the current value) and
+``choices`` (dicts with ``value``, ``name``, ``description``). A session
+lists them in ``options``, changes one with ``set_option``, and reports
+``options``, ``ready`` and ``failed`` changes to its listeners (see
+``AgentSession``).
 """
 
+import copy
 import threading
 
 
@@ -163,6 +171,56 @@ def once(fn):
     return wrapper
 
 
+# The states of a session (``AgentSession.state``).
+IDLE, STARTING, READY, FAILED = "idle", "starting", "ready", "failed"
+
+
+def make_choice(value, name=None, description=""):
+    """A choice of an option: what ``value`` is called and what it means."""
+    return {"value": value, "name": name or str(value), "description": description or ""}
+
+
+def make_option(option_id, name, category, value, choices):
+    """An option of a chat (see the module docstring)."""
+    return {"id": option_id, "name": name or option_id, "category": category or "",
+            "value": value, "choices": [dict(c) for c in choices]}
+
+
+def choice_values(option):
+    return [choice["value"] for choice in option.get("choices", [])]
+
+
+def choice_name(option):
+    """The name of the option's current value (the value itself when it is
+    not one of the choices)."""
+    value = option.get("value")
+    for choice in option.get("choices", []):
+        if choice.get("value") == value:
+            return choice.get("name") or str(value)
+    return str(value) if value not in (None, "") else "Not set"
+
+
+def apply_options(session, desired, on_done=None):
+    """Sets the options of ``session`` to the values of ``desired`` (a dict of
+    option id to value), one at a time, so that an option whose choices depend
+    on another (effort on the model) sees the new choices. Skips an option that
+    is unknown, already has the value, or has no such choice. ``on_done()``
+    runs after the last one (on the thread that finished it)."""
+    todo = sorted(desired.items(), key=lambda item: item[0] != "model")
+
+    def step(error=None):
+        while todo:
+            option_id, want = todo.pop(0)
+            option = next((o for o in session.options if o["id"] == option_id), None)
+            if option is None or option["value"] == want or want not in choice_values(option):
+                continue
+            session.set_option(option_id, want, step)
+            return
+        if on_done is not None:
+            on_done()
+    step()
+
+
 class SessionBusy(RuntimeError):
     """``prompt`` was called while the previous turn is still running."""
 
@@ -220,10 +278,54 @@ class AgentSession(object):
         self._lock = threading.Lock()
         self._busy = False
         self._cancel = threading.Event()
+        self._opt_lock = threading.Lock()  # guards the fields below
+        self._state = IDLE
+        self._options = []
+        self._listeners = []
 
     @property
     def busy(self):
         return self._busy
+
+    @property
+    def state(self):
+        """IDLE, STARTING, READY or FAILED (see ``start``)."""
+        return self._state
+
+    @property
+    def options(self):
+        """The chat's options (copies): see the module docstring."""
+        with self._opt_lock:
+            return copy.deepcopy(self._options)
+
+    def add_listener(self, listener):
+        """``listener(kind, payload)`` is called, on any thread, for ``"ready"``
+        (the session started; payload None), ``"failed"`` (the start failed;
+        payload an ``Error``), and ``"options"`` (the options changed; payload
+        the new list). Never called with a lock held."""
+        with self._opt_lock:
+            if listener not in self._listeners:
+                self._listeners.append(listener)
+
+    def remove_listener(self, listener):
+        with self._opt_lock:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+    def start(self):
+        """Starts the session in the background, so that its options are known
+        before the first prompt. Reports ``ready`` or ``failed`` to the
+        listeners. A session that starts on the first prompt has nothing to
+        start."""
+        self._set_state(READY)
+        self._notify("ready")
+
+    def set_option(self, option_id, value, done=None):
+        """Changes option ``option_id`` to ``value``. ``done(error)`` is called
+        once, with None or an ``Error``, when it is done (possibly on another
+        thread); the options are reported to the listeners when they change."""
+        if done is not None:
+            done(Error("This chat has no settings to change.", "config"))
 
     @property
     def cancel_requested(self):
@@ -262,6 +364,21 @@ class AgentSession(object):
 
     # -- for subclasses -------------------------------------------------------
 
+    def _set_state(self, state):
+        with self._opt_lock:
+            self._state = state
+
+    def _set_options(self, options):
+        with self._opt_lock:
+            self._options = [dict(o) for o in options]
+        self._notify("options", self.options)
+
+    def _notify(self, kind, payload=None):
+        with self._opt_lock:
+            listeners = list(self._listeners)
+        for listener in listeners:
+            listener(kind, payload)
+
     def run_turn(self, text, turn):
         raise NotImplementedError
 
@@ -299,6 +416,16 @@ class AgentBackend(object):
 
     def __init__(self, config=None):
         self.config = config if config is not None else {}
+
+    @property
+    def key(self):
+        """The name of this backend in the remembered options (see ``settings``)."""
+        return self.name
+
+    def explicit_options(self):
+        """The options a chat with this backend starts with, from the settings
+        (``{option id: value}``); none by default."""
+        return {}
 
     def option(self, key, default=None):
         if key in self.defaults:

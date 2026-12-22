@@ -11,6 +11,8 @@ sent events itself. Pieces, each usable on its own:
   an error kind and whether to retry.
 * :func:`resolve_credentials`: the API key, from settings, the environment
   or the macOS keychain. The key is never logged or put in a message.
+* :func:`local_options`: the chat's Model and Effort, from the settings and
+  the chat's own choices (no network).
 * :class:`AnthropicApiBackend` and :class:`AnthropicSession`.
 """
 
@@ -23,7 +25,8 @@ import urllib.error
 import urllib.request
 import ssl
 
-from .base import AgentBackend, AgentSession, Done, Error, TextDelta, Thinking
+from .base import (AgentBackend, AgentSession, Done, Error, TextDelta, Thinking,
+                   choice_values, make_choice, make_option)
 
 ANTHROPIC_VERSION = "2026-10-21"
 DEFAULT_BASE_URL = "https://api.anthropic.com"
@@ -38,6 +41,14 @@ NO_KEY_HELP = (
     "'Agents: Set Anthropic API Key' (or: security add-generic-password -s "
     "\"Hyperlime Agents\" -a anthropic -w <key>)."
 )
+
+# The models the chat's Model option offers (the ``api_models`` setting).
+API_MODELS = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2")
+MODEL_NAMES = {"claude-opus-5-5": "Opus 5.5", "claude-sonnet-5-5": "Sonnet 5.5",
+               "claude-haiku-5-5": "Haiku 5.5", "claude-fable-5-2": "Fable 5.2"}
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+EFFORT_NAMES = {"low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra high",
+                "max": "Max"}
 
 DEFAULTS = {
     "model": "claude-opus-5-5",
@@ -408,6 +419,47 @@ def resolve_credentials(config, environ=None, keychain=None):
 
 
 # ---------------------------------------------------------------------------
+# Options
+# ---------------------------------------------------------------------------
+
+class _Overlay(object):
+    """A config whose ``overrides`` win over the settings (for one chat)."""
+
+    def __init__(self, base, overrides):
+        self._base = base
+        self._overrides = overrides
+
+    def get(self, key, default=None):
+        if key in self._overrides:
+            return self._overrides[key]
+        return self._base.get(key, default)
+
+
+def local_options(config, overrides=None):
+    """The chat's options: Model (the ``api_models`` choices, the current model
+    named) and Effort. ``overrides`` are the chat's own values for ``model`` and
+    ``effort``; the settings give the rest."""
+    overrides = overrides or {}
+    models = config.get("api_models")
+    if not isinstance(models, (list, tuple)) or not models \
+            or not all(isinstance(m, str) and m for m in models):
+        models = API_MODELS
+    model = overrides["model"] if "model" in overrides else _opt(config, "model")
+    model_choices = [make_choice(m, MODEL_NAMES.get(m, m), m) for m in models]
+    if model not in models:
+        model_choices.insert(0, make_choice(model, MODEL_NAMES.get(model, model),
+                                            "From the settings"))
+    effort = overrides["effort"] if "effort" in overrides \
+        else str(_opt(config, "effort") or "")
+    effort_choices = [make_choice(e, EFFORT_NAMES[e]) for e in EFFORTS]
+    if effort not in EFFORTS:
+        effort_choices.insert(0, make_choice(effort, EFFORT_NAMES.get(effort) or "Not set",
+                                             "From the settings" if effort else ""))
+    return [make_option("model", "Model", "model", model, model_choices),
+            make_option("effort", "Effort", "thought_level", effort, effort_choices)]
+
+
+# ---------------------------------------------------------------------------
 # Request
 # ---------------------------------------------------------------------------
 
@@ -497,6 +549,30 @@ class AnthropicSession(AgentSession):
         self._response = None
         self._response_lock = threading.Lock()
         self._ssl = ssl.create_default_context()
+        self._overrides = {}  # this chat's Model and Effort, once changed
+
+    @property
+    def options(self):
+        with self._opt_lock:
+            overrides = dict(self._overrides)
+        return local_options(self.backend.config, overrides)
+
+    def set_option(self, option_id, value, done=None):
+        error = None
+        try:
+            option = next((o for o in self.options if o["id"] == option_id), None)
+            if option is None:
+                raise ValueError("This chat has no setting %s." % option_id)
+            if value not in choice_values(option):
+                raise ValueError("%s has no choice %s." % (option["name"], value))
+            with self._opt_lock:
+                self._overrides[option_id] = value
+        except ValueError as exc:
+            error = Error("Could not change the setting: %s" % (exc,), "config")
+        if error is None:
+            self._notify("options", self.options)
+        if done is not None:
+            done(error)
 
     def _on_cancel(self):
         self._cancel.set()  # wakes a retry wait
@@ -513,7 +589,10 @@ class AnthropicSession(AgentSession):
             return
         user_msg = {"role": "user", "content": text}
         messages = self.history + [user_msg]
-        body = build_request_body(messages, self.system_prompt(), backend.config)
+        with self._opt_lock:
+            overrides = dict(self._overrides)
+        body = build_request_body(messages, self.system_prompt(),
+                                  _Overlay(backend.config, overrides))
         data = json.dumps(body).encode("utf-8")
 
         resp = self._connect(data, creds, endpoint(backend.config), turn)

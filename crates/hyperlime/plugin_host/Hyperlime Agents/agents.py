@@ -15,6 +15,10 @@ Commands (palette entries are in ``Default.sublime-commands``):
 * ``agents_open_location {"file", "line"}``: open a file from a tool call link.
 * ``agents_toggle_tool {"panel", "tool"}``: show all of a tool call's output
   and diffs, or the short form again (the "Show all" link).
+* ``agents_chat_option {"panel", "option"}``: the choices of one of a chat's
+  settings (the buttons of the settings bar), in a quick panel.
+* ``agents_chat_settings``: the chat's settings in a quick panel, then the
+  chosen one's choices.
 * ``agents_replace_buffer {"text"}``: text command used for agent file writes.
 * ``agents_set_api_key``: store the Anthropic API key in the macOS keychain.
 
@@ -181,6 +185,24 @@ class AgentsOpenLocationCommand(sublime_plugin.WindowCommand):
             self.window.open_file("%s:%d" % (file, int(line)), sublime.ENCODED_POSITION)
         else:
             self.window.open_file(file)
+
+
+class AgentsChatOptionCommand(sublime_plugin.WindowCommand):
+    def run(self, panel=None, option=None):
+        controller = chat.resolve(self.window, panel)
+        if controller is None:
+            sublime.status_message("Hyperlime Agents: no chat for that setting")
+            return
+        controller.choose_option(option)
+
+
+class AgentsChatSettingsCommand(sublime_plugin.WindowCommand):
+    def run(self):
+        controller = chat.resolve(self.window)
+        if controller is None:
+            sublime.status_message("Hyperlime Agents: open a chat first")
+            return
+        controller.settings_menu()
 
 
 class AgentsReplaceBufferCommand(sublime_plugin.TextCommand):

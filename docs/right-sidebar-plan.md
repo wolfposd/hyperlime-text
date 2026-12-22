@@ -229,6 +229,21 @@ Notes:
   has no slot for it); no terminal capability (`terminal: false`); no
   `authenticate` flow (login happens in the agent's own terminal); the
   agents were checked against the fake agent only, not the real adapters.
+- **Chat settings (done):** each chat has a settings bar above its header:
+  one button per option (Model, Effort, and for ACP agents the permission
+  mode and the other `configOptions` the agent offers, or the legacy
+  `modes`/`models`). A click opens its choices in a quick panel; "Agents:
+  Chat Settings…" lists them. An ACP chat starts its agent as it opens
+  (the bar shows "Starting…"); a failed start shows its error and the next
+  message retries it. The API backend's Model and Effort are local: a chat's
+  values override the `model` and `effort` settings for its requests
+  (`api_models` lists the Model choices). The last value chosen per backend
+  and option is remembered in `Hyperlime Agents State.sublime-settings`
+  and applied to new chats; `acp_agents.<key>.options` wins over it. The
+  session interface (`backends/base.py`): `options`, `state`, `start()`,
+  `set_option(id, value, done)` and listeners for `ready`, `failed` and
+  `options`. Tests: `tests/test_agents_options.py`, and the `config` and
+  `legacy` scenarios of `tests/fake_acp_agent.py`.
 
 ## Order and size
 
