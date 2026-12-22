@@ -2,8 +2,11 @@
 
 Commands (palette entries are in ``Default.sublime-commands``):
 
-* ``agents_new_chat {"backend": name}``: a new chat tab (default: the
-  ``backend`` setting).
+* ``agents_new_chat {"backend": name, "cwd": folder}``: a new chat tab
+  (default: the ``backend`` setting). A coding agent (ACP) works in a folder:
+  the window's only folder, else a picker of its folders, else a menu asking
+  where to start (the current file's folder, home, a folder dialog, a typed
+  path). ``cwd`` skips the question.
 * ``agents_new_chat_with``: pick the backend from a menu first.
 * ``agents_stop {"panel": id}``: stop the answer in flight (also the Stop link).
 * ``agents_clear_chat {"panel": id}``: empty the transcript and forget the history.
@@ -18,6 +21,7 @@ ACP agents of the ``acp_agents`` setting, which use their own logins). This
 module only wires them to the editor.
 """
 
+import os
 import sys
 
 import sublime
@@ -38,21 +42,106 @@ def _backend(name=None):
                           agents=settings.acp_agents())
 
 
-def open_new_chat(window, name=None):
-    """A new chat in ``window`` with the backend ``name`` (default setting)."""
+def open_new_chat(window, name=None, cwd=None):
+    """A new chat in ``window`` with the backend ``name`` (default setting).
+
+    A coding agent (ACP) works in a folder: with ``cwd`` unset, a window with
+    one folder uses it, several folders give a picker and no folder asks where
+    to start. The chat opens once a folder is chosen (not at all when the
+    choice is cancelled); returns its controller when it opened at once."""
     try:
         backend = _backend(name)
     except ValueError as exc:
         sublime.error_message("Hyperlime Agents: %s" % (exc,))
         return None
-    controller = chat.open_chat(window, backend)
+    if getattr(backend, "name", None) != "acp":
+        return _open(window, backend, None)
+    if cwd:
+        cwd = os.path.abspath(os.path.expanduser(cwd))
+        if not os.path.isdir(cwd):
+            sublime.error_message("Hyperlime Agents: no such folder: %s" % cwd)
+            return None
+        return _open(window, backend, cwd)
+    result = []
+
+    def chosen(folder):
+        result.append(_open(window, backend, folder))
+    choose_working_dir(window, backend.title, chosen)
+    return result[0] if result else None
+
+
+def _open(window, backend, cwd):
+    controller = chat.open_chat(window, backend, cwd)
     controller.panel.show(focus=True)
     return controller
 
 
+def choose_working_dir(window, title, on_done):
+    """Calls ``on_done(folder)`` with the folder an agent should start in;
+    never calls it when the user cancels.
+
+    One project folder: that folder. Several: a quick panel of them. None:
+    a quick panel offering the active file's folder, the home folder, a
+    folder dialog and a typed path."""
+    folders = [f for f in window.folders() if os.path.isdir(f)]
+    if len(folders) == 1:
+        on_done(folders[0])
+        return
+    if folders:
+        items = [[os.path.basename(f.rstrip(os.sep)) or f, chat.home_path(f)]
+                 for f in folders]
+
+        def picked(index):
+            if index >= 0:
+                on_done(folders[index])
+        window.show_quick_panel(items, picked,
+                                placeholder="Folder for %s to work in" % title)
+        return
+    _ask_where(window, title, on_done)
+
+
+def _ask_where(window, title, on_done):
+    """The no-folder case: where should the agent start?"""
+    view = window.active_view()
+    name = view.file_name() if view is not None else None
+    file_dir = os.path.dirname(name) if name and os.path.isdir(os.path.dirname(name)) else None
+    home = os.path.expanduser("~")
+    start = file_dir or home
+    options = []  # (item, action)
+    if file_dir:
+        options.append(([u"Folder of the current file", chat.home_path(file_dir)],
+                        lambda: on_done(file_dir)))
+    options.append(([u"Home folder", "~"], lambda: on_done(home)))
+
+    def dialog():
+        sublime.select_folder_dialog(lambda folder: folder and on_done(folder),
+                                     directory=start)
+    options.append(([u"Choose a folder\u2026", "Open a folder dialog"], dialog))
+    options.append(([u"Enter a path\u2026", "Type the folder's path"],
+                    lambda: _ask_path(window, start, on_done)))
+
+    def picked(index):
+        if index >= 0:
+            options[index][1]()
+    window.show_quick_panel([item for item, _ in options], picked,
+                            placeholder="No folder is open: where should %s start?" % title)
+
+
+def _ask_path(window, initial, on_done):
+    def done(text):
+        folder = os.path.abspath(os.path.expanduser((text or "").strip()))
+        if os.path.isdir(folder):
+            on_done(folder)
+        else:
+            sublime.status_message("Hyperlime Agents: no such folder: %s" % folder)
+            _ask_path(window, text, on_done)
+    window.show_input_panel("Agent folder:", chat.home_path(initial) if initial else "",
+                            done, None, None)
+
+
 class AgentsNewChatCommand(sublime_plugin.WindowCommand):
-    def run(self, backend=None):
-        open_new_chat(self.window, backend)
+    def run(self, backend=None, cwd=None):
+        open_new_chat(self.window, backend, cwd)
 
 
 class AgentsNewChatWithCommand(sublime_plugin.WindowCommand):

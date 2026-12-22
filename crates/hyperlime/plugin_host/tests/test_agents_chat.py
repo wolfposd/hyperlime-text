@@ -751,5 +751,105 @@ class ToolChatTests(HostTestCase):
         self.assertIn("Agents: New Claude Code Chat", captions)
 
 
+    # -- the agent's working directory -------------------------------------------
+
+    def _agents(self):
+        return mock.patch.object(commands.settings, "acp_agents", return_value={
+            "codex": {"title": "Codex", "command": ["codex-acp"]}})
+
+    def _dirs(self, n):
+        out = []
+        for i in range(n):
+            path = os.path.join(self.tmp, "p%d" % i)
+            os.makedirs(path)
+            out.append(path)
+        return out
+
+    def test_one_folder_is_used_without_asking_and_shown_on_top(self):
+        with self._agents(), mock.patch.object(self.win, "show_quick_panel") as panel:
+            c = commands.open_new_chat(self.win, "codex")
+        panel.assert_not_called()
+        self.assertEqual(c._cwd, self.tmp)
+        self.assertIn("Working in %s" % chat.home_path(self.tmp),
+                      self.panel(c)["html"])
+
+    def test_several_folders_give_a_picker(self):
+        folders = self._dirs(2)
+        self.editor.windows[self.wid]["folders"] = folders
+        with self._agents(), mock.patch.object(self.win, "show_quick_panel") as panel:
+            self.assertIsNone(commands.open_new_chat(self.win, "codex"))
+        items, on_select = panel.call_args[0][:2]
+        self.assertEqual([i[0] for i in items], ["p0", "p1"])
+        self.assertEqual(chat.chats_for(self.win), [])
+        on_select(-1)
+        self.assertEqual(chat.chats_for(self.win), [])
+        on_select(1)
+        [c] = chat.chats_for(self.win)
+        self.assertEqual(c._cwd, folders[1])
+
+    def test_no_folder_asks_where_to_start(self):
+        self.editor.windows[self.wid]["folders"] = []
+        target = self._dirs(1)[0]
+        with self._agents(), mock.patch.object(self.win, "show_quick_panel") as panel:
+            commands.open_new_chat(self.win, "codex")
+        items, on_select = panel.call_args[0][:2]
+        captions = [i[0] for i in items]
+        self.assertIn("Home folder", captions)
+        self.assertIn("Choose a folder\u2026", captions)
+        self.assertIn("Enter a path\u2026", captions)
+        # the folder dialog
+        with mock.patch.object(commands.sublime, "select_folder_dialog") as dialog:
+            on_select(captions.index("Choose a folder\u2026"))
+        dialog.call_args[0][0](None)  # cancelled: nothing opens
+        self.assertEqual(chat.chats_for(self.win), [])
+        dialog.call_args[0][0](target)
+        [c] = chat.chats_for(self.win)
+        self.assertEqual(c._cwd, target)
+
+    def test_a_typed_path_must_be_a_folder(self):
+        self.editor.windows[self.wid]["folders"] = []
+        target = self._dirs(1)[0]
+        with self._agents(), mock.patch.object(self.win, "show_quick_panel") as panel:
+            commands.open_new_chat(self.win, "codex")
+        items, on_select = panel.call_args[0][:2]
+        with mock.patch.object(self.win, "show_input_panel") as ask:
+            on_select([i[0] for i in items].index("Enter a path\u2026"))
+            ask.call_args[0][2](os.path.join(target, "missing"))
+            self.assertEqual(ask.call_count, 2)  # asked again
+            self.assertEqual(chat.chats_for(self.win), [])
+            ask.call_args[0][2](target)
+        [c] = chat.chats_for(self.win)
+        self.assertEqual(c._cwd, target)
+
+    def test_home_is_offered_and_the_api_backend_never_asks(self):
+        self.editor.windows[self.wid]["folders"] = []
+        with mock.patch.object(self.win, "show_quick_panel") as panel:
+            c = commands.open_new_chat(self.win, "anthropic_api")
+        panel.assert_not_called()
+        self.assertIsNotNone(c)
+        self.assertNotIn("Working in", self.panel(c)["html"])
+        with self._agents(), mock.patch.object(self.win, "show_quick_panel") as panel:
+            commands.open_new_chat(self.win, "codex")
+        items, on_select = panel.call_args[0][:2]
+        on_select([i[0] for i in items].index("Home folder"))
+        codex = [x for x in chat.chats_for(self.win) if x is not c][0]
+        self.assertEqual(codex._cwd, os.path.expanduser("~"))
+
+    def test_the_cwd_argument_skips_the_picker(self):
+        folders = self._dirs(2)
+        self.editor.windows[self.wid]["folders"] = folders
+        with self._agents(), mock.patch.object(self.win, "show_quick_panel") as panel:
+            commands.AgentsNewChatCommand(self.win).run(backend="codex", cwd=folders[0])
+        panel.assert_not_called()
+        self.assertEqual(chat.chats_for(self.win)[0]._cwd, folders[0])
+
+    def test_the_chosen_folder_reaches_the_session(self):
+        c = chat.open_chat(self.win, self.backend, cwd=self.tmp)
+        with mock.patch.object(self.backend, "start_session",
+                               wraps=self.backend.start_session) as start:
+            self.submit(c, "hi")
+        self.assertEqual(start.call_args[0][0]["cwd"], self.tmp)
+
+
 if __name__ == "__main__":
     unittest.main()

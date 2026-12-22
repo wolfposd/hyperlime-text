@@ -127,6 +127,7 @@ blockquote { border-left: 3px solid var(--line); padding: 0 0 0 10px; color: var
 .btn-primary { background-color: var(--accent); border-color: var(--accent);
                color: var(--background); }
 .stop { margin: 10px 0 0 0; }
+.header { font-size: 0.8em; color: var(--muted); margin: 8px 0 0 0; }
 </style>"""
 
 
@@ -202,11 +203,13 @@ def _render_permission(data):
             '<div class="buttons">%s</div></div>' % (title, "".join(links)))
 
 
-def build_page(entries, stop_href=None):
+def build_page(entries, stop_href=None, header=None):
     """The minihtml page for ``entries``. ``stop_href`` adds a Stop button at
-    the bottom (while a turn runs)."""
+    the bottom (while a turn runs); ``header`` is a muted line at the top."""
     asking = any(e.role == "permission" and e.data.get("chosen") is None for e in entries)
     parts = [STYLE]
+    if header:
+        parts.append('<div class="header">%s</div>' % markdown.esc(header))
     parts += [entry.html() for entry in entries
               # no "thinking..." while the agent waits for a permission answer
               if not (asking and entry.role == "assistant" and not entry.done
@@ -358,6 +361,16 @@ def run_on_main(fn, timeout=EDITOR_TIMEOUT):
     return box.get("result")
 
 
+def home_path(path):
+    """``path`` with the home directory shown as ``~``."""
+    home = os.path.expanduser("~")
+    if path == home:
+        return "~"
+    if path.startswith(home + os.sep):
+        return "~" + path[len(home):]
+    return path
+
+
 def working_dir(window):
     """The project directory the agent works in: the window's first folder,
     else the directory of the active file, else the home directory."""
@@ -422,7 +435,7 @@ def _same_file_key(path):
 class ChatController(object):
     """One chat panel: its transcript, its session and the turn in flight."""
 
-    def __init__(self, window, backend, panel_id, title):
+    def __init__(self, window, backend, panel_id, title, cwd=None):
         self.window = window
         self.backend = backend
         self.id = panel_id
@@ -430,7 +443,7 @@ class ChatController(object):
         self.entries = []
         self.last_used = 0
         self._session = None
-        self._cwd = None
+        self._cwd = cwd        # the agent's working directory (None: chosen on first use)
         self._current = None   # the assistant entry being streamed (None when idle)
         self._tools = {}       # tool call id -> tool entry
         self._plan = None      # the plan entry of this turn
@@ -490,7 +503,10 @@ class ChatController(object):
         if self._closed:
             return
         href = stop_href(self.id) if self.busy else None
-        self.panel.set_html(build_page(self.entries, href))
+        header = None
+        if self._cwd and getattr(self.backend, "name", None) == "acp":
+            header = "Working in %s" % home_path(self._cwd)
+        self.panel.set_html(build_page(self.entries, href, header))
 
     # -- panel callbacks (main thread) ------------------------------------------
 
@@ -506,7 +522,8 @@ class ChatController(object):
             if note.startswith("no "):
                 sublime.status_message("Hyperlime Agents: " + note)
         if self._session is None:
-            self._cwd = working_dir(self.window)
+            if self._cwd is None:
+                self._cwd = working_dir(self.window)
             self._session = self.backend.start_session({
                 "cwd": self._cwd, "files": EditorFiles(self.window)})
         user = Entry("user", text, notes)
@@ -690,8 +707,9 @@ class ChatController(object):
 # Registry
 # ---------------------------------------------------------------------------
 
-def open_chat(window, backend):
-    """A new chat panel in ``window`` with ``backend``; returns its controller."""
+def open_chat(window, backend, cwd=None):
+    """A new chat panel in ``window`` with ``backend``; returns its controller.
+    ``cwd`` is the agent's working directory (default: see ``working_dir``)."""
     existing = chats_for(window)
     base = backend.title or PANEL_TITLE
     title = base if not existing else "%s %d" % (base, len(existing) + 1)
@@ -700,7 +718,7 @@ def open_chat(window, backend):
         panel_id = "%s%d" % (PANEL_PREFIX, _numbers[0])
         if hyperlime.SidePanel.find(window, panel_id) is None:
             break
-    controller = ChatController(window, backend, panel_id, title)
+    controller = ChatController(window, backend, panel_id, title, cwd)
     controller._touch()
     _chats[panel_id] = controller
     return controller
