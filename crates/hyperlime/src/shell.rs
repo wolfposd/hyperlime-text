@@ -483,6 +483,9 @@ pub struct Shell {
     size_px: (u32, u32),
     scale: f32,
     overlay: Option<Overlay>,
+    /// The chat input that had the focus when the overlay opened: it gets
+    /// the focus back when the overlay closes (else the editor does).
+    overlay_return: Option<NodeId>,
     tree: TreeState,
     ed: EditorInput,
     frame: Option<TextViewFrame>,
@@ -919,6 +922,7 @@ impl Shell {
             size_px: (1000, 700),
             scale: 1.0,
             overlay: None,
+            overlay_return: None,
             tree: TreeState::default(),
             ed: EditorInput {
                 mouse_pos: (0.0, 0.0),
@@ -3971,7 +3975,11 @@ impl Shell {
                 self.session.sync_settings();
             }
             self.ui.remove(o.panel);
-            self.ui.set_focus(Some(self.n.embed));
+            let back = self
+                .overlay_return
+                .take()
+                .filter(|&n| self.side_input_doc_of(n).is_some());
+            self.ui.set_focus(Some(back.unwrap_or(self.n.embed)));
             self.frame = None;
             if let (true, true, Some((sel, scroll))) = (restore, o.previewed, o.saved) {
                 self.session.doc.view_mut().set_selection(sel);
@@ -4241,6 +4249,12 @@ impl Shell {
         initial: &str,
         placeholder: &str,
     ) {
+        if self.overlay.is_none() {
+            self.overlay_return = self
+                .ui
+                .focused()
+                .filter(|&n| self.side_input_doc_of(n).is_some());
+        }
         let node = QuickPanel::build_with(
             &mut self.ui,
             self.n.root,
@@ -6296,6 +6310,9 @@ impl Shell {
             {
                 let args = json!({ "characters": t });
                 self.session.run_command_in(doc, "insert", &args);
+                if let Some(tok) = self.side_input_trigger(doc, t) {
+                    self.queue_plugin_callback(tok, json!([t]));
+                }
             }
             self.drain_session();
             self.process_actions();

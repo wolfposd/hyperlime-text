@@ -175,11 +175,11 @@ settings, named settings files and the queried view.
   registered earlier (quick panel `on_select`/`on_highlight`, input panel
   `on_done`/`on_change`/`on_cancel`, popup `on_navigate`/`on_hide`, phantom
   `on_navigate`, annotation `on_navigate`/`on_close`, side panel
-  `select_token`/`navigate_token`/`submit_token`/`close_token`). The host drops a
+  `select_token`/`navigate_token`/`submit_token`/`trigger_token`/`close_token`). The host drops a
   token after its terminal call (`on_select`, `on_done`, `on_cancel`, popup
   `on_hide`, annotation `on_close`, side panel `close_token`; the popup's
-  sibling tokens share its group, and a panel's select, navigate and submit
-  tokens share its close token's group).
+  sibling tokens share its group, and a panel's select, navigate, submit and
+  trigger tokens share its close token's group).
 
 ## Host → editor
 
@@ -600,7 +600,7 @@ Requests (Hyperlime only):
 
 | Method | Params | Result / callbacks |
 |---|---|---|
-| `window.create_side_panel` | `window_id`, `panel_id` (str, chosen by the plugin, e.g. `"agents.chat.1"`), `title`, `kind` (`tree` / `html` / `chat`), `select_token`?, `navigate_token`?, `submit_token`?, `close_token`? | `panel_id`. Adds a tab without activating it. For an existing id it updates the title and the tokens and keeps the content; the old tokens are dropped. `kind` cannot change (error). The id `outline` is reserved (error). |
+| `window.create_side_panel` | `window_id`, `panel_id` (str, chosen by the plugin, e.g. `"agents.chat.1"`), `title`, `kind` (`tree` / `html` / `chat`), `select_token`?, `navigate_token`?, `submit_token`?, `trigger_token`? with `triggers`? (str of ASCII characters), `close_token`? | `panel_id`. Adds a tab without activating it. For an existing id it updates the title and the tokens and keeps the content; the old tokens are dropped. `kind` cannot change (error). The id `outline` is reserved (error). |
 | `window.side_panels` | `window_id` | `[{"panel_id", "title", "kind"}]`, the built-in `outline` included. |
 | `side_panel.show` | `window_id`, `panel_id`, `focus`? (bool) | `null`. Shows the right panel and activates the tab. |
 | `side_panel.close` | `window_id`, `panel_id` | `null`. Removes a plugin tab (the built-in one is an error). Fires no `close_token`. |
@@ -635,6 +635,10 @@ by the host):
   sent.
 - `submit_token`: `[text]` when the user presses Enter in a chat input
   (Shift+Enter inserts a newline). The editor clears the input after sending.
+- `trigger_token`: `[character]` after one of the `triggers` characters was
+  typed into a chat input and inserted, whatever keys produced it (Option+L
+  types `@` on a German Mac layout). Not fired for pastes or plugin edits.
+  The Agents chat opens its `/` and `@` lists with it.
 - `close_token`: `[]` when the user closes the tab. Plugin tabs show a close
   button. The token is the last of the panel's group: the host drops all of
   the panel's tokens after it.
@@ -659,7 +663,8 @@ class SidePanel:
     @classmethod
     def create(cls, window, panel_id, title, kind,
                on_select=None, on_navigate=None, on_submit=None,
-               on_close=None) -> "SidePanel"
+               on_close=None, on_trigger=None,
+               triggers="") -> "SidePanel"
     @classmethod
     def find(cls, window, panel_id) -> "SidePanel | None"
     id: str; window: sublime.Window; kind: str   # read-only properties
@@ -681,7 +686,8 @@ def set_outline(view, items_or_none)
 ```
 
 The callbacks are plain functions: `on_select(item_id, how)`,
-`on_navigate(href)`, `on_submit(text)`, `on_close()`. They run on the host's
+`on_navigate(href)`, `on_submit(text)`, `on_trigger(character)` (only with
+`triggers`), `on_close()`. They run on the host's
 main thread. An exception in one is logged to the console and does not stop
 the host. `find` and `side_panels` return the object that `create` returned
 for that window and id, so the callbacks registered last are the ones that

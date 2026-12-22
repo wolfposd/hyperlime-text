@@ -488,6 +488,24 @@ def content_of(raw):
     return out
 
 
+def available_commands(raw):
+    """An ``available_commands_update``'s commands as ``{"name",
+    "description", "hint"}`` dicts (name without the slash); entries without
+    a name are dropped."""
+    out = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        name = _text(item.get("name")).lstrip("/")
+        if not name:
+            continue
+        given = item.get("input")
+        hint = _text(given.get("hint")) if isinstance(given, dict) else ""
+        out.append({"name": name, "description": _text(item.get("description")),
+                    "hint": hint})
+    return out
+
+
 def plan_entries(raw):
     out = []
     for item in raw if isinstance(raw, list) else []:
@@ -957,6 +975,8 @@ class AcpSession(AgentSession):
         update = params.get("update") if isinstance(params, dict) else None
         if isinstance(update, dict):
             self._option_update(update)
+            if update.get("sessionUpdate") == "available_commands_update":
+                self._set_commands(available_commands(update.get("availableCommands")))
         turn = self._current_turn()
         if turn is None:
             return

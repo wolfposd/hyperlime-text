@@ -897,6 +897,10 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
                 navigate: opt_token(p, "navigate_token"),
                 submit: opt_token(p, "submit_token"),
                 close: opt_token(p, "close_token"),
+                trigger: opt_token(p, "trigger_token"),
+                triggers: PanelTokens::trigger_bits(
+                    p.get("triggers").and_then(Value::as_str).unwrap_or(""),
+                ),
             };
             sh(ws, key)?.side_panel_create(st.host, &id, &title, kind, tokens)?;
             Ok(json!(id))

@@ -141,7 +141,14 @@ pub fn render(session: Session, args: &SnapshotArgs) -> Result<Option<RgbaImage>
                 return Err(format!("bad key {k}"));
             };
             shell.paint_blocking();
-            let used = shell.key(press, None);
+            // A plain character key types its character, as a keyboard does.
+            let text = match press.key {
+                hl_keymap::Key::Char(c) if !press.mods.ctrl && !press.mods.super_ => {
+                    Some(c.to_string())
+                }
+                _ => None,
+            };
+            let used = shell.key(press, text.as_deref());
             if let Some(host) = &plugins {
                 settle_plugins(host, &mut shell);
             }

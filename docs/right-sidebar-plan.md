@@ -244,6 +244,18 @@ Notes:
   `set_option(id, value, done)` and listeners for `ready`, `failed` and
   `options`. Tests: `tests/test_agents_options.py`, and the `config` and
   `legacy` scenarios of `tests/fake_acp_agent.py`.
+- **`/` and `@` completion (done, `completion.py`):** the chat panel asks
+  for the triggers `/@` (`trigger_token`), so the editor reports those
+  characters as typed, whatever the keyboard layout; no global
+  `on_modified` hook. `/` in an empty input lists `/clear` (handled by the
+  chat) and the agent's `available_commands_update` commands, which are
+  sent as text (`/compact` works with Claude Code). `@` at the start or
+  after a space lists `@selection`, `@file`, the open files and the files
+  under the chat's folder. On send, every `@path` naming a file is appended
+  as a `<file path>` element with the buffer text (unsaved edits
+  included), 200 KB at most. A quick panel opened from a chat input gives
+  the focus back to it when it closes. Tests:
+  `tests/test_agents_completion.py`.
 
 ## Order and size
 

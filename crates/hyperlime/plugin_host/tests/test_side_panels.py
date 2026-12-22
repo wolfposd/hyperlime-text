@@ -156,6 +156,18 @@ class SidePanelTests(HostTestCase):
         self.assertEqual(got, [("select", "one", "preview"), ("select", "two", "open"),
                                ("navigate", "https://example.com"), ("submit", "hello\nworld")])
 
+    def test_on_trigger_gets_the_typed_character(self):
+        got = []
+        hyperlime.SidePanel.create(self.win, "trig", "T", hyperlime.CHAT,
+                                   on_trigger=got.append, triggers="/@")
+        panel = self.editor.side_panels[(self.wid, "trig")]
+        self.assertEqual(panel["triggers"], "/@")
+        self.editor.fire(panel["trigger_token"], "@")
+        self.assertEqual(got, ["@"])
+        # Without characters (or a callback) there is no trigger token.
+        hyperlime.SidePanel.create(self.win, "trig2", "U", hyperlime.CHAT, on_trigger=got.append)
+        self.assertIsNone(self.editor.side_panels[(self.wid, "trig2")]["trigger_token"])
+
     def test_missing_callbacks_get_no_tokens(self):
         hyperlime.SidePanel.create(self.win, "bare", "Bare", hyperlime.TREE)
         self.assertEqual(set(self.tokens_of("bare")), {"close_token"})

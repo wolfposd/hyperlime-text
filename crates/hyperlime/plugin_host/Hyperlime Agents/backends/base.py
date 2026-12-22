@@ -281,6 +281,7 @@ class AgentSession(object):
         self._opt_lock = threading.Lock()  # guards the fields below
         self._state = IDLE
         self._options = []
+        self._commands = []
         self._listeners = []
 
     @property
@@ -298,10 +299,19 @@ class AgentSession(object):
         with self._opt_lock:
             return copy.deepcopy(self._options)
 
+    @property
+    def commands(self):
+        """The agent's slash commands (copies): dicts with ``name`` (no
+        slash), ``description`` and ``hint`` (what to type after it, or
+        ``""``). Empty until the agent names them."""
+        with self._opt_lock:
+            return [dict(c) for c in self._commands]
+
     def add_listener(self, listener):
         """``listener(kind, payload)`` is called, on any thread, for ``"ready"``
         (the session started; payload None), ``"failed"`` (the start failed;
-        payload an ``Error``), and ``"options"`` (the options changed; payload
+        payload an ``Error``), ``"options"`` (the options changed; payload
+        the new list) and ``"commands"`` (the slash commands changed; payload
         the new list). Never called with a lock held."""
         with self._opt_lock:
             if listener not in self._listeners:
@@ -372,6 +382,11 @@ class AgentSession(object):
         with self._opt_lock:
             self._options = [dict(o) for o in options]
         self._notify("options", self.options)
+
+    def _set_commands(self, commands):
+        with self._opt_lock:
+            self._commands = [dict(c) for c in commands]
+        self._notify("commands", self.commands)
 
     def _notify(self, kind, payload=None):
         with self._opt_lock:

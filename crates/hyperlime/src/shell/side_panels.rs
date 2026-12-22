@@ -14,7 +14,9 @@
 //! - **chat**: the html transcript above an [`Embed`] showing the chat input,
 //!   a hidden Document (an output panel that is not listed). Enter fires
 //!   `submit_token` with `[text]` and clears the input (`side_panel_submit`,
-//!   context `side_panel_input`); Shift+Enter inserts a line.
+//!   context `side_panel_input`); Shift+Enter inserts a line. Typing one of
+//!   the panel's `triggers` characters (after it is inserted) fires
+//!   `trigger_token` with `[character]`.
 //!
 //! Plugin tabs are not saved; when their host restarts they are removed
 //! ([`Shell::drop_plugin_panels`]).
@@ -739,7 +741,7 @@ impl Shell {
     }
 
     /// The document of chat input `node`.
-    fn side_input_doc_of(&self, node: NodeId) -> Option<DocId> {
+    pub(super) fn side_input_doc_of(&self, node: NodeId) -> Option<DocId> {
         self.side_panels
             .iter()
             .filter_map(|p| p.input.as_ref())
@@ -890,6 +892,21 @@ impl Shell {
                 true
             }
         }
+    }
+
+    /// The trigger token of the chat whose input is `doc`, when typing
+    /// `text` there fires it (see [`crate::window::PanelTokens::trigger_for`]).
+    pub(super) fn side_input_trigger(&self, doc: DocId, text: &str) -> Option<u64> {
+        let panel = self
+            .side_panels
+            .iter()
+            .find(|p| p.input.as_ref().is_some_and(|i| i.doc == doc))?;
+        self.session
+            .window()
+            .right_panel
+            .tab(&panel.id)?
+            .tokens
+            .trigger_for(text)
     }
 
     /// `side_panel_submit`: sends the focused chat input's text and clears
@@ -1306,6 +1323,73 @@ mod tests {
             mods: Modifiers::NONE,
         };
         assert!(sh.key(press, None));
+        assert_eq!(sh.ui.focused(), Some(editor));
+    }
+
+    #[test]
+    fn typing_a_trigger_character_in_the_chat_input_fires_its_token() {
+        let (_t, mut sh) = shell();
+        let tokens = PanelTokens {
+            trigger: Some(7),
+            triggers: PanelTokens::trigger_bits("/@é"),
+            ..PanelTokens::default()
+        };
+        sh.side_panel_create(0, "chat", "Chat", PanelKind::Chat, tokens)
+            .unwrap();
+        sh.side_panel_show("chat", false).unwrap();
+        sh.paint();
+        let (embed, _) = input_nodes(&sh);
+        let at = sh.ui.rect(embed).unwrap();
+        click(&mut sh, at.x + 1.0, at.y + 1.0);
+        sh.take_plugin_callbacks();
+        let type_char = |sh: &mut Shell, c: char, mods: Modifiers| {
+            let press = KeyPress::new(Key::Char(c), mods);
+            assert!(sh.key(press, Some(&c.to_string())));
+        };
+        type_char(&mut sh, 'a', Modifiers::NONE);
+        assert!(sh.take_plugin_callbacks().is_empty());
+        type_char(&mut sh, '@', Modifiers::NONE);
+        // An Option-composed `@` (a German Mac layout) counts too.
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        type_char(&mut sh, '@', alt);
+        type_char(&mut sh, '/', Modifiers::NONE);
+        type_char(&mut sh, 'é', Modifiers::NONE); // not ASCII: never a trigger
+        let fired: Vec<_> = sh.take_plugin_callbacks();
+        let doc = sh.side_input_doc("chat").unwrap();
+        let text = sh.session.document(doc).unwrap().view().buffer().text();
+        assert_eq!(text, "a@@/é", "inserted before the callback");
+        let typed: Vec<_> = fired
+            .iter()
+            .filter(|(tok, _)| *tok == 7)
+            .map(|(_, args)| args.clone())
+            .collect();
+        assert_eq!(typed, [json!(["@"]), json!(["@"]), json!(["/"])]);
+        assert_eq!(PanelTokens::default().trigger_for("@"), None);
+    }
+
+    #[test]
+    fn a_quick_panel_opened_from_the_chat_input_returns_the_focus_to_it() {
+        let (_t, mut sh) = chat_shell();
+        let (embed, _) = input_nodes(&sh);
+        let editor = sh.groups[sh.session.window().active_group].embed;
+        let at = sh.ui.rect(embed).unwrap();
+        click(&mut sh, at.x + 1.0, at.y + 1.0);
+        let escape = KeyPress {
+            key: Key::Escape,
+            mods: Modifiers::NONE,
+        };
+        sh.run_command("show_overlay", &json!({"overlay": "command_palette"}));
+        assert_ne!(sh.ui.focused(), Some(embed));
+        assert!(sh.key(escape, None));
+        assert_eq!(sh.ui.focused(), Some(embed));
+        // Opened from the editor, it returns to the editor.
+        assert!(sh.key(escape, None));
+        assert_eq!(sh.ui.focused(), Some(editor));
+        sh.run_command("show_overlay", &json!({"overlay": "command_palette"}));
+        assert!(sh.key(escape, None));
         assert_eq!(sh.ui.focused(), Some(editor));
     }
 

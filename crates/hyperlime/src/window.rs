@@ -345,6 +345,33 @@ pub struct PanelTokens {
     pub submit: Option<u64>,
     /// `close_token`: the user closed the tab.
     pub close: Option<u64>,
+    /// `trigger_token`: one of the `triggers` characters was typed into the
+    /// chat input (the plugin opens a completion list, say).
+    pub trigger: Option<u64>,
+    /// The ASCII characters that fire `trigger`, as a bit per code point.
+    pub triggers: u128,
+}
+
+impl PanelTokens {
+    /// The bits of the ASCII characters of `chars` (others are ignored), for
+    /// [`triggers`](Self::triggers).
+    pub fn trigger_bits(chars: &str) -> u128 {
+        chars
+            .chars()
+            .filter(char::is_ascii)
+            .fold(0, |bits, c| bits | 1u128 << c as u32)
+    }
+
+    /// The trigger token, when `text` is one of the trigger characters.
+    pub fn trigger_for(&self, text: &str) -> Option<u64> {
+        let mut it = text.chars();
+        match (it.next(), it.next()) {
+            (Some(c), None) if c.is_ascii() && self.triggers & (1u128 << c as u32) != 0 => {
+                self.trigger
+            }
+            _ => None,
+        }
+    }
 }
 
 /// One tab of the right panel.

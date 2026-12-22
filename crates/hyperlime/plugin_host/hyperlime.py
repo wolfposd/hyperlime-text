@@ -135,11 +135,16 @@ class SidePanel(object):
 
     @classmethod
     def create(cls, window, panel_id, title, kind,
-               on_select=None, on_navigate=None, on_submit=None, on_close=None):
+               on_select=None, on_navigate=None, on_submit=None, on_close=None,
+               on_trigger=None, triggers=""):
         """Add the panel (or update it if ``panel_id`` already exists in
         ``window``: its title and callbacks change, its content stays).
         Adds a tab without activating it. Raises ValueError for an unknown
-        kind, a changed kind or the reserved id ``outline``."""
+        kind, a changed kind or the reserved id ``outline``.
+
+        A chat's ``on_trigger(character)`` runs after one of the ASCII
+        characters in ``triggers`` was typed into its input (and inserted),
+        however the keyboard produced it: say, to open a completion list."""
         wid = _window_id(window)
         panel_id = str(panel_id)
         _check_kind(kind)
@@ -165,6 +170,10 @@ class SidePanel(object):
         if on_submit is not None:
             params["submit_token"] = sublime._new_token(
                 _safe("on_submit", on_submit), group, False)
+        if on_trigger is not None and triggers:
+            params["trigger_token"] = sublime._new_token(
+                _safe("on_trigger", on_trigger), group, False)
+            params["triggers"] = str(triggers)
         # Always registered: a user close must clean up the registry even
         # without an on_close. The close token is the group's terminal one.
         if panel is None:

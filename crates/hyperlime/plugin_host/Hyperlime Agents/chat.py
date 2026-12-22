@@ -16,12 +16,13 @@ import json
 import os
 import re
 import threading
+import time
 import webbrowser
 
 import hyperlime
 import sublime
 
-from . import editor_mcp, markdown, settings
+from . import completion, editor_mcp, markdown, settings
 from .backends.acp import DiskFiles
 from .backends.base import (READY, STARTING, Done, Error, Plan, PermissionRequest, TextDelta,
                             ToolCall, ToolCallUpdate, apply_options, choice_name)
@@ -38,8 +39,10 @@ OPTION_COMMAND = "agents_chat_option"
 REPLACE_COMMAND = "agents_replace_buffer"
 EDITOR_TIMEOUT = 30.0           # seconds the agent's file access waits for the editor
 TITLE_CHARS = 200
+FILES_CACHE_SECONDS = 30.0      # how long the @ file list is reused
 
-_CONTEXT_RE = re.compile(r"(?<![\w@])@(selection|file)\b")
+# @selection / @file, not the start of a path such as @file.rs or @file/x
+_CONTEXT_RE = re.compile(r"(?<![\w@])@(selection|file)(?![\w/\\-]|\.\w)")
 _chats = {}          # panel id -> ChatController
 _input_views = set()  # ids of chat input views (never an editor view)
 _numbers = [0]
@@ -589,10 +592,12 @@ class ChatController(object):
         self._closed = False
         self._last_source_id = None
         self._pending_options = set()  # ids of options being changed
+        self._files_cache = None       # (time, files under the folder) for @
         self.panel = hyperlime.SidePanel.create(
             window, panel_id, title, hyperlime.CHAT,
             on_submit=self._on_submit, on_navigate=self._on_navigate,
-            on_close=self._on_close)
+            on_close=self._on_close, on_trigger=self._on_trigger,
+            triggers=completion.TRIGGERS)
         self._input_id = self.panel.input_view().id()
         _input_views.add(self._input_id)
         self._ensure_session()  # an agent starts now, so its settings are known
@@ -752,12 +757,18 @@ class ChatController(object):
         text = (text or "").strip()
         if not text:
             return
+        if completion.local_command(text) == "clear":
+            self.clear()
+            return
         if self.busy:
             sublime.status_message("Hyperlime Agents: still answering; press Stop first")
             return
         expanded, notes = expand_context(text, self._source_view())
+        expanded, attached = completion.attach_paths(expanded, self._cwd, self._read_attachment,
+                                                       source=text)
+        notes += attached
         for note in notes:
-            if note.startswith("no "):
+            if note.startswith("no ") or "left out" in note or "could not" in note:
                 sublime.status_message("Hyperlime Agents: " + note)
         session = self._ensure_session()
         user = Entry("user", text, notes)
@@ -779,6 +790,75 @@ class ChatController(object):
             self._finish(current, Error(str(exc), "busy"))
             return
         self.render()
+
+    # -- / and @ completion (main thread) -----------------------------------------
+
+    def _on_trigger(self, character):
+        """``/`` or ``@`` was typed into the input: its list opens when the
+        character starts a completion there (see ``completion.trigger``)."""
+        view = self.panel.input_view()
+        text = view.substr(sublime.Region(0, view.size()))
+        sel = view.sel()
+        caret = sel[len(sel) - 1].b if len(sel) else len(text)
+        kind = completion.trigger(text, caret, len(text) - 1)
+        if kind == character:
+            self.complete(kind, view)
+
+    def complete(self, kind, view):
+        """Shows the ``/`` commands or the ``@`` files; the pick is inserted
+        at the input's caret (after the typed character)."""
+        if self._closed:
+            return
+        if kind == "/":
+            session = self._session
+            commands = completion.command_list(session.commands if session else [])
+            rows = completion.command_rows(commands)
+            texts = [completion.command_text(c)[1:] for c in commands]
+            placeholder = "Command"
+        else:
+            rows, names = completion.file_rows(self._open_paths(), self._cwd,
+                                               self._project_files())
+            texts = [completion.mention_text(n) for n in names]
+            placeholder = "File to mention"
+
+        def picked(index):
+            if 0 <= index < len(texts):
+                view.run_command("insert", {"characters": texts[index]})
+
+        self.window.show_quick_panel(rows, picked, placeholder=placeholder)
+
+    def _open_paths(self):
+        """The window's open files, the one @file means first."""
+        paths = []
+        source = self._source_view()
+        if source is not None and source.file_name():
+            paths.append(source.file_name())
+        for v in self.window.views():
+            name = v.file_name()
+            if name and name not in paths:
+                paths.append(name)
+        return paths
+
+    def _project_files(self):
+        now = time.time()
+        if self._files_cache is None or now - self._files_cache[0] > FILES_CACHE_SECONDS:
+            self._files_cache = (now, completion.project_files(self._cwd))
+        return self._files_cache[1]
+
+    def _read_attachment(self, path):
+        """An ``@path`` file's text: its buffer when open, else the disk
+        (at most a little past the cap; UnicodeDecodeError when not text)."""
+        text = EditorFiles(self.window)._buffer_text(path)
+        if text is not None:
+            return text
+        with open(path, "rb") as f:
+            data = f.read(completion.ATTACH_CAP_BYTES + 1)
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            if len(data) > completion.ATTACH_CAP_BYTES and exc.start >= len(data) - 3:
+                return data[:exc.start].decode("utf-8")  # cut inside a character
+            raise
 
     def _on_event(self, gen, event):
         if gen != self._gen or self._current is None:
@@ -969,6 +1049,14 @@ def open_chat(window, backend, cwd=None):
     controller._touch()
     _chats[panel_id] = controller
     return controller
+
+
+def chat_for_input(view_id):
+    """The chat whose input view is ``view_id``, or None."""
+    for controller in _chats.values():
+        if controller._input_id == view_id:
+            return controller
+    return None
 
 
 def find_chat(panel_id):

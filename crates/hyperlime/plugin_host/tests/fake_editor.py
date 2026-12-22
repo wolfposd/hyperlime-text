@@ -379,13 +379,15 @@ class FakeEditor(object):
 
     def api_window_create_side_panel(self, window_id, panel_id, title, kind,
                                      select_token=None, navigate_token=None,
-                                     submit_token=None, close_token=None):
+                                     submit_token=None, close_token=None,
+                                     trigger_token=None, triggers=""):
         if kind not in self.SIDE_PANEL_KINDS:
             raise RuntimeError("unknown side panel kind %r" % (kind,))
         if panel_id == "outline":
             raise RuntimeError("the side panel id 'outline' is reserved")
         tokens = {"select_token": select_token, "navigate_token": navigate_token,
-                  "submit_token": submit_token, "close_token": close_token}
+                  "submit_token": submit_token, "close_token": close_token,
+                  "trigger_token": trigger_token, "triggers": triggers}
         panel = self.side_panels.get((window_id, panel_id))
         if panel is not None:
             if panel["kind"] != kind:

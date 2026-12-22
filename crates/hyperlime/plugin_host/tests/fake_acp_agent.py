@@ -22,7 +22,8 @@ that matters:
   ``session/set_config_option`` and ``session/set_mode`` change them (the
   effort choices depend on the model); setting ``ultracode`` sends a
   ``config_option_update``. The prompt ``notify`` sends a
-  ``current_mode_update`` (to "plan") during the turn.
+  ``current_mode_update`` (to "plan") during the turn. After ``session/new``
+  it names its slash commands (``available_commands_update``).
 * ``legacy``: ``session/new`` answers only ``modes`` and ``models``;
   ``session/set_mode`` and ``session/set_model`` change them.
 * ``flaky``: the first ``session/new`` fails (-32603) and later ones work; the
@@ -182,6 +183,12 @@ def handle(msg):
             reply(rid, error={"code": -32603, "message": "Warming up"})
         else:
             reply(rid, new_session_result())
+            if SCENARIO == "config":
+                update({"sessionUpdate": "available_commands_update", "availableCommands": [
+                    {"name": "compact", "description": "Summarize the conversation",
+                     "input": {"hint": "<optional instructions>"}},
+                    {"name": "init", "description": "Write a CLAUDE.md", "input": None},
+                ]})
     elif method == "session/prompt":
         run_prompt(rid, params)
     elif method == "session/set_config_option":
