@@ -488,6 +488,32 @@ enum InlineItem<'a> {
     Box(&'a SNode, Option<&'a str>),
 }
 
+/// Where to break `word`, wider than a line, so that its first part fits
+/// `room`: after the last separator (`/`, `\\`, `-`, `_`, `.`, `,`, `?`, `&`,
+/// `=`) that fits, else after the last character that fits; at least one
+/// character. A byte index on a character boundary, short of the end.
+fn break_point(word: &str, room: f32, ts: &TextStyle, m: &mut dyn TextMeasure) -> usize {
+    let mut fit = 0; // the longest prefix that fits
+    let mut sep = 0; // the longest such prefix ending in a separator
+    for (i, c) in word.char_indices() {
+        let end = i + c.len_utf8();
+        if end >= word.len() || m.measure(&word[..end], ts).w > room + 0.001 {
+            break;
+        }
+        fit = end;
+        if matches!(c, '/' | '\\' | '-' | '_' | '.' | ',' | '?' | '&' | '=') {
+            sep = end;
+        }
+    }
+    if sep > 0 {
+        sep
+    } else if fit > 0 {
+        fit
+    } else {
+        word.chars().next().map_or(word.len(), char::len_utf8)
+    }
+}
+
 /// Splits text into words/newlines according to the white-space mode.
 enum Tok {
     Word(String, bool),
@@ -812,7 +838,47 @@ fn flush_inline(
                 href,
             } => {
                 let ts = text_style(style);
-                let size = m.measure(&text, &ts);
+                let mut text = text;
+                let mut size = m.measure(&text, &ts);
+                // A word wider than a whole line (a long path or URL) breaks
+                // across lines, like CSS `overflow-wrap: break-word`: after a
+                // `/` or other separator where one fits, else anywhere.
+                while style.wrap && size.w > cw + 0.001 && text.chars().count() > 1 {
+                    if line_has {
+                        flush_line(
+                            &mut placed,
+                            &mut line_y,
+                            &mut line_h,
+                            &mut line_x,
+                            &mut line_has,
+                            x,
+                            hang,
+                            true,
+                            fallback,
+                            m,
+                            out,
+                            links,
+                        );
+                    }
+                    let room = (right - line_x).max(0.0);
+                    let cut = break_point(&text, room, &ts, m);
+                    let rest = text.split_off(cut);
+                    let w = m.measure(&text, &ts).w;
+                    placed.push(Placed::Word {
+                        x: line_x,
+                        w,
+                        h: size.h,
+                        text,
+                        style,
+                        href: href.map(str::to_owned),
+                    });
+                    line_x += w;
+                    line_h = line_h.max(run_height(style, m));
+                    line_has = true;
+                    pending_space = false;
+                    text = rest;
+                    size = m.measure(&text, &ts);
+                }
                 let mut space_w = 0.0;
                 let space_before = space_before || std::mem::take(&mut pending_space);
                 if space_before && line_has {
@@ -1014,6 +1080,38 @@ mod tests {
         // intrinsic width exceeds 100 → box is 100 wide
         assert!((l.size.w - 100.0).abs() < 0.01, "{}", l.size.w);
         assert_eq!(ts.len(), 8);
+    }
+
+    #[test]
+    fn a_word_wider_than_the_line_breaks_after_a_separator_or_anywhere() {
+        // 8.4px a character: a 100px line fits 11.
+        let lines = |src: &str| {
+            let l = render_str(src, 100.0);
+            let mut by_y: Vec<(f32, String)> = Vec::new();
+            for c in &l.cmds {
+                if let DrawCmd::Text { origin, text, .. } = c {
+                    match by_y.last_mut() {
+                        Some((y, s)) if (*y - origin.y).abs() < 0.01 => s.push_str(text),
+                        _ => by_y.push((origin.y, text.clone())),
+                    }
+                }
+            }
+            assert!(l.size.w <= 100.0 + 0.01, "{}", l.size.w);
+            by_y.into_iter().map(|(_, s)| s).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lines("<div>in /aaaa/bbbb/cccc/dddd</div>"),
+            ["in", "/aaaa/bbbb/", "cccc/dddd"]
+        );
+        assert_eq!(
+            lines(&format!("<div>{}</div>", "x".repeat(25))),
+            ["x".repeat(11), "x".repeat(11), "xxx".to_string()]
+        );
+        // A word that fits a line still moves whole to the next.
+        assert_eq!(
+            lines("<div>aaaaaa bbbbbbbbb</div>"),
+            ["aaaaaa", "bbbbbbbbb"]
+        );
     }
 
     #[test]
