@@ -266,7 +266,6 @@ fn check(node: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::{Digest, Sha256};
 
     #[test]
     fn every_supported_platform_has_a_pin() {
@@ -300,6 +299,7 @@ mod tests {
 
     #[cfg(unix)]
     fn sha_of(p: &Path) -> String {
+        use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         io::copy(&mut File::open(p).unwrap(), &mut hash).unwrap();
         hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
