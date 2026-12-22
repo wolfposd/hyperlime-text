@@ -8793,7 +8793,6 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
 
     #[test]
     fn the_console_panel_shows_the_log_and_follows_it() {
-        let _lock = crate::console::test_lock();
         let mut f = fx(&[("a.txt", "x")], false);
         crate::console::push("startup, version: test");
         f.run("show_panel", json!({"panel": "console", "toggle": true}));
@@ -8869,7 +8868,6 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
 
     #[test]
     fn the_console_panel_stays_as_small_as_the_log() {
-        let _lock = crate::console::test_lock();
         let mut f = fx(&[("a.txt", "x")], false);
         f.run("show_panel", json!({"panel": "console"}));
         for i in 0..crate::console::MAX_LINES + 500 {
@@ -8906,7 +8904,6 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
 
     #[test]
     fn the_console_panel_scrolls() {
-        let _lock = crate::console::test_lock();
         let mut f = fx(&[("a.txt", "x")], false);
         for i in 0..3000 {
             crate::console::push(&format!("console line {i}"));
@@ -8929,7 +8926,6 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
 
     #[test]
     fn scrolling_the_console_does_not_jump_back_to_its_caret() {
-        let _lock = crate::console::test_lock();
         let mut f = fx(&[("a.txt", "x")], false);
         for i in 0..300 {
             crate::console::push(&format!("console line {i}"));
@@ -8958,8 +8954,7 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
             assert!(y >= 100.0 - 1.0, "scrolled by {dy}: at {y}");
         }
         let at = f.s.session.scroll_of(id).1;
-        // Other tests may log meanwhile: the end can only grow.
-        assert!(at >= end - 1.0, "at the end: {at} vs {end}");
+        assert!((at - end).abs() <= 1.0, "at the end: {at} vs {end}");
         // New lines while at the end keep it at the (new) end.
         crate::console::push("one more line");
         f.s.tick(Instant::now());
@@ -8974,7 +8969,6 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
 
     #[test]
     fn drag_selecting_in_the_console_autoscrolls_it_not_the_editor() {
-        let _lock = crate::console::test_lock();
         let text: String = (0..100).map(|i| format!("line {i}\n")).collect();
         let mut f = fx(&[("a.txt", &text)], false);
         for i in 0..300 {
@@ -9038,7 +9032,6 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
 
     #[test]
     fn console_and_editor_scrollbars_show_independently() {
-        let _lock = crate::console::test_lock();
         let text: String = (0..600).map(|i| format!("line {i}\n")).collect();
         let mut f = fx(&[("a.txt", &text)], false);
         for i in 0..300 {

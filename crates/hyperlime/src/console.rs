@@ -5,7 +5,7 @@
 //! Lines are kept in memory (the newest [`MAX_LINES`]); every window's
 //! panel reads the lines it has not shown yet with [`since`].
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use crate::paths::DataDirs;
@@ -19,10 +19,36 @@ struct Log {
     dropped: usize,
 }
 
-static LOG: Mutex<Log> = Mutex::new(Log {
-    lines: Vec::new(),
-    dropped: 0,
-});
+impl Log {
+    const fn new() -> Self {
+        Self {
+            lines: Vec::new(),
+            dropped: 0,
+        }
+    }
+}
+
+/// Runs `f` on the log. `None` if it is unavailable.
+#[cfg(not(test))]
+fn with_log<R>(f: impl FnOnce(&mut Log) -> R) -> Option<R> {
+    static LOG: std::sync::Mutex<Log> = std::sync::Mutex::new(Log::new());
+    LOG.lock().ok().map(|mut log| f(&mut log))
+}
+
+/// In tests every thread has its own log. Tests run in parallel and nearly
+/// all of them log something, which would show up in the console of a test
+/// that checks for new lines. So a test sees only what its own thread logs,
+/// not lines from background threads (plugin output, for example).
+#[cfg(test)]
+fn with_log<R>(f: impl FnOnce(&mut Log) -> R) -> Option<R> {
+    use std::cell::RefCell;
+    thread_local! {
+        static LOG: RefCell<Log> = const { RefCell::new(Log::new()) };
+    }
+    // Fails only while the thread is being torn down.
+    LOG.try_with(|log| f(&mut log.borrow_mut())).ok()
+}
+
 static START: OnceLock<Instant> = OnceLock::new();
 
 /// Marks the process start (for "startup time"); call first thing.
@@ -37,34 +63,25 @@ pub fn elapsed() -> f64 {
 
 /// Adds `text` (one or more lines) to the console.
 pub fn push(text: &str) {
-    let Ok(mut log) = LOG.lock() else { return };
-    for line in text.lines() {
-        log.lines.push(line.to_owned());
-    }
-    let over = log.lines.len().saturating_sub(MAX_LINES);
-    if over > 0 {
-        log.lines.drain(..over);
-        log.dropped += over;
-    }
+    with_log(|log| {
+        log.lines.extend(text.lines().map(str::to_owned));
+        let over = log.lines.len().saturating_sub(MAX_LINES);
+        if over > 0 {
+            log.lines.drain(..over);
+            log.dropped += over;
+        }
+    });
 }
 
 /// The lines added after the first `seen` ones (counted since the start),
 /// and the new count to pass next time.
 pub fn since(seen: usize) -> (Vec<String>, usize) {
-    let Ok(log) = LOG.lock() else {
-        return (Vec::new(), seen);
-    };
-    let total = log.dropped + log.lines.len();
-    let from = seen.max(log.dropped) - log.dropped;
-    (log.lines[from.min(log.lines.len())..].to_vec(), total)
-}
-
-/// Serializes tests that push to the console or check that nothing new
-/// arrived: the log is process-wide and tests run in parallel.
-#[cfg(test)]
-pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: Mutex<()> = Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    with_log(|log| {
+        let total = log.dropped + log.lines.len();
+        let from = seen.max(log.dropped) - log.dropped;
+        (log.lines[from.min(log.lines.len())..].to_vec(), total)
+    })
+    .unwrap_or_else(|| (Vec::new(), seen))
 }
 
 /// The first lines of a Sublime console: version, paths, settings.
@@ -95,7 +112,6 @@ mod tests {
 
     #[test]
     fn lines_are_read_once_and_in_order() {
-        let _lock = test_lock();
         let (_, mark) = since(usize::MAX / 2);
         let (_, base) = since(0);
         assert!(base >= mark.min(base));
@@ -109,8 +125,16 @@ mod tests {
     }
 
     #[test]
+    fn a_test_does_not_see_what_other_threads_log() {
+        let (_, before) = since(0);
+        std::thread::spawn(|| push("from another thread"))
+            .join()
+            .unwrap();
+        assert_eq!(since(before), (Vec::new(), before));
+    }
+
+    #[test]
     fn the_banner_names_the_paths() {
-        let _lock = test_lock();
         let (_, before) = since(0);
         startup_banner(&DataDirs::at("/x/y"), "[]");
         let (lines, _) = since(before);
