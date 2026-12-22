@@ -50,10 +50,18 @@
     // backend name for "backend" above. A key you add here merges over the
     // default of the same name, field by field (or adds a new agent).
     //
-    // "title": the name on the chat tab. "command": the program and its
-    // arguments; the program is looked up on the PATH, which Hyperlime extends
-    // with /opt/homebrew/bin, /usr/local/bin, ~/.local/bin and the usual Node
-    // tool folders. "env": extra environment variables for the agent (optional).
+    // "title": the name on the chat tab.
+    // "npm": an agent that is an npm package, installed once at that exact
+    // version (npm runs with --ignore-scripts) into Hyperlime's cache and run
+    // from there: {"package": ..., "version": "1.2.3", "bin": the program}.
+    // "args": the program's arguments. It runs on your Node.js when it is 22 or
+    // newer, else on the one "Install Node.js" downloads.
+    // "command": instead of "npm", the program and its arguments, e.g.
+    // ["npx", "-y", "@agentclientprotocol/claude-agent-acp"] for whatever npm
+    // published last; it wins over "npm". The program is looked up on the
+    // PATH, which Hyperlime extends with /opt/homebrew/bin, /usr/local/bin,
+    // ~/.local/bin and the usual Node tool folders.
+    // "env": extra environment variables for the agent (optional).
     // "login_hint": what to do when the agent asks you to log in.
     // "options": the settings a new chat with this agent starts with, as the
     // agent names them, e.g. {"model": "opus", "effort": "high", "mode": "default"}
@@ -61,22 +69,24 @@
     // over the values you last chose in a chat, which are remembered per
     // agent. A value the agent does not offer is skipped.
     //
-    // A chat starts its agent as soon as it opens (npx downloads it the first
-    // time); its settings bar shows the agent's options once it is ready.
+    // A chat starts its agent as soon as it opens (an npm agent is installed
+    // the first time); its settings bar shows the agent's options once it is
+    // ready.
     "acp_agents": {
         "claude_code": {
             "title": "Claude Code",
-            "command": ["npx", "-y", "@agentclientprotocol/claude-agent-acp"],
+            "npm": {"package": "@agentclientprotocol/claude-agent-acp", "version": "0.119.1", "bin": "claude-agent-acp"},
             "login_hint": "Run `claude` in a terminal and log in with /login (a Claude Pro, Max, Team or Enterprise subscription works)."
         },
         "codex": {
             "title": "Codex",
-            "command": ["npx", "-y", "@agentclientprotocol/codex-acp"],
+            "npm": {"package": "@agentclientprotocol/codex-acp", "version": "2.16.1", "bin": "codex-acp"},
             "login_hint": "Run `codex login` in a terminal."
         },
         "gemini": {
             "title": "Gemini",
-            "command": ["npx", "-y", "@google/gemini-cli", "--acp"],
+            "npm": {"package": "@google/gemini-cli", "version": "0.74.1", "bin": "gemini"},
+            "args": ["--acp"],
             "login_hint": "Run `gemini` in a terminal once and sign in."
         },
         "vibe": {

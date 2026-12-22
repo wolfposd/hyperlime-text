@@ -261,9 +261,14 @@ class BackendRegistryTests(unittest.TestCase):
     def test_default_agents_are_the_four_documented_ones(self):
         with mock.patch.object(settings, "load", return_value={}):
             agents_now = settings.acp_agents()
-        self.assertEqual(agents_now["claude_code"]["command"],
-                         ["npx", "-y", "@agentclientprotocol/claude-agent-acp"])
-        self.assertEqual(agents_now["gemini"]["command"], ["npx", "-y", "@google/gemini-cli", "--acp"])
+        # The npm agents are pinned to exact versions, not run with npx.
+        claude = agents_now["claude_code"]
+        self.assertNotIn("command", claude)
+        self.assertEqual(claude["npm"]["package"], "@agentclientprotocol/claude-agent-acp")
+        self.assertEqual(claude["npm"]["bin"], "claude-agent-acp")
+        for key in ("claude_code", "codex", "gemini"):
+            self.assertRegex(agents_now[key]["npm"]["version"], r"^\d+\.\d+\.\d+$", key)
+        self.assertEqual(agents_now["gemini"]["args"], ["--acp"])
         self.assertEqual(agents_now["vibe"]["command"], ["vibe-acp"])
         for key, agent in agents_now.items():
             self.assertTrue(agent.get("login_hint"), key)

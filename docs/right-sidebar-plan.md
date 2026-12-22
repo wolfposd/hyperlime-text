@@ -264,6 +264,16 @@ Notes:
   `Local/Node/npm-cache`); with neither, the chat's error card has an
   "Install Node.js" button. Plugins see it through `app.node_path`.
   Tests: `tests/test_agents_node.py`, `node_install` in Rust.
+- **Pinned adapters (done, `backends/npm_adapters.py`):** the npm agents
+  name `npm: {package, version, bin}` (+ `args`) instead of `npx -y`. The
+  first start installs that exact version with the chosen Node.js
+  (`npm install --ignore-scripts` into a staging folder, moved into place
+  when complete) under `Cache/Hyperlime Agents/adapters/`, and removes the
+  package's older versions; later starts run the program directly (about
+  1 s instead of npx's 2-3 s, offline). The bar shows "Installing …" while
+  it runs. A `command` in the user's settings still wins. Pins: Claude Code
+  adapter 0.119.1, Codex adapter 2.16.1, Gemini CLI 0.74.1. Tests:
+  `tests/test_agents_adapters.py`.
 
 ## Order and size
 

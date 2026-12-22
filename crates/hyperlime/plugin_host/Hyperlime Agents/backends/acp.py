@@ -36,6 +36,7 @@ import signal
 import subprocess
 import threading
 
+from . import npm_adapters
 from .base import (FAILED, IDLE, READY, STARTING, AgentBackend, AgentSession, Done, Error,
                    Plan, PermissionRequest, TextDelta, Thinking, ToolCall, ToolCallUpdate,
                    make_choice, make_option, once)
@@ -168,6 +169,18 @@ def choose_node(path, installed):
                          % (MIN_NODE_MAJOR, found, hint))
 
 
+def node_env(choice, env):
+    """``(search path, env)`` for running a Node.js program with ``choice``:
+    its ``bin`` folder first on both, its npm cache unless ``env`` names one."""
+    search = extended_path()
+    env = dict(env or {})
+    if choice.bin:
+        search = os.pathsep.join([choice.bin, search])
+        env = dict(choice.env, **env)
+        env["PATH"] = os.pathsep.join([choice.bin, env.get("PATH") or extended_path()])
+    return search, env
+
+
 def _not_found_message(name):
     hint = INSTALL_HINTS.get(name, "Install it, then restart Hyperlime. Hyperlime may not "
                                     "see the same PATH as your terminal; set the agent's "
@@ -262,15 +275,10 @@ class AcpConnection(object):
     def start(self):
         """Starts the process. Raises :class:`AcpLaunchError`."""
         name = self.command[0]
-        search = extended_path()
-        env = dict(self.env or {})
+        search, env = extended_path(), dict(self.env or {})
         if os.path.basename(name) in NODE_TOOLS and not os.path.isabs(name):
             choice = choose_node(search, self._node() if self._node else None)
-            if choice.bin:
-                search = os.pathsep.join([choice.bin, search])
-                env = dict(choice.env, **env)
-                env["PATH"] = os.pathsep.join([choice.bin,
-                                               env.get("PATH") or extended_path()])
+            search, env = node_env(choice, env)
         path = resolve_command(name, search)
         if path is None:
             raise AcpLaunchError("not_found", _not_found_message(name))
@@ -877,8 +885,8 @@ class AcpSession(AgentSession):
             if conn is not None and sid is not None:
                 return conn, sid
         if conn is None:
-            conn = AcpConnection(self.backend.agent.get("command"), cwd=self._cwd(),
-                                 env=self.backend.agent.get("env"),
+            command, env = self._launch()
+            conn = AcpConnection(command, cwd=self._cwd(), env=env,
                                  node=self.context.get("node"),
                                  on_request=self._on_request,
                                  on_notification=self._on_notification)
@@ -906,6 +914,40 @@ class AcpSession(AgentSession):
         self._set_state(READY)
         self._notify("ready")
         return conn, sid
+
+    def _launch(self):
+        """``(command, env)`` that start the agent: its ``command``, or for an
+        ``npm`` adapter its pinned install (installed first when needed; the
+        chat's status says so meanwhile). Raises ``AcpLaunchError``."""
+        agent = self.backend.agent
+        env = agent.get("env") if isinstance(agent.get("env"), dict) else {}
+        try:
+            spec = npm_adapters.spec_of(agent)
+        except npm_adapters.AdapterError as exc:
+            raise AcpLaunchError("config", exc.message)
+        if spec is None:
+            return agent.get("command"), env
+        package, version, bin_name = spec
+        args = agent.get("args") or []
+        if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+            raise AcpLaunchError("config", "The agent's \"args\" must be a list of strings.")
+        node = self.context.get("node")
+        choice = choose_node(extended_path(), node() if node else None)
+        search, env = node_env(choice, env)
+        npm = resolve_command("npm", search)
+        if npm is None:
+            raise AcpLaunchError("not_found", _not_found_message("npm"))
+        root = self.context.get("adapters_dir")
+        if not root:
+            raise AcpLaunchError("config", "There is no folder to install %s into." % package)
+        try:
+            program = npm_adapters.ensure(root, package, version, bin_name, npm,
+                                          child_env(env), self._set_status)
+        except npm_adapters.AdapterError as exc:
+            raise AcpLaunchError("install", exc.message)
+        finally:
+            self._set_status(None)
+        return [program] + list(args), env
 
     def _drop_connection(self, conn=None):
         """Forgets the connection ``conn`` (default: the current one) and ends

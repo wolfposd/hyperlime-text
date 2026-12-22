@@ -321,14 +321,14 @@ def _render_permission(data):
             '<div class="buttons">%s</div></div>' % (title, "".join(links)))
 
 
-def option_bar(panel_id, options, pending=(), starting=None):
+def option_bar(panel_id, options, pending=(), starting=None, status=None):
     """The settings bar: a button per option (its name and current value), or
-    "Starting <starting>..." while the agent starts. ``pending`` are the ids
-    of options being changed (shown without a link). None when there is
-    nothing to show."""
+    "Starting <starting>..." (or ``status``) while the agent starts.
+    ``pending`` are the ids of options being changed (shown without a link).
+    None when there is nothing to show."""
     if starting is not None:
-        return '<div class="bar"><span class="starting">Starting %s\u2026</span></div>' % (
-            markdown.esc(starting))
+        text = status or "Starting %s\u2026" % starting
+        return '<div class="bar"><span class="starting">%s</span></div>' % markdown.esc(text)
     if not options:
         return None
     buttons = []
@@ -528,6 +528,13 @@ def working_dir(window):
     return os.path.expanduser("~")
 
 
+def adapters_dir():
+    """Where the agents' npm adapters are installed (see
+    ``backends.npm_adapters``): the editor's cache, as they can be
+    installed again at any time."""
+    return os.path.join(sublime.cache_path(), "Hyperlime Agents", "adapters")
+
+
 def installed_node():
     """What ``hyperlime.node_path()`` says (the Node.js "Install Node.js"
     downloaded), asked on the main thread; None when the editor does not
@@ -715,7 +722,8 @@ class ChatController(object):
         if session is None:
             return None
         if session.state == STARTING:
-            return option_bar(self.id, [], starting=self.backend.title or PANEL_TITLE)
+            return option_bar(self.id, [], starting=self.backend.title or PANEL_TITLE,
+                              status=session.status)
         return option_bar(self.id, session.options, pending=self._pending_options)
 
     def _option(self, option_id):
@@ -739,7 +747,7 @@ class ChatController(object):
             if self._cwd is None:
                 self._cwd = working_dir(self.window)
             context = {"cwd": self._cwd, "files": EditorFiles(self.window),
-                       "node": installed_node}
+                       "node": installed_node, "adapters_dir": adapters_dir()}
             if settings.get("editor_mcp"):
                 window = self.window
                 context["mcp_servers"] = lambda caps: editor_mcp.acp_mcp_servers(window, caps)
@@ -764,7 +772,7 @@ class ChatController(object):
             self._add_block(Entry("notice", payload.message, notes=[payload.kind],
                                   kind="error"))
             self.render()
-        elif kind == "options":
+        elif kind in ("options", "status"):
             self.render()
 
     # -- panel callbacks (main thread) ------------------------------------------

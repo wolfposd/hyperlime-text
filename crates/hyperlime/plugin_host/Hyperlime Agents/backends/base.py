@@ -282,6 +282,7 @@ class AgentSession(object):
         self._state = IDLE
         self._options = []
         self._commands = []
+        self._status = None
         self._listeners = []
 
     @property
@@ -300,6 +301,12 @@ class AgentSession(object):
             return copy.deepcopy(self._options)
 
     @property
+    def status(self):
+        """What the session is busy with while it starts (installing the
+        agent, say), or None."""
+        return self._status
+
+    @property
     def commands(self):
         """The agent's slash commands (copies): dicts with ``name`` (no
         slash), ``description`` and ``hint`` (what to type after it, or
@@ -312,7 +319,8 @@ class AgentSession(object):
         (the session started; payload None), ``"failed"`` (the start failed;
         payload an ``Error``), ``"options"`` (the options changed; payload
         the new list) and ``"commands"`` (the slash commands changed; payload
-        the new list). Never called with a lock held."""
+        the new list) and ``"status"`` (``status`` changed; payload the text
+        or None). Never called with a lock held."""
         with self._opt_lock:
             if listener not in self._listeners:
                 self._listeners.append(listener)
@@ -382,6 +390,13 @@ class AgentSession(object):
         with self._opt_lock:
             self._options = [dict(o) for o in options]
         self._notify("options", self.options)
+
+    def _set_status(self, text):
+        with self._opt_lock:
+            if self._status == text:
+                return
+            self._status = text
+        self._notify("status", text)
 
     def _set_commands(self, commands):
         with self._opt_lock:

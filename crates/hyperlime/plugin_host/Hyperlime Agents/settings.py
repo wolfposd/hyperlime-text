@@ -29,18 +29,21 @@ DEFAULTS = {
     "acp_agents": {
         "claude_code": {
             "title": "Claude Code",
-            "command": ["npx", "-y", "@agentclientprotocol/claude-agent-acp"],
+            "npm": {"package": "@agentclientprotocol/claude-agent-acp", "version": "0.119.1",
+                    "bin": "claude-agent-acp"},
             "login_hint": "Run `claude` in a terminal and log in with /login (a Claude Pro, "
                           "Max, Team or Enterprise subscription works).",
         },
         "codex": {
             "title": "Codex",
-            "command": ["npx", "-y", "@agentclientprotocol/codex-acp"],
+            "npm": {"package": "@agentclientprotocol/codex-acp", "version": "2.16.1",
+                    "bin": "codex-acp"},
             "login_hint": "Run `codex login` in a terminal.",
         },
         "gemini": {
             "title": "Gemini",
-            "command": ["npx", "-y", "@google/gemini-cli", "--acp"],
+            "npm": {"package": "@google/gemini-cli", "version": "0.74.1", "bin": "gemini"},
+            "args": ["--acp"],
             "login_hint": "Run `gemini` in a terminal once and sign in.",
         },
         "vibe": {
