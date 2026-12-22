@@ -88,7 +88,7 @@ def choose_working_dir(window, title, on_done):
 
     One project folder: that folder. Several: a quick panel of them. None:
     a quick panel offering the active file's folder, the home folder, a
-    folder browser, a folder dialog and a typed path."""
+    folder browser and a folder dialog."""
     folders = [f for f in window.folders() if os.path.isdir(f)]
     if len(folders) == 1:
         on_done(folders[0])
@@ -126,8 +126,6 @@ def _ask_where(window, title, on_done):
         sublime.select_folder_dialog(lambda folder: folder and on_done(folder),
                                      directory=start)
     options.append(([u"Choose a folder\u2026", "Open a folder dialog"], dialog))
-    options.append(([u"Enter a path\u2026", "Type the folder's path"],
-                    lambda: _ask_path(window, start, on_done)))
 
     def picked(index):
         if index >= 0:
@@ -153,8 +151,7 @@ def subfolders(folder):
 def browse_folders(window, folder, on_done, select=""):
     """Walks the folders in a quick panel, starting in ``folder``: the first
     row takes the shown folder, the others open the parent or a subfolder.
-    Typing filters the names. ``select`` starts on that subfolder, or the
-    first one whose name begins with it."""
+    Typing filters the names. ``select`` starts on that subfolder."""
     folder = os.path.abspath(folder)
     try:
         names = subfolders(folder)
@@ -170,14 +167,7 @@ def browse_folders(window, folder, on_done, select=""):
     first = len(rows)
     rows.extend((name + os.sep, os.path.join(folder, name), "") for name in names)
 
-    selected = 0
-    if select:
-        want = select.lower()
-        matches = [i for i, name in enumerate(names) if name.lower().startswith(want)]
-        if select in names:
-            selected = first + names.index(select)
-        elif matches:
-            selected = first + matches[0]
+    selected = first + names.index(select) if select in names else 0
 
     def picked(index):
         if index < 0:
@@ -189,22 +179,6 @@ def browse_folders(window, folder, on_done, select=""):
             browse_folders(window, target, on_done, back)
     window.show_quick_panel([row[0] for row in rows], picked, selected_index=selected,
                             placeholder="Folder in %s" % chat.home_path(folder))
-
-
-def _ask_path(window, initial, on_done):
-    def done(text):
-        folder = os.path.abspath(os.path.expanduser((text or "").strip()))
-        if os.path.isdir(folder):
-            on_done(folder)
-            return
-        # Not there, or typed in part: go on from the last folder that exists.
-        sublime.status_message("Hyperlime Agents: no such folder: %s" % folder)
-        rest = ""
-        while not os.path.isdir(folder) and os.path.dirname(folder) != folder:
-            folder, rest = os.path.split(folder)
-        browse_folders(window, folder, on_done, rest)
-    window.show_input_panel("Agent folder:", chat.home_path(initial) if initial else "",
-                            done, None, None)
 
 
 class AgentsNewChatCommand(sublime_plugin.WindowCommand):
@@ -232,12 +206,22 @@ class AgentsPermissionCommand(sublime_plugin.WindowCommand):
 
 
 class AgentsToggleToolCommand(sublime_plugin.WindowCommand):
-    """Shows all of a tool call's output, or the short form (transcript link)."""
+    """Opens or closes a step of the transcript, or (``output``) shows all of
+    its output or the short form (transcript links)."""
 
-    def run(self, panel=None, tool=None):
+    def run(self, panel=None, tool=None, output=False):
         controller = chat.resolve(self.window, panel)
         if controller is not None:
-            controller.toggle_tool(tool)
+            controller.toggle_tool(tool, output=bool(output))
+
+
+class AgentsToggleTurnCommand(sublime_plugin.WindowCommand):
+    """Shows or folds the steps before an answer (transcript link)."""
+
+    def run(self, panel=None, turn=None):
+        controller = chat.resolve(self.window, panel)
+        if controller is not None:
+            controller.toggle_turn(turn)
 
 
 class AgentsOpenLocationCommand(sublime_plugin.WindowCommand):

@@ -248,15 +248,22 @@ Notes:
   `legacy` scenarios of `tests/fake_acp_agent.py`.
 - **Working line (done):** while a turn runs, the end of the transcript
   shows "Working for 1m 10s…" next to Stop, or "Waiting for your answer"
-  while a permission request is open; it counts every second. A chat's page
+  while a permission request is open, with a spinner. "Starting Claude
+  Code…" at the top has one too, from the moment the tab opens until the
+  agent is ready. Side panel calls mark the window for a redraw
+  (`side_panel` in `plugins/api.rs`). A chat's page
   follows its end unless scrolled up, and a selection survives updates
   that only change what comes after it.
+- **Folded steps (done, `chat.py`):** each tool call and each stretch of
+  thinking is one line that opens to its command (or arguments) and result.
+  While a turn runs its last `LIVE_STEPS` steps show, older ones behind "N
+  earlier steps"; afterwards all of them, with the texts before the last
+  one, fold into "Worked for 1m 40s" above the answer. Errors, open
+  permission requests and (during the turn) the plan never fold.
 - **Working folder (done, `agents.py`):** a window with several folders
   gives a picker of them. Without a folder, a menu offers the current
   file's folder, home, "Browse folders…" (`browse_folders`: a quick panel
-  that walks the disk, type to filter), the system dialog and a typed
-  path; a path that does not exist goes on in the browser at its last
-  existing folder.
+  that walks the disk, type to filter) and the system dialog.
 - **`/` and `@` completion (done, `completion.py`):** the chat panel asks
   for the triggers `/@` (`trigger_token`), so the editor reports those
   characters as typed, whatever the keyboard layout; no global

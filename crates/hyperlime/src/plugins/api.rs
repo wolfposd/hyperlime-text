@@ -30,7 +30,7 @@ pub fn serve(ws: &mut dyn Workspace, st: &mut ApiState, method: &str, p: Value) 
         "window" => window(ws, st, method, &p),
         "sheet" => sheet(ws, st, method, &p),
         "view" => view(ws, st, method, &p),
-        "side_panel" => side_panel(ws, method, &p),
+        "side_panel" => side_panel(ws, st, method, &p),
         _ => Err(format!("unknown method {method}")),
     }
 }
@@ -913,6 +913,7 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
                 ),
             };
             sh(ws, key)?.side_panel_create(st.host, &id, &title, kind, tokens)?;
+            st.touched.insert(key);
             Ok(json!(id))
         }
         "window.side_panels" => {
@@ -1230,7 +1231,7 @@ fn opt_token(p: &Value, k: &str) -> Option<u64> {
 
 /// `side_panel.*`: calls on a plugin's right panel tab (`window_id`,
 /// `panel_id`). See `shell::side_panels` for what each does.
-fn side_panel(ws: &mut dyn Workspace, m: &str, p: &Value) -> R {
+fn side_panel(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
     let key = window_key(ws, p)?;
     let id = s(p, "panel_id")?.to_owned();
     match m {
@@ -1244,7 +1245,8 @@ fn side_panel(ws: &mut dyn Workspace, m: &str, p: &Value) -> R {
         }
         "side_panel.set_html" | "side_panel.append_html" => {
             let html = s(p, "html")?;
-            sh(ws, key)?.side_panel_html(&id, html, m == "side_panel.append_html")?;
+            let follow = bool_param(p, "follow", true);
+            sh(ws, key)?.side_panel_html(&id, html, m == "side_panel.append_html", follow)?;
         }
         "side_panel.input_view" => {
             let d = sh(ws, key)?.side_panel_input_view(&id)?;
@@ -1252,6 +1254,8 @@ fn side_panel(ws: &mut dyn Workspace, m: &str, p: &Value) -> R {
         }
         _ => return Err(format!("not implemented: {m}")),
     }
+    // Redrawn at once, not with the next key press or mouse move.
+    st.touched.insert(key);
     Ok(Value::Null)
 }
 

@@ -288,8 +288,9 @@ impl Shell {
         id: &str,
         html: &str,
         append: bool,
+        follow: bool,
     ) -> Result<(), String> {
-        let at_bottom = self.side_page_at_bottom(id);
+        let at_bottom = follow && self.side_page_at_bottom(id);
         let p = self.side_panel_mut(id, &[PanelKind::Html, PanelKind::Chat])?;
         let pinned = at_bottom && (append || p.kind == PanelKind::Chat);
         if append {
@@ -1120,7 +1121,8 @@ mod tests {
         sh.side_panel_create(0, "chat", "Chat", PanelKind::Chat, PanelTokens::default())
             .unwrap();
         sh.side_panel_show("chat", false).unwrap();
-        sh.side_panel_html("chat", "<p>hello</p>", false).unwrap();
+        sh.side_panel_html("chat", "<p>hello</p>", false, true)
+            .unwrap();
         sh.paint();
         (t, sh)
     }
@@ -1256,7 +1258,7 @@ mod tests {
         let (_t, mut sh) = chat_shell();
         let set = |sh: &mut Shell, n: usize| {
             let html: String = (0..n).map(|i| format!("<p>line {i}</p>")).collect();
-            sh.side_panel_html("chat", &html, false).unwrap();
+            sh.side_panel_html("chat", &html, false, true).unwrap();
             sh.paint();
         };
         set(&mut sh, 200);
@@ -1270,6 +1272,43 @@ mod tests {
         assert!(!sh.side_page_at_bottom("chat"));
         set(&mut sh, 400);
         assert!(!sh.side_page_at_bottom("chat"), "stays where it was read");
+        // At the end, but told not to follow it (a step was opened).
+        sh.scroll(r.x + 20.0, r.y + 20.0, 0.0, -1e6);
+        sh.paint();
+        assert!(sh.side_page_at_bottom("chat"));
+        let html = "<p>line</p>".repeat(500);
+        sh.side_panel_html("chat", &html, false, false).unwrap();
+        sh.paint();
+        assert!(!sh.side_page_at_bottom("chat"), "does not jump");
+    }
+
+    /// The chevron of a folded step: every click runs its command, quick
+    /// ones too, and also when the page is replaced during the click.
+    #[test]
+    fn a_click_on_a_chevron_runs_its_command() {
+        let (_t, mut sh) = chat_shell();
+        let html = r#"<style>.c { font-size: 1.6em; }</style><p><a href="subl:toggle_it {&quot;n&quot;:1}"><span class="c">XX</span> Fetch</a></p>"#;
+        sh.side_panel_html("chat", html, false, true).unwrap();
+        sh.paint();
+        let page = sh.side_panels.iter().find(|p| p.id == "chat").unwrap().page;
+        let r = sh.ui.rect(page.unwrap()).unwrap();
+        let at = (0..60)
+            .flat_map(|y| (0..40).map(move |x| (x as f32, y as f32)))
+            .map(|(x, y)| (r.x + x, r.y + y))
+            .find(|&(x, y)| {
+                click(&mut sh, x, y);
+                !sh.session.take_unknown_commands().is_empty()
+            });
+        let (x, y) = at.expect("the chevron is a link");
+        for _ in 0..3 {
+            sh.pointer_down(x + 1.0, y + 1.0, MouseButton::Left, Modifiers::NONE);
+            let more = format!("{html}<p>more</p>");
+            sh.side_panel_html("chat", &more, false, true).unwrap();
+            sh.pointer_up(x + 1.0, y + 1.0, MouseButton::Left, Modifiers::NONE);
+            let ran = sh.session.take_unknown_commands();
+            assert_eq!(ran.len(), 1);
+            assert_eq!(ran[0].0, "toggle_it");
+        }
     }
 
     #[test]
@@ -1508,7 +1547,8 @@ mod tests {
         sh.side_panel_create(0, "chat", "Chat", PanelKind::Chat, PanelTokens::default())
             .unwrap();
         sh.side_panel_show("chat", false).unwrap();
-        sh.side_panel_html("chat", "<p>hello</p>", false).unwrap();
+        sh.side_panel_html("chat", "<p>hello</p>", false, true)
+            .unwrap();
         sh.paint();
         let p = sh.side_panels.iter().find(|p| p.id == "chat").unwrap();
         let page = sh.ui.rect(p.page.unwrap()).expect("transcript laid out");

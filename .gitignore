@@ -3,3 +3,7 @@
 .claude/worktrees/
 __pycache__/
 *.pyc
+# npm adapters belong in the editor's cache; never commit an install that
+# ended up in the source tree
+/crates/hyperlime/plugin_host/Hyperlime Agents/adapters/
+node_modules/

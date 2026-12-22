@@ -5767,6 +5767,31 @@ mod view_symbol_calls {
 
 use hl_keymap::{Key, KeyPress, Modifiers};
 
+/// Without the mark the change is only drawn with the next user input.
+#[test]
+fn side_panel_changes_ask_for_a_redraw() {
+    let mut f = fx("abc");
+    let w = f.key();
+    let id = "agents.chat";
+    for (method, extra) in [
+        (
+            "window.create_side_panel",
+            json!({"title": "Chat", "kind": "chat"}),
+        ),
+        ("side_panel.show", json!({"focus": false})),
+        ("side_panel.set_html", json!({"html": "<p>thinking</p>"})),
+        ("side_panel.append_html", json!({"html": "<p>more</p>"})),
+        ("side_panel.close", json!({})),
+    ] {
+        f.st.touched.clear();
+        let mut params = extra;
+        params["window_id"] = json!(w);
+        params["panel_id"] = json!(id);
+        f.ok(method, params);
+        assert!(f.st.touched.contains(&w), "{method}");
+    }
+}
+
 #[test]
 fn side_panels_create_update_and_list() {
     let mut f = fx("abc");

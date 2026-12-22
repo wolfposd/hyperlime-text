@@ -26,7 +26,7 @@ settings = agents("settings")
 
 TextDelta, Done, Error = base.TextDelta, base.Done, base.Error
 ToolCall, ToolCallUpdate, Plan = base.ToolCall, base.ToolCallUpdate, base.Plan
-PermissionRequest = base.PermissionRequest
+PermissionRequest, Thinking = base.PermissionRequest, base.Thinking
 
 
 class FakeSession(base.AgentSession):
@@ -489,7 +489,7 @@ class ChatControllerTests(HostTestCase):
 class ToolRenderingTests(unittest.TestCase):
     def tool(self, **data):
         base_data = {"id": "t1", "panel": "agents.chat.1", "title": "Tool", "kind": "execute",
-                     "status": "completed", "locations": []}
+                     "status": "completed", "locations": [], "open": True}
         base_data.update(data)
         return chat.Entry("tool", data=base_data).html()
 
@@ -524,17 +524,47 @@ class ToolRenderingTests(unittest.TestCase):
         self.assertIn(">line 30<", html)
         self.assertIn("Show all (18 more lines)", html)
         self.assertIn(markdown.esc(chat._command_href(chat.TOGGLE_COMMAND, {
-            "panel": "agents.chat.1", "tool": "t1"})), html)
+            "panel": "agents.chat.1", "tool": "t1", "output": True})), html)
         full = self.tool(content=[{"type": "text", "text": text}], expanded=True)
         self.assertIn(">line 1<", full)
         self.assertIn("Show less", full)
 
-    def test_a_read_hides_the_file_unless_it_failed(self):
-        content = [{"type": "text", "text": "```\n1\tsecret contents\n```"}]
-        self.assertNotIn("secret", self.tool(kind="read", content=content))
+    def test_a_step_is_one_line_until_it_is_opened(self):
+        content = [{"type": "text", "text": "secret"}]
+        given = {"command": "make -j\necho <done>"}
+        closed = self.tool(open=False, title="`make -j`", content=content, input=given)
+        self.assertIn('\u25b8</span> <span class="tool-icon">$</span> make -j</a></div>', closed)
+        self.assertNotIn("secret", closed)
+        self.assertIn(markdown.esc(chat._command_href(chat.TOGGLE_COMMAND, {
+            "panel": "agents.chat.1", "tool": "t1"})), closed)
+        opened = self.tool(title="make -j", content=content, input=given)
+        self.assertIn("\u25be", opened)
+        self.assertIn('<div class="o-line">$ make -j</div>'
+                      '<div class="o-line">  echo &lt;done&gt;</div>', opened)
+        self.assertLess(opened.index("$ make -j"), opened.index("secret"))
+        self.assertIn("No output", self.tool())
+        self.assertNotIn("No output", self.tool(status="in_progress"))
+
+    def test_other_tools_show_their_arguments_and_the_start_of_the_result(self):
+        text = "\n".join("line %d" % i for i in range(1, 31))
+        html = self.tool(kind="fetch", input={"url": "https://x.y", "prompt": "", "n": 3},
+                         content=[{"type": "text", "text": text}])
+        self.assertIn(">url: https://x.y<", html)
+        self.assertIn(">n: 3<", html)
+        self.assertNotIn("prompt", html)
+        self.assertIn(">line 1<", html)
+        self.assertNotIn(">line 30<", html)
         failed = self.tool(kind="read", status="failed",
                            content=[{"type": "text", "text": "```\nFile does not exist.\n```"}])
         self.assertIn('<div class="o-err">File does not exist.</div>', failed)
+        self.assertIn('<span class="st-failed">failed</span>',
+                      self.tool(open=False, status="failed"))
+
+    def test_a_closed_edit_counts_its_lines(self):
+        html = self.tool(open=False, kind="edit", content=[
+            {"type": "diff", "path": "/p/g.py", "old": "a\nb\n", "new": "a\nc\nd\n"}])
+        self.assertIn('<span class="st-done">+2</span> <span class="st-failed">-1</span>', html)
+        self.assertNotIn("d-add", html)
 
     def test_an_edit_shows_a_coloured_diff(self):
         html = self.tool(kind="edit", content=[{"type": "diff", "path": "/p/g.py",
@@ -652,6 +682,11 @@ class ToolChatTests(HostTestCase):
     def submit(self, controller, text):
         self.editor.fire(self.panel(controller)["submit_token"], text)
 
+    def open_steps(self, controller):
+        """Clicks "Worked for ..." (or "... earlier steps")."""
+        turn = controller.entries[-1].turn or controller.entries[1].turn
+        commands.AgentsToggleTurnCommand(self.win).run(panel=controller.id, turn=turn.id)
+
     def test_tool_calls_interleave_with_text_in_order(self):
         def script(text, turn, session):
             turn.emit(TextDelta("First."))
@@ -663,15 +698,66 @@ class ToolChatTests(HostTestCase):
         self.backend.script = script
         c = self.open()
         self.submit(c, "go")
-        self.assertTrue(wait_until(lambda: "Second." in self.html(c)))
+        self.assertTrue(wait_until(lambda: not c.busy and "Second." in self.html(c)))
         self.assertEqual([e.role for e in c.entries], ["user", "assistant", "tool", "assistant"])
+        folded = self.html(c)
+        self.assertIn('Worked for 1s <span class="chevron">\u25b8', folded)
+        self.assertNotIn("First.", folded)
+        self.assertNotIn("Read src/main.rs", folded)
+        self.open_steps(c)
+        self.assertIs(self.panel(c)["follow"], False)  # the page does not jump
+        commands.AgentsToggleToolCommand(self.win).run(panel=c.id, tool="t1")
         html = self.html(c)
+        self.assertIn('Worked for 1s <span class="chevron">\u25be', html)
         self.assertLess(html.index("First."), html.index("Read src/main.rs"))
         self.assertLess(html.index("Read src/main.rs"), html.index("Second."))
-        self.assertIn('<span class="st-done">done</span>', html)
         self.assertIn(markdown.esc(chat.open_href(self.tmp + "/src/main.rs", 3)), html)
         self.assertIn("src/main.rs:3", html)
         self.assertNotIn("thinking", html)
+        self.assertEqual(html.count("role-ai"), 1)  # only the answer is labelled
+        self.open_steps(c)
+        self.assertEqual(self.html(c), folded)
+
+    def test_thinking_is_a_step_that_opens(self):
+        gate = threading.Event()
+
+        def script(text, turn, session):
+            turn.emit(Thinking("Let me "))
+            turn.emit(Thinking("look."))
+            gate.wait(5)
+            turn.emit(TextDelta("Answer."))
+            turn.finish(Done("end_turn", {}))
+        self.backend.script = script
+        c = self.open()
+        self.submit(c, "go")
+        self.assertTrue(wait_until(lambda: "Thinking\u2026</a>" in self.html(c)))
+        self.assertNotIn("thinking\u2026</div>", self.html(c))  # said once
+        commands.AgentsToggleToolCommand(self.win).run(panel=c.id, tool="thinking-1")
+        self.assertTrue(wait_until(lambda: "Let me look." in self.html(c)))
+        gate.set()
+        self.assertTrue(wait_until(lambda: not c.busy))
+        self.assertNotIn("Let me look.", self.html(c))
+        self.assertIn("Answer.", self.html(c))
+
+    def test_a_working_agent_shows_its_last_steps_only(self):
+        gate = threading.Event()
+
+        def script(text, turn, session):
+            for i in range(9):
+                turn.emit(ToolCall("t%d" % i, "step-%d" % i, status="completed"))
+            gate.wait(5)
+            turn.finish(Done("end_turn", {}))
+        self.backend.script = script
+        c = self.open()
+        self.submit(c, "go")
+        self.assertTrue(wait_until(lambda: "step-8" in self.html(c)))
+        self.assertIn("3 earlier steps ", self.html(c))
+        self.assertNotIn("step-2", self.html(c))
+        self.assertIn("step-3", self.html(c))
+        self.open_steps(c)
+        self.assertIn("step-0", self.html(c))
+        gate.set()
+        self.assertTrue(wait_until(lambda: not c.busy))
 
     def test_tool_output_arrives_by_update_and_show_all_toggles(self):
         text = "\n".join("out %d" % i for i in range(40))
@@ -684,11 +770,15 @@ class ToolChatTests(HostTestCase):
         self.backend.script = script
         c = self.open()
         self.submit(c, "go")
-        self.assertTrue(wait_until(lambda: "out 39" in self.html(c)))
+        self.assertTrue(wait_until(lambda: "Worked for" in self.html(c)))
+        self.open_steps(c)
+        self.assertNotIn("out 39", self.html(c))
+        commands.AgentsToggleToolCommand(self.win).run(panel=c.id, tool="t1")
+        self.assertIn("out 39", self.html(c))
         self.assertNotIn(">out 0<", self.html(c))
-        commands.AgentsToggleToolCommand(self.win).run(panel=c.id, tool="t1")
+        commands.AgentsToggleToolCommand(self.win).run(panel=c.id, tool="t1", output=True)
         self.assertIn(">out 0<", self.html(c))
-        commands.AgentsToggleToolCommand(self.win).run(panel=c.id, tool="t1")
+        commands.AgentsToggleToolCommand(self.win).run(panel=c.id, tool="t1", output=True)
         self.assertNotIn(">out 0<", self.html(c))
 
     def test_a_running_tool_call_shows_running_until_it_completes(self):
@@ -704,7 +794,9 @@ class ToolChatTests(HostTestCase):
         self.submit(c, "go")
         self.assertTrue(wait_until(lambda: "running" in self.html(c)))
         gate.set()
-        self.assertTrue(wait_until(lambda: "failed" in self.html(c)))
+        self.assertTrue(wait_until(lambda: not c.busy))
+        self.open_steps(c)
+        self.assertIn("failed", self.html(c))
 
     def test_a_plan_is_one_entry_updated_in_place(self):
         def script(text, turn, session):
@@ -715,8 +807,9 @@ class ToolChatTests(HostTestCase):
         self.backend.script = script
         c = self.open()
         self.submit(c, "go")
-        self.assertTrue(wait_until(lambda: "Edit" in self.html(c)))
+        self.assertTrue(wait_until(lambda: "Worked for" in self.html(c)))
         self.assertEqual([e.role for e in c.entries].count("plan"), 1)
+        self.open_steps(c)
         self.assertIn('\u2611 <span class="plan-done">Look</span>', self.html(c))
 
     def test_a_permission_request_offers_links_and_answers_the_agent(self):
@@ -760,6 +853,7 @@ class ToolChatTests(HostTestCase):
         c.stop()
         respond.assert_called_once_with(None)
         self.assertTrue(wait_until(lambda: not c.busy))
+        self.open_steps(c)
         self.assertIn("Cancelled", self.html(c))
 
     def test_text_after_a_permission_starts_a_new_answer(self):
@@ -857,6 +951,13 @@ class ToolChatTests(HostTestCase):
         opened = chat.chats_for(self.win)
         self.assertEqual(opened[0].backend.agent_key, "codex")
 
+    def test_adapters_are_never_installed_into_the_current_directory(self):
+        with mock.patch.object(chat.sublime, "cache_path", return_value=""):
+            self.assertIsNone(chat.adapters_dir())
+        with mock.patch.object(chat.sublime, "cache_path", return_value=self.tmp):
+            self.assertEqual(chat.adapters_dir(),
+                             os.path.join(self.tmp, "Hyperlime Agents", "adapters"))
+
     def test_new_chat_commands_are_registered(self):
         names = [c.name() for c in sublime_plugin.window_command_classes]
         for name in ("agents_new_chat_with", "agents_permission", "agents_open_location"):
@@ -914,7 +1015,6 @@ class ToolChatTests(HostTestCase):
         captions = [i[0] for i in items]
         self.assertIn("Home folder", captions)
         self.assertIn("Choose a folder\u2026", captions)
-        self.assertIn("Enter a path\u2026", captions)
         # the folder dialog
         with mock.patch.object(commands.sublime, "select_folder_dialog") as dialog:
             on_select(captions.index("Choose a folder\u2026"))
@@ -978,25 +1078,6 @@ class ToolChatTests(HostTestCase):
         browse.call_args[0][2](self.tmp)
         [c] = chat.chats_for(self.win)
         self.assertEqual(c._cwd, self.tmp)
-
-    def test_a_typed_folder_opens_the_chat(self):
-        target = self._dirs(1)[0]
-        with mock.patch.object(self.win, "show_input_panel") as ask:
-            self._where("Enter a path\u2026")
-        ask.call_args[0][2](target)
-        [c] = chat.chats_for(self.win)
-        self.assertEqual(c._cwd, target)
-
-    def test_a_path_typed_in_part_goes_on_in_the_browser(self):
-        root = self._tree()
-        with mock.patch.object(self.win, "show_input_panel") as ask:
-            self._where("Enter a path\u2026")
-        for typed, selected in (("be", "beta" + os.sep), ("alp/x/y", "Alpha" + os.sep),
-                                ("nope", "Start in %s" % chat.home_path(root))):
-            with mock.patch.object(self.win, "show_quick_panel") as panel:
-                ask.call_args[0][2](os.path.join(root, typed))
-            self.assertEqual(panel.call_args[0][0][panel.call_args[1]["selected_index"]], selected)
-        self.assertEqual(chat.chats_for(self.win), [])
 
     def test_home_is_offered_and_the_api_backend_never_asks(self):
         self.editor.windows[self.wid]["folders"] = []

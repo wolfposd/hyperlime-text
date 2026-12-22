@@ -583,6 +583,12 @@ class ChatSettingsTests(HostTestCase):
     def test_the_starting_state_of_a_session_that_is_held(self):
         c = chat.open_chat(self.win, HoldingBackend(), self.tmp)
         self.assertIn("Starting Fake\u2026", self.html(c))
+        # the spinner turns and the seconds count without any event
+        first = self.html(c)
+        self.assertIn('class="spin"', first)
+        self.assertTrue(wait_until(lambda: self.html(c) != first))
+        c._opened -= 70
+        self.assertTrue(wait_until(lambda: "Starting Fake\u2026 1m 10s" in self.html(c)))
         session = c._session
         session._set_state(READY)
         session._notify("ready")

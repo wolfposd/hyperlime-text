@@ -423,10 +423,11 @@ class FakeEditor(object):
             raise RuntimeError("set_tree needs a tree panel")
         panel["tree"] = json.loads(json.dumps(items))  # JSON only, as on the wire
 
-    def api_side_panel_set_html(self, window_id, panel_id, html):
+    def api_side_panel_set_html(self, window_id, panel_id, html, follow=True):
         panel = self._side_panel(window_id, panel_id)
         if panel["kind"] not in ("html", "chat"):
             raise RuntimeError("set_html needs an html or chat panel")
+        panel["follow"] = follow
         panel["html"] = html
 
     def api_side_panel_append_html(self, window_id, panel_id, html):

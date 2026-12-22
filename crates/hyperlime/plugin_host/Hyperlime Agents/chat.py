@@ -12,6 +12,7 @@ the others starts a new assistant entry.
 """
 
 import difflib
+import itertools
 import json
 import os
 import re
@@ -25,11 +26,12 @@ import sublime
 from . import completion, editor_mcp, markdown, settings
 from .backends.acp import DiskFiles
 from .backends.base import (READY, STARTING, Done, Error, Plan, PermissionRequest, TextDelta,
-                            ToolCall, ToolCallUpdate, apply_options, choice_name)
+                            Thinking, ToolCall, ToolCallUpdate, apply_options, choice_name)
 from .settings import desired_options, remember_option
 
 RENDER_INTERVAL_MS = 100
-WORKING_INTERVAL_MS = 1000      # how often the "Working for ..." line counts on
+WORKING_INTERVAL_MS = 250       # how often the spinner turns (and its seconds count on)
+SPINNER = "\u25d0\u25d3\u25d1\u25d2"
 CONTEXT_CAP_BYTES = 200 * 1024
 PANEL_PREFIX = "agents.chat."
 PANEL_TITLE = "Claude"          # for a backend without a title
@@ -49,9 +51,8 @@ _input_views = set()  # ids of chat input views (never an editor view)
 _numbers = [0]
 _clock = [0]
 
-TOOL_ICONS = {"read": "\u25b8", "edit": "\u270e", "delete": "\u2715", "move": "\u2192",
-              "execute": "$"}
-TOOL_ICON_DEFAULT = "\u25b8"
+TOOL_ICONS = {"edit": "\u270e", "delete": "\u2715", "move": "\u2192", "execute": "$"}
+CLOSED, OPEN = "\u25b8", "\u25be"  # the chevron of something that folds
 TOOL_STATUS_WORDS = {"pending": "pending", "in_progress": "running",
                      "completed": "done", "failed": "failed"}
 PLAN_MARKS = {"completed": "\u2611", "in_progress": "\u25d0"}
@@ -64,29 +65,43 @@ PLAN_MARK_DEFAULT = "\u2610"
 
 class Entry(object):
     """One item of the transcript. ``role`` is "user", "assistant", "tool",
-    "plan", "permission" or "notice" (``kind`` "error", "refusal" or "info").
-    ``data`` holds what the other roles render."""
+    "thinking", "plan", "permission" or "notice" (``kind`` "error", "refusal"
+    or "info"). ``data`` holds what the other roles render. ``turn`` is the
+    ``Turn`` it came in (None: always shown as it is)."""
 
-    def __init__(self, role, text="", notes=(), kind=None, data=None):
+    def __init__(self, role, text="", notes=(), kind=None, data=None, turn=None):
         self.role = role
         self.text = text
         self.notes = list(notes)
         self.kind = kind
         self.data = dict(data or {})
+        self.turn = turn
         self.done = False
-        self._cache = None
+        self._cache = {}
 
-    def html(self):
-        if self._cache is not None:
-            return self._cache
-        page = _render_entry(self)
-        if self.done:
-            self._cache = page
+    def html(self, step=False):
+        """``step``: as one of the steps before the answer (text only)."""
+        page = self._cache.get(step)
+        if page is None:
+            page = _render_step_text(self) if step and self.role == "assistant" \
+                else _render_entry(self)
+            if self.done:
+                self._cache[step] = page
         return page
 
     def changed(self):
         """Call after changing ``data``: the cached HTML is stale."""
-        self._cache = None
+        self._cache = {}
+
+
+class Turn(object):
+    """One question's work: what came before the answer folds into one line."""
+
+    def __init__(self, turn_id, panel_id):
+        self.id = turn_id
+        self.panel = panel_id
+        self.seconds = None  # how long it took; None while it runs
+        self.open = False    # whether all its steps are shown
 
 
 # The page's stylesheet. Colours come from the colour scheme's minihtml
@@ -115,8 +130,15 @@ blockquote { border-left: 3px solid var(--line); padding: 0 0 0 10px; color: var
              margin: 0.5em 0; }
 .hr { border-top: 1px solid var(--line); margin: 10px 0; }
 .thinking { color: var(--muted); font-style: italic; margin: 6px 0; }
-.tool { font-size: 0.9em; color: var(--muted); border-left: 2px solid var(--line);
-        padding: 2px 0 2px 8px; margin: 6px 0; }
+.tool { font-size: 0.9em; color: var(--muted); margin: 0; }
+.fold { color: var(--muted); text-decoration: none; }
+.chevron { font-size: 1.6em; line-height: 1; color: var(--foreground); }
+.worked { font-size: 0.9em; margin: 14px 0 4px 0; }
+.steps { border-left: 2px solid var(--line); padding: 0 0 0 8px; margin: 4px 0; }
+.step-text { font-size: 0.9em; color: var(--muted); margin: 3px 0; }
+.step-text p { margin: 3px 0; }
+.detail { padding: 2px 0 4px 12px; }
+.links { margin: 2px 0 0 0; }
 .tool-icon { color: var(--foreground); }
 .st-pending { color: var(--orangish); }
 .st-running { color: var(--bluish); }
@@ -149,7 +171,8 @@ blockquote { border-left: 3px solid var(--line); padding: 0 0 0 10px; color: var
 .opt { font-size: 0.85em; display: inline-block; padding: 1px 8px; border: 1px solid var(--line);
        border-radius: 8px; margin-right: 6px; color: var(--foreground); text-decoration: none; }
 .opt-busy { color: var(--muted); }
-.starting { font-size: 0.85em; color: var(--muted); font-style: italic; }
+.starting { color: var(--foreground); }
+.spin { color: var(--accent); }
 </style>"""
 
 
@@ -168,6 +191,8 @@ def _render_entry(entry):
                 % (markdown.esc(label), markdown.to_minihtml(entry.text)))
     if entry.role == "tool":
         return _render_tool(entry.data)
+    if entry.role == "thinking":
+        return _render_thinking(entry)
     if entry.role == "plan":
         return _render_plan(entry.data)
     if entry.role == "permission":
@@ -190,7 +215,10 @@ def _render_entry(entry):
 TOOL_TEXT_LINES = 12     # output lines shown before "Show all"
 TOOL_DIFF_LINES = 40     # diff lines shown before "Show all"
 TOOL_MAX_LINES = 2000    # never more than this, even when shown in full
+TOOL_ROW_CHARS = 90      # the title in a tool call's one line
+LIVE_STEPS = 6           # steps shown while the agent works; older ones fold
 TOGGLE_COMMAND = "agents_toggle_tool"
+TOGGLE_TURN_COMMAND = "agents_toggle_turn"
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})[^\n]*\n(.*?)\n?\1\s*$", re.S)
 
 
@@ -244,13 +272,13 @@ def _rows_html(rows, limit, tail, toggle):
 
 
 def _render_tool_content(data):
-    """The output and diffs of a tool call. A read's text (the file itself)
-    is left out unless the read failed."""
+    """The output and diffs of a tool call."""
     kind, failed = data.get("kind"), data.get("status") == "failed"
     expanded = data.get("expanded", False)
     toggle = None
     if data.get("panel") and data.get("id"):
-        toggle = _command_href(TOGGLE_COMMAND, {"panel": data["panel"], "tool": data["id"]})
+        toggle = _command_href(TOGGLE_COMMAND, {"panel": data["panel"], "tool": data["id"],
+                                                "output": True})
     parts = []
     for item in data.get("content") or []:
         if item.get("type") == "diff":
@@ -267,31 +295,136 @@ def _render_tool_content(data):
             parts.append(_rows_html(rows, limit, False,
                                     toggle if len(rows) > TOOL_DIFF_LINES else None))
         elif item.get("type") == "text":
-            if kind in ("read", "think") and not failed:
-                continue
             text = unfence(item.get("text") or "").rstrip("\n")
             if not text.strip():
                 continue
             rows = [("o-err" if failed else "o-line", line) for line in text.split("\n")]
             limit = None if expanded else TOOL_TEXT_LINES
-            parts.append(_rows_html(rows, limit, True,
+            # a command's end matters most, a file's or page's start
+            parts.append(_rows_html(rows, limit, kind == "execute" or failed,
                                     toggle if len(rows) > TOOL_TEXT_LINES else None))
     return "".join(parts)
 
 
+def _chevron(is_open):
+    return '<span class="chevron">%s</span>' % (OPEN if is_open else CLOSED)
+
+
+def _step_row(data, label, extra=""):
+    """A step's one line: a chevron and ``label`` (HTML), a link that opens it."""
+    text = "%s %s" % (_chevron(data.get("open")), label)
+    if data.get("panel") and data.get("id"):
+        href = _command_href(TOGGLE_COMMAND, {"panel": data["panel"], "tool": data["id"]})
+        text = '<a class="fold" href="%s">%s</a>' % (markdown.esc(href), text)
+    return text + extra
+
+
+def tool_input(data):
+    """What a tool call was asked to do, as lines: the command, or its
+    arguments (long ones cut). Empty for edits, whose diff says it."""
+    given = data.get("input")
+    if not isinstance(given, dict) or any(i.get("type") == "diff"
+                                          for i in data.get("content") or []):
+        return []
+    command = given.get("command")
+    if isinstance(command, list):
+        command = " ".join(str(c) for c in command)
+    if isinstance(command, str) and command.strip():
+        lines = command.strip().split("\n")
+        return ["$ " + lines[0]] + ["  " + line for line in lines[1:]]
+    return ["%s: %s" % (key, _shorten(value if isinstance(value, str) else json.dumps(value)))
+            for key, value in given.items() if value not in (None, "", [], {})]
+
+
 def _render_tool(data):
+    """One line; when open, also the command and its result."""
     title = data.get("title") or "Tool call"
-    icon = TOOL_ICONS.get(data.get("kind"), TOOL_ICON_DEFAULT)
-    parts = ['<div class="tool"><span class="tool-icon">%s</span> %s'
-             % (icon, markdown.esc(title))]
-    for label, href in data.get("locations", []):
-        if label not in title:
-            parts.append(' <a href="%s">%s</a>' % (markdown.esc(href), markdown.esc(label)))
+    row = " ".join(title.split())
+    if len(row) > 2 and row[0] == row[-1] == "`" and "`" not in row[1:-1]:
+        row = row[1:-1]
+    icon = TOOL_ICONS.get(data.get("kind"))
+    label = markdown.esc(_shorten(row, TOOL_ROW_CHARS))
+    if icon:
+        label = '<span class="tool-icon">%s</span> %s' % (icon, label)
+    extra = ""
+    kinds = [kind for item in data.get("content") or [] if item.get("type") == "diff"
+             for kind, _ in diff_lines(item.get("old"), item.get("new") or "")]
+    if kinds:
+        extra += (' <span class="st-done">+%d</span> <span class="st-failed">-%d</span>'
+                  % (kinds.count("add"), kinds.count("del")))
     status = TOOL_STATUS_WORDS.get(data.get("status"), "pending")
-    parts.append(' &nbsp;<span class="st-%s">%s</span>'
-                 % (status, markdown.esc(status)))
-    parts.append(_render_tool_content(data))
+    if status != "done":
+        extra += ' <span class="st-%s">%s</span>' % (status, status)
+    parts = ['<div class="tool">', _step_row(data, label, extra)]
+    if data.get("open"):
+        parts.append('<div class="detail">')
+        links = ['<a href="%s">%s</a>' % (markdown.esc(href), markdown.esc(text))
+                 for text, href in data.get("locations", [])]
+        if links:
+            parts.append('<div class="links">%s</div>' % " ".join(links))
+        asked = tool_input(data)
+        if asked:
+            parts.append(_rows_html([("o-line", line) for line in asked], None, False, None))
+        result = _render_tool_content(data)
+        if not result and status in ("done", "failed"):
+            result = '<div class="note">No output</div>'
+        parts.append(result + "</div>")
     parts.append("</div>")
+    return "".join(parts)
+
+
+def _render_thinking(entry):
+    body = ""
+    if entry.data.get("open"):
+        body = '<div class="detail">%s</div>' % markdown.to_minihtml(entry.text)
+    label = "Thinking" if entry.done else "Thinking\u2026"
+    return '<div class="tool">%s%s</div>' % (_step_row(entry.data, label), body)
+
+
+def _render_step_text(entry):
+    if not entry.text.strip():
+        return ""
+    return '<div class="step-text">%s</div>' % markdown.to_minihtml(entry.text)
+
+
+def _render_turn(turn, entries, asking):
+    """A question's work and its answer. While it runs: its last steps, a
+    line each, then the text being written. Afterwards: "Worked for 1m 10s",
+    which opens to all steps, and the answer (the last text)."""
+    running = turn.seconds is None
+    texts = [e for e in entries if e.role == "assistant"
+             and (e.text.strip() or (running and not e.done))]
+    answer = texts[-1] if texts and not (running and texts[-1].done) else None
+    # Never folded: what needs the user, and the plan while it is worked on.
+    shown = [e for e in entries if e.role == "notice"
+             or (e.role == "permission" and e.data.get("chosen") is None)
+             or (running and e.role == "plan")]
+    steps = [e for e in entries if e is not answer and e not in shown
+             and (e.role != "assistant" or e.text.strip())]
+    parts = []
+    href = markdown.esc(_command_href(TOGGLE_TURN_COMMAND, {"panel": turn.panel,
+                                                            "turn": turn.id}))
+    chevron = _chevron(turn.open)
+    fold = None
+    visible = steps
+    if not running:
+        fold = "Worked for %s %s" % (duration(max(1, turn.seconds)), chevron)
+        visible = steps if turn.open else []
+    elif len(steps) > LIVE_STEPS + 1:  # not a line that hides one line
+        older = len(steps) - LIVE_STEPS
+        fold = "%d earlier steps %s" % (older, chevron)
+        visible = steps if turn.open else steps[-LIVE_STEPS:]
+    if fold and steps:
+        parts.append('<div class="worked"><a class="fold" href="%s">%s</a></div>' % (href, fold))
+    if visible:
+        parts.append('<div class="steps">%s</div>' % "".join(e.html(step=True) for e in visible))
+    parts += [e.html() for e in shown]
+    if answer is not None:
+        # No "thinking..." while the agent waits for a permission answer, or
+        # right below a step that says so.
+        thinking = steps and steps[-1].role == "thinking" and not steps[-1].done
+        if answer.text.strip() or not (asking or thinking):
+            parts.append(answer.html())
     return "".join(parts)
 
 
@@ -323,14 +456,18 @@ def _render_permission(data):
             '<div class="buttons">%s</div></div>' % (title, "".join(links)))
 
 
-def option_bar(panel_id, options, pending=(), starting=None, status=None):
+def option_bar(panel_id, options, pending=(), starting=None, status=None, elapsed=None):
     """The settings bar: a button per option (its name and current value), or
-    "Starting <starting>..." (or ``status``) while the agent starts.
+    "Starting <starting>..." (or ``status``) while the agent starts, with a
+    spinner and the ``elapsed`` seconds when given.
     ``pending`` are the ids of options being changed (shown without a link).
     None when there is nothing to show."""
     if starting is not None:
         text = status or "Starting %s\u2026" % starting
-        return '<div class="bar"><span class="starting">%s</span></div>' % markdown.esc(text)
+        text = markdown.esc(text)
+        if elapsed is not None:
+            text = "%s%s %s" % (spinner(elapsed), text, duration(elapsed))
+        return '<div class="bar"><span class="starting">%s</span></div>' % text
     if not options:
         return None
     buttons = []
@@ -345,6 +482,12 @@ def option_bar(panel_id, options, pending=(), starting=None, status=None):
         buttons.append('<a class="opt" href="%s">%s</a>'
                        % (markdown.esc(href), markdown.esc(text)))
     return '<div class="bar">%s</div>' % "".join(buttons)
+
+
+def spinner(elapsed):
+    """The spinner as it looks after ``elapsed`` seconds."""
+    frame = int(max(0, elapsed) * 1000 / 250) % len(SPINNER)
+    return '<span class="spin">%s</span> ' % SPINNER[frame]
 
 
 def duration(seconds):
@@ -368,15 +511,17 @@ def build_page(entries, stop_href=None, header=None, bar=None, elapsed=None):
         parts.append(bar)
     if header:
         parts.append('<div class="header">%s</div>' % markdown.esc(header))
-    parts += [entry.html() for entry in entries
-              # no "thinking..." while the agent waits for a permission answer
-              if not (asking and entry.role == "assistant" and not entry.done
-                      and not entry.text.strip())]
+    for turn, group in itertools.groupby(entries, key=lambda e: e.turn):
+        if turn is None:
+            parts += [entry.html() for entry in group]
+        else:
+            parts.append(_render_turn(turn, list(group), asking))
     if stop_href:
         working = ""
         if elapsed is not None:
             text = ("Waiting for your answer (%s)" if asking else "Working for %s\u2026")
-            working = '<span class="working">%s</span>' % (text % duration(elapsed))
+            working = ('<span class="working">%s%s</span>'
+                       % ("" if asking else spinner(elapsed), text % duration(elapsed)))
         parts.append('<div class="stop"><a class="btn" href="%s">Stop</a>%s</div>'
                      % (markdown.esc(stop_href), working))
     return "".join(parts)
@@ -549,8 +694,10 @@ def working_dir(window):
 def adapters_dir():
     """Where the agents' npm adapters are installed (see
     ``backends.npm_adapters``): the editor's cache, as they can be
-    installed again at any time."""
-    return os.path.join(sublime.cache_path(), "Hyperlime Agents", "adapters")
+    installed again at any time. None without a cache folder (in tests): a
+    relative path would install into the current directory."""
+    cache = sublime.cache_path()
+    return os.path.join(cache, "Hyperlime Agents", "adapters") if cache else None
 
 
 def installed_node():
@@ -625,8 +772,13 @@ class ChatController(object):
         self._cwd = cwd        # the agent's working directory (None: chosen on first use)
         self._current = None   # the assistant entry being streamed (None when idle)
         self._started = 0.0    # when the turn in flight began (time.monotonic)
-        self._turn = 0         # counts turns: an older turn's ticks stop
+        self._turn = None      # the Turn of the last question
+        self._turn_count = 0
+        self._opened = 0.0     # when the session was started (time.monotonic)
+        self._ticking = False  # a _tick is due
         self._tools = {}       # tool call id -> tool entry
+        self._thinking = None  # the thinking entry being streamed
+        self._step_count = 0   # numbers the thinking entries
         self._plan = None      # the plan entry of this turn
         self._permissions = {}  # request id -> (PermissionRequest, permission entry)
         self._gen = 0          # bumped by clear(): older events are dropped
@@ -663,6 +815,7 @@ class ChatController(object):
         self._current = None
         self.entries = []
         self._tools = {}
+        self._thinking = None
         self._plan = None
         self._permissions = {}
         self._pending_options = set()
@@ -749,7 +902,8 @@ class ChatController(object):
         request.respond(option_id)
         self.render()
 
-    def render(self):
+    def render(self, follow=True):
+        """``follow=False``: the page stays where it is, even at its end."""
         if self._closed:
             return
         href = stop_href(self.id) if self.busy else None
@@ -757,14 +911,21 @@ class ChatController(object):
         if self._cwd and getattr(self.backend, "name", None) == "acp":
             header = "Working in %s" % home_path(self._cwd)
         elapsed = time.monotonic() - self._started if self.busy else None
-        self.panel.set_html(build_page(self.entries, href, header, self._bar_html(), elapsed))
+        self.panel.set_html(build_page(self.entries, href, header, self._bar_html(), elapsed),
+                            follow=follow)
+        if self._waiting() and not self._ticking:
+            self._ticking = True
+            sublime.set_timeout(self._tick, WORKING_INTERVAL_MS)
 
-    def _tick(self, turn):
-        """Counts the "Working for ..." line on while turn ``turn`` runs."""
-        if self._closed or not self.busy or turn != self._turn:
-            return
-        self.render()
-        sublime.set_timeout(lambda: self._tick(turn), WORKING_INTERVAL_MS)
+    def _waiting(self):
+        """Whether the page shows a spinner: the agent starts or answers."""
+        return self.busy or (self._session is not None and self._session.state == STARTING)
+
+    def _tick(self):
+        """Turns the spinner; ``render`` asks for the next tick."""
+        self._ticking = False
+        if self._waiting():
+            self.render()
 
     def _bar_html(self):
         session = self._session
@@ -772,7 +933,8 @@ class ChatController(object):
             return None
         if session.state == STARTING:
             return option_bar(self.id, [], starting=self.backend.title or PANEL_TITLE,
-                              status=session.status)
+                              status=session.status,
+                              elapsed=time.monotonic() - self._opened)
         return option_bar(self.id, session.options, pending=self._pending_options)
 
     def _option(self, option_id):
@@ -803,6 +965,7 @@ class ChatController(object):
             session = self.backend.start_session(context)
             session.add_listener(self._listener_for(session))
             self._session = session
+            self._opened = time.monotonic()
             session.start()
         return self._session
 
@@ -846,13 +1009,13 @@ class ChatController(object):
         session = self._ensure_session()
         user = Entry("user", text, notes)
         user.done = True
+        self._turn_count += 1
+        self._turn = Turn(self._turn_count, self.id)
         current = self._new_assistant()
         self.entries.append(user)
         self.entries.append(current)
         self._current = current
         self._started = time.monotonic()
-        self._turn += 1
-        turn = self._turn
         self._plan = None
         self._touch()
         gen = self._gen
@@ -865,7 +1028,7 @@ class ChatController(object):
         except Exception as exc:  # e.g. SessionBusy after a race; show it, keep going
             self._finish(current, Error(str(exc), "busy"))
             return
-        self._tick(turn)
+        self.render()
 
     # -- / and @ completion (main thread) -----------------------------------------
 
@@ -941,6 +1104,8 @@ class ChatController(object):
         if gen != self._gen or self._current is None:
             return
         current = self._current
+        if not isinstance(event, Thinking):
+            self._end_thinking()
         if isinstance(event, TextDelta):
             current.text += event.text
             self._schedule_render()
@@ -956,11 +1121,15 @@ class ChatController(object):
             self._plan_changed(event)
         elif isinstance(event, PermissionRequest):
             self._permission_asked(event)
-        # Thinking: the "thinking..." line already shows while no text has come.
+        elif isinstance(event, Thinking):
+            self._thought(event.text)
 
     def _finish(self, current, error=None, notice=None):
         current.done = True
         self._current = None
+        self._end_thinking()
+        if self._turn is not None:
+            self._turn.seconds = time.monotonic() - self._started
         if not current.text.strip() and current in self.entries:
             self.entries.remove(current)
         if error is not None:
@@ -971,10 +1140,28 @@ class ChatController(object):
         self._cancel_permissions()
         self.render()
 
+    def _thought(self, text):
+        if self._thinking is None:
+            if not text.strip():
+                return
+            self._thinking = Entry("thinking")
+            self._step_count += 1
+            step_id = "thinking-%d" % self._step_count
+            self._thinking.data = {"id": step_id, "panel": self.id}
+            self._tools[step_id] = self._thinking
+            self._add_block(self._thinking)
+        self._thinking.text += text
+        self._schedule_render()
+
+    def _end_thinking(self):
+        if self._thinking is not None:
+            self._thinking.done = True
+            self._thinking = None
+
     def _tool_started(self, event):
         entry = Entry("tool", data={
             "id": event.id, "title": _shorten(event.title), "kind": event.kind,
-            "status": event.status, "panel": self.id,
+            "status": event.status, "panel": self.id, "input": event.raw_input,
             "content": list(getattr(event, "content", []) or []),
             "locations": location_links(event.locations, self._cwd)})
         self._tools[event.id] = entry
@@ -992,6 +1179,8 @@ class ChatController(object):
             entry.data["kind"] = fields["kind"]
         if "status" in fields:
             entry.data["status"] = fields["status"]
+        if "raw_input" in fields:
+            entry.data["input"] = fields["raw_input"]
         if "locations" in fields:
             entry.data["locations"] = location_links(fields["locations"], self._cwd)
         if "content" in fields:
@@ -1000,14 +1189,24 @@ class ChatController(object):
         entry.changed()
         self.render()
 
-    def toggle_tool(self, tool_id):
-        """Shows all of a tool call's output and diffs, or the short form again."""
+    def toggle_tool(self, tool_id, output=False):
+        """Opens or closes a step (a tool call or thinking); with ``output``,
+        shows all of a tool call's output and diffs, or the short form again."""
         entry = self._tools.get(str(tool_id))
         if entry is None:
             return
-        entry.data["expanded"] = not entry.data.get("expanded", False)
+        key = "expanded" if output else "open"
+        entry.data[key] = not entry.data.get(key, False)
         entry.changed()
-        self.render()
+        self.render(follow=False)
+
+    def toggle_turn(self, turn_id):
+        """Shows or folds the steps before an answer."""
+        turn = next((e.turn for e in self.entries
+                     if e.turn is not None and e.turn.id == turn_id), None)
+        if turn is not None:
+            turn.open = not turn.open
+            self.render(follow=False)
 
     def _plan_changed(self, event):
         if self._plan is None:
@@ -1036,12 +1235,14 @@ class ChatController(object):
             request.respond(None)
 
     def _new_assistant(self):
-        return Entry("assistant", data={"label": self.label})
+        return Entry("assistant", data={"label": self.label}, turn=self._turn)
 
     def _add_block(self, entry):
         """Adds a non-text entry in order: before the answer still being
         streamed if that is empty, else after it (a new answer follows)."""
         current = self._current
+        if current is not None:
+            entry.turn = current.turn
         if current is None:
             self.entries.append(entry)
         elif not current.text.strip():

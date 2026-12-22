@@ -271,10 +271,11 @@ class SidePanel(object):
         self._require(TREE, "set_tree")
         self._call("side_panel.set_tree", items=[_item_json(i) for i in items])
 
-    def set_html(self, html):
-        """Replace the page of an html or chat panel (minihtml)."""
+    def set_html(self, html, follow=True):
+        """Replace the page of an html or chat panel (minihtml). A chat whose
+        end is in view stays at its end, unless ``follow`` is false."""
         self._require_html("set_html")
-        self._call("side_panel.set_html", html=str(html))
+        self._call("side_panel.set_html", html=str(html), follow=bool(follow))
 
     def append_html(self, html):
         """Append minihtml to the page (for streamed output)."""

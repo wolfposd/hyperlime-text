@@ -238,7 +238,9 @@ impl Widget for HtmlSheetView {
                 let local = self.to_page(cx.rect, *pos);
                 let hit = self.layout.as_ref().and_then(|l| l.hit_text(local));
                 if let Some(p) = hit {
-                    self.sel = if *clicks >= 2 {
+                    // Quick clicks on a link follow it each time.
+                    let link = self.layout.as_ref().and_then(|l| l.link_at(local));
+                    self.sel = if *clicks >= 2 && link.is_none() {
                         self.layout.as_ref().and_then(|l| l.word_at(p))
                     } else if mods.shift
                         && let Some((anchor, _)) = self.sel
