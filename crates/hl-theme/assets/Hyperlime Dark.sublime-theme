@@ -77,6 +77,117 @@
             "layer0.tint": "var(selected)",
         },
 
+        // --- Right panel (tabbed sidebar right of the editor) -----------
+        // Same surfaces as the left sidebar. The divider on its left edge is
+        // the splitter_control below. Tabs are compact: a slimmer strip than
+        // the editor's tab bar, with the same selected and hover states.
+        { "class": "right_sidebar_container", "layer0.tint": "var(chrome)" },
+        { "class": "side_panel_content", "layer0.tint": "var(chrome)" },
+        {
+            "class": "side_tabset_control",
+            "layer0.tint": "var(chrome_deep)",
+            "content_margin": [4, 4, 4, 0],
+            "fg": "var(fg_dim)",
+            "selected_bg": "var(bg)",
+            "hover_bg": "var(hover)",
+            "tab_padding": 8,
+            "tab_padding_v": 3,
+            "tab_min_width": 60,
+            "tab_max_width": 160,
+            "tab_radius": 5,
+        },
+        { "class": "side_tabset_control", "attributes": ["focused"], "fg": "var(fg)" },
+        {
+            "class": "side_tab_control",
+            "content_margin": [8, 3],
+            "layer0.radius": 5,
+            "fg": "var(fg_dim)",
+        },
+        { "class": "side_tab_control", "attributes": ["hover"], "layer0.tint": "var(hover)" },
+        {
+            "class": "side_tab_control",
+            "attributes": ["selected"],
+            "layer0.tint": "var(bg)",
+            "fg": "var(fg)",
+        },
+        { "class": "side_tab_label", "fg": "var(fg_dim)" },
+        { "class": "side_tab_label", "attributes": ["selected"], "fg": "var(fg)" },
+
+        // --- Outline (the right panel's Outline tab) -------------------
+        // Rows like the sidebar tree. Label colours per symbol kind come
+        // from the `kind_<kind>_fg` keys (TreeView reads `<attribute>_fg`).
+        {
+            "class": "outline_tree",
+            "content_margin": [4, 6],
+            "row_padding": [8, 4],
+            "indent": 14,
+            "hover_bg": "var(hover)",
+            "selected_bg": "var(selected_idle)",
+            "kind_function_fg": "#7aa2f7",
+            "kind_class_fg": "var(warning)",
+            "kind_struct_fg": "#d19a66",
+            "kind_enum_fg": "#c678dd",
+            "kind_trait_fg": "#56b6c2",
+            "kind_module_fg": "#98c379",
+            "kind_type_fg": "#e06c75",
+            "kind_constant_fg": "#d7ba7d",
+            "kind_section_fg": "var(accent)",
+        },
+        { "class": "outline_tree", "attributes": ["focused"], "selected_bg": "var(selected)" },
+        // The filter is a text input like the find panel's.
+        {
+            "class": "outline_filter",
+            "layer0.tint": "var(border)",
+            "layer0.radius": 6,
+            "layer1.tint": "var(field)",
+            "layer1.radius": 6,
+            "layer1.inner_margin": 1,
+            "content_margin": [9, 5],
+            "selection_bg": "color(var(accent) a(0.45))",
+        },
+        { "class": "outline_filter", "attributes": ["hover"], "layer0.tint": "var(border_strong)" },
+        { "class": "outline_filter", "attributes": ["focused"], "layer0.tint": "var(focus_ring)" },
+        { "class": "outline_empty", "fg": "var(fg_dim)", "content_margin": [10, 8] },
+
+        // --- Plugin tabs of the right panel (side_panel_tree / _html /
+        // _input): a tree like the Outline; a page and a chat input box
+        // like the filter field.
+        {
+            "class": "side_panel_tree",
+            "content_margin": [4, 6],
+            "row_padding": [8, 4],
+            "indent": 14,
+            "hover_bg": "var(hover)",
+            "selected_bg": "var(selected_idle)",
+            "kind_function_fg": "#7aa2f7",
+            "kind_class_fg": "var(warning)",
+            "kind_struct_fg": "#d19a66",
+            "kind_enum_fg": "#c678dd",
+            "kind_trait_fg": "#56b6c2",
+            "kind_module_fg": "#98c379",
+            "kind_type_fg": "#e06c75",
+            "kind_constant_fg": "#d7ba7d",
+            "kind_section_fg": "var(accent)",
+        },
+        { "class": "side_panel_tree", "attributes": ["focused"], "selected_bg": "var(selected)" },
+        { "class": "side_panel_html", "content_margin": [6, 6] },
+        // The box under the divider: a field fill (a shade off the chrome),
+        // inset from the panel's edges by its content margin.
+        { "class": "side_panel_input", "layer0.tint": "var(field)", "content_margin": [6, 4] },
+        // Focused: a 1px focus ring round the field.
+        {
+            "class": "side_panel_input",
+            "attributes": ["focused"],
+            "layer0.tint": "var(focus_ring)",
+            "layer1.tint": "var(field)",
+            "layer1.inner_margin": 1,
+        },
+        // The 1px line between the transcript and the box, as a splitter.
+        { "class": "side_panel_input_divider", "layer0.tint": "var(border_strong)" },
+        // The hint starts where the text does: the renderer insets text by
+        // 4 px from the embed's edge.
+        { "class": "side_panel_input_text", "fg": "var(fg_dim)", "content_margin": [4, 0] },
+
         // --- Splitters (the 1px divider between editor groups) ----------
         // Light and Adaptive extend this file and inherit these rules; their
         // `border_strong` / `accent` variables recolour them.

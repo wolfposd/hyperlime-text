@@ -881,6 +881,7 @@ impl Document {
                     lines,
                     cols,
                     self.fold_buttons,
+                    self.show_gutter,
                 );
                 self.view.run_command_with_layout(name, args, &mut layout)
             }
@@ -2142,6 +2143,7 @@ impl Document {
             wrap_cols,
             preedit: self.preedit.as_ref(),
             fold_buttons: self.fold_buttons,
+            gutter: self.show_gutter,
             fold_hover: self.fold_hover,
             extras: &self.last_phantom_extras,
         };

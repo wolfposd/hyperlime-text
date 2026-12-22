@@ -1,11 +1,13 @@
 """Shared test scaffolding: fake editor wiring, temp packages dir."""
 
+import importlib
 import os
 import shutil
 import sys
 import tempfile
 import textwrap
 import threading
+import types
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -42,9 +44,16 @@ class HostTestCase(unittest.TestCase):
                       platform="linux", arch="x64", version=4200, channel="stable")
         self._modules_before = set(sys.modules)
         self._path_before = list(sys.path)
+        # The built-in Hyperlime Agents package is off unless a test turns it
+        # on (test_agents does), so the package lists asserted here stay the
+        # test's own.
+        self._agents_root = sublime_plugin._BUILTIN_PACKAGES.pop("Hyperlime Agents", None)
 
     def tearDown(self):
         sublime_plugin.unload_all(call_hook=False)
+        sublime_plugin._BUILTIN_PACKAGES.pop("Hyperlime Agents", None)
+        if self._agents_root is not None:
+            sublime_plugin._BUILTIN_PACKAGES["Hyperlime Agents"] = self._agents_root
         self.dispatcher.stop()
         _hl_ipc.set_backend(None)
         sys.path[:] = self._path_before
@@ -85,3 +94,18 @@ class HostTestCase(unittest.TestCase):
     def command_names(self):
         notes = [p for m, p in self.editor.notifications if m == "commands.changed"]
         return notes[-1] if notes else None
+
+
+AGENTS_DIR = os.path.join(PLUGIN_HOST, "Hyperlime Agents")
+
+
+def agents(modname):
+    """Imports a module of the built-in ``Hyperlime Agents`` package the way the
+    host does (a package module whose ``__path__`` is its directory)."""
+    if "Hyperlime Agents" not in sys.modules:
+        pkg = types.ModuleType("Hyperlime Agents")
+        pkg.__path__ = [AGENTS_DIR]
+        pkg.__package__ = "Hyperlime Agents"
+        pkg._hl_package = True
+        sys.modules["Hyperlime Agents"] = pkg
+    return importlib.import_module("Hyperlime Agents." + modname)

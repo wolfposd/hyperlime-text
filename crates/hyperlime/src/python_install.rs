@@ -254,7 +254,7 @@ fn install_from(local: &Path, version: Version, url: &str, sum: &str) -> Result<
 }
 
 /// Downloads `url` to `part` with `curl`.
-fn download(url: &str, part: &Path) -> Result<(), String> {
+pub(crate) fn download(url: &str, part: &Path) -> Result<(), String> {
     let out = Command::new("curl")
         .args(["--silent", "--show-error", "--fail", "--location"])
         .args(["--max-time", &TIMEOUT_SECS.to_string()])
@@ -277,7 +277,7 @@ fn download(url: &str, part: &Path) -> Result<(), String> {
 }
 
 /// Checks the file's SHA-256 against the pin.
-fn verify(file: &Path, expected: &str) -> Result<(), String> {
+pub(crate) fn verify(file: &Path, expected: &str) -> Result<(), String> {
     let mut f = File::open(file).map_err(|e| format!("cannot read the download: {e}"))?;
     let mut hash = Sha256::new();
     io::copy(&mut f, &mut hash).map_err(|e| format!("cannot read the download: {e}"))?;
@@ -292,7 +292,7 @@ fn verify(file: &Path, expected: &str) -> Result<(), String> {
 /// Unpacks a `.tar.gz` whose entries all live under one top-level folder
 /// (`python/`) into `dest`, without that folder. Entries that would land
 /// outside `dest` are refused.
-fn unpack(archive: &Path, dest: &Path) -> Result<(), String> {
+pub(crate) fn unpack(archive: &Path, dest: &Path) -> Result<(), String> {
     let f = File::open(archive).map_err(|e| format!("cannot read the download: {e}"))?;
     let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(BufReader::new(f)));
     ar.set_preserve_permissions(true);

@@ -334,9 +334,13 @@ def _zipped_packages(installed_dir):
     return [(n[:-len(".sublime-package")], os.path.join(installed_dir, n)) for n in names]
 
 
-# The host's own ``Default`` package (``Default.sort`` etc.), the last root
-# of ``Default`` so user overrides win.
-_BUILTIN_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Default")
+# The host's own packages: ``Default`` (``Default.exec`` etc.) and ``Hyperlime
+# Agents`` (the LLM chat, shipped with the editor). Their dirs are the last
+# root of the package, so user overrides win.
+_HOST_DIR = os.path.dirname(os.path.abspath(__file__))
+_BUILTIN_DEFAULT = os.path.join(_HOST_DIR, "Default")
+_BUILTIN_PACKAGES = {"Default": _BUILTIN_DEFAULT,
+                     "Hyperlime Agents": os.path.join(_HOST_DIR, "Hyperlime Agents")}
 # Files of it that are loaded as plugins (``exec`` is the command build
 # systems run); the rest are only imported.
 _BUILTIN_PLUGINS = ("exec.py",)
@@ -353,8 +357,9 @@ def _package_roots(pkg, packages_dir, zips):
     for name, zpath in zips:
         if name == pkg:
             roots.append(zpath)
-    if pkg == "Default" and os.path.isdir(_BUILTIN_DEFAULT):
-        roots.append(_BUILTIN_DEFAULT)
+    builtin = _BUILTIN_PACKAGES.get(pkg)
+    if builtin is not None and os.path.isdir(builtin):
+        roots.append(builtin)
     return roots
 
 
@@ -605,6 +610,9 @@ def _available_packages(packages_dir, zips):
     if "Default" not in names:
         # The host's own Default modules (``Default.exec`` ...) always exist.
         names.insert(0, "Default")
+    agents = _BUILTIN_PACKAGES.get("Hyperlime Agents")
+    if "Hyperlime Agents" not in names and agents and os.path.isdir(agents):
+        names.append("Hyperlime Agents")
     return names
 
 

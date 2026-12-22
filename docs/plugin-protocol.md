@@ -174,10 +174,12 @@ settings, named settings files and the queried view.
 - `callback` `{"token": <int>, "args": [..]}`: runs a Python callback the host
   registered earlier (quick panel `on_select`/`on_highlight`, input panel
   `on_done`/`on_change`/`on_cancel`, popup `on_navigate`/`on_hide`, phantom
-  `on_navigate`, annotation `on_navigate`/`on_close`). The host drops a token
-  after its terminal call (`on_select`, `on_done`, `on_cancel`, popup
-  `on_hide`, annotation `on_close`; the popup's sibling tokens share its
-  group).
+  `on_navigate`, annotation `on_navigate`/`on_close`, side panel
+  `select_token`/`navigate_token`/`submit_token`/`trigger_token`/`close_token`). The host drops a
+  token after its terminal call (`on_select`, `on_done`, `on_cancel`, popup
+  `on_hide`, annotation `on_close`, side panel `close_token`; the popup's
+  sibling tokens share its group, and a panel's select, navigate, submit and
+  trigger tokens share its close token's group).
 
 ## Host → editor
 
@@ -223,6 +225,7 @@ Every method answers a JSON value. `view.*` take `view_id`, `window.*` take
 | `app.find_syntax_for_file` | `path`, `first_line`? | `{...}` (first line, then extension; `Plain Text` as fallback) |
 | `app.syntax_from_path` | `path` | `{...}` (by file name / extension only) |
 | `app.ui_info` | — | `{"system": "osx"/"linux"/"windows", "theme": <str>, "color_scheme": <str>}` (`sublime.ui_info()`) |
+| `app.node_path` | — | `{"bin": <str or null>, "npm_cache": <str>, "version": <str>, "installable": <bool>}`: the Node.js "Install Node.js" downloads into `Local/Node/` (`bin` is null until it is installed). Hyperlime only: `hyperlime.node_path()`. |
 
 **Settings**
 
@@ -576,6 +579,137 @@ the aspect ratio; CSS lengths in `px`/`pt` follow the display scale like the
 attributes, `em`/`%` do not); otherwise the intrinsic size in DIPs
 (`name@2x.png` counts half). Images are inline-blocks (they wrap and can sit in `<a>`). The renderer
 draws a new `DrawCmd::Image` (RGBA, bilinear), caching textures by pixel hash.
+
+## Side panels (Hyperlime only)
+
+Each window has a **right panel**: a tab strip with a content area, one tab per
+panel. Its built-in `outline` tab (kind `tree`) is always there and is not
+closable. Plugin panels are added after it, in creation order, without becoming
+the active tab. These calls are Hyperlime-only and not part of Sublime's API.
+The Python side is the `hyperlime` module (`plugin_host/hyperlime.py`, `import
+hyperlime`), so a plugin that must also run in Sublime should guard the import.
+
+A panel has one of three kinds:
+
+| Kind | Content | Python constant |
+|---|---|---|
+| `tree` | rows of `items` (a tree; click or Enter selects them) | `hyperlime.TREE` |
+| `html` | a minihtml page, replaced or appended to | `hyperlime.HTML` |
+| `chat` | an html transcript (as `html`) with a real input view below it | `hyperlime.CHAT` |
+
+Requests (Hyperlime only):
+
+| Method | Params | Result / callbacks |
+|---|---|---|
+| `window.create_side_panel` | `window_id`, `panel_id` (str, chosen by the plugin, e.g. `"agents.chat.1"`), `title`, `kind` (`tree` / `html` / `chat`), `select_token`?, `navigate_token`?, `submit_token`?, `trigger_token`? with `triggers`? (str of ASCII characters), `close_token`? | `panel_id`. Adds a tab without activating it. For an existing id it updates the title and the tokens and keeps the content; the old tokens are dropped. `kind` cannot change (error). The id `outline` is reserved (error). |
+| `window.side_panels` | `window_id` | `[{"panel_id", "title", "kind"}]`, the built-in `outline` included. |
+| `side_panel.show` | `window_id`, `panel_id`, `focus`? (bool) | `null`. Shows the right panel and activates the tab. |
+| `side_panel.close` | `window_id`, `panel_id` | `null`. Removes a plugin tab (the built-in one is an error). Fires no `close_token`. |
+| `side_panel.set_tree` | `window_id`, `panel_id`, `items` | `null`. `tree` panels only. Replaces all rows. |
+| `side_panel.set_html` | `window_id`, `panel_id`, `html` (minihtml) | `null`. `html` and `chat` panels (for `chat`, the transcript). |
+| `side_panel.append_html` | `window_id`, `panel_id`, `html` | `null`. Appends to the page. The view stays pinned to the bottom if it was at the bottom. |
+| `side_panel.input_view` | `window_id`, `panel_id` | `view_id` of the chat input. It is a real document with Markdown syntax that is not listed in `window.views()`, so plugins read and write it with the normal `view.*` API. `chat` panels only. |
+| `view.set_outline` | `view_id`, `items` (or `null` to drop them) | `null`. While set, the Outline tab shows these items for the view instead of the syntax outline. An empty list shows an empty outline. Cleared when the view closes. |
+
+**Tree items** (`set_tree` and `view.set_outline`):
+
+```json
+{"id": "A.f", "label": "f", "kind": "method", "annotation": "int",
+ "region": [8, 12], "view_id": 7, "children": []}
+```
+
+Only `id` and `label` are required. `id` must be unique within one tree.
+`kind` is one of `class`, `struct`, `enum`, `trait`, `function`, `method`,
+`field`, `variable`, `constant`, `module`, `section`, or any string (unknown
+kinds render plain); it becomes the row's `kind_<kind>` attribute. `region` is
+`[a, b]` in characters; it means something only for an outline, where an item
+with a `region` is also selected and revealed in the editor, as syntax outline
+rows are. `view_id` and `children` (items, recursively) are optional.
+
+**Callbacks** (`callback` notifications; the tokens are optional and allocated
+by the host):
+
+- `select_token`: `[item_id, "preview" | "open"]`. A single click or arrow
+  selection is `preview`; a double click or Enter is `open`.
+- `navigate_token`: `[href]` when a link in an `html` or `chat` page is
+  clicked. `subl:` links are still run as commands by the editor and are not
+  sent.
+- `submit_token`: `[text]` when the user presses Enter in a chat input
+  (Shift+Enter inserts a newline). The editor clears the input after sending.
+- `trigger_token`: `[character]` after one of the `triggers` characters was
+  typed into a chat input and inserted, whatever keys produced it (Option+L
+  types `@` on a German Mac layout). Not fired for pastes or plugin edits.
+  The Agents chat opens its `/` and `@` lists with it.
+- `close_token`: `[]` when the user closes the tab. Plugin tabs show a close
+  button. The token is the last of the panel's group: the host drops all of
+  the panel's tokens after it.
+
+**Lifetime**: plugin panels are not saved in the workspace; plugins recreate
+them, for example in `plugin_loaded`. If the saved active tab is a plugin panel
+that does not exist yet, the Outline tab is active. `side_panel.close` and a
+user close both drop the panel's tokens. A panel's callbacks stay registered
+until then, and creating it again with the same id replaces them. Unloading or
+reloading a plugin module does not close its panels: its tabs keep their
+content, and the callbacks still point at the functions of the old module
+until the plugin creates the panel again. When the plugin host restarts, the
+editor removes all plugin panels of the old host and drops its outline
+providers.
+
+**Python API** (`hyperlime`):
+
+```python
+TREE, HTML, CHAT = "tree", "html", "chat"
+
+class SidePanel:
+    @classmethod
+    def create(cls, window, panel_id, title, kind,
+               on_select=None, on_navigate=None, on_submit=None,
+               on_close=None, on_trigger=None,
+               triggers="") -> "SidePanel"
+    @classmethod
+    def find(cls, window, panel_id) -> "SidePanel | None"
+    id: str; window: sublime.Window; kind: str   # read-only properties
+    def title(self) -> str
+    def show(self, focus=False)
+    def close(self)                    # on_close does not run
+    def set_tree(self, items)          # TreeItems or dicts; tree panels
+    def set_html(self, html)           # html and chat panels
+    def append_html(self, html)        # html and chat panels
+    def input_view(self) -> sublime.View   # chat panels
+
+class TreeItem:
+    def __init__(self, id, label, kind=None, annotation=None,
+                 region=None, children=())   # region: sublime.Region or (a, b)
+    def to_json(self) -> dict
+
+def side_panels(window) -> list       # SidePanel objects, Outline included
+def set_outline(view, items_or_none)
+```
+
+The callbacks are plain functions: `on_select(item_id, how)`,
+`on_navigate(href)`, `on_submit(text)`, `on_trigger(character)` (only with
+`triggers`), `on_close()`. They run on the host's
+main thread. An exception in one is logged to the console and does not stop
+the host. `find` and `side_panels` return the object that `create` returned
+for that window and id, so the callbacks registered last are the ones that
+run. For the built-in Outline, or for a panel another host created, they
+return an object without callbacks.
+
+Example:
+
+```python
+import hyperlime
+
+def picked(item_id, how):
+    if how == "open":
+        sublime.status_message("open " + item_id)
+
+panel = hyperlime.SidePanel.create(window, "symbols", "Symbols", hyperlime.TREE,
+                                   on_select=picked)
+panel.set_tree([hyperlime.TreeItem("A", "class A", kind="class", region=(0, 40),
+                                   children=[hyperlime.TreeItem("A.f", "f")])])
+panel.show()
+```
 
 ## Edit tokens
 

@@ -76,6 +76,16 @@
         "id": "view", "caption": "&View",
         "children": [
             { "id": "side_bar", "caption": "Side &Bar", "command": "toggle_side_bar", "checkbox": true },
+            {
+                "id": "right_panel", "caption": "&Right Panel",
+                "children": [
+                    { "id": "toggle_right_panel", "caption": "&Show/Hide Right Panel", "command": "toggle_right_panel" },
+                    { "id": "show_outline", "caption": "&Outline", "command": "show_right_panel", "args": { "panel": "outline", "focus": true } },
+                    { "caption": "-" },
+                    { "id": "next_right_panel_tab", "caption": "&Next Panel Tab", "command": "next_right_panel_tab" },
+                    { "id": "prev_right_panel_tab", "caption": "&Previous Panel Tab", "command": "prev_right_panel_tab" }
+                ]
+            },
             { "id": "minimap", "caption": "&Minimap", "command": "toggle_minimap", "checkbox": true },
             { "caption": "-" },
             { "id": "console", "caption": "Show &Console", "command": "show_panel", "args": { "panel": "console", "toggle": true } },

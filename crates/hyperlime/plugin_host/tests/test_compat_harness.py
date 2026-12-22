@@ -162,7 +162,9 @@ class HlProbeListener(sublime_plugin.EventListener):
         self.assertEqual(res["load_errors"], [])
         self.assertEqual(res["problems"], [])
         self.assertTrue(res["passed"])
-        self.assertEqual(res["commands"]["text"], ["hl_probe"])
+        # The built-in Hyperlime Agents package has its own text command.
+        text = [c for c in res["commands"]["text"] if not c.startswith("agents_")]
+        self.assertEqual(text, ["hl_probe"])
         self.assertEqual(res["n_event_listeners"], 1)
         self.assertIn("view.size", res["api_calls"])
         self.assertEqual(res["real_api_gaps"] or [], [])

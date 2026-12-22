@@ -323,6 +323,11 @@ fn layout_node(
     if let Some(mw) = s.max_width {
         cw = cw.min(mw);
     }
+    // An inline-block without a width shrinks to its content (like CSS's
+    // shrink-to-fit), so buttons and badges sit side by side.
+    if s.display == Display::InlineBlock && s.width.is_none() && node.img.is_none() {
+        cw = cw.min(children_intrinsic(&node.children, s, m));
+    }
     let cx = box_x + bw[3] + pad[3];
     let cy = box_y + bw[0] + pad[0];
     let hang = node
@@ -344,7 +349,9 @@ fn layout_node(
         &mut tmp_links,
     );
     let content_h = content_h.max(s.height.unwrap_or(0.0));
-    let box_w = cw + extras_w;
+    // The border box: margins sit outside it (they are added to the size
+    // returned below, not to what is painted).
+    let box_w = cw + extras_w - mar[1] - mar[3];
     let box_h = content_h + pad[0] + pad[2] + bw[0] + bw[2];
 
     if let Some(bg) = s.background {
@@ -479,6 +486,32 @@ enum InlineItem<'a> {
     Newline,
     /// An inline-block box (with the link it sits in, if any).
     Box(&'a SNode, Option<&'a str>),
+}
+
+/// Where to break `word`, wider than a line, so that its first part fits
+/// `room`: after the last separator (`/`, `\\`, `-`, `_`, `.`, `,`, `?`, `&`,
+/// `=`) that fits, else after the last character that fits; at least one
+/// character. A byte index on a character boundary, short of the end.
+fn break_point(word: &str, room: f32, ts: &TextStyle, m: &mut dyn TextMeasure) -> usize {
+    let mut fit = 0; // the longest prefix that fits
+    let mut sep = 0; // the longest such prefix ending in a separator
+    for (i, c) in word.char_indices() {
+        let end = i + c.len_utf8();
+        if end >= word.len() || m.measure(&word[..end], ts).w > room + 0.001 {
+            break;
+        }
+        fit = end;
+        if matches!(c, '/' | '\\' | '-' | '_' | '.' | ',' | '?' | '&' | '=') {
+            sep = end;
+        }
+    }
+    if sep > 0 {
+        sep
+    } else if fit > 0 {
+        fit
+    } else {
+        word.chars().next().map_or(word.len(), char::len_utf8)
+    }
 }
 
 /// Splits text into words/newlines according to the white-space mode.
@@ -642,7 +675,11 @@ fn flush_line<'a>(
                 href,
             } => {
                 let iy = *line_y + (*line_h - h) / 2.0;
-                if let Some(bg) = style.background {
+                // A block's own text sits on the block's background already;
+                // only inline elements (`code`, `span`, ...) paint one per word.
+                if let Some(bg) = style.background
+                    && !std::ptr::eq(style, fallback)
+                {
                     out.push(DrawCmd::Rect {
                         rect: Rect::new(x, *line_y, w, *line_h),
                         color: bg,
@@ -724,7 +761,24 @@ fn flush_inline(
             }
             InlineItem::Box(node, href) => {
                 // Lay the inline-block out at the current position; wrap
-                // first if it does not fit the rest of the line.
+                // first if it does not fit the rest of the line (at its
+                // natural width: it would otherwise shrink into the gap).
+                if line_has && line_x + intrinsic(node, m) > right + 0.001 {
+                    flush_line(
+                        &mut placed,
+                        &mut line_y,
+                        &mut line_h,
+                        &mut line_x,
+                        &mut line_has,
+                        x,
+                        hang,
+                        true,
+                        fallback,
+                        m,
+                        out,
+                        links,
+                    );
+                }
                 let avail = (right - line_x).max(0.0);
                 let mut tmp = Vec::new();
                 let mut tmp_links = Vec::new();
@@ -784,7 +838,47 @@ fn flush_inline(
                 href,
             } => {
                 let ts = text_style(style);
-                let size = m.measure(&text, &ts);
+                let mut text = text;
+                let mut size = m.measure(&text, &ts);
+                // A word wider than a whole line (a long path or URL) breaks
+                // across lines, like CSS `overflow-wrap: break-word`: after a
+                // `/` or other separator where one fits, else anywhere.
+                while style.wrap && size.w > cw + 0.001 && text.chars().count() > 1 {
+                    if line_has {
+                        flush_line(
+                            &mut placed,
+                            &mut line_y,
+                            &mut line_h,
+                            &mut line_x,
+                            &mut line_has,
+                            x,
+                            hang,
+                            true,
+                            fallback,
+                            m,
+                            out,
+                            links,
+                        );
+                    }
+                    let room = (right - line_x).max(0.0);
+                    let cut = break_point(&text, room, &ts, m);
+                    let rest = text.split_off(cut);
+                    let w = m.measure(&text, &ts).w;
+                    placed.push(Placed::Word {
+                        x: line_x,
+                        w,
+                        h: size.h,
+                        text,
+                        style,
+                        href: href.map(str::to_owned),
+                    });
+                    line_x += w;
+                    line_h = line_h.max(run_height(style, m));
+                    line_has = true;
+                    pending_space = false;
+                    text = rest;
+                    size = m.measure(&text, &ts);
+                }
                 let mut space_w = 0.0;
                 let space_before = space_before || std::mem::take(&mut pending_space);
                 if space_before && line_has {
@@ -986,6 +1080,141 @@ mod tests {
         // intrinsic width exceeds 100 → box is 100 wide
         assert!((l.size.w - 100.0).abs() < 0.01, "{}", l.size.w);
         assert_eq!(ts.len(), 8);
+    }
+
+    #[test]
+    fn a_word_wider_than_the_line_breaks_after_a_separator_or_anywhere() {
+        // 8.4px a character: a 100px line fits 11.
+        let lines = |src: &str| {
+            let l = render_str(src, 100.0);
+            let mut by_y: Vec<(f32, String)> = Vec::new();
+            for c in &l.cmds {
+                if let DrawCmd::Text { origin, text, .. } = c {
+                    match by_y.last_mut() {
+                        Some((y, s)) if (*y - origin.y).abs() < 0.01 => s.push_str(text),
+                        _ => by_y.push((origin.y, text.clone())),
+                    }
+                }
+            }
+            assert!(l.size.w <= 100.0 + 0.01, "{}", l.size.w);
+            by_y.into_iter().map(|(_, s)| s).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lines("<div>in /aaaa/bbbb/cccc/dddd</div>"),
+            ["in", "/aaaa/bbbb/", "cccc/dddd"]
+        );
+        assert_eq!(
+            lines(&format!("<div>{}</div>", "x".repeat(25))),
+            ["x".repeat(11), "x".repeat(11), "xxx".to_string()]
+        );
+        // A word that fits a line still moves whole to the next.
+        assert_eq!(
+            lines("<div>aaaaaa bbbbbbbbb</div>"),
+            ["aaaaaa", "bbbbbbbbb"]
+        );
+    }
+
+    #[test]
+    fn inline_blocks_shrink_to_their_content_and_sit_side_by_side() {
+        let l = render_str(
+            "<p><a href=\"x\" style=\"display:inline-block;padding:0 4px\">ab</a>\
+             <a href=\"y\" style=\"display:inline-block;padding:0 4px\">cd</a></p>",
+            320.0,
+        );
+        let xs: Vec<f32> = l
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Text { text, origin, .. } if text == "ab" || text == "cd" => {
+                    Some(origin.x)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(xs.len(), 2, "{:?}", l.cmds);
+        // "ab" box: 4 + 2 chars + 4 wide; "cd" starts right after it.
+        assert!((xs[1] - xs[0] - (2.0 * 8.4 + 8.0)).abs() < 1.5, "{xs:?}");
+        assert_eq!(l.links.len(), 2);
+        assert!(l.links[0].0.w < 40.0, "{:?}", l.links);
+    }
+
+    #[test]
+    fn a_blocks_text_does_not_repaint_the_blocks_background() {
+        let l = render_str(
+            "<div style=\"background-color:#00ff00\">a b <span style=\"background-color:#0000ff\">c</span></div>",
+            320.0,
+        );
+        let fills = |r: u8, g: u8, b: u8| {
+            l.cmds
+                .iter()
+                .filter(|c| matches!(c, DrawCmd::Rect { color, .. } if *color == Rgba::new(r, g, b, 255)))
+                .count()
+        };
+        assert_eq!(fills(0, 255, 0), 1, "{:?}", l.cmds);
+        assert_eq!(fills(0, 0, 255), 1, "{:?}", l.cmds);
+    }
+
+    #[test]
+    fn inline_blocks_with_margins_and_several_words_share_a_line() {
+        let html = "<style>.opt { display: inline-block; padding: 1px 8px; \
+                    border: 1px solid #cccccc; margin-right: 6px }</style>\
+                    <div><a class=\"opt\" href=\"a\">Model: Opus</a>\
+                    <a class=\"opt\" href=\"b\">Effort: High</a></div>";
+        let l = render_str(html, 400.0);
+        let ys: Vec<f32> = l
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Text { origin, .. } => Some(origin.y),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ys.len(), 4, "{:?}", l.cmds);
+        assert!(ys.iter().all(|y| (*y - ys[0]).abs() < 0.01), "{ys:?}");
+    }
+
+    #[test]
+    fn an_inline_block_that_does_not_fit_moves_to_the_next_line_whole() {
+        // 10 + 11 chars of 8.4px: the second box does not fit beside the first
+        // in 150px, so it wraps as a whole instead of wrapping its words.
+        let html = "<div><span style=\"display:inline-block\">aaaa bbbbb</span>\
+                    <span style=\"display:inline-block\">cccc dddddd</span></div>";
+        let l = render_str(html, 150.0);
+        let pos: Vec<(String, f32, f32)> = l
+            .cmds
+            .iter()
+            .filter_map(|c| match c {
+                DrawCmd::Text { text, origin, .. } => Some((text.clone(), origin.x, origin.y)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pos.len(), 4, "{pos:?}");
+        assert_eq!(pos[2].1, 0.0, "{pos:?}");
+        assert!((pos[2].2 - pos[3].2).abs() < 0.01, "{pos:?}");
+        assert!(pos[2].2 > pos[0].2, "{pos:?}");
+    }
+
+    #[test]
+    fn a_margin_is_outside_the_painted_box() {
+        let l = render_str(
+            "<div style=\"background-color:#00ff00; margin: 0 10px; width: 50px\">x</div>",
+            320.0,
+        );
+        let rect = l
+            .cmds
+            .iter()
+            .find_map(|c| match c {
+                DrawCmd::Rect { rect, color, .. } if *color == Rgba::new(0, 255, 0, 255) => {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            (rect.x - 10.0).abs() < 0.01 && (rect.w - 50.0).abs() < 0.01,
+            "{rect:?}"
+        );
+        assert!((l.size.w - 70.0).abs() < 0.01, "{}", l.size.w);
     }
 
     #[test]

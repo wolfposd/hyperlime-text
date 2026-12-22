@@ -178,10 +178,10 @@ fn virtualization_paints_only_visible_rows() {
     tv(&mut ui, t).expand(1);
     assert_eq!(tv(&mut ui, t).visible_rows().len(), 100_001);
     let list = texts(&mut ui);
-    // 100 / 20.5 -> 5 rows visible; row 0 has a triangle too.
-    assert_eq!(list.len(), 6);
-    assert_eq!(list[1], "big");
-    assert_eq!(list[2], "f0");
+    // 100 / 20.5 -> 5 rows visible (row 0's chevron is an image).
+    assert_eq!(list.len(), 5);
+    assert_eq!(list[0], "big");
+    assert_eq!(list[1], "f0");
     // Scroll far down: still just a few rows, different ones.
     tv(&mut ui, t).set_scroll_offset(50_000.0 * ROW);
     let list = texts(&mut ui);
@@ -315,6 +315,33 @@ fn folder_single_click_anywhere_toggles_double_click_does_not_undo() {
     // A depth-1 folder (docs, row 4) toggles from anywhere on its row.
     click(&mut ui, 150.0, row_y(4), 1, MouseButton::Left);
     assert!(tv(&mut ui, t).is_expanded(5));
+}
+
+#[test]
+fn chevron_toggle_mode_opens_folder_rows_and_toggles_only_on_the_chevron() {
+    let (mut ui, t) = setup(300.0, sample());
+    let tree = std::mem::take(tv(&mut ui, t)).with_chevron_toggle();
+    *tv(&mut ui, t) = tree;
+    tv(&mut ui, t).set_roots(sample());
+    relayout(&mut ui);
+    // A click on the label selects and opens the folder row, transiently,
+    // without toggling it.
+    click(&mut ui, 60.0, row_y(0), 1, MouseButton::Left);
+    assert_eq!(tv(&mut ui, t).selected(), Some(1));
+    assert!(!tv(&mut ui, t).is_expanded(1));
+    let a = ui.take_actions();
+    assert_eq!(a[0].command, "open_file");
+    assert_eq!(a[0].args, json!({"id": 1, "transient": true}));
+    // A double click opens it for good, still without toggling.
+    click(&mut ui, 60.0, row_y(0), 2, MouseButton::Left);
+    assert!(!tv(&mut ui, t).is_expanded(1));
+    assert_eq!(ui.take_actions()[0].args, json!({"id": 1}));
+    // The chevron toggles on every click and emits nothing.
+    click(&mut ui, 4.0, row_y(0), 1, MouseButton::Left);
+    assert!(tv(&mut ui, t).is_expanded(1));
+    click(&mut ui, 4.0, row_y(0), 2, MouseButton::Left);
+    assert!(!tv(&mut ui, t).is_expanded(1));
+    assert!(ui.take_actions().is_empty());
 }
 
 #[test]
@@ -535,14 +562,22 @@ fn paint_draws_selection_hover_triangles_and_dims_ignored() {
     assert_eq!(n, 1);
     // Triangles for folders, dimmed colour for "ignored".
     let cmds = ui.paint().cmds;
-    let glyphs: Vec<&str> = cmds
+    let chevrons: Vec<(Rect, u64)> = cmds
         .iter()
         .filter_map(|c| match c {
-            DrawCmd::Text { text, .. } if text == "▾" || text == "▸" => Some(text.as_str()),
+            DrawCmd::Image { rect, image, .. } => Some((*rect, image.key)),
             _ => None,
         })
         .collect();
-    assert_eq!(glyphs, ["▾", "▸", "▸", "▸"]);
+    assert_eq!(chevrons.len(), 4, "one per folder row");
+    // The open folder's chevron differs from the closed ones'.
+    assert_ne!(chevrons[0].1, chevrons[1].1);
+    assert!(chevrons[1..].iter().all(|c| c.1 == chevrons[1].1));
+    // Centred vertically in its row.
+    for (rect, _) in &chevrons {
+        let row_mid = ((rect.y + rect.h / 2.0) / ROW).fract();
+        assert!((row_mid - 0.5).abs() < 0.1, "{rect:?}");
+    }
     let dim = cmds.iter().find_map(|c| match c {
         DrawCmd::Text { text, style, .. } if text == "b.rs" => Some(style.color),
         _ => None,

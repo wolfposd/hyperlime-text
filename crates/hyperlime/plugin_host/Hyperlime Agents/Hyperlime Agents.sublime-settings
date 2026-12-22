@@ -1,0 +1,98 @@
+{
+    // The backend that "Agents: New Chat" uses:
+    //   "anthropic_api"  the Anthropic API with an API key (see below);
+    //   "claude_code", "codex", "gemini", "vibe"  the ACP agents listed in
+    //   "acp_agents" below, which use the login you already have for them.
+    // "Agents: New Chat With…" asks every time.
+    "backend": "anthropic_api",
+
+    // The model to ask. Any model id the API accepts.
+    "model": "claude-opus-5-5",
+
+    // The models the chat's Model button offers for the API backend. Any
+    // model ids the API accepts; the names shown are known for the four below.
+    "api_models": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"],
+
+    // The most tokens one answer may use (including thinking).
+    "max_tokens": 64000,
+
+    // Reasoning effort sent as output_config.effort: "low", "medium", "high",
+    // "xhigh" or "max". Empty sends nothing.
+    "effort": "medium",
+
+    // Adaptive thinking. The model's reasoning summary is shown as a
+    // "thinking..." line. false omits the thinking parameter.
+    "thinking": true,
+
+    // API base URL, without "/v1". Empty uses ANTHROPIC_BASE_URL or
+    // https://api.anthropic.com.
+    "base_url": "",
+
+    // Extra instructions added to the editor's own system prompt.
+    "system_prompt": "",
+
+    // The API key. Discouraged: it is stored in plain text in your settings.
+    // Prefer the ANTHROPIC_API_KEY environment variable, or the macOS keychain
+    // ("Agents: Set Anthropic API Key…"). Resolution order: this setting,
+    // ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN (sent as a bearer token), then
+    // the keychain entry "Hyperlime Agents" / "anthropic".
+    "api_key": "",
+
+    // Give coding agents (ACP) tools for this editor through an MCP server
+    // that Hyperlime runs on 127.0.0.1 (with a secret token): the open files
+    // and their unsaved text, the selection, a file's symbols, and opening a
+    // file at a line. false starts chats without it.
+    "editor_mcp": true,
+
+    // Coding agents over the Agent Client Protocol (ACP). Each runs as a
+    // subprocess of its own, in the project folder, and uses the login that
+    // agent already has; Hyperlime never sees those credentials. Each key is a
+    // backend name for "backend" above. A key you add here merges over the
+    // default of the same name, field by field (or adds a new agent).
+    //
+    // "title": the name on the chat tab.
+    // "npm": an agent that is an npm package, installed once at that exact
+    // version (npm runs with --ignore-scripts) into Hyperlime's cache and run
+    // from there: {"package": ..., "version": "1.2.3", "bin": the program}.
+    // "args": the program's arguments. It runs on your Node.js when it is 22 or
+    // newer, else on the one "Install Node.js" downloads.
+    // "command": instead of "npm", the program and its arguments, e.g.
+    // ["npx", "-y", "@agentclientprotocol/claude-agent-acp"] for whatever npm
+    // published last; it wins over "npm". The program is looked up on the
+    // PATH, which Hyperlime extends with /opt/homebrew/bin, /usr/local/bin,
+    // ~/.local/bin and the usual Node tool folders.
+    // "env": extra environment variables for the agent (optional).
+    // "login_hint": what to do when the agent asks you to log in.
+    // "options": the settings a new chat with this agent starts with, as the
+    // agent names them, e.g. {"model": "opus", "effort": "high", "mode": "default"}
+    // (the ids and values are those the chat's settings bar shows). They win
+    // over the values you last chose in a chat, which are remembered per
+    // agent. A value the agent does not offer is skipped.
+    //
+    // A chat starts its agent as soon as it opens (an npm agent is installed
+    // the first time); its settings bar shows the agent's options once it is
+    // ready.
+    "acp_agents": {
+        "claude_code": {
+            "title": "Claude Code",
+            "npm": {"package": "@agentclientprotocol/claude-agent-acp", "version": "0.119.1", "bin": "claude-agent-acp"},
+            "login_hint": "Run `claude` in a terminal and log in with /login (a Claude Pro, Max, Team or Enterprise subscription works)."
+        },
+        "codex": {
+            "title": "Codex",
+            "npm": {"package": "@agentclientprotocol/codex-acp", "version": "2.16.1", "bin": "codex-acp"},
+            "login_hint": "Run `codex login` in a terminal."
+        },
+        "gemini": {
+            "title": "Gemini",
+            "npm": {"package": "@google/gemini-cli", "version": "0.74.1", "bin": "gemini"},
+            "args": ["--acp"],
+            "login_hint": "Run `gemini` in a terminal once and sign in."
+        },
+        "vibe": {
+            "title": "Mistral Vibe",
+            "command": ["vibe-acp"],
+            "login_hint": "Run `vibe-acp --setup` in a terminal."
+        }
+    }
+}

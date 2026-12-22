@@ -258,6 +258,30 @@ pub struct SymbolRule {
     pub transform_indexed: Option<Transform>,
 }
 
+/// How the outline (`hl_syntax::Highlighter::outline`) nests symbols,
+/// forced by the Hyperlime-only `outlineNesting` setting. Without it the
+/// nesting is chosen automatically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutlineNesting {
+    /// By the containing `meta.class`/`meta.function`-style scope frames.
+    Scope,
+    /// By indentation (nearest preceding symbol with a smaller indent).
+    Indentation,
+    /// By heading level (`#` count), for Markdown-like headings.
+    Heading,
+}
+
+impl OutlineNesting {
+    fn parse(s: &str) -> Option<OutlineNesting> {
+        match s {
+            "scope" => Some(OutlineNesting::Scope),
+            "indentation" => Some(OutlineNesting::Indentation),
+            "heading" => Some(OutlineNesting::Heading),
+            _ => None,
+        }
+    }
+}
+
 /// Settings of one preference file.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PrefSet {
@@ -269,6 +293,7 @@ pub(crate) struct PrefSet {
     pub disable_indent_next_line: Option<String>,
     pub unindented_line: Option<String>,
     pub indent_parens: Option<bool>,
+    pub outline_nesting: Option<OutlineNesting>,
     pub symbol: Option<Arc<SymbolRule>>,
 }
 
@@ -304,6 +329,7 @@ impl PrefSet {
         p.disable_indent_next_line = string("disableIndentNextLinePattern");
         p.unindented_line = string("unIndentedLinePattern");
         p.indent_parens = settings.get("indentParens").and_then(flag);
+        p.outline_nesting = string("outlineNesting").and_then(|s| OutlineNesting::parse(&s));
         match settings.get("shellVariables") {
             Some(serde_json::Value::Array(a)) => {
                 for e in a {
@@ -368,6 +394,8 @@ pub struct Metadata {
     pub unindented_line_pattern: Option<String>,
     /// `indentParens`.
     pub indent_parens: Option<bool>,
+    /// Hyperlime's `outlineNesting` (`None` = automatic).
+    pub outline_nesting: Option<OutlineNesting>,
     /// All symbol rules (resolved per symbol scope, not per base scope).
     pub symbol_rules: Vec<Arc<SymbolRule>>,
 }
@@ -470,6 +498,7 @@ pub(crate) fn merge(prefs: &[PrefSet], scope: &str) -> Metadata {
         over!(disable_indent_next_line, disable_indent_next_line_pattern);
         over!(unindented_line, unindented_line_pattern);
         over!(indent_parens, indent_parens);
+        over!(outline_nesting, outline_nesting);
     }
     m.comments = comments_from(&m.shell_variables);
     m.symbol_rules = prefs.iter().filter_map(|p| p.symbol.clone()).collect();

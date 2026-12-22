@@ -60,6 +60,9 @@ pub struct HtmlSheetView {
     sel: Option<(TextPos, TextPos)>,
     /// A left-button drag is selecting text.
     dragging: bool,
+    /// The keyboard can focus the page (the right panel's pages; group
+    /// sheets are not focused by the pointer).
+    focusable: bool,
 }
 
 impl HtmlSheetView {
@@ -73,7 +76,14 @@ impl HtmlSheetView {
             pad: SHEET_PAD,
             sel: None,
             dragging: false,
+            focusable: false,
         }
+    }
+
+    /// Lets the keyboard focus the page (see [`focusable`](Self::focusable)).
+    pub fn with_focusable(mut self, on: bool) -> Self {
+        self.focusable = on;
+        self
     }
 
     /// Replaces the rendered page and the chrome; the scroll offset is kept
@@ -98,6 +108,17 @@ impl HtmlSheetView {
             (Some(l), Some((a, b))) => l.text_between(a, b),
             _ => String::new(),
         }
+    }
+
+    /// True when the page is scrolled to its end (or fits the view `view_h`
+    /// physical px tall).
+    pub fn at_bottom(&self, view_h: f32) -> bool {
+        self.clamped_scroll(view_h) >= self.max_scroll(view_h) - 0.5
+    }
+
+    /// Scrolls to the end of the page (`view_h` physical px tall).
+    pub fn scroll_to_bottom(&mut self, view_h: f32) {
+        self.scroll = self.max_scroll(view_h);
     }
 
     fn max_scroll(&self, view_h: f32) -> f32 {
@@ -153,6 +174,9 @@ impl HtmlSheetView {
 }
 
 impl Widget for HtmlSheetView {
+    fn focusable(&self) -> bool {
+        self.focusable
+    }
     fn measure(&mut self, _cx: &mut MeasureCx<'_>, _max: Size) -> Size {
         Size::default()
     }

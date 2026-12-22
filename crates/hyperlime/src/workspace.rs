@@ -1,6 +1,6 @@
 //! The saved state of one window: open files per group with selection,
-//! scroll and folds, the layout, the sidebar, the find state and the build
-//! system choice.
+//! scroll and folds, the layout, the sidebar, the right panel, the find state
+//! and the build system choice.
 //!
 //! The same [`WindowSnapshot`] is used in two places:
 //!
@@ -117,6 +117,29 @@ pub struct Geometry {
     pub h: f64,
 }
 
+/// The right panel's saved state. Its tabs are not saved: the built-in ones
+/// come back with the app.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RightPanelSnapshot {
+    /// The panel is shown.
+    pub visible: bool,
+    /// Width in logical pixels.
+    pub width: f32,
+    /// The selected tab's id.
+    pub active: Option<String>,
+}
+
+impl Default for RightPanelSnapshot {
+    fn default() -> Self {
+        RightPanelSnapshot {
+            visible: false,
+            width: crate::shell::RIGHT_PANEL_WIDTH,
+            active: Some("outline".into()),
+        }
+    }
+}
+
 /// Everything that is restored of one window.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -133,10 +156,12 @@ pub struct WindowSnapshot {
     pub active_group: usize,
     /// Sidebar shown.
     pub sidebar_visible: bool,
-    /// Sidebar width in logical pixels (informational: the width is fixed).
+    /// Sidebar width in logical pixels (the user may drag it).
     pub sidebar_width: f32,
     /// `toggle_minimap` state.
     pub minimap: Option<bool>,
+    /// The right panel.
+    pub right_panel: RightPanelSnapshot,
     /// Find panel state.
     pub find: FindSnapshot,
     /// Build system choice.
@@ -156,6 +181,7 @@ impl Default for WindowSnapshot {
             sidebar_visible: false,
             sidebar_width: crate::shell::SIDEBAR_WIDTH,
             minimap: None,
+            right_panel: RightPanelSnapshot::default(),
             find: FindSnapshot::default(),
             build_system: None,
             geometry: None,
@@ -220,6 +246,31 @@ mod tests {
         assert_eq!(f.window.folders, ["/a"]);
         assert!(f.window.groups.is_empty());
         assert_eq!(f.window.find, FindSnapshot::default());
+    }
+
+    #[test]
+    fn a_workspace_without_a_right_panel_loads_with_the_defaults() {
+        // Files written before the right panel have no `right_panel` key.
+        let f: WorkspaceFile = serde_json::from_str(
+            r#"{"version":1,"window":{"sidebar_visible":true,"minimap":false}}"#,
+        )
+        .unwrap();
+        assert!(f.window.sidebar_visible);
+        assert_eq!(f.window.right_panel, RightPanelSnapshot::default());
+        assert!(!f.window.right_panel.visible);
+        assert_eq!(f.window.right_panel.width, crate::shell::RIGHT_PANEL_WIDTH);
+        assert_eq!(f.window.right_panel.active.as_deref(), Some("outline"));
+        // A saved panel reads back as saved.
+        let saved: RightPanelSnapshot =
+            serde_json::from_str(r#"{"visible":true,"width":300.0,"active":"agent"}"#).unwrap();
+        assert_eq!(
+            saved,
+            RightPanelSnapshot {
+                visible: true,
+                width: 300.0,
+                active: Some("agent".into()),
+            }
+        );
     }
 
     #[test]

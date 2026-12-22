@@ -5,12 +5,18 @@
 //! window (vertical)
 //! ├─ main row (horizontal)
 //! │  ├─ sidebar_container ── sidebar_tree (TreeView; hidden without folders)
-//! │  └─ editor column (vertical)
-//! │     ├─ editor_area (one absolutely placed `editor_group` per group)
-//! │     │  └─ editor_group (vertical): tabset_control (TabBar) + embed
-//! │     ├─ find_panel (FindPanel; hidden until shown)
-//! │     └─ output_panel (an output panel's document in a real editor view;
-//! │        replaces the find panel while shown)
+//! │  ├─ sidebar_divider (Splitter; drag to resize; hidden with the sidebar)
+//! │  ├─ editor column (vertical)
+//! │  │  ├─ editor_area (one absolutely placed `editor_group` per group)
+//! │  │  │  └─ editor_group (vertical): tabset_control (TabBar) + embed
+//! │  │  ├─ find_panel (FindPanel; hidden until shown)
+//! │  │  └─ output_panel (an output panel's document in a real editor view;
+//! │  │     replaces the find panel while shown)
+//! │  ├─ right_panel_divider (Splitter; drag to resize; hidden with the panel)
+//! │  └─ right_sidebar_container (vertical; hidden unless shown)
+//! │     ├─ side_tabset_control (TabBar: one tab per right panel tab)
+//! │     └─ side_panel_content (one side_panel_body per tab; only the
+//! │        selected one is shown)
 //! ├─ status_bar
 //! └─ quick_panel (absolute overlay; only while shown)
 //! ```
@@ -63,10 +69,10 @@ use hl_ui::widgets::status_bar::StatusBar;
 use hl_ui::widgets::tab_bar::{Tab, TabBar};
 use hl_ui::widgets::text_line::TextLine;
 use hl_ui::widgets::tree_view::{Entry, TreeView};
-use hl_ui::widgets::{Container, Embed, Splitter};
+use hl_ui::widgets::{Container, Embed, Label, Splitter};
 use hl_ui::{
     Action, Axis, DisplayList, Event, KeyCode, KeyInput, LayoutEnv, LayoutStyle, Length, Mods,
-    MonoMeasure, MouseButton, NodeId, Point, Rect, Size, TextMeasure, Ui,
+    MonoMeasure, MouseButton, NodeId, Point, Rect, Size, TextMeasure, Ui, Widget, widget_any,
 };
 use serde_json::{Value, json};
 
@@ -77,18 +83,24 @@ use crate::frame::{self, Metrics};
 use crate::html_popup::{self, HtmlPopup};
 use crate::input_panel;
 use crate::menu_model::Entry as MenuEntry;
-use crate::mouse::{
-    AUTOSCROLL_TICK, ClickTracker, Drag, Granularity, autoscroll_delta, overshoot, unit_at,
-};
+use crate::mouse::{AUTOSCROLL_TICK, ClickTracker, Drag, autoscroll_delta, overshoot};
 use crate::session::{AppRequest, RunResult, Session};
 use crate::theme::{self, UiTheme};
-use crate::window::{DocId, Layout};
+use crate::window::{DocId, Layout, PanelSource, RightPanel};
 
 mod menus;
+mod outline;
 mod project;
+pub(crate) mod side_panels;
 
 /// Logical width of the sidebar.
 pub const SIDEBAR_WIDTH: f32 = 240.0;
+/// Logical width of the right panel when it is first shown.
+pub const RIGHT_PANEL_WIDTH: f32 = 260.0;
+/// The narrowest the right panel can be dragged to (logical px).
+const RIGHT_PANEL_MIN: f32 = 150.0;
+/// The narrowest the sidebar can be dragged to (logical px).
+const SIDEBAR_MIN: f32 = 120.0;
 /// Logical UI font size.
 pub const UI_FONT_SIZE: f32 = 12.0;
 /// Most files Goto Anything lists.
@@ -153,6 +165,19 @@ const SPLITTER_GRAB: f32 = 3.0;
 /// resizes the panel.
 const PANEL_DIVIDER: f32 = 3.0;
 
+/// The body of one right panel tab. Focusable, so the keyboard can go into
+/// the panel; it paints nothing itself.
+#[derive(Debug, Default)]
+struct PanelBody;
+
+impl Widget for PanelBody {
+    fn focusable(&self) -> bool {
+        true
+    }
+
+    widget_any!();
+}
+
 /// The node ids of the permanent parts of the window.
 #[derive(Clone, Copy, Debug)]
 struct Nodes {
@@ -161,6 +186,16 @@ struct Nodes {
     tree: NodeId,
     /// The editor area holding the groups.
     area: NodeId,
+    /// The divider between the sidebar and the editor column.
+    sidebar_divider: NodeId,
+    /// The divider between the editor column and the right panel.
+    right_divider: NodeId,
+    /// The right panel (`right_sidebar_container`).
+    right_panel: NodeId,
+    /// The right panel's tab strip.
+    side_tabs: NodeId,
+    /// The right panel's content: one body per tab.
+    side_content: NodeId,
     /// The focused group's tab bar.
     tabs: NodeId,
     /// The focused group's embed.
@@ -420,6 +455,8 @@ struct EditorInput {
     drag: Option<Drag>,
     /// The drag started in the output panel (it selects there).
     drag_panel: bool,
+    /// The drag started in a chat input (the embed node selects there).
+    drag_side: Option<NodeId>,
     autoscroll_last: Option<Instant>,
     last_ime: Option<(i32, i32)>,
     /// A drag that started on the minimap.
@@ -446,6 +483,9 @@ pub struct Shell {
     size_px: (u32, u32),
     scale: f32,
     overlay: Option<Overlay>,
+    /// The chat input that had the focus when the overlay opened: it gets
+    /// the focus back when the overlay closes (else the editor does).
+    overlay_return: Option<NodeId>,
     tree: TreeState,
     ed: EditorInput,
     frame: Option<TextViewFrame>,
@@ -484,6 +524,19 @@ pub struct Shell {
     panel_height: Option<f32>,
     /// The panel divider is being dragged.
     panel_drag: bool,
+    /// The sidebar's divider is being dragged (its width follows the pointer).
+    sidebar_drag: bool,
+    /// The sidebar width the sidebar node was last synced to.
+    applied_sidebar_width: Option<f32>,
+    /// The right panel's divider is being dragged (its width follows the
+    /// pointer).
+    right_drag: bool,
+    /// Each right panel tab's body node, by tab id.
+    side_bodies: Vec<(String, NodeId)>,
+    /// The right panel model the nodes were last synced to.
+    applied_right: Option<RightPanel>,
+    /// The plugin tabs' content and nodes (see `side_panels`).
+    side_panels: Vec<side_panels::SidePanel>,
     /// The visible lines of the interior splitters.
     dividers: Vec<DividerNode>,
     /// The rectangle (logical px, relative to the area) of each divider.
@@ -508,6 +561,8 @@ pub struct Shell {
     outline: Option<(String, hl_search::FindOptions)>,
     /// The document the outline was last applied to (the find target).
     outline_doc: Option<DocId>,
+    /// The right panel's Outline tab.
+    outline_tab: outline::OutlineState,
     /// The completion popup node and what it was last built from.
     popup_node: Option<NodeId>,
     popup_state: Option<(crate::language::Popup, hl_ui::Rect)>,
@@ -699,6 +754,20 @@ impl Shell {
                 TreeView::new(),
             )
             .expect("sidebar");
+        let sidebar_divider = ui
+            .add(
+                main_row,
+                "splitter_control",
+                LayoutStyle {
+                    axis: Axis::Vertical,
+                    width: Length::Fixed(PANEL_DIVIDER),
+                    height: Length::Fill(1.0),
+                    ..LayoutStyle::default()
+                },
+                Splitter,
+            )
+            .expect("row");
+        ui.set_hidden(sidebar_divider, true);
         let column = ui
             .add(
                 main_row,
@@ -718,6 +787,61 @@ impl Shell {
                 Container,
             )
             .expect("column");
+        // The right panel: a divider, then the panel with its tab strip and
+        // one body per tab (see `sync_right_panel`). Hidden until shown.
+        let right_divider = ui
+            .add(
+                main_row,
+                "splitter_control",
+                LayoutStyle {
+                    axis: Axis::Vertical,
+                    width: Length::Fixed(PANEL_DIVIDER),
+                    height: Length::Fill(1.0),
+                    ..LayoutStyle::default()
+                },
+                Splitter,
+            )
+            .expect("row");
+        let right_panel = ui
+            .add(
+                main_row,
+                "right_sidebar_container",
+                LayoutStyle {
+                    axis: Axis::Vertical,
+                    width: Length::Fixed(RIGHT_PANEL_WIDTH),
+                    height: Length::Fill(1.0),
+                    clip: true,
+                    ..LayoutStyle::default()
+                },
+                Container,
+            )
+            .expect("row");
+        let side_tabs = ui
+            .add(
+                right_panel,
+                "side_tabset_control",
+                LayoutStyle {
+                    width: Length::Fill(1.0),
+                    height: Length::Fit,
+                    clip: true,
+                    ..LayoutStyle::default()
+                },
+                TabBar::new(),
+            )
+            .expect("right panel");
+        let side_content = ui
+            .add(
+                right_panel,
+                "side_panel_content",
+                LayoutStyle {
+                    clip: true,
+                    ..LayoutStyle::fill(Axis::Vertical)
+                },
+                Container,
+            )
+            .expect("right panel");
+        ui.set_hidden(right_divider, true);
+        ui.set_hidden(right_panel, true);
         let first = add_group_nodes(&mut ui, area);
         let (tabs, embed) = (first.tabs, first.embed);
         let find = FindPanel::build(&mut ui, column, FindMode::Find);
@@ -767,6 +891,11 @@ impl Shell {
             sidebar,
             tree,
             area,
+            sidebar_divider,
+            right_divider,
+            right_panel,
+            side_tabs,
+            side_content,
             tabs,
             embed,
             find,
@@ -793,12 +922,14 @@ impl Shell {
             size_px: (1000, 700),
             scale: 1.0,
             overlay: None,
+            overlay_return: None,
             tree: TreeState::default(),
             ed: EditorInput {
                 mouse_pos: (0.0, 0.0),
                 clicks: ClickTracker::default(),
                 drag: None,
                 drag_panel: false,
+                drag_side: None,
                 autoscroll_last: None,
                 last_ime: None,
                 minimap_drag: false,
@@ -820,6 +951,12 @@ impl Shell {
             splitter: None,
             panel_height: None,
             panel_drag: false,
+            sidebar_drag: false,
+            applied_sidebar_width: None,
+            right_drag: false,
+            side_bodies: Vec::new(),
+            applied_right: None,
+            side_panels: Vec::new(),
             dividers: Vec::new(),
             divider_rects: Vec::new(),
             tab_drag: None,
@@ -832,6 +969,7 @@ impl Shell {
             goto_cache: None,
             outline: None,
             outline_doc: None,
+            outline_tab: outline::OutlineState::default(),
             popup_node: None,
             popup_state: None,
             html_popup_node: None,
@@ -1378,6 +1516,7 @@ impl Shell {
         self.sync_popup();
         self.sync_html_popup();
         self.sync_html_sheets();
+        self.sync_side_panels();
         self.sync_phantoms();
         self.fade_scrollbars(Instant::now());
         self.ui.paint()
@@ -2130,6 +2269,7 @@ impl Shell {
         {
             out.push((self.n.panel_embed, f));
         }
+        out.extend(self.side_input_frames());
         out
     }
 
@@ -2169,6 +2309,7 @@ impl Shell {
         }
         self.sync_popup();
         self.sync_html_popup();
+        self.sync_side_panels();
         self.sync_phantoms();
         self.ui.paint()
     }
@@ -2237,6 +2378,8 @@ impl Shell {
         // Sidebar; no status bar in distraction free mode.
         let shown = self.session.window().sidebar_shown();
         self.ui.set_hidden(self.n.sidebar, !shown);
+        self.sync_sidebar(shown);
+        self.sync_right_panel();
         let df = self.session.window().distraction_free.is_some();
         let hide_status = df || !self.session.window().status_bar_visible;
         if self.ui.is_hidden(self.n.status) != hide_status {
@@ -2511,6 +2654,12 @@ impl Shell {
             && self.hover_fired != Some((pos, zone))
         {
             next = Some(next.map_or(deadline, |n: Instant| n.min(deadline)));
+        }
+        if self.outline_update(now) {
+            redraw = true;
+        }
+        if let Some(n) = self.outline_next(now) {
+            next = Some(next.map_or(n, |m: Instant| m.min(n)));
         }
         Tick { redraw, next }
     }
@@ -3007,6 +3156,15 @@ impl Shell {
                 let w = self.session.window_mut();
                 w.sidebar_visible = !w.sidebar_visible;
             }
+            "toggle_right_panel" => self.session.window_mut().right_panel.toggle(),
+            "show_right_panel" => self.show_right_panel(args),
+            "next_right_panel_tab" => self.session.window_mut().right_panel.next_tab(),
+            "prev_right_panel_tab" => self.session.window_mut().right_panel.prev_tab(),
+            "focus_right_panel" => self.focus_right_panel(),
+            "side_panel_submit" => self.side_panel_submit(),
+            "outline_sort" | "outline_collapse_all" | "outline_expand_all" => {
+                self.outline_command(name, args)
+            }
             "toggle_regex"
             | "toggle_case_sensitive"
             | "toggle_whole_word"
@@ -3098,6 +3256,53 @@ impl Shell {
     }
 
     fn handle_action(&mut self, a: Action) {
+        // Plugin tabs' trees and pages.
+        if self.side_panel_action(&a) {
+            return;
+        }
+        // The Outline tab's tree and filter (their ids are not the editor's).
+        if let Some(nodes) = self.outline_tab.nodes {
+            if a.source == nodes.tree {
+                if a.command == "open_file"
+                    && let Some(id) = a.args.get("id").and_then(Value::as_u64)
+                {
+                    let permanent = !a
+                        .args
+                        .get("transient")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    self.outline_activate(id, permanent);
+                }
+                return;
+            }
+            if a.source == nodes.filter && a.command == "outline_filter_changed" {
+                let text = a
+                    .args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                self.outline_set_filter(text);
+                return;
+            }
+        }
+        // The right panel's tab strip only selects tabs; its drag and close
+        // actions mean nothing for the editor's tabs.
+        if a.source == self.n.side_tabs {
+            let tab = a
+                .args
+                .get("id")
+                .and_then(Value::as_u64)
+                .and_then(|i| self.session.window().right_panel.tabs.get(i as usize))
+                .cloned();
+            match (a.command.as_str(), tab) {
+                ("select_tab", Some(t)) => {
+                    self.session.window_mut().right_panel.active = Some(t.id);
+                }
+                ("close_tab", Some(t)) => self.side_panel_closed_by_user(&t.id),
+                _ => {}
+            }
+            return;
+        }
         match a.command.as_str() {
             "quick_panel_select" => {
                 if let Some(i) = a.args.get("index").and_then(Value::as_u64) {
@@ -3287,6 +3492,8 @@ impl Shell {
                 self.handle_action(a);
             }
         }
+        self.outline_selection_changed();
+        self.side_panel_selection_changed();
     }
 
     /// Sends a plugin input panel's `on_change` callback when its text
@@ -3768,7 +3975,11 @@ impl Shell {
                 self.session.sync_settings();
             }
             self.ui.remove(o.panel);
-            self.ui.set_focus(Some(self.n.embed));
+            let back = self
+                .overlay_return
+                .take()
+                .filter(|&n| self.side_input_doc_of(n).is_some());
+            self.ui.set_focus(Some(back.unwrap_or(self.n.embed)));
             self.frame = None;
             if let (true, true, Some((sel, scroll))) = (restore, o.previewed, o.saved) {
                 self.session.doc.view_mut().set_selection(sel);
@@ -4038,6 +4249,12 @@ impl Shell {
         initial: &str,
         placeholder: &str,
     ) {
+        if self.overlay.is_none() {
+            self.overlay_return = self
+                .ui
+                .focused()
+                .filter(|&n| self.side_input_doc_of(n).is_some());
+        }
         let node = QuickPanel::build_with(
             &mut self.ui,
             self.n.root,
@@ -4957,6 +5174,12 @@ impl Shell {
         if self.panel_drag || self.panel_divider_at(x, y) {
             return Some(false);
         }
+        if self.sidebar_drag || self.sidebar_divider_at(x, y) {
+            return Some(true);
+        }
+        if self.right_drag || self.right_divider_at(x, y) {
+            return Some(true);
+        }
         let hit = self.splitter.or_else(|| self.splitter_at(x, y));
         hit.map(|(vertical, _)| vertical)
     }
@@ -5009,6 +5232,215 @@ impl Shell {
         }
     }
 
+    // ---- right panel -----------------------------------------------------------
+
+    /// Makes the right panel's nodes match the window model: visibility,
+    /// width, the tab strip and one body per tab, of which only the selected
+    /// one is shown. Does nothing when the model has not changed.
+    fn sync_right_panel(&mut self) {
+        let model = self.session.window().right_panel.clone();
+        if self.applied_right.as_ref() == Some(&model) {
+            return;
+        }
+        self.applied_right = Some(model.clone());
+        self.ui.set_hidden(self.n.right_panel, !model.visible);
+        self.ui.set_hidden(self.n.right_divider, !model.visible);
+        if let Some(l) = self.ui.layout_mut(self.n.right_panel) {
+            l.width = Length::Fixed(model.width);
+        }
+        let active = model.active_index();
+        let tabs: Vec<Tab> = model
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                Tab::new(i as u64, t.title.clone())
+                    .with_selected(i == active)
+                    .with_no_close(t.source == PanelSource::Builtin)
+            })
+            .collect();
+        if let Some(bar) = self.ui.widget_mut::<TabBar>(self.n.side_tabs) {
+            bar.set_tabs(tabs);
+        }
+        // Bodies of tabs that are gone go; new tabs get one.
+        let mut kept = Vec::new();
+        for (id, node) in std::mem::take(&mut self.side_bodies) {
+            if model.tabs.iter().any(|t| t.id == id) {
+                kept.push((id, node));
+            } else {
+                self.ui.remove(node);
+            }
+        }
+        self.side_bodies = kept;
+        self.retain_side_panels(&model.tabs);
+        for t in &model.tabs {
+            if self.side_bodies.iter().any(|(id, _)| *id == t.id) {
+                continue;
+            }
+            let body = self
+                .ui
+                .add(
+                    self.n.side_content,
+                    "side_panel_body",
+                    LayoutStyle::fill(Axis::Vertical),
+                    PanelBody,
+                )
+                .expect("right panel");
+            if t.id == "outline" {
+                self.outline_tab.nodes = Some(outline::build_body(&mut self.ui, body));
+            } else if t.source != PanelSource::Builtin {
+                self.build_side_panel(body, t);
+            } else {
+                self.ui.add(
+                    body,
+                    "side_panel_label",
+                    LayoutStyle::default(),
+                    Label::new(format!("No {} available", t.title.to_lowercase())),
+                );
+            }
+            self.side_bodies.push((t.id.clone(), body));
+        }
+        let selected = model.tabs.get(active).map(|t| t.id.clone());
+        for (id, node) in &self.side_bodies {
+            self.ui.set_hidden(*node, selected.as_ref() != Some(id));
+        }
+        // Keyboard focus never stays in a panel that is hidden or whose tab
+        // went away: it goes to the editor or to the selected tab's body.
+        if self.right_panel_focused() {
+            let target = if model.visible {
+                self.right_panel_focus_target()
+                    .or_else(|| self.active_side_body())
+            } else {
+                None
+            };
+            self.ui.set_focus(Some(target.unwrap_or(self.n.embed)));
+        }
+    }
+
+    /// True if `node` is the right panel or one of its descendants.
+    fn in_right_panel(&self, node: Option<NodeId>) -> bool {
+        std::iter::successors(node, |&n| self.ui.parent(n)).any(|n| n == self.n.right_panel)
+    }
+
+    /// True while the keyboard focus is inside the right panel.
+    fn right_panel_focused(&self) -> bool {
+        self.in_right_panel(self.ui.focused())
+    }
+
+    /// The body of the selected right panel tab.
+    fn active_side_body(&self) -> Option<NodeId> {
+        let model = &self.session.window().right_panel;
+        let id = &model.tabs.get(model.active_index())?.id;
+        self.side_bodies
+            .iter()
+            .find(|(i, _)| i == id)
+            .map(|(_, n)| *n)
+    }
+
+    /// Moves the keyboard focus to the selected tab's body (shows the panel
+    /// first when it is hidden).
+    fn focus_right_panel(&mut self) {
+        self.session.window_mut().right_panel.visible = true;
+        self.sync_right_panel();
+        if let Some(target) = self
+            .right_panel_focus_target()
+            .or_else(|| self.active_side_body())
+        {
+            self.ui.set_focus(Some(target));
+        }
+    }
+
+    /// The `show_right_panel` command: shows tab `panel` (or just the panel
+    /// when there is no `panel` argument), focusing it when `focus` is true.
+    fn show_right_panel(&mut self, args: &Value) {
+        let id = args.get("panel").and_then(Value::as_str);
+        let shown = match id {
+            Some(id) => self.session.window_mut().right_panel.show(id),
+            None => {
+                self.session.window_mut().right_panel.visible = true;
+                true
+            }
+        };
+        if !shown {
+            self.set_message(format!("No right panel tab \"{}\"", id.unwrap_or_default()));
+            return;
+        }
+        if args.get("focus").and_then(Value::as_bool).unwrap_or(false) {
+            self.focus_right_panel();
+        }
+    }
+
+    /// True over the right panel's divider (a little generous, so it is easy
+    /// to grab). False while the panel is hidden.
+    fn right_divider_at(&self, x: f32, y: f32) -> bool {
+        self.vertical_divider_at(self.n.right_divider, x, y)
+    }
+
+    /// True over the sidebar's divider (a little generous, so it is easy to
+    /// grab). False while the sidebar is hidden.
+    fn sidebar_divider_at(&self, x: f32, y: f32) -> bool {
+        self.vertical_divider_at(self.n.sidebar_divider, x, y)
+    }
+
+    /// True over the vertical divider `node` when it is shown.
+    fn vertical_divider_at(&self, node: NodeId, x: f32, y: f32) -> bool {
+        if self.ui.is_hidden(node) {
+            return false;
+        }
+        let Some(r) = self.ui.rect(node) else {
+            return false;
+        };
+        let tol = SPLITTER_GRAB * self.scale;
+        x >= r.x - tol && x <= r.right() + tol && y >= r.y && y <= r.bottom()
+    }
+
+    /// Makes the sidebar's nodes match the window model: the divider is
+    /// shown with the sidebar, and the sidebar takes the model's width.
+    fn sync_sidebar(&mut self, shown: bool) {
+        self.ui.set_hidden(self.n.sidebar_divider, !shown);
+        let width = self.session.window().sidebar_width;
+        if self.applied_sidebar_width != Some(width) {
+            self.applied_sidebar_width = Some(width);
+            if let Some(l) = self.ui.layout_mut(self.n.sidebar) {
+                l.width = Length::Fixed(width);
+            }
+        }
+    }
+
+    /// Drags the sidebar's right edge to the window point `x`: the width is
+    /// the distance to the window's left edge, clamped to the minimum and to
+    /// half the window width.
+    fn drag_sidebar(&mut self, x: f32) {
+        let Some(r) = self.ui.rect(self.n.sidebar) else {
+            return;
+        };
+        let window_w = self.size_px.0 as f32 / self.scale;
+        let max = (window_w * 0.5).max(SIDEBAR_MIN);
+        let width = ((x - r.x) / self.scale).clamp(SIDEBAR_MIN, max);
+        if (self.session.window().sidebar_width - width).abs() > f32::EPSILON {
+            self.session.window_mut().sidebar_width = width;
+            self.frame = None;
+            self.side_dirty = true;
+        }
+    }
+
+    /// Drags the right panel's left edge to the window point `x`: the width
+    /// is the distance to the window's right edge, clamped to the minimum and
+    /// to half the window width.
+    fn drag_right_panel(&mut self, x: f32) {
+        let Some(r) = self.ui.rect(self.n.right_panel) else {
+            return;
+        };
+        let window_w = self.size_px.0 as f32 / self.scale;
+        let max = (window_w * 0.5).max(RIGHT_PANEL_MIN);
+        let width = ((r.right() - x) / self.scale).clamp(RIGHT_PANEL_MIN, max);
+        if (self.session.window().right_panel.width - width).abs() > f32::EPSILON {
+            self.session.window_mut().right_panel.width = width;
+            self.frame = None;
+            self.side_dirty = true;
+        }
+    }
+
     /// The pointer moved to `(x, y)` (physical px).
     pub fn pointer_moved(&mut self, x: f32, y: f32) {
         self.ensure_layout();
@@ -5023,8 +5455,28 @@ impl Shell {
             "hover",
             !self.panel_drag && over && hot.is_none(),
         );
+        let over_sidebar = self.sidebar_divider_at(x, y);
+        self.ui.set_attr(
+            self.n.sidebar_divider,
+            "hover",
+            !self.sidebar_drag && over_sidebar,
+        );
+        let over_right = self.right_divider_at(x, y);
+        self.ui.set_attr(
+            self.n.right_divider,
+            "hover",
+            !self.right_drag && over_right,
+        );
         if self.panel_drag {
             self.drag_panel_divider(y);
+            return;
+        }
+        if self.sidebar_drag {
+            self.drag_sidebar(x);
+            return;
+        }
+        if self.right_drag {
+            self.drag_right_panel(x);
             return;
         }
         if self.splitter.is_some() {
@@ -5111,6 +5563,16 @@ impl Shell {
             self.ui.set_attr(self.n.panel_divider, "pressed", true);
             return;
         }
+        if button == MouseButton::Left && self.sidebar_divider_at(x, y) {
+            self.sidebar_drag = true;
+            self.ui.set_attr(self.n.sidebar_divider, "pressed", true);
+            return;
+        }
+        if button == MouseButton::Left && self.right_divider_at(x, y) {
+            self.right_drag = true;
+            self.ui.set_attr(self.n.right_divider, "pressed", true);
+            return;
+        }
         if button == MouseButton::Left
             && let Some(sp) = self.splitter_at(x, y)
         {
@@ -5138,12 +5600,24 @@ impl Shell {
             mods: mods_from(mods),
         });
         self.process_actions();
+        if button == MouseButton::Left
+            && let Some(node) = self.side_input_node_at(pos)
+        {
+            self.side_input_press(node, pos, mods_from(mods), u32::from(clicks));
+        }
         if over_panel {
             // Clicking the panel focuses its view; the editor regains focus
             // on a click in its own area (and the find target with it).
             self.ui.set_focus(Some(self.n.panel_embed));
         } else if over_editor {
             self.session.set_find_target(None);
+        }
+        // A click in the right panel focuses the selected tab's body.
+        if button == MouseButton::Left
+            && self.in_right_panel(self.ui.hit_test(pos))
+            && !self.right_panel_focused()
+        {
+            self.focus_right_panel();
         }
         if over_editor && button == MouseButton::Right {
             self.editor_context_menu(x, y);
@@ -5199,6 +5673,10 @@ impl Shell {
             self.splitter = None;
             self.panel_drag = false;
             self.ui.set_attr(self.n.panel_divider, "pressed", false);
+            self.sidebar_drag = false;
+            self.ui.set_attr(self.n.sidebar_divider, "pressed", false);
+            self.right_drag = false;
+            self.ui.set_attr(self.n.right_divider, "pressed", false);
             let hot = self.splitter_at(x, y);
             self.update_divider_state(hot);
             self.end_drag();
@@ -5211,6 +5689,7 @@ impl Shell {
         self.set_tab_drop(None);
         self.ed.drag = None;
         self.ed.drag_panel = false;
+        self.ed.drag_side = None;
         self.ed.minimap_drag = false;
         let h = self.ed.hscrollbar_grab.take().is_some();
         if self.ed.scrollbar_grab.take().is_some() || h {
@@ -5233,7 +5712,9 @@ impl Shell {
         // A phantom box over a view lets the wheel through to the view under
         // it (a Markdown preview is one box as tall as the view).
         let under = self.embed_under_phantom(pos);
-        if !handled && (self.over_panel(x, y) || under == Some(self.n.panel_embed)) {
+        if !handled && let Some(node) = self.side_input_node_at(pos) {
+            self.scroll_side_input(node, dy);
+        } else if !handled && (self.over_panel(x, y) || under == Some(self.n.panel_embed)) {
             self.scroll_panel(dx, dy);
         } else if !handled
             && (self.over_editor(x, y)
@@ -5557,31 +6038,18 @@ impl Shell {
         self.set_preedit(None);
         let (x, y) = self.local(self.ed.mouse_pos);
         let Some(p) = self.point_at(x, y) else { return };
-        let gran = Granularity::for_count(count);
         let view = self.session.doc.view();
         let seps = view.settings().word_separators.clone();
         let existing: Vec<Region> = view.selection().iter().collect();
-        let drag = if mods.primary() {
-            Drag {
-                base: existing,
-                anchor: unit_at(view.buffer(), &seps, gran, p),
-                gran,
-            }
-        } else if mods.shift && count == 1 && !existing.is_empty() {
-            let mut base = existing;
-            let last = base.pop().expect("non-empty");
-            Drag {
-                base,
-                anchor: Region::point(last.a),
-                gran,
-            }
-        } else {
-            Drag {
-                base: Vec::new(),
-                anchor: unit_at(view.buffer(), &seps, gran, p),
-                gran,
-            }
-        };
+        let drag = Drag::for_press(
+            view.buffer(),
+            &seps,
+            count,
+            mods.primary(),
+            mods.shift,
+            existing,
+            p,
+        );
         let regions = drag.regions_at(view.buffer(), &seps, p);
         self.ed.drag = Some(drag);
         self.set_regions(regions);
@@ -5598,6 +6066,10 @@ impl Shell {
     fn mouse_drag(&mut self) {
         if self.ed.drag_panel {
             self.panel_mouse_drag();
+            return;
+        }
+        if let Some(node) = self.ed.drag_side {
+            self.side_input_drag(node);
             return;
         }
         let Some(drag) = self.ed.drag.clone() else {
@@ -5649,7 +6121,6 @@ impl Shell {
         let Some(p) = self.panel_point_at(x, y) else {
             return;
         };
-        let gran = Granularity::for_count(count);
         let Some(doc) = self.shown_doc() else { return };
         let (drag, regions, line) = {
             let Some(d) = self.session.document(doc) else {
@@ -5659,27 +6130,7 @@ impl Shell {
             let buf = v.buffer();
             let seps = v.settings().word_separators.clone();
             let existing: Vec<Region> = v.selection().iter().collect();
-            let drag = if mods.primary() {
-                Drag {
-                    base: existing,
-                    anchor: unit_at(buf, &seps, gran, p),
-                    gran,
-                }
-            } else if mods.shift && count == 1 && !existing.is_empty() {
-                let mut base = existing;
-                let last = base.pop().expect("non-empty");
-                Drag {
-                    base,
-                    anchor: Region::point(last.a),
-                    gran,
-                }
-            } else {
-                Drag {
-                    base: Vec::new(),
-                    anchor: unit_at(buf, &seps, gran, p),
-                    gran,
-                }
-            };
+            let drag = Drag::for_press(buf, &seps, count, mods.primary(), mods.shift, existing, p);
             let regions = drag.regions_at(buf, &seps, p);
             (drag, regions, buf.line_of(p))
         };
@@ -5729,6 +6180,14 @@ impl Shell {
             let (x, y) = self.panel_local(self.ed.mouse_pos);
             return (overshoot(x, 0.0, r.w), overshoot(y, 0.0, r.h));
         }
+        if let Some(node) = self.ed.drag_side {
+            let Some(r) = self.ui.rect(node) else {
+                return (0.0, 0.0);
+            };
+            let x = self.ed.mouse_pos.0 - r.x;
+            let y = self.ed.mouse_pos.1 - r.y;
+            return (overshoot(x, 0.0, r.w), overshoot(y, 0.0, r.h));
+        }
         let gutter = self.gutter_width();
         let (w, h) = self.editor_size();
         let (x, y) = self.local(self.ed.mouse_pos);
@@ -5753,6 +6212,11 @@ impl Shell {
             // The panel scrolls, not the editor above it.
             self.scroll_panel(-sx, -sy);
             self.panel_mouse_drag();
+            return;
+        }
+        if let Some(node) = self.ed.drag_side {
+            self.scroll_side_input(node, -sy);
+            self.side_input_drag(node);
             return;
         }
         self.session.scroll.0 += sx;
@@ -5816,6 +6280,47 @@ impl Shell {
             && self.html_popup_flags() & crate::plugins::POPUP_HIDE_ON_CHARACTER_EVENT != 0;
         self.ensure_layout();
         self.update_layout_env();
+        let in_right_panel = self.right_panel_focused();
+        self.session.set_right_panel_focus(in_right_panel);
+        let input_doc = self.side_input_focus_doc();
+        self.session.set_side_panel_input_focus(input_doc.is_some());
+        let in_outline_filter = self
+            .outline_tab
+            .nodes
+            .is_some_and(|n| self.ui.focused() == Some(n.filter));
+        if in_outline_filter && press.key == Key::Escape && press.mods == Modifiers::NONE {
+            // The first Escape clears the filter, the next one leaves it.
+            if !self.outline_clear_filter() {
+                self.ui.set_focus(Some(self.n.embed));
+            }
+            return true;
+        }
+        if in_right_panel && press.key == Key::Escape && press.mods == Modifiers::NONE {
+            self.ui.set_focus(Some(self.n.embed));
+            return true;
+        }
+        // A plugin's chat input takes the keys (its document, as the output
+        // panel does); a plugin page scrolls with them.
+        if let Some(doc) = input_doc {
+            let outcome = self.session.handle_press_in(doc, press);
+            if outcome == crate::session::KeyOutcome::Unbound
+                && let Some(t) = text.and_then(|t| {
+                    crate::keymap::insertable_text(self.session.platform(), press.mods, t)
+                })
+            {
+                let args = json!({ "characters": t });
+                self.session.run_command_in(doc, "insert", &args);
+                if let Some(tok) = self.side_input_trigger(doc, t) {
+                    self.queue_plugin_callback(tok, json!([t]));
+                }
+            }
+            self.drain_session();
+            self.process_actions();
+            return true;
+        }
+        if self.side_page_key(&press) {
+            return true;
+        }
         if self.panel_focused() {
             // Keys go to the shown output panel's view; Escape hides the
             // panel and returns the focus to the editor, as Sublime does.
@@ -5954,7 +6459,7 @@ mod tests {
     use hl_ui::widgets::tree_view::TreeView;
 
     /// Fixed-pitch metrics: 8 px per column after a 40 px gutter, 20 px lines.
-    struct Fake;
+    pub(super) struct Fake;
     impl Metrics for Fake {
         fn x_for_col(&mut self, f: &TextViewFrame, l: &FrameLine, col: usize) -> f32 {
             40.0 + col.min(l.text.chars().count()) as f32 * 8.0 - f.scroll_px.0
@@ -6056,6 +6561,453 @@ mod tests {
         assert!(nf.s.editor_rect().unwrap().x < 1.0);
         f.run("toggle_side_bar", Value::Null);
         assert!(f.s.editor_rect().unwrap().x < 1.0);
+    }
+
+    /// Adds a right panel tab with a placeholder title.
+    fn add_right_tab(f: &mut Fx, id: &str) {
+        f.s.session
+            .window_mut()
+            .right_panel
+            .tabs
+            .push(crate::window::PanelTab {
+                id: id.into(),
+                title: id.into(),
+                kind: crate::window::PanelKind::Chat,
+                source: PanelSource::Builtin,
+                tokens: Default::default(),
+            });
+    }
+
+    #[test]
+    fn right_panel_is_hidden_by_default_and_toggles_on_the_right() {
+        let mut f = fx(FILES, true);
+        f.s.paint();
+        assert!(f.s.ui.is_hidden(f.s.n.right_panel));
+        assert!(f.s.ui.is_hidden(f.s.n.right_divider));
+        let before = f.s.editor_rect().unwrap();
+        f.run("toggle_right_panel", Value::Null);
+        f.s.paint();
+        let panel = f.s.ui.rect(f.s.n.right_panel).unwrap();
+        assert!(!f.s.ui.is_hidden(f.s.n.right_panel));
+        assert_eq!(panel.w, RIGHT_PANEL_WIDTH);
+        assert!((panel.right() - 1000.0).abs() < 1.0, "at the right edge");
+        // The editor column gives the width up; the embed stays left of it.
+        let after = f.s.editor_rect().unwrap();
+        assert!(after.w < before.w - RIGHT_PANEL_WIDTH + 1.0, "{after:?}");
+        assert!(after.right() <= panel.x, "{after:?} {panel:?}");
+        f.run("toggle_right_panel", Value::Null);
+        f.s.paint();
+        assert!(f.s.ui.is_hidden(f.s.n.right_panel));
+        assert!((f.s.editor_rect().unwrap().w - before.w).abs() < 1.0);
+    }
+
+    #[test]
+    fn right_panel_splitter_drag_resizes_within_limits() {
+        let mut f = fx(FILES, true);
+        f.run("show_right_panel", json!({"panel": "outline"}));
+        f.s.paint();
+        let div = f.s.ui.rect(f.s.n.right_divider).unwrap();
+        let y = div.y + div.h / 2.0;
+        assert_eq!(f.s.splitter_cursor(div.x, y), Some(true));
+        assert_eq!(f.s.splitter_cursor(div.x - 100.0, y), None);
+        f.s.pointer_down(div.x, y, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_moved(700.0, y);
+        f.s.pointer_up(700.0, y, MouseButton::Left, Modifiers::NONE);
+        f.s.paint();
+        assert_eq!(f.s.session.window().right_panel.width, 300.0);
+        assert_eq!(f.s.ui.rect(f.s.n.right_panel).unwrap().w, 300.0);
+        // Clamped to half the window ...
+        f.s.pointer_down(
+            f.s.ui.rect(f.s.n.right_divider).unwrap().x,
+            y,
+            MouseButton::Left,
+            Modifiers::NONE,
+        );
+        f.s.pointer_moved(0.0, y);
+        f.s.pointer_up(0.0, y, MouseButton::Left, Modifiers::NONE);
+        assert_eq!(f.s.session.window().right_panel.width, 500.0);
+        // ... and to the minimum.
+        f.s.pointer_down(
+            f.s.ui.rect(f.s.n.right_divider).unwrap().x,
+            y,
+            MouseButton::Left,
+            Modifiers::NONE,
+        );
+        f.s.pointer_moved(990.0, y);
+        f.s.pointer_up(990.0, y, MouseButton::Left, Modifiers::NONE);
+        assert_eq!(f.s.session.window().right_panel.width, 150.0);
+        assert!(
+            f.s.session.window().active_group == 0,
+            "a drag does not click"
+        );
+    }
+
+    #[test]
+    fn sidebar_splitter_drag_resizes_within_limits() {
+        let mut f = fx(FILES, true);
+        f.s.paint();
+        assert_eq!(f.s.session.window().sidebar_width, SIDEBAR_WIDTH);
+        assert!(!f.s.ui.is_hidden(f.s.n.sidebar_divider));
+        let div = f.s.ui.rect(f.s.n.sidebar_divider).unwrap();
+        let y = div.y + div.h / 2.0;
+        assert!((div.x - SIDEBAR_WIDTH).abs() < 1.0, "{div:?}");
+        assert_eq!(f.s.splitter_cursor(div.x, y), Some(true));
+        assert_eq!(f.s.splitter_cursor(div.x + 100.0, y), None);
+        // A drag to 400 px sets the width to the pointer's distance from the
+        // sidebar's left edge, and the editor column moves right with it.
+        f.s.pointer_down(div.x, y, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_moved(400.0, y);
+        f.s.pointer_up(400.0, y, MouseButton::Left, Modifiers::NONE);
+        f.s.paint();
+        assert_eq!(f.s.session.window().sidebar_width, 400.0);
+        assert_eq!(f.s.ui.rect(f.s.n.sidebar).unwrap().w, 400.0);
+        let div = f.s.ui.rect(f.s.n.sidebar_divider).unwrap();
+        assert!((div.x - 400.0).abs() < 1.0, "{div:?}");
+        assert!(f.s.editor_rect().unwrap().x >= 400.0 - 1.0);
+        // Clamped to half the window ...
+        f.s.pointer_down(div.x, y, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_moved(990.0, y);
+        f.s.pointer_up(990.0, y, MouseButton::Left, Modifiers::NONE);
+        assert_eq!(f.s.session.window().sidebar_width, 500.0);
+        // ... and to the minimum.
+        let div = f.s.ui.rect(f.s.n.sidebar_divider).unwrap();
+        f.s.pointer_down(div.x, y, MouseButton::Left, Modifiers::NONE);
+        f.s.pointer_moved(0.0, y);
+        f.s.pointer_up(0.0, y, MouseButton::Left, Modifiers::NONE);
+        assert_eq!(f.s.session.window().sidebar_width, SIDEBAR_MIN);
+        // Hidden with the sidebar: no divider to grab.
+        f.run("toggle_side_bar", Value::Null);
+        f.s.paint();
+        assert!(f.s.ui.is_hidden(f.s.n.sidebar_divider));
+        assert_eq!(f.s.splitter_cursor(SIDEBAR_MIN, y), None);
+    }
+
+    #[test]
+    fn right_panel_commands_select_and_focus_tabs() {
+        let mut f = fx(FILES, true);
+        add_right_tab(&mut f, "agent");
+        f.s.paint();
+        // An unknown tab changes nothing and says so.
+        f.run("show_right_panel", json!({"panel": "nope", "focus": true}));
+        assert!(!f.s.session.window().right_panel.visible);
+        assert!(f.s.status_message().is_some_and(|m| m.contains("nope")));
+        // Show the agent tab and focus it: the keyboard is in the panel.
+        f.run("show_right_panel", json!({"panel": "agent", "focus": true}));
+        f.s.paint();
+        assert_eq!(
+            f.s.session.window().right_panel.active.as_deref(),
+            Some("agent")
+        );
+        assert!(f.s.right_panel_focused());
+        assert!(!f.s.ui.is_hidden(f.s.side_bodies[1].1));
+        assert!(f.s.ui.is_hidden(f.s.side_bodies[0].1), "one body shown");
+        // Wrapping tab steps; the tab strip's own selection follows.
+        f.run("next_right_panel_tab", Value::Null);
+        f.s.paint();
+        assert_eq!(
+            f.s.session.window().right_panel.active.as_deref(),
+            Some("outline")
+        );
+        assert!(f.s.ui.is_hidden(f.s.side_bodies[1].1));
+        assert_eq!(
+            f.s.ui.widget::<TabBar>(f.s.n.side_tabs).unwrap().selected(),
+            Some(0)
+        );
+        // The strip's select action picks a tab (and nothing in the editor).
+        let doc_tab = f.s.session.active_id();
+        f.s.handle_action(Action {
+            source: f.s.n.side_tabs,
+            command: "select_tab".into(),
+            args: json!({"id": 1}),
+        });
+        assert_eq!(
+            f.s.session.window().right_panel.active.as_deref(),
+            Some("agent")
+        );
+        assert_eq!(f.s.session.active_id(), doc_tab);
+        f.run("prev_right_panel_tab", Value::Null);
+        assert_eq!(
+            f.s.session.window().right_panel.active.as_deref(),
+            Some("outline")
+        );
+        // Escape in the panel returns the focus to the editor.
+        f.run("focus_right_panel", Value::Null);
+        assert!(f.s.right_panel_focused());
+        f.key("escape");
+        assert!(!f.s.right_panel_focused());
+        assert!(f.s.editor_focused());
+        // Hiding the panel also moves the focus back to the editor.
+        f.run("focus_right_panel", Value::Null);
+        f.run("toggle_right_panel", Value::Null);
+        f.s.paint();
+        assert!(!f.s.right_panel_focused());
+        assert!(f.s.editor_focused());
+    }
+
+    const PY: &str = "class Parser:\n    def parse(self):\n        pass\n\ndef main():\n    pass\n";
+
+    /// Ticks until `done` holds (the worker computes the outline).
+    fn settle_outline(f: &mut Fx, done: impl Fn(&Fx) -> bool) {
+        let end = Instant::now() + Duration::from_secs(60);
+        while !done(f) && Instant::now() < end {
+            f.s.tick(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(done(f), "outline settled");
+    }
+
+    fn outline_tree(f: &Fx) -> &TreeView {
+        let n = f.s.outline_tab.nodes.expect("outline body");
+        f.s.ui.widget::<TreeView>(n.tree).expect("tree")
+    }
+
+    /// The visible rows as `(label, depth)`.
+    fn outline_rows(f: &Fx) -> Vec<(String, usize)> {
+        let t = outline_tree(f);
+        t.visible_rows()
+            .iter()
+            .map(|&(id, d)| (t.node(id).unwrap().entry.label.clone(), d))
+            .collect()
+    }
+
+    fn outline_id(f: &Fx, label: &str) -> u64 {
+        let t = outline_tree(f);
+        t.visible_rows()
+            .iter()
+            .map(|&(id, _)| id)
+            .find(|&id| t.node(id).unwrap().entry.label == label)
+            .unwrap_or_else(|| panic!("no row {label}"))
+    }
+
+    /// A Python file with the outline panel shown on its Outline tab.
+    fn outline_fx(src: &str) -> Fx {
+        let mut f = fx(&[("m.py", src)], false);
+        f.run("show_right_panel", json!({"panel": "outline"}));
+        f.s.paint();
+        f
+    }
+
+    #[test]
+    fn outline_shows_nested_nodes_and_kinds() {
+        let mut f = outline_fx(PY);
+        settle_outline(&mut f, |f| outline_rows(f).len() == 3);
+        assert_eq!(
+            outline_rows(&f),
+            [("Parser", 0), ("parse", 1), ("main", 0)].map(|(l, d)| (l.to_string(), d))
+        );
+        let t = outline_tree(&f);
+        let class = t.node(outline_id(&f, "Parser")).unwrap();
+        assert!(class.entry.has_attr("kind_class"));
+        assert_eq!(
+            class.entry.icon_class.as_deref(),
+            Some("icon_outline_class")
+        );
+        assert!(
+            t.is_expanded(outline_id(&f, "Parser")),
+            "folders start expanded"
+        );
+        assert!(
+            outline_tree(&f)
+                .node(outline_id(&f, "parse"))
+                .unwrap()
+                .entry
+                .has_attr("kind_function")
+        );
+    }
+
+    #[test]
+    fn outline_says_so_without_symbols() {
+        let mut f = fx(FILES, false); // a.txt: no syntax symbols
+        f.run("show_right_panel", json!({"panel": "outline"}));
+        f.s.paint();
+        let empty = f.s.outline_tab.nodes.unwrap().empty;
+        settle_outline(&mut f, |f| {
+            !f.s.ui.is_hidden(f.s.outline_tab.nodes.unwrap().empty)
+        });
+        assert!(!f.s.ui.is_hidden(empty));
+        assert!(f.s.ui.is_hidden(f.s.outline_tab.nodes.unwrap().tree));
+    }
+
+    #[test]
+    fn outline_click_selects_the_symbol_and_keeps_focus() {
+        let mut f = outline_fx(PY);
+        settle_outline(&mut f, |f| outline_rows(f).len() == 3);
+        let tree = f.s.outline_tab.nodes.unwrap().tree;
+        f.s.ui.set_focus(Some(tree));
+        let id = outline_id(&f, "parse");
+        // A single click: open_file with transient, as the tree emits it.
+        f.s.handle_action(Action {
+            source: tree,
+            command: "open_file".into(),
+            args: json!({"id": id, "transient": true}),
+        });
+        f.s.process_actions();
+        let region = f.s.outline_region(id).unwrap();
+        let sel = f.s.session.doc.view().selection().last().unwrap();
+        assert_eq!((sel.a, sel.b), (region.start, region.end));
+        assert_eq!(
+            f.s.ui.focused(),
+            Some(tree),
+            "a single click keeps the focus"
+        );
+        // Arrow-key selection in the tree selects the symbol too.
+        let main_id = outline_id(&f, "main");
+        f.s.ui
+            .widget_mut::<TreeView>(tree)
+            .unwrap()
+            .select(Some(main_id));
+        f.s.process_actions();
+        let main = f.s.outline_region(outline_id(&f, "main")).unwrap();
+        let sel = f.s.session.doc.view().selection().last().unwrap();
+        assert_eq!(sel.a, main.start);
+        // Double click (or Enter): the editor gets the focus.
+        f.s.handle_action(Action {
+            source: tree,
+            command: "open_file".into(),
+            args: json!({"id": id}),
+        });
+        assert_eq!(f.s.ui.focused(), Some(f.s.n.embed));
+    }
+
+    #[test]
+    fn outline_follow_caret_selects_the_deepest_symbol_without_focus() {
+        let mut f = outline_fx(PY);
+        settle_outline(&mut f, |f| outline_rows(f).len() == 3);
+        f.s.ui.set_focus(Some(f.s.n.embed));
+        // Line 2 ("        pass") is inside parse.
+        f.s.session.goto_row_col(2, 10);
+        f.s.tick(Instant::now());
+        let t = outline_tree(&f);
+        assert_eq!(t.selected(), Some(outline_id(&f, "parse")));
+        assert_eq!(
+            f.s.ui.focused(),
+            Some(f.s.n.embed),
+            "follow keeps the focus"
+        );
+        f.s.session.goto_row_col(4, 6);
+        f.s.tick(Instant::now());
+        assert_eq!(outline_tree(&f).selected(), Some(outline_id(&f, "main")));
+    }
+
+    #[test]
+    fn outline_follow_caret_can_be_turned_off() {
+        let mut f = outline_fx(PY);
+        settle_outline(&mut f, |f| outline_rows(f).len() == 3);
+        assert!(
+            f.s.session
+                .doc
+                .settings()
+                .unwrap()
+                .get_bool("outline_follow_caret", true)
+        );
+        f.run("toggle_setting", json!({"setting": "outline_follow_caret"}));
+        assert!(
+            !f.s.session
+                .doc
+                .settings()
+                .unwrap()
+                .get_bool("outline_follow_caret", true)
+        );
+        f.s.session.goto_row_col(2, 10);
+        f.s.tick(Instant::now());
+        assert_eq!(outline_tree(&f).selected(), None);
+    }
+
+    #[test]
+    fn outline_filter_narrows_and_escape_clears_then_leaves() {
+        let mut f = outline_fx(PY);
+        settle_outline(&mut f, |f| outline_rows(f).len() == 3);
+        let filter = f.s.outline_tab.nodes.unwrap().filter;
+        f.s.ui.set_focus(Some(filter));
+        f.typ("pars");
+        assert_eq!(
+            outline_rows(&f),
+            [("Parser", 0), ("parse", 1)].map(|(l, d)| (l.to_string(), d))
+        );
+        f.key("Escape");
+        assert_eq!(outline_rows(&f).len(), 3, "first Escape clears the filter");
+        assert_eq!(f.s.ui.focused(), Some(filter));
+        f.key("Escape");
+        assert_eq!(f.s.ui.focused(), Some(f.s.n.embed), "second Escape leaves");
+    }
+
+    #[test]
+    fn outline_sort_by_name_and_back() {
+        let mut f = outline_fx("def zeta():\n    pass\n\ndef alpha():\n    pass\n");
+        settle_outline(&mut f, |f| outline_rows(f).len() == 2);
+        assert_eq!(outline_rows(&f)[0].0, "zeta");
+        f.run("outline_sort", json!({"by": "name"}));
+        assert_eq!(outline_rows(&f)[0].0, "alpha");
+        f.run("outline_sort", json!({"by": "position"}));
+        assert_eq!(outline_rows(&f)[0].0, "zeta");
+    }
+
+    #[test]
+    fn outline_refreshes_after_a_debounced_edit() {
+        let mut f = outline_fx(PY);
+        settle_outline(&mut f, |f| outline_rows(f).len() == 3);
+        f.run("insert", json!({"characters": "def added():\n    pass\n"}));
+        let t0 = Instant::now();
+        f.s.tick(t0); // notices the edit: due 300 ms later
+        f.s.tick(t0 + Duration::from_millis(100));
+        assert_eq!(
+            outline_rows(&f).len(),
+            3,
+            "not yet: the edit is still fresh"
+        );
+        f.s.tick(t0 + Duration::from_millis(400));
+        settle_outline(&mut f, |f| outline_rows(f).len() == 4);
+        assert!(
+            outline_rows(&f)
+                .iter()
+                .any(|(l, d)| l == "added" && *d == 0)
+        );
+    }
+
+    #[test]
+    fn outline_collapsed_folders_survive_a_refresh() {
+        let mut f = outline_fx(PY);
+        settle_outline(&mut f, |f| outline_rows(f).len() == 3);
+        let parser = outline_id(&f, "Parser");
+        let tree = f.s.outline_tab.nodes.unwrap().tree;
+        f.s.ui
+            .widget_mut::<TreeView>(tree)
+            .unwrap()
+            .collapse(parser);
+        assert_eq!(outline_rows(&f).len(), 2);
+        // A new symbol at the end changes the outline's shape (so the tree is
+        // rebuilt) but no earlier row's index path.
+        f.s.session.goto_row_col(99, 0);
+        f.run("insert", json!({"characters": "def added():\n    pass\n"}));
+        let t0 = Instant::now();
+        f.s.tick(t0);
+        f.s.tick(t0 + Duration::from_millis(400));
+        settle_outline(&mut f, |f| outline_rows(f).len() == 3);
+        assert!(!outline_tree(&f).is_expanded(parser), "still collapsed");
+        assert_eq!(
+            outline_rows(&f),
+            [("Parser", 0), ("main", 0), ("added", 0)].map(|(l, d)| (l.to_string(), d))
+        );
+        f.run("outline_expand_all", Value::Null);
+        assert_eq!(outline_rows(&f).len(), 4);
+        f.run("outline_collapse_all", Value::Null);
+        assert_eq!(outline_rows(&f).len(), 3);
+    }
+
+    #[test]
+    fn right_panel_is_hidden_by_distraction_free_and_restored() {
+        let mut f = fx(FILES, true);
+        f.run("show_right_panel", json!({"panel": "outline"}));
+        f.s.paint();
+        assert!(!f.s.ui.is_hidden(f.s.n.right_panel));
+        f.run("toggle_distraction_free", Value::Null);
+        f.s.paint();
+        assert!(f.s.ui.is_hidden(f.s.n.right_panel));
+        assert!(f.s.ui.is_hidden(f.s.n.right_divider));
+        f.run("toggle_distraction_free", Value::Null);
+        f.s.paint();
+        assert!(!f.s.ui.is_hidden(f.s.n.right_panel));
+        assert!(f.s.session.window().right_panel.visible);
     }
 
     #[test]

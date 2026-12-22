@@ -155,6 +155,7 @@ struct App {
     updates: Updates,
     /// A Python download is running.
     installing_python: bool,
+    installing_node: bool,
     /// The packages the last "ask for a newer Python" hint named.
     newer_hint: Vec<String>,
 }
@@ -314,6 +315,7 @@ pub fn run(
         waits: crate::instance::Waits::default(),
         updates: Updates::default(),
         installing_python: false,
+        installing_node: false,
         newer_hint: Vec::new(),
     };
     if let Some((url, state)) = updates_due {
@@ -1024,6 +1026,29 @@ impl App {
                         Err(_) => app_event::log("cannot start the Python download"),
                     }
                 }
+                AppRequest::InstallNode => {
+                    let session = &mut self.windows[idx].shell.session;
+                    if self.installing_node {
+                        session.push_message("Node.js is already being installed".into());
+                        continue;
+                    }
+                    session.push_message(format!(
+                        "Installing Node.js {} (a download of about 50 MB)\u{2026}",
+                        crate::node_install::VERSION
+                    ));
+                    let local = session.dirs().local();
+                    let proxy = self.proxy.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("install-node".into())
+                        .spawn(move || {
+                            let r = crate::node_install::install(&local);
+                            let _ = proxy.send_event(AppEvent::NodeInstalled(r));
+                        });
+                    match spawned {
+                        Ok(_) => self.installing_node = true,
+                        Err(_) => app_event::log("cannot start the Node.js download"),
+                    }
+                }
                 AppRequest::ToggleFullScreen => {
                     let w = &self.windows[idx].gfx.window;
                     let on = w.fullscreen().is_none();
@@ -1399,6 +1424,22 @@ impl ApplicationHandler<AppEvent> for App {
                 let msg = match result {
                     Ok(_) => self.use_python(version),
                     Err(e) => format!("Install Python {}: {e}", version.id()),
+                };
+                if let Some(i) = self.target_window() {
+                    self.windows[i].shell.session.push_message(msg);
+                    self.windows[i].shell.invalidate();
+                    self.windows[i].request_redraw();
+                }
+            }
+            AppEvent::NodeInstalled(result) => {
+                self.installing_node = false;
+                app_event::log(&format!("install node: {result:?}"));
+                let msg = match result {
+                    Ok(_) => format!(
+                        "Node.js {} installed: new agent chats can use it",
+                        crate::node_install::VERSION
+                    ),
+                    Err(e) => format!("Install Node.js: {e}"),
                 };
                 if let Some(i) = self.target_window() {
                     self.windows[i].shell.session.push_message(msg);

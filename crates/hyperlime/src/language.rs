@@ -26,7 +26,7 @@ use hl_render::TextViewFrame;
 use hl_snippets::{
     BufferWords, Completion, CompletionItem, CompletionSource, LibrarySource, compute,
 };
-use hl_syntax::{Metadata, Symbol, matches_selector};
+use hl_syntax::{Metadata, OutlineNode, Symbol, matches_selector};
 use hl_text::Region;
 use serde_json::Value;
 
@@ -146,6 +146,16 @@ impl Document {
         self.sync_highlighter();
         let md = self.metadata();
         self.highlights.index_symbols(&md, timeout)
+    }
+
+    /// The nested outline of the document (see [`hl_syntax::OutlineNode`]),
+    /// without waiting: `None` while the worker is still computing the
+    /// current text's outline. Call again later (the shell polls on its
+    /// tick) to pick the answer up.
+    pub fn outline_nonblocking(&mut self) -> Option<Vec<OutlineNode>> {
+        self.sync_highlighter();
+        let md = self.metadata();
+        self.highlights.outline(&md, std::time::Duration::ZERO)
     }
 
     /// Gives the document the snippet library: the view resolves

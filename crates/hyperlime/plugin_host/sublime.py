@@ -436,6 +436,14 @@ def _run_callback(token, args):
     return True
 
 
+def _drop_tokens(tokens):
+    """Forget callback tokens the editor no longer needs (unknown ones are
+    ignored). Used when a side panel is closed or its callbacks replaced."""
+    with _callbacks_lock:
+        for t in tokens:
+            _callbacks.pop(t, None)
+
+
 # ---------------------------------------------------------------------------
 # Timers, logging, dialogs, clipboard
 # ---------------------------------------------------------------------------

@@ -31,6 +31,8 @@ pub enum AppEvent {
     /// A Python download finished (the version and its interpreter, or why
     /// not).
     PythonInstalled(crate::python_install::Version, Result<PathBuf, String>),
+    /// The Node.js download finished: its `bin` folder, or why it failed.
+    NodeInstalled(Result<PathBuf, String>),
     /// An update check finished (`manual`: asked for from the menu).
     UpdateChecked {
         outcome: crate::update::Outcome,

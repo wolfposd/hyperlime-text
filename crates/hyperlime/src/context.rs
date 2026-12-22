@@ -22,8 +22,10 @@ const TEXT_CAP: usize = 65_536;
 /// `has_prev_field`, `auto_complete_visible` (see
 /// [`with_popup`](Self::with_popup)), `selector` / `eol_selector` and the
 /// Hyperlime keys `snippet_trigger`, `debugger_active` and
-/// `debugger_stopped` (see [`with_debugger`](Self::with_debugger)); `panel_visible` and `overlay_visible`
-/// are always false.
+/// `debugger_stopped` (see [`with_debugger`](Self::with_debugger)) and
+/// `right_panel_focus` (see [`with_right_panel_focus`](Self::with_right_panel_focus))
+/// and `side_panel_input` (see [`with_side_panel_input`](Self::with_side_panel_input));
+/// `panel_visible` and `overlay_visible` are always false.
 ///
 /// `selector` asks the highlight worker for the scope at the selection's
 /// start (`eol_selector`: at its line's end) with a short timeout (see
@@ -39,6 +41,8 @@ pub struct DocContext<'a> {
     last_command: &'a str,
     popup: bool,
     debugger: Option<&'static str>,
+    right_panel_focus: bool,
+    side_panel_input: bool,
     base: OnceCell<StandardContext<'static>>,
     with_text: OnceCell<StandardContext<'static>>,
 }
@@ -52,6 +56,8 @@ impl<'a> DocContext<'a> {
             last_command,
             popup: false,
             debugger: None,
+            right_panel_focus: false,
+            side_panel_input: false,
             base: OnceCell::new(),
             with_text: OnceCell::new(),
         }
@@ -75,6 +81,20 @@ impl<'a> DocContext<'a> {
     /// `debugger_stopped` keys.
     pub fn with_debugger(mut self, state: Option<&'static str>) -> Self {
         self.debugger = state;
+        self
+    }
+
+    /// Declares whether the keyboard focus is inside the right panel (the
+    /// `right_panel_focus` key).
+    pub fn with_right_panel_focus(mut self, on: bool) -> Self {
+        self.right_panel_focus = on;
+        self
+    }
+
+    /// Declares whether the keyboard focus is in a right panel chat input
+    /// (the `side_panel_input` key).
+    pub fn with_side_panel_input(mut self, on: bool) -> Self {
+        self.side_panel_input = on;
         self
     }
 
@@ -153,6 +173,18 @@ impl ContextQuery for DocContext<'_> {
                 };
                 return Some(match operand {
                     Value::Bool(b) => (on == *b) != op.is_negated(),
+                    _ => false,
+                });
+            }
+            "right_panel_focus" => {
+                return Some(match operand {
+                    Value::Bool(b) => (self.right_panel_focus == *b) != op.is_negated(),
+                    _ => false,
+                });
+            }
+            "side_panel_input" => {
+                return Some(match operand {
+                    Value::Bool(b) => (self.side_panel_input == *b) != op.is_negated(),
                     _ => false,
                 });
             }

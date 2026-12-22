@@ -19,7 +19,7 @@ use crate::window::DocId;
 impl Session {
     /// Updates what the "Install ..." commands' visibility depends on (the
     /// window context's `package_control_installed` and
-    /// `python_installable`): a few `stat`s, so it runs per palette / menu.
+    /// `python_installable`, `node_installable`): a few `stat`s, so it runs per palette / menu.
     pub(super) fn sync_install_flags(&mut self) {
         use crate::python_install as py;
         let local = self.dirs.local();
@@ -28,6 +28,8 @@ impl Session {
         self.win.python_installable = py::available()
             .into_iter()
             .any(|v| py::installed(&local, v).is_none());
+        self.win.node_installable =
+            crate::node_install::available() && crate::node_install::installed(&local).is_none();
     }
 
     /// `install_python`: without `version`, a picker of the Pythons that can
@@ -105,14 +107,17 @@ impl Session {
                 // toggling again restores what was shown.
                 let w = &mut self.window;
                 match w.distraction_free.take() {
-                    Some((sidebar, minimap)) => {
+                    Some((sidebar, minimap, right_panel)) => {
                         w.sidebar_visible = sidebar;
                         w.minimap = minimap;
+                        w.right_panel.visible = right_panel;
                     }
                     None => {
-                        w.distraction_free = Some((w.sidebar_visible, w.minimap));
+                        w.distraction_free =
+                            Some((w.sidebar_visible, w.minimap, w.right_panel.visible));
                         w.sidebar_visible = false;
                         w.minimap = Some(false);
+                        w.right_panel.visible = false;
                     }
                 }
                 self.app_requests.push(AppRequest::ToggleFullScreen);
@@ -130,6 +135,18 @@ impl Session {
                 }
             }
             "install_python" => self.install_python(args),
+            "install_node" => {
+                use crate::node_install as node;
+                if !node::available() {
+                    self.messages
+                        .push("There is no Node.js download for this system".into());
+                } else if node::installed(&self.dirs.local()).is_some() {
+                    self.messages
+                        .push(format!("Node.js {} is already installed", node::VERSION));
+                } else {
+                    self.app_requests.push(AppRequest::InstallNode);
+                }
+            }
             "redo_or_repeat" => self.redo_or_repeat(),
             "toggle_overwrite" => {
                 let on = !self.doc.view().overwrite();
@@ -512,6 +529,28 @@ mod tests {
                 .iter()
                 .all(|(n, _)| n != "show_choices")
         );
+    }
+
+    #[test]
+    fn install_node_shows_until_node_is_there_and_queues_the_download() {
+        use crate::node_install as node;
+        let mut f = fx(&[("a.txt", b"a")]);
+        let shown =
+            |s: &mut Session, cmd: &str| s.palette_entries().iter().any(|e| e.command == cmd);
+        assert_eq!(shown(&mut f.s, "install_node"), node::available());
+        f.s.run_command("install_node", &Value::Null);
+        if node::available() {
+            assert_eq!(f.s.take_app_requests(), [AppRequest::InstallNode]);
+        }
+        // Installed: the command hides and asks for nothing.
+        let bin = f.s.dirs.local().join("Node").join(node::VERSION);
+        let bin = if cfg!(windows) { bin } else { bin.join("bin") };
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = if cfg!(windows) { "node.exe" } else { "node" };
+        std::fs::write(bin.join(exe), b"").unwrap();
+        assert!(!shown(&mut f.s, "install_node"));
+        f.s.run_command("install_node", &Value::Null);
+        assert!(f.s.take_app_requests().is_empty());
     }
 
     #[test]

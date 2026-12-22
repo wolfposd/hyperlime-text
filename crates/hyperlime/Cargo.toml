@@ -53,6 +53,7 @@ encoding_rs = "0.8.35"
 sha2 = "0.10"
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Native menu bar (macOS only; see src/menus.rs). Default features pull in GTK

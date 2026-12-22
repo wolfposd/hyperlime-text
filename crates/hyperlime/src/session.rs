@@ -147,6 +147,9 @@ pub enum AppRequest {
     /// Download a Python for the plugin host into `Local/Python` and run
     /// the host on it (see [`crate::python_install`]).
     InstallPython(crate::python_install::Version),
+    /// Download Node.js into `Local/Node`, for the coding agents (see
+    /// [`crate::node_install`]).
+    InstallNode,
     /// Toggle full screen for the window.
     ToggleFullScreen,
     /// Help ▸ Check for Updates (see [`crate::update`]).
@@ -273,6 +276,12 @@ pub struct Session {
     debug: debug::Debugger,
     library: LibraryHandle,
     popup: Option<Popup>,
+    /// The keyboard focus is inside the right panel (the shell tells the
+    /// session before each key, for the `right_panel_focus` context key).
+    right_panel_focus: bool,
+    /// The keyboard focus is in a right panel chat input (the shell tells
+    /// the session before each key, for the `side_panel_input` context key).
+    side_panel_input_focus: bool,
     /// How many `chain` commands are running inside each other.
     chain_depth: usize,
     /// Views that share their text (`clone_file`).
@@ -542,6 +551,8 @@ impl Session {
             debug: debug::Debugger::default(),
             library,
             popup: None,
+            right_panel_focus: false,
+            side_panel_input_focus: false,
             chain_depth: 0,
             clones: clones::Clones::default(),
             completion_query: None,
@@ -950,6 +961,8 @@ impl Session {
             let ctx = DocContext::new(doc, &last)
                 .with_popup(self.popup.is_some())
                 .with_debugger(self.debug.state_name())
+                .with_right_panel_focus(self.right_panel_focus)
+                .with_side_panel_input(self.side_panel_input_focus)
                 .with_plugins(&q);
             self.matcher.feed(&self.keymap, press, &ctx)
         };
@@ -2775,6 +2788,18 @@ impl Session {
         self.find.replacement = replacement.to_string();
     }
 
+    /// Declares whether the keyboard focus is inside the right panel (the
+    /// `right_panel_focus` context key).
+    pub fn set_right_panel_focus(&mut self, on: bool) {
+        self.right_panel_focus = on;
+    }
+
+    /// Declares whether the keyboard focus is in a right panel chat input
+    /// (the `side_panel_input` context key).
+    pub fn set_side_panel_input_focus(&mut self, on: bool) {
+        self.side_panel_input_focus = on;
+    }
+
     /// Points the find commands at document `id` (the shown output panel
     /// while it has focus); `None` is the active document.
     pub fn set_find_target(&mut self, id: Option<DocId>) {
@@ -3679,6 +3704,17 @@ mod tests {
         let mut g = fx();
         g.key("tab");
         assert_eq!(g.text(), "\t");
+    }
+
+    #[test]
+    fn right_panel_focus_context_key() {
+        let f = fx_with(Some("x"));
+        let ctx = DocContext::new(&f.s.doc, "");
+        let q = |ctx: &DocContext<'_>, op, v: Value| ctx.query("right_panel_focus", op, &v, false);
+        assert_eq!(q(&ctx, Operator::Equal, json!(false)), Some(true));
+        let ctx = DocContext::new(&f.s.doc, "").with_right_panel_focus(true);
+        assert_eq!(q(&ctx, Operator::Equal, json!(true)), Some(true));
+        assert_eq!(q(&ctx, Operator::NotEqual, json!(true)), Some(false));
     }
 
     #[test]
