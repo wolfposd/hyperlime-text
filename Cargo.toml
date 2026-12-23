@@ -42,3 +42,10 @@ strip = "symbols"
 # Build scripts run optimised: hl-syntax compiles its bundled syntaxes in one.
 [profile.dev.build-override]
 opt-level = 3
+
+# winit 0.30.13 plus one commit: on macOS, a click in an open file dialog could
+# abort the app ("tried to handle event while another event is currently being
+# handled"). Drop this, and allow-git in deny.toml, once we are on a winit
+# release with https://github.com/rust-windowing/winit/pull/4796.
+[patch.crates-io]
+winit = { git = "https://github.com/wolfposd/winit", rev = "5aaf064d64c57c4c0b8f40107800132c78793e5d" }
