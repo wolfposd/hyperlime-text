@@ -190,7 +190,9 @@ class SessionTests(unittest.TestCase):
             session.start()
             self.assertTrue(wait_until(lambda: "ready" in listen.kinds()
                                        or "failed" in listen.kinds()))
-        self.assertEqual(listen.kinds()[-1], "ready", listen.events)
+        # Not "the last event": the agent's commands can arrive right after it.
+        self.assertIn("ready", listen.kinds(), listen.events)
+        self.assertNotIn("failed", listen.kinds(), listen.events)
         statuses = [p for k, p in listen.events if k == "status"]
         self.assertEqual(statuses, ["Installing @a/adapter 1.0.0 (first start)\u2026", None])
         self.assertIsNone(session.status)

@@ -901,14 +901,16 @@ mod tests {
         // Cached: answered at once, and an edit makes it stale again.
         assert!(hs.outline(&md, Duration::ZERO).is_some());
         edit(&mut buf, &mut hs, Region::new(0, 0), "x");
-        assert!(hs.outline(&md, Duration::ZERO).is_none());
+        // (A fast worker may answer the first call already, so only the
+        // content tells that the old outline is gone: "xclass A:" is no class.)
         let end = Instant::now() + WAIT;
-        let mut got = None;
+        let mut got = hs.outline(&md, Duration::ZERO);
         while got.is_none() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
             got = hs.outline(&md, Duration::ZERO);
         }
-        assert_eq!(got.expect("refreshed").len(), 2);
+        let nodes = got.expect("refreshed");
+        assert!(nodes.iter().all(|n| n.name != "A"), "{nodes:?}");
     }
 
     /// Applies an edit the way `Document` does.

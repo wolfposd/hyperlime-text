@@ -382,7 +382,9 @@ class AcpOptionTests(unittest.TestCase):
         session = self.session("config")
         listen = self.started(session)
         self.assertEqual(session.state, READY)
-        self.assertEqual(listen.kinds()[-1], "ready")
+        # Not "the last event": the agent's commands can arrive right after it.
+        self.assertIn("ready", listen.kinds())
+        self.assertNotIn("failed", listen.kinds())
         self.assertEqual([o["id"] for o in session.options],
                          ["model", "effort", "ultracode", "mode"])
         self.assertEqual(values(session), {"model": "sonnet", "effort": "default",
