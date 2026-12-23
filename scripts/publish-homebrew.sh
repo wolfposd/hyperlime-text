@@ -6,7 +6,7 @@
 # pushes. Everything happens in a temporary directory that is removed
 # afterwards. Needs `gh` (logged in) and push access to the tap.
 #
-# Usage: scripts/publish.sh [--dry-run] [TAG]
+# Usage: scripts/publish-homebrew.sh [--dry-run] [TAG]
 #   --dry-run   do everything except the push
 #   TAG         a release tag such as v0.1.0 (default: the latest release)
 #
