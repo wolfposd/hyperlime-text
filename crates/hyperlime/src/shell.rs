@@ -159,6 +159,9 @@ type PanelSig = (Option<DocId>, Option<(u32, u32)>, u32, u64);
 
 /// Logical pixels of background left visible between two groups.
 const GROUP_GAP: f32 = 1.0;
+/// How far (DIPs) the pointer may stray from a popup, or move without getting
+/// nearer to it, before `HIDE_ON_MOUSE_MOVE_AWAY` hides it.
+const POPUP_MOUSE_SLACK: f32 = 8.0;
 /// How near (logical px) the pointer must be to a splitter to grab it.
 const SPLITTER_GRAB: f32 = 3.0;
 /// Thickness of the line above the output panel (logical px); dragging it
@@ -598,12 +601,9 @@ pub struct Shell {
     /// content version and rect they were last synced to.
     phantom_nodes:
         std::collections::BTreeMap<crate::phantoms::BoxAnchor, (NodeId, DocId, u64, hl_ui::Rect)>,
-    /// Whether the pointer is currently over the HTML popup (for
-    /// `HIDE_ON_MOUSE_MOVE_AWAY`).
-    html_popup_over: bool,
-    /// The pointer position when the popup was last seen, for
-    /// `HIDE_ON_MOUSE_MOVE_AWAY`'s "moving towards the popup" test.
-    html_popup_prev_pos: (f32, f32),
+    /// The pointer's best position so far (DIPs) on its way to the HTML
+    /// popup, for `HIDE_ON_MOUSE_MOVE_AWAY`. `None` before the first move.
+    html_popup_from: Option<Point>,
     /// A pending `on_hover`: pointer pos, zone, deadline.
     hover_pending: Option<((f32, f32), u8, Instant)>,
     /// The `(pos, zone)` an `on_hover` was last fired for (fires once per
@@ -997,8 +997,7 @@ impl Shell {
             sheet_sigs: vec![None],
             html_popup_state: None,
             phantom_nodes: std::collections::BTreeMap::new(),
-            html_popup_over: false,
-            html_popup_prev_pos: (0.0, 0.0),
+            html_popup_from: None,
             hover_pending: None,
             hover_fired: None,
             input: None,
@@ -1853,6 +1852,7 @@ impl Shell {
         let Some((d, p)) = want else {
             self.remove_html_popup_node();
             self.html_popup_state = None;
+            self.html_popup_from = None;
             return;
         };
         let node = match self.html_popup_node.filter(|n| self.ui.contains(*n)) {
@@ -1941,10 +1941,13 @@ impl Shell {
         let h = (want_px.h / self.scale).min(p.max_height).max(1.0);
         let x = ax.min(win_w - w - 4.0).max(0.0);
         let below = ay + lh + 2.0;
-        let y = if below + h > win_h - 4.0 {
-            (ay - h - 2.0).max(0.0)
+        let (room_below, room_above) = ((win_h - 4.0 - below).max(1.0), (ay - 2.0).max(1.0));
+        // Too tall for both: the larger side, and the content scrolls.
+        let (y, h) = if h <= room_below || (h > room_above && room_below >= room_above) {
+            (below, h.min(room_below))
         } else {
-            below
+            let h = h.min(room_above);
+            (ay - h - 2.0, h)
         };
         let rect = hl_ui::Rect::new(x, y, w, h);
         if self.html_popup_state.as_ref() == Some(&(d, p.version, rect)) {
@@ -2214,6 +2217,7 @@ impl Shell {
         }
         self.remove_html_popup_node();
         self.html_popup_state = None;
+        self.html_popup_from = None;
     }
 
     /// The plugin popup's node rect in logical DIPs, for tests.
@@ -2767,53 +2771,79 @@ impl Shell {
     /// `HIDE_ON_MOUSE_MOVE` / `HIDE_ON_MOUSE_MOVE_AWAY` on a pointer move.
     fn html_popup_mouse_moved(&mut self, x: f32, y: f32) {
         let flags = self.html_popup_flags();
-        if flags == 0 {
-            return;
-        }
-        let rect = self.html_popup_state.map(|(_, _, r)| r);
-        let over = rect.is_some_and(|r| r.contains(Point::new(x / self.scale, y / self.scale)));
-        self.html_popup_over = over;
         if flags & crate::plugins::POPUP_HIDE_ON_MOUSE_MOVE != 0 {
             self.hide_html_popup();
             return;
         }
-        if flags & crate::plugins::POPUP_HIDE_ON_MOUSE_MOVE_AWAY != 0 {
-            if let Some(r) = rect {
-                let rp = Rect::new(
-                    r.x * self.scale,
-                    r.y * self.scale,
-                    r.w * self.scale,
-                    r.h * self.scale,
-                );
-                let dist = |p: (f32, f32)| {
-                    let dx = if p.0 < rp.x {
-                        rp.x - p.0
-                    } else if p.0 > rp.right() {
-                        p.0 - rp.right()
-                    } else {
-                        0.0
-                    };
-                    let dy = if p.1 < rp.y {
-                        rp.y - p.1
-                    } else if p.1 > rp.bottom() {
-                        p.1 - rp.bottom()
-                    } else {
-                        0.0
-                    };
-                    dx * dx + dy * dy
-                };
-                let now = (x, y);
-                let approaching = !over && dist(now) < dist(self.html_popup_prev_pos);
-                self.html_popup_prev_pos = now;
-                if !over && !approaching {
+        let rect = self.html_popup_state.map(|(_, _, r)| r);
+        let (Some(r), true) = (
+            rect,
+            flags & crate::plugins::POPUP_HIDE_ON_MOUSE_MOVE_AWAY != 0,
+        ) else {
+            self.html_popup_from = None;
+            return;
+        };
+        // In DIPs. The pointer may rest on the popup and on the word it is
+        // about, and take any way between them that leads to the popup.
+        let now = Point::new(x / self.scale, y / self.scale);
+        let away = |p: Point| {
+            let dx = (r.x - p.x).max(p.x - r.right()).max(0.0);
+            let dy = (r.y - p.y).max(p.y - r.bottom()).max(0.0);
+            dx.hypot(dy)
+        };
+        let at_home = away(now) <= POPUP_MOUSE_SLACK
+            || self.html_popup_word_rect().is_some_and(|w| w.contains(now));
+        match self.html_popup_from {
+            Some(from) if !at_home && away(now) >= away(from) => {
+                // Not nearer than before: a trembling hand, or leaving.
+                if (now.x - from.x).hypot(now.y - from.y) > POPUP_MOUSE_SLACK {
                     self.hide_html_popup();
                 }
-            } else {
-                self.html_popup_prev_pos = (x, y);
             }
-        } else {
-            self.html_popup_prev_pos = (x, y);
+            _ => self.html_popup_from = Some(now),
         }
+    }
+
+    /// Runs the command of a `subl:` link (`sublime.command_url`) in a popup,
+    /// phantom or annotation; a hover popup is done with then.
+    fn run_link_command(&mut self, href: Option<&str>, in_popup: bool) {
+        if let Some((name, args)) = href.and_then(crate::html_sheet::parse_subl_href) {
+            let hover = crate::plugins::POPUP_HIDE_ON_MOUSE_MOVE_AWAY;
+            if in_popup && self.html_popup_flags() & hover != 0 {
+                self.hide_html_popup();
+            }
+            self.run_command(&name, &args);
+        }
+    }
+
+    /// Where the word the popup is shown for is in the window, in DIPs.
+    fn html_popup_word_rect(&self) -> Option<hl_ui::Rect> {
+        let (d, _, _) = self.html_popup_state?;
+        let doc = self.session.document(d)?;
+        let at = usize::try_from(doc.plugin_popup()?.location).ok()?;
+        let g = self.view_geom(d)?;
+        let (word, start) = doc.word_at(at);
+        let (x0, y0) = crate::plugins::geom::text_to_window(doc, &g, start);
+        let (x1, y1) = crate::plugins::geom::text_to_window(doc, &g, start + word.chars().count());
+        // (A word broken by soft wrap only counts as its first part.)
+        let w = if y1 == y0 { x1 - x0 } else { g.em_width() };
+        Some(hl_ui::Rect::new(x0, y0, w, g.line_height()))
+    }
+
+    /// True if `(x, y)` is over the HTML popup.
+    fn over_html_popup(&self, x: f32, y: f32) -> bool {
+        self.html_popup_node.is_some() && self.ui.hit_test(Point::new(x, y)) == self.html_popup_node
+    }
+
+    /// True if `(x, y)` is over a link of the HTML popup.
+    pub fn over_popup_link(&self, x: f32, y: f32) -> bool {
+        self.over_html_popup(x, y)
+            && self.html_popup_node.is_some_and(|n| {
+                let (Some(r), Some(w)) = (self.ui.rect(n), self.ui.widget::<HtmlPopup>(n)) else {
+                    return false;
+                };
+                w.link_at(r, Point::new(x, y)).is_some()
+            })
     }
 
     /// The OS asked us to open `paths` (Finder, Dock drop): each opens in a
@@ -3367,6 +3397,7 @@ impl Shell {
                 {
                     self.queue_plugin_callback(tok, json!([href]));
                 }
+                self.run_link_command(a.args.get("href").and_then(Value::as_str), true);
             }
             // Primary+click on a tab: multi-select (Sublime 4).
             "toggle_tab_selection" => {
@@ -3418,6 +3449,7 @@ impl Shell {
                 if let Some(tok) = tok {
                     self.queue_plugin_callback(tok, json!([href]));
                 }
+                self.run_link_command(Some(href), false);
             }
             "move_tab" if self.tab_drag_abandoned => {}
             "drag_tab_start" => {
@@ -5677,6 +5709,7 @@ impl Shell {
         }
         let over_editor = self.over_editor(x, y);
         let over_panel = self.over_panel(x, y);
+        let over_popup = self.over_html_popup(x, y);
         self.ui.dispatch(&Event::PointerDown {
             pos,
             button,
@@ -5726,13 +5759,14 @@ impl Shell {
                 self.editor_mouse_down(mods_from(mods), u32::from(clicks));
             }
         }
-        // A click hides the popup when a mouse flag asks for it (after the
-        // dispatch above, so a link click still navigates).
+        // A click elsewhere hides the popup when a mouse flag asks for it.
+        // (In the popup it may be a link's, which acts on release.)
         let flags = self.html_popup_flags();
-        if flags
-            & (crate::plugins::POPUP_HIDE_ON_MOUSE_MOVE
-                | crate::plugins::POPUP_HIDE_ON_MOUSE_MOVE_AWAY)
-            != 0
+        if !over_popup
+            && flags
+                & (crate::plugins::POPUP_HIDE_ON_MOUSE_MOVE
+                    | crate::plugins::POPUP_HIDE_ON_MOUSE_MOVE_AWAY)
+                != 0
         {
             self.hide_html_popup();
         }
@@ -5788,6 +5822,7 @@ impl Shell {
     pub fn scroll(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
         self.ensure_layout();
         let pos = Point::new(x, y);
+        let over_popup = self.over_html_popup(x, y);
         let handled = self.ui.dispatch(&Event::Scroll {
             pos,
             delta: Point::new(-dx, -dy),
@@ -5817,10 +5852,11 @@ impl Shell {
             }
         }
         let flags = self.html_popup_flags();
-        if flags
-            & (crate::plugins::POPUP_HIDE_ON_MOUSE_MOVE
-                | crate::plugins::POPUP_HIDE_ON_MOUSE_MOVE_AWAY)
-            != 0
+        if !over_popup
+            && flags
+                & (crate::plugins::POPUP_HIDE_ON_MOUSE_MOVE
+                    | crate::plugins::POPUP_HIDE_ON_MOUSE_MOVE_AWAY)
+                != 0
         {
             self.hide_html_popup();
         }

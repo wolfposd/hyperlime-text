@@ -515,6 +515,7 @@ impl WindowState {
         let want = match self.shell.splitter_cursor(x, y) {
             Some(true) => CursorIcon::ColResize,
             Some(false) => CursorIcon::RowResize,
+            None if self.shell.over_popup_link(x, y) => CursorIcon::Pointer,
             None if self.shell.over_scrollbar(x, y) => CursorIcon::Default,
             None if self.shell.over_editor(x, y) => CursorIcon::Text,
             None => CursorIcon::Default,

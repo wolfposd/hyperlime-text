@@ -380,11 +380,34 @@ fn html_escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Replaces the `%XX` escapes of `s`.
+fn percent_decode(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let mut rest = s.as_bytes();
+    while let Some((&b, tail)) = rest.split_first() {
+        let hex = |i: usize| tail.get(i).and_then(|c| char::from(*c).to_digit(16));
+        if b == b'%'
+            && let (Some(hi), Some(lo)) = (hex(0), hex(1))
+        {
+            out.push((hi * 16 + lo) as u8);
+            rest = &tail[2..];
+        } else {
+            out.push(b);
+            rest = tail;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Splits a `subl:command_name {json args}` link into the command and its
-/// arguments (`null` when absent or not valid JSON). `None` for any other
+/// arguments (`null` when absent or not valid JSON). The link may be percent
+/// encoded as a whole, as `sublime.command_url` does. `None` for any other
 /// scheme.
 pub fn parse_subl_href(href: &str) -> Option<(String, Value)> {
     let rest = href.strip_prefix("subl:")?.trim();
+    // An encoded link has no spaces; in any other a `%` is just a `%`.
+    let decoded = (!rest.contains(char::is_whitespace)).then(|| percent_decode(rest));
+    let rest = decoded.as_deref().unwrap_or(rest);
     let (name, args) = match rest.split_once(char::is_whitespace) {
         Some((n, a)) => (n, a.trim()),
         None => (rest, ""),
@@ -568,6 +591,11 @@ mod tests {
         assert_eq!(
             parse_subl_href("subl:x {broken"),
             Some(("x".into(), Value::Null))
+        );
+        // What `sublime.command_url` makes.
+        assert_eq!(
+            parse_subl_href("subl:go%20%7B%22to%22%3A%22%C3%BC%205%25%22%7D"),
+            Some(("go".into(), json!({"to": "ü 5%"})))
         );
         assert_eq!(parse_subl_href("https://example.com"), None);
         assert_eq!(parse_subl_href("subl:"), None);

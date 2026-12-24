@@ -24,6 +24,9 @@ pub const POPUP_RADIUS: f32 = 4.0;
 #[derive(Debug)]
 pub struct HtmlPopup {
     layout: Option<hl_minihtml::Layout>,
+    /// How far the content is scrolled up, in physical pixels (a popup
+    /// shorter than its content scrolls).
+    scroll: f32,
     bg: Rgba,
     border: Rgba,
 }
@@ -33,6 +36,7 @@ impl HtmlPopup {
     pub fn new(colors: ViewColors) -> HtmlPopup {
         HtmlPopup {
             layout: None,
+            scroll: 0.0,
             bg: colors.background,
             border: colors.foreground.with_alpha(90),
         }
@@ -41,6 +45,22 @@ impl HtmlPopup {
     /// Replaces the rendered content.
     pub fn set_layout(&mut self, layout: hl_minihtml::Layout) {
         self.layout = Some(layout);
+    }
+
+    /// The scroll offset in a popup `height` physical pixels high.
+    fn scroll_in(&self, height: f32) -> f32 {
+        self.scroll
+            .min(self.wanted_size().h - height)
+            .max(0.0)
+            .round()
+    }
+
+    /// The link at `pos` (window coordinates) in the popup shown at `rect`.
+    pub fn link_at(&self, rect: Rect, pos: Point) -> Option<&str> {
+        self.layout.as_ref()?.link_at(Point::new(
+            pos.x - rect.x - POPUP_PAD,
+            pos.y - rect.y - POPUP_PAD + self.scroll_in(rect.h),
+        ))
     }
 
     /// The rendered content, if any.
@@ -92,7 +112,7 @@ impl Widget for HtmlPopup {
         // Content, translated to the padded origin and clipped to the box.
         let Some(l) = &self.layout else { return };
         let ox = r.x + POPUP_PAD;
-        let oy = r.y + POPUP_PAD;
+        let oy = r.y + POPUP_PAD - self.scroll_in(r.h);
         cx.list.push(DrawCmd::PushClip(r));
         for cmd in &l.cmds {
             cx.list.push(cmd.translated(ox, oy));
@@ -107,18 +127,21 @@ impl Widget for HtmlPopup {
                 button: hl_ui::MouseButton::Left,
                 ..
             } => {
-                let local = Point::new(pos.x - cx.rect.x, pos.y - cx.rect.y);
-                let hit = self
-                    .layout
-                    .as_ref()
-                    .and_then(|l| l.link_at(Point::new(local.x - POPUP_PAD, local.y - POPUP_PAD)))
-                    .map(str::to_owned);
-                if let Some(href) = hit {
+                if let Some(href) = self.link_at(cx.rect, *pos).map(str::to_owned) {
                     cx.emit("popup_navigate", json!({ "href": href }));
                 }
                 Handled::Yes
             }
-            Event::PointerDown { .. } | Event::Scroll { .. } => Handled::Yes,
+            Event::Scroll { delta, .. } => {
+                let old = self.scroll_in(cx.rect.h);
+                self.scroll = old + delta.y;
+                self.scroll = self.scroll_in(cx.rect.h);
+                if self.scroll != old {
+                    cx.request_paint();
+                }
+                Handled::Yes
+            }
+            Event::PointerDown { .. } => Handled::Yes,
             _ => Handled::No,
         }
     }

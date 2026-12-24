@@ -3437,6 +3437,96 @@ fn popups_via_api() {
     );
 }
 
+/// A hover popup (`HIDE_ON_MOUSE_MOVE_AWAY`) stays while the pointer is on
+/// the word or on its way to the popup, and its links can be clicked.
+#[test]
+fn a_hover_popup_can_be_reached_and_clicked() {
+    let mut f = fx("Cart other = new Cart();\n");
+    gfx(&mut f);
+    let v = f.view();
+    let show = |f: &mut Fx, content: &str| {
+        f.ok(
+            "view.show_popup",
+            json!({
+                "view_id": v, "content": content, "location": 2,
+                "flags": POPUP_HIDE_ON_MOUSE_MOVE_AWAY,
+                "max_width": 320, "max_height": 5000,
+                "navigate_token": 1, "hide_token": 2,
+            }),
+        );
+        f.ws.shells[0].paint();
+    };
+    let at = |f: &mut Fx, pt: u64| {
+        let p = f.ok("view.text_to_window", json!({"view_id": v, "point": pt}));
+        (
+            p[0].as_f64().unwrap() as f32,
+            p[1].as_f64().unwrap() as f32 + 4.0,
+        )
+    };
+    let visible = |f: &Fx| f.ws.shells[0].html_popup_visible();
+    let go = |f: &mut Fx, (x, y): (f32, f32)| f.ws.shells[0].pointer_moved(x, y);
+    let link = "<a href=\"subl:toggle_side_bar\">Definition</a>";
+
+    // Anywhere on the word, back and forth.
+    show(&mut f, link);
+    let (start, end) = (at(&mut f, 0), at(&mut f, 4));
+    for x in [end.0 - 1.0, start.0 + 1.0, end.0 - 2.0, start.0 + 3.0] {
+        go(&mut f, (x, start.1));
+        assert!(visible(&f), "hidden on the word at {x}");
+    }
+    // Down to the popup, and around in it.
+    let r = f.ws.shells[0].html_popup_rect().unwrap();
+    for p in [
+        (r.x + 4.0, r.y - 1.0),
+        (r.x + 4.0, r.y + 3.0),
+        (r.right() - 2.0, r.bottom() - 2.0),
+        (r.x + 2.0, r.y + 2.0),
+    ] {
+        go(&mut f, p);
+        assert!(visible(&f), "hidden at {p:?}");
+    }
+    // Resting on it is not a hover over the text underneath.
+    assert!(!f.ws.shells[0].over_editor(r.x + 2.0, r.y + 2.0));
+
+    // A click on the link tells the plugin and runs the link's command.
+    let l = f.ws.shells[0].html_popup_layout().unwrap().links[0].0;
+    let pad = crate::html_popup::POPUP_PAD;
+    let p = (r.x + pad + l.x + 1.0, r.y + pad + l.y + 1.0);
+    assert!(f.ws.shells[0].over_popup_link(p.0, p.1));
+    let bar = f.ws.shells[0].session.window().sidebar_visible;
+    f.ws.shells[0].pointer_down(p.0, p.1, hl_ui::MouseButton::Left, Modifiers::NONE);
+    assert!(visible(&f), "hidden by the press");
+    f.ws.shells[0].pointer_up(p.0, p.1, hl_ui::MouseButton::Left, Modifiers::NONE);
+    assert_ne!(f.ws.shells[0].session.window().sidebar_visible, bar);
+    assert_eq!(
+        f.ws.shells[0].take_plugin_callbacks(),
+        vec![(1, json!(["subl:toggle_side_bar"])), (2, json!([]))]
+    );
+    assert!(!visible(&f));
+    f.ws.shells[0].session.window_mut().sidebar_visible = bar;
+
+    // Along the line to another word: gone.
+    show(&mut f, link);
+    let (word, other) = (at(&mut f, 1), at(&mut f, 17));
+    go(&mut f, word);
+    go(&mut f, other);
+    assert!(!visible(&f));
+
+    // Too long for the window: it fits, and the wheel scrolls to the link
+    // at the end instead of hiding it.
+    let long = format!("{}{link}", "<p>text</p>".repeat(200));
+    show(&mut f, &long);
+    let r = f.ws.shells[0].html_popup_rect().unwrap();
+    assert!(r.y >= 0.0 && r.bottom() <= 700.0, "{r:?}");
+    go(&mut f, (r.x + 5.0, r.y + 5.0));
+    f.ws.shells[0].scroll(r.x + 5.0, r.y + 5.0, 0.0, -100_000.0);
+    assert!(visible(&f), "hidden by scrolling it");
+    let sh = &f.ws.shells[0];
+    let hit =
+        (0..r.h as usize).any(|dy| sh.over_popup_link(r.x + pad + l.x + 1.0, r.y + dy as f32));
+    assert!(hit, "the link is out of reach");
+}
+
 /// The real Python host: a plugin shows a popup (`view.show_popup` with
 /// `on_navigate` / `on_hide`), a link click delivers the href, Escape
 /// delivers `on_hide`, and the mouse resting over the text delivers
