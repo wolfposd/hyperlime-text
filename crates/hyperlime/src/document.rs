@@ -2301,6 +2301,61 @@ pub fn is_image_path(path: &Path) -> bool {
     })
 }
 
+/// The scroll bar thumb's opacity when fully shown.
+pub const SCROLLBAR_ALPHA: u8 = hl_ui::scrollbar::ALPHA;
+
+/// The geometry of an overlay scroll bar (physical px, view coordinates).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scrollbar {
+    /// Left edge of the thumb.
+    pub x: f32,
+    /// Thumb width.
+    pub width: f32,
+    /// Where clicks start counting as on the bar.
+    pub hit_left: f32,
+    /// Height of the track (the view).
+    pub track_h: f32,
+    /// Height of the thumb.
+    pub thumb_h: f32,
+    /// The largest top line (fractional displayed lines).
+    pub max_top: f32,
+    /// The frame's top line.
+    pub top: f32,
+}
+
+impl Scrollbar {
+    fn new(size_px: (u32, u32), scale: f32, max_top: f32, view_lines: f32, top: f32) -> Self {
+        let width = (7.0 * scale).round();
+        let margin = (2.0 * scale).round();
+        let x = size_px.0 as f32 - margin - width;
+        let track_h = size_px.1 as f32;
+        let thumb_h = (track_h * view_lines / (max_top + view_lines))
+            .max((24.0 * scale).round())
+            .min(track_h);
+        Self {
+            x,
+            width,
+            hit_left: x - (4.0 * scale).round(),
+            track_h,
+            thumb_h,
+            max_top,
+            top,
+        }
+    }
+
+    /// The thumb's top for the view's top line `top`.
+    pub fn thumb_top(&self, top: f32) -> f32 {
+        let free = (self.track_h - self.thumb_h).max(0.0);
+        (top / self.max_top).clamp(0.0, 1.0) * free
+    }
+
+    /// The top line for a thumb top at `y`.
+    pub fn top_for(&self, y: f32) -> f32 {
+        let free = (self.track_h - self.thumb_h).max(1.0);
+        (y / free).clamp(0.0, 1.0) * self.max_top
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2380,60 +2435,5 @@ mod tests {
         d.save().unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"xa\r\nb\r\n");
         let _ = fs::remove_file(&path);
-    }
-}
-
-/// The scroll bar thumb's opacity when fully shown.
-pub const SCROLLBAR_ALPHA: u8 = hl_ui::scrollbar::ALPHA;
-
-/// The geometry of an overlay scroll bar (physical px, view coordinates).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Scrollbar {
-    /// Left edge of the thumb.
-    pub x: f32,
-    /// Thumb width.
-    pub width: f32,
-    /// Where clicks start counting as on the bar.
-    pub hit_left: f32,
-    /// Height of the track (the view).
-    pub track_h: f32,
-    /// Height of the thumb.
-    pub thumb_h: f32,
-    /// The largest top line (fractional displayed lines).
-    pub max_top: f32,
-    /// The frame's top line.
-    pub top: f32,
-}
-
-impl Scrollbar {
-    fn new(size_px: (u32, u32), scale: f32, max_top: f32, view_lines: f32, top: f32) -> Self {
-        let width = (7.0 * scale).round();
-        let margin = (2.0 * scale).round();
-        let x = size_px.0 as f32 - margin - width;
-        let track_h = size_px.1 as f32;
-        let thumb_h = (track_h * view_lines / (max_top + view_lines))
-            .max((24.0 * scale).round())
-            .min(track_h);
-        Self {
-            x,
-            width,
-            hit_left: x - (4.0 * scale).round(),
-            track_h,
-            thumb_h,
-            max_top,
-            top,
-        }
-    }
-
-    /// The thumb's top for the view's top line `top`.
-    pub fn thumb_top(&self, top: f32) -> f32 {
-        let free = (self.track_h - self.thumb_h).max(0.0);
-        (top / self.max_top).clamp(0.0, 1.0) * free
-    }
-
-    /// The top line for a thumb top at `y`.
-    pub fn top_for(&self, y: f32) -> f32 {
-        let free = (self.track_h - self.thumb_h).max(1.0);
-        (y / free).clamp(0.0, 1.0) * self.max_top
     }
 }
