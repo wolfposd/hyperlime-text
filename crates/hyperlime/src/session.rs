@@ -2492,6 +2492,7 @@ impl Session {
                 },
             );
             self.active_id = id;
+            self.history.switched();
             self.close_popup();
             self.doc.poll_highlights();
         }
@@ -2688,7 +2689,17 @@ impl Session {
         self.history.closed(id);
         let was_active = id == self.active_id;
         let next = self.window.close(id);
-        if was_active {
+        // A tab reached by following a definition goes back where it was
+        // followed from, along with the rest of the trail.
+        let origin = self
+            .history
+            .origin()
+            .filter(|&d| was_active && self.window.contains(d));
+        if let Some(from) = origin {
+            let f = self.begin_follow();
+            self.activate(from);
+            self.end_follow(f);
+        } else if was_active {
             match next {
                 Some(n) => {
                     self.activate(n);
@@ -4386,6 +4397,94 @@ mod tests {
         assert!(!f.s.exit_requested());
         f.s.run_command("close", &Value::Null);
         assert!(f.s.exit_requested());
+    }
+
+    /// Follows a definition to the start of `path`.
+    fn follow(f: &mut Fx, path: &Path) {
+        f.s.open_location(&crate::symbol_index::Location {
+            path: path.to_path_buf(),
+            name: String::new(),
+            row: 0,
+            col: 0,
+            kind: None,
+            syntax: String::new(),
+            doc: None,
+        });
+    }
+
+    #[test]
+    fn closing_a_followed_definition_goes_back_where_it_was_followed_from() {
+        let mut f = fx();
+        let ps = files3(&f); // a.txt, b.txt, c.txt
+        let more: Vec<PathBuf> = ["d.txt", "e.txt"]
+            .iter()
+            .map(|n| {
+                let p = ps[0].with_file_name(n);
+                std::fs::write(&p, "text\n").unwrap();
+                p
+            })
+            .collect();
+        f.s.open_files(&ps);
+        let id = |f: &Fx, p: &Path| f.s.doc_for_path(p).unwrap();
+        let close = |f: &mut Fx| {
+            f.s.run_command("close", &Value::Null);
+            f.s.doc.name()
+        };
+
+        // a -> d -> c (already open) -> e, and all the way back.
+        let a = id(&f, &ps[0]);
+        f.s.activate(a);
+        follow(&mut f, &more[0]);
+        follow(&mut f, &ps[2]);
+        follow(&mut f, &more[1]);
+        assert_eq!(f.s.doc.name(), "e.txt");
+        assert_eq!(close(&mut f), "c.txt");
+        assert_eq!(close(&mut f), "d.txt");
+        assert_eq!(close(&mut f), "a.txt");
+        // Only a and b are left; nothing to go back to from a.
+        assert_eq!(close(&mut f), "b.txt");
+
+        // Within one file nothing is followed.
+        f.s.open_files(&ps);
+        let (a, b) = (id(&f, &ps[0]), id(&f, &ps[1]));
+        f.s.activate(a);
+        follow(&mut f, &more[0]);
+        follow(&mut f, &more[0]);
+        assert_eq!(close(&mut f), "a.txt");
+
+        // Switching tabs in between forgets the way back: d closes to its
+        // neighbour (b, on its right).
+        f.s.open_files(&ps);
+        f.s.activate(b);
+        f.s.run_command("move_tab", &json!({"id": a, "index": 2}));
+        f.s.activate(a);
+        follow(&mut f, &more[0]);
+        let d = f.s.active_id();
+        f.s.run_command("move_tab", &json!({"id": d, "index": 0}));
+        let neighbour = f.s.window().sheets()[1];
+        assert_ne!(neighbour, a);
+        f.s.run_command("select_tab", &json!({"id": b}));
+        f.s.run_command("select_tab", &json!({"id": d}));
+        close(&mut f);
+        assert_eq!(f.s.active_id(), neighbour);
+
+        // A tab on the trail that is gone is skipped.
+        f.s.activate(a);
+        follow(&mut f, &more[0]);
+        let d = f.s.active_id();
+        follow(&mut f, &more[1]);
+        assert!(f.s.close_tab(d));
+        assert_eq!(close(&mut f), "a.txt");
+
+        // jump_back and jump_forward walk the trail too.
+        follow(&mut f, &more[0]);
+        follow(&mut f, &more[1]);
+        f.s.run_command("jump_back", &Value::Null);
+        f.s.run_command("jump_back", &Value::Null);
+        assert_eq!(f.s.doc.name(), "a.txt");
+        f.s.run_command("jump_forward", &Value::Null);
+        assert_eq!(f.s.doc.name(), "d.txt");
+        assert_eq!(close(&mut f), "a.txt");
     }
 
     #[test]

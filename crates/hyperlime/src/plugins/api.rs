@@ -969,7 +969,7 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
         }
         "window.focus_view" => {
             let (_, d) = split_view_id(u(p, "view_id")?);
-            ses_of(ws, key)?.activate(d);
+            ses_of(ws, key)?.focus_view(d);
             st.touched.insert(key);
             Ok(Value::Null)
         }
@@ -979,9 +979,11 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             Ok(Value::Null)
         }
         "window.new_file" => {
+            let follow = ses_of(ws, key)?.begin_follow();
             ws.run_command(key, "new_file", &Value::Null);
             st.touched.insert(key);
             let ses = ses_of(ws, key)?;
+            ses.end_follow(follow);
             let id = ses.active_id();
             if let Some(what) = p.get("syntax").and_then(Value::as_str)
                 && let Some(syntax) = ses.resolve_syntax(what)
@@ -1001,11 +1003,16 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
             };
             let d = {
                 let ses = ses_of(ws, key)?;
+                if let Some(open) = ses.doc_for_path(&path) {
+                    ses.focus_view(open);
+                }
+                let follow = ses.begin_follow();
                 if flags & TRANSIENT != 0 {
                     ses.open_transient(&path);
                 } else {
                     ses.open_path(&path);
                 }
+                ses.end_follow(follow);
                 ses.doc_for_path(&path).unwrap_or_else(|| ses.active_id())
             };
             if let Some((row, col)) = pos

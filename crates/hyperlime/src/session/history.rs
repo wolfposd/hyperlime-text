@@ -1,6 +1,6 @@
 //! Navigation history of a window: the view stack (most recently used tabs,
 //! for `next_view_in_stack` / `prev_view_in_stack`) and the jump history
-//! (`jump_back` / `jump_forward`).
+//! (`jump_back` / `jump_forward`), and the trail of followed definitions.
 //!
 //! # Decisions
 //!
@@ -13,6 +13,11 @@
 //!   goto definition, find, bookmarks, ...). The position before the move
 //!   is pushed; a new jump clears the forward list. Positions are clamped
 //!   to the document on the way back, as edits may have shortened it.
+//! * Following a definition, reference or symbol to another tab leaves a
+//!   trail of the tabs come from. Closing the tab reached goes back along it
+//!   instead of to a neighbouring tab. Any other change of the active tab
+//!   forgets the trail. What plugins open counts as followed, and so does a
+//!   tab they focus after `add_jump_record` or a link click.
 
 use hl_selection::Selection;
 use hl_text::Region;
@@ -45,9 +50,32 @@ pub(super) struct History {
     walk: Option<(Vec<DocId>, usize)>,
     back: Vec<Location>,
     forward: Vec<Location>,
+    /// The tabs definitions were followed from to reach the active one,
+    /// the last one last.
+    trail: Vec<DocId>,
+    /// A plugin is about to go somewhere from the active tab.
+    leaving: bool,
+}
+
+/// The state before following something (see [`Session::begin_follow`]).
+#[derive(Debug)]
+pub struct Follow {
+    from: DocId,
+    trail: Vec<DocId>,
 }
 
 impl History {
+    /// The active tab changed, by whatever means.
+    pub(super) fn switched(&mut self) {
+        self.trail.clear();
+        self.leaving = false;
+    }
+
+    /// The tab to go back to when the active one closes.
+    pub(super) fn origin(&self) -> Option<DocId> {
+        self.trail.last().copied()
+    }
+
     /// `id` became the active tab.
     pub(super) fn activated(&mut self, id: DocId) {
         if self.walk.is_some() {
@@ -62,6 +90,7 @@ impl History {
         self.stack.retain(|&d| d != id);
         self.back.retain(|l| l.doc != id);
         self.forward.retain(|l| l.doc != id);
+        self.trail.retain(|&d| d != id);
     }
 }
 
@@ -78,6 +107,49 @@ fn is_history_command(name: &str) -> bool {
 }
 
 impl Session {
+    /// Call before following a definition or the like; then, whether or not
+    /// it led to another tab, [`end_follow`](Self::end_follow).
+    pub fn begin_follow(&mut self) -> Follow {
+        Follow {
+            from: self.active_id,
+            trail: self.history.trail.clone(),
+        }
+    }
+
+    /// If another tab is active now, closing it leads back to the one it was
+    /// followed from.
+    pub fn end_follow(&mut self, f: Follow) {
+        if self.active_id == f.from {
+            return;
+        }
+        let mut trail = f.trail;
+        if trail.last() == Some(&self.active_id) {
+            // Back where it came from.
+            trail.pop();
+        } else {
+            trail.push(f.from);
+        }
+        trail.retain(|&d| self.window.contains(d));
+        self.history.trail = trail;
+    }
+
+    /// The person clicked a link: the tab a plugin focuses next is followed.
+    pub fn link_clicked(&mut self) {
+        self.history.leaving = true;
+    }
+
+    /// `Window.focus_view`: a switch of tabs, unless the plugin follows
+    /// something (or goes back from it).
+    pub fn focus_view(&mut self, id: DocId) {
+        if self.history.leaving || self.history.origin() == Some(id) {
+            let f = self.begin_follow();
+            self.activate(id);
+            self.end_follow(f);
+        } else {
+            self.activate(id);
+        }
+    }
+
     /// The active tab's caret position, for the jump history.
     pub(super) fn location(&self) -> Location {
         let view = self.doc.view();
@@ -164,6 +236,7 @@ impl Session {
             }
         }
         self.push_jump(loc);
+        self.history.leaving = true;
     }
 
     /// `jump_back` / `jump_forward`: returns to the previous (next)
@@ -184,7 +257,12 @@ impl Session {
             } else {
                 h.back.push(here);
             }
+            // Along the trail of followed definitions this keeps the trail.
+            let f = self.begin_follow();
             self.activate(t.doc);
+            if !back || f.trail.last() == Some(&t.doc) {
+                self.end_follow(f);
+            }
             let len = self.doc.view().buffer().len();
             let regions: Vec<Region> = t
                 .regions

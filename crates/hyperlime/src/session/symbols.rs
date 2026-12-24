@@ -445,7 +445,17 @@ impl Session {
     }
 
     /// Opens `loc` (its tab, or its file) with the caret on the symbol.
+    /// Closing a tab this leads to comes back to the current one.
     pub fn open_location(&mut self, loc: &Location) {
+        let before = self.location();
+        let f = self.begin_follow();
+        self.show_location(loc);
+        self.end_follow(f);
+        // For `jump_back`, also when no command led here (a popup's link).
+        self.after_navigation("open_location", before);
+    }
+
+    fn show_location(&mut self, loc: &Location) {
         let tab = loc.doc.filter(|&d| self.window.contains(d)).or_else(|| {
             (!loc.path.as_os_str().is_empty())
                 .then(|| self.doc_for_path(&loc.path))

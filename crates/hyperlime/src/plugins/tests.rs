@@ -3437,6 +3437,78 @@ fn popups_via_api() {
     );
 }
 
+/// What LSP does for a definition: `add_jump_record`, then `open_file`,
+/// `new_file` (a class in a jar) or `focus_view`. Closing the tab goes back.
+#[test]
+fn closing_a_tab_a_plugin_went_to_goes_back() {
+    let mut f = fx("abc");
+    let win = f.key();
+    let dir = f.ws.shells[0].session.dirs().user();
+    std::fs::create_dir_all(&dir).unwrap();
+    let open = |f: &mut Fx, name: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, "x\n").unwrap();
+        f.ok("window.open_file", json!({"window_id": win, "path": p}))
+    };
+    let active = |f: &Fx| f.view();
+    let close = |f: &mut Fx| {
+        f.ws.shells[0].run_command("close", &Value::Null);
+        f.view()
+    };
+    let home = active(&f);
+    let other = open(&mut f, "other.txt").as_u64().unwrap();
+    f.ok(
+        "window.focus_view",
+        json!({"window_id": win, "view_id": home}),
+    );
+    let third = open(&mut f, "third.txt").as_u64().unwrap();
+    assert_eq!(active(&f), third);
+    // Tabs: home, third, other.
+    let jar = f.ok("window.new_file", json!({"window_id": win}));
+    f.ok(
+        "window.focus_view",
+        json!({"window_id": win, "view_id": jar}),
+    );
+    assert_eq!(close(&mut f), third);
+    assert_eq!(close(&mut f), home);
+
+    // An open tab: only when the plugin records the jump or a link in a
+    // popup was clicked, else it is a plain switch.
+    let third = open(&mut f, "third.txt").as_u64().unwrap();
+    f.ok(
+        "window.focus_view",
+        json!({"window_id": win, "view_id": other}),
+    );
+    f.ok(
+        "view.run_command",
+        json!({"view_id": other, "name": "add_jump_record", "args": {"selection": [[0, 0]]}}),
+    );
+    f.ok(
+        "window.focus_view",
+        json!({"window_id": win, "view_id": home}),
+    );
+    let untitled = f.ok("window.new_file", json!({"window_id": win}));
+    assert_eq!(json!(active(&f)), untitled);
+    assert_eq!(close(&mut f), home);
+    f.ok(
+        "window.focus_view",
+        json!({"window_id": win, "view_id": third}),
+    );
+    f.ok(
+        "window.focus_view",
+        json!({"window_id": win, "view_id": home}),
+    );
+    f.ok(
+        "view.run_command",
+        json!({"view_id": home, "name": "add_jump_record"}),
+    );
+    f.ok(
+        "window.focus_view",
+        json!({"window_id": win, "view_id": other}),
+    );
+    assert_eq!(close(&mut f), home);
+}
+
 /// A hover popup (`HIDE_ON_MOUSE_MOVE_AWAY`) stays while the pointer is on
 /// the word or on its way to the popup, and its links can be clicked.
 #[test]

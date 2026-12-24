@@ -3384,6 +3384,7 @@ impl Shell {
                 }
             }
             "popup_navigate" => {
+                self.session.link_clicked();
                 if let Some(href) = a.args.get("href").and_then(Value::as_str)
                     && self.session.hover_navigate(href)
                 {
