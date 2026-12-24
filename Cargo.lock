@@ -1370,7 +1370,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hl-buffer"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "encoding_rs",
  "hl-text",
@@ -1380,7 +1380,7 @@ dependencies = [
 
 [[package]]
 name = "hl-build"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "globset",
  "hl-resources",
@@ -1391,7 +1391,7 @@ dependencies = [
 
 [[package]]
 name = "hl-commands"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hl-resources",
  "serde_json",
@@ -1399,7 +1399,7 @@ dependencies = [
 
 [[package]]
 name = "hl-dap"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -1408,28 +1408,28 @@ dependencies = [
 
 [[package]]
 name = "hl-fuzzy"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "nucleo-matcher",
 ]
 
 [[package]]
 name = "hl-hlime"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "hl-ipc"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "hl-keymap"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "fancy-regex",
  "hl-resources",
@@ -1439,7 +1439,7 @@ dependencies = [
 
 [[package]]
 name = "hl-macos"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "objc2 0.5.3",
  "objc2-foundation 0.2.2",
@@ -1448,7 +1448,7 @@ dependencies = [
 
 [[package]]
 name = "hl-minihtml"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "gif",
  "hl-style",
@@ -1463,7 +1463,7 @@ dependencies = [
 
 [[package]]
 name = "hl-render"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "bytemuck",
  "glyphon",
@@ -1478,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "hl-resources"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "plist",
  "proptest",
@@ -1491,7 +1491,7 @@ dependencies = [
 
 [[package]]
 name = "hl-search"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "fancy-regex",
  "globset",
@@ -1504,7 +1504,7 @@ dependencies = [
 
 [[package]]
 name = "hl-selection"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hl-text",
  "proptest",
@@ -1512,7 +1512,7 @@ dependencies = [
 
 [[package]]
 name = "hl-settings"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hl-resources",
  "notify",
@@ -1523,7 +1523,7 @@ dependencies = [
 
 [[package]]
 name = "hl-snippets"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "fancy-regex",
  "hl-fuzzy",
@@ -1533,11 +1533,11 @@ dependencies = [
 
 [[package]]
 name = "hl-style"
-version = "0.1.8"
+version = "0.1.9"
 
 [[package]]
 name = "hl-syntax"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "fancy-regex",
  "hl-buffer",
@@ -1551,7 +1551,7 @@ dependencies = [
 
 [[package]]
 name = "hl-syntect"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "fancy-regex",
  "flate2",
@@ -1573,11 +1573,11 @@ dependencies = [
 
 [[package]]
 name = "hl-text"
-version = "0.1.8"
+version = "0.1.9"
 
 [[package]]
 name = "hl-theme"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hl-render",
  "hl-resources",
@@ -1591,7 +1591,7 @@ dependencies = [
 
 [[package]]
 name = "hl-ui"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hl-fuzzy",
  "hl-style",
@@ -1600,7 +1600,7 @@ dependencies = [
 
 [[package]]
 name = "hl-undo"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hl-text",
  "proptest",
@@ -1608,7 +1608,7 @@ dependencies = [
 
 [[package]]
 name = "hl-view"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hl-buffer",
  "hl-selection",
@@ -1622,7 +1622,7 @@ dependencies = [
 
 [[package]]
 name = "hyperlime"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "arboard",
  "dirs",
