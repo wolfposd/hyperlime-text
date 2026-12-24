@@ -298,6 +298,10 @@ pub struct TreeView {
     /// Flattened visible rows: `(id, depth)`.
     visible: Vec<(u64, usize)>,
     scroll: Cell<f32>,
+    /// An offset past the normal end of the scroll range that is allowed
+    /// because a row was kept in place there (see
+    /// [`TreeView::set_children_in_place`]); 0 when not needed.
+    held: Cell<f32>,
     viewport_h: Cell<f32>,
     /// Horizontal scroll offset in physical px.
     scroll_x: Cell<f32>,
@@ -378,6 +382,7 @@ impl TreeView {
             selected: None,
             visible: Vec::new(),
             scroll: Cell::new(0.0),
+            held: Cell::new(0.0),
             viewport_h: Cell::new(0.0),
             scroll_x: Cell::new(0.0),
             viewport_w: Cell::new(0.0),
@@ -439,6 +444,7 @@ impl TreeView {
     /// Replace all top-level entries (the project folders). Expansion and
     /// selection are kept for ids that still exist.
     pub fn set_roots(&mut self, roots: Vec<Entry>) {
+        self.held.set(0.0);
         self.nodes.clear();
         self.roots = roots.iter().map(|e| e.id).collect();
         for r in roots {
@@ -466,6 +472,32 @@ impl TreeView {
         n.children = ids;
         n.loaded = true;
         self.after_model_change();
+        true
+    }
+
+    /// Like [`set_children`](Self::set_children), but the row `anchor` stays
+    /// where it is on screen when rows above it come or go: the tree scrolls
+    /// by the difference, even if everything would fit without scrolling.
+    pub fn set_children_in_place(
+        &mut self,
+        id: u64,
+        children: Vec<Entry>,
+        anchor: Option<u64>,
+    ) -> bool {
+        let before = anchor.and_then(|a| self.row_of(a));
+        let scroll = self.scroll_offset();
+        if !self.set_children(id, children) {
+            return false;
+        }
+        let after = anchor.and_then(|a| self.row_of(a));
+        if let (Some(before), Some(after)) = (before, after)
+            && before != after
+        {
+            let moved = (after as f32 - before as f32) * self.metrics.get().row_h;
+            let y = (scroll + moved).max(0.0);
+            self.held.set(y);
+            self.scroll.set(y);
+        }
         true
     }
 
@@ -654,7 +686,11 @@ impl TreeView {
     }
 
     fn max_scroll(&self) -> f32 {
-        (self.content_height() - self.viewport_h.get()).max(0.0)
+        let (content, row_h) = (self.content_height(), self.metrics.get().row_h);
+        // A kept row may need more than the content does, but the last row
+        // always stays in view.
+        let held = self.held.get().min(content - row_h);
+        (content - self.viewport_h.get()).max(held).max(0.0)
     }
 
     /// Current vertical scroll offset in physical px, clamped.
@@ -664,7 +700,14 @@ impl TreeView {
 
     /// Set the scroll offset (clamped to the content).
     pub fn set_scroll_offset(&mut self, y: f32) {
-        self.scroll.set(y.clamp(0.0, self.max_scroll()));
+        self.scroll_to(y);
+    }
+
+    fn scroll_to(&self, y: f32) {
+        let y = y.clamp(0.0, self.max_scroll());
+        self.scroll.set(y);
+        // Room past the normal end goes away as it is scrolled out of view.
+        self.held.set(self.held.get().min(y));
     }
 
     /// Width of the widest visible row in physical px (as of the last
@@ -779,7 +822,7 @@ impl TreeView {
         } else {
             s
         };
-        self.scroll.set(s.clamp(0.0, self.max_scroll()));
+        self.scroll_to(s);
     }
 
     // ---- geometry ----

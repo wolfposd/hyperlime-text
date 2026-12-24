@@ -98,6 +98,10 @@
 	"ensure_newline_at_eof_on_save": false,
 
 	// ---- Sidebar, Goto Anything and Find in Files -------------------------
+	// A single click on a file in the sidebar opens it in a preview tab,
+	// which the next preview replaces. Off: a single click only selects the
+	// row. A double click (or Enter) always opens the file in its own tab.
+	"preview_on_click": false,
 	// Folders hidden from the sidebar, Goto Anything and Find in Files
 	// (name globs).
 	"folder_exclude_patterns": [".svn", ".git", ".hg", "CVS", ".Trash", ".Trash-*"],

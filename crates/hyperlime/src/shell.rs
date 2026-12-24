@@ -454,6 +454,9 @@ struct TreeState {
     open_files: Vec<(DocId, String, bool)>,
     /// The active file last revealed in the tree.
     revealed: Option<PathBuf>,
+    /// The folder row a file is being opened from: it stays under the
+    /// pointer when OPEN FILES above it grows.
+    opened_from: Option<u64>,
 }
 
 /// Tree id of the OPEN FILES section. Its rows use `OPEN_FILES + doc id`,
@@ -3087,10 +3090,20 @@ impl Shell {
         }
         self.tree.open_files = now;
         let entries = self.open_file_entries();
+        let opened_from = self.tree.opened_from;
         let updated = self
             .ui
             .widget_mut::<TreeView>(self.n.tree)
-            .is_some_and(|t| t.set_children(OPEN_FILES, entries));
+            .is_some_and(|t| {
+                // Without such a row, the folders stay put once OPEN FILES is
+                // scrolled out of view.
+                let anchor = opened_from.or_else(|| {
+                    let top = t.visible_range(0.0).start;
+                    let (id, _) = *t.visible_rows().get(top)?;
+                    (id < OPEN_FILES).then_some(id)
+                });
+                t.set_children_in_place(OPEN_FILES, entries, anchor)
+            });
         if !updated {
             // First sync: the section doesn't exist yet.
             self.rebuild_tree();
@@ -3417,6 +3430,23 @@ impl Shell {
             {
                 let id = a.args["id"].as_u64().unwrap_or_default() - OPEN_FILES;
                 self.run_command("select_tab", &json!({ "id": id }));
+            }
+            // A file in the sidebar's folders: a single click only selects
+            // the row, unless previews are on.
+            "open_file" if a.source == self.n.tree => {
+                let click = a.args.get("transient").and_then(Value::as_bool) == Some(true);
+                let preview = self
+                    .session
+                    .doc
+                    .settings()
+                    .is_some_and(|s| s.get_bool("preview_on_click", false));
+                if click && !preview {
+                    return;
+                }
+                self.tree.opened_from = a.args.get("id").and_then(Value::as_u64);
+                self.run_command(&a.command, &a.args);
+                self.sync_open_files();
+                self.tree.opened_from = None;
             }
             "quick_panel_highlight" => {
                 if let Some(i) = a.args.get("index").and_then(Value::as_u64) {
@@ -7878,6 +7908,96 @@ class NoteTextInputHandler(sublime_plugin.TextInputHandler):
         f.s.paint();
         let bar = f.s.ui.widget::<TabBar>(f.s.n.tabs).unwrap();
         assert!(bar.tabs().iter().any(|t| t.transient && t.title == "c.txt"));
+    }
+
+    /// The middle of the folder row of `name` in the sidebar, in window px.
+    fn sidebar_row(f: &mut Fx, name: &str) -> (f32, f32) {
+        f.s.paint();
+        let id =
+            *f.s.tree
+                .paths
+                .iter()
+                .find(|(_, p)| p.ends_with(name))
+                .unwrap()
+                .0;
+        let r = f.s.ui.rect(f.s.n.tree).unwrap();
+        let t = f.s.ui.widget::<TreeView>(f.s.n.tree).unwrap();
+        let row_h = t.content_height() / t.visible_rows().len() as f32;
+        let row = t.row_of(id).unwrap() as f32;
+        (r.x + 60.0, r.y + (row + 0.5) * row_h - t.scroll_offset())
+    }
+
+    #[test]
+    fn a_single_click_in_the_sidebar_only_selects_unless_previews_are_on() {
+        let mut f = fx(FILES, true);
+        let active = f.s.session.doc.name();
+        let (x, y) = sidebar_row(&mut f, "c.txt");
+        click(&mut f, x, y);
+        f.s.paint();
+        assert_eq!(f.s.session.sheet_infos().len(), 2, "no tab opened");
+        assert_eq!(f.s.session.doc.name(), active);
+        let t = f.s.ui.widget::<TreeView>(f.s.n.tree).unwrap();
+        let sel = t.selected().unwrap();
+        assert!(
+            f.s.tree.paths[&sel].ends_with("c.txt"),
+            "the row is selected"
+        );
+
+        // The second click opens it, as a normal tab.
+        click(&mut f, x, y);
+        assert_eq!(f.s.session.doc.name(), "c.txt");
+        let infos = f.s.session.sheet_infos();
+        assert_eq!(infos.len(), 3);
+        assert!(infos.iter().all(|i| !i.transient));
+
+        // With `preview_on_click` a single click opens a preview.
+        let mut f = fx(FILES, true);
+        let vs = f.s.session.doc.settings().cloned().unwrap();
+        vs.set("preview_on_click", json!(true));
+        let (x, y) = sidebar_row(&mut f, "c.txt");
+        click(&mut f, x, y);
+        let infos = f.s.session.sheet_infos();
+        assert!(infos.iter().any(|i| i.transient && i.title == "c.txt"));
+    }
+
+    #[test]
+    fn a_file_opened_from_the_sidebar_stays_under_the_pointer() {
+        let names: Vec<String> = (0..60).map(|i| format!("f{i:02}.txt")).collect();
+        let many: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "x\n")).collect();
+        // Few files (everything fits without scrolling) and many.
+        for files in [FILES, &many[..]] {
+            let mut f = fx(files, true);
+            for (name, _) in &files[2..4] {
+                let name = name.rsplit('/').next().unwrap();
+                if name == "d.txt" {
+                    continue; // in a closed folder
+                }
+                let (x, y) = sidebar_row(&mut f, name);
+                let tabs = f.s.session.sheet_infos().len();
+                click(&mut f, x, y);
+                click(&mut f, x, y);
+                assert_eq!(f.s.session.doc.name(), name);
+                assert_eq!(f.s.session.sheet_infos().len(), tabs + 1);
+                let (_, now) = sidebar_row(&mut f, name);
+                assert!((now - y).abs() < 0.5, "{name} moved from {y} to {now}");
+            }
+            // Scrolling up gets to the top again.
+            let t = f.s.ui.widget_mut::<TreeView>(f.s.n.tree).unwrap();
+            assert!(t.scroll_offset() > 0.0);
+            t.set_scroll_offset(0.0);
+            assert_eq!(t.scroll_offset(), 0.0);
+            if files.len() == FILES.len() {
+                t.set_scroll_offset(100.0);
+                assert_eq!(t.scroll_offset(), 0.0, "all fits: nothing to scroll");
+            }
+            // A file opened in another way leaves the top of the list alone.
+            let last = f.t.path().join("proj").join(files[1].0);
+            f.run("close_file", Value::Null);
+            f.run("open_file", json!({"path": last.to_string_lossy()}));
+            f.s.paint();
+            let t = f.s.ui.widget::<TreeView>(f.s.n.tree).unwrap();
+            assert_eq!(t.scroll_offset(), 0.0);
+        }
     }
 
     #[test]
