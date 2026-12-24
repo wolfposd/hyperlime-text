@@ -172,8 +172,8 @@ impl PluginCommands {
 /// Editor-side state the API needs between calls.
 #[derive(Debug, Default)]
 pub struct ApiState {
-    /// The text command currently running: `(edit token, view id)`.
-    pub edit: Option<(u64, u64)>,
+    /// The text commands currently running, the innermost last.
+    edits: Vec<OpenEdit>,
     next_token: u64,
     /// Windows whose documents plugins touched (need
     /// [`Session::after_external_edits`]).
@@ -185,10 +185,59 @@ pub struct ApiState {
     pub host: usize,
 }
 
+/// A running text command that may edit `view` with `token`.
+#[derive(Debug, Clone, Copy)]
+struct OpenEdit {
+    token: u64,
+    view: u64,
+    /// Started by the host itself (`command.begin`): the editor serves the
+    /// host until it says `command.end`.
+    by_host: bool,
+    /// It opened the view's undo group, so it also closes it.
+    own_group: bool,
+}
+
 impl ApiState {
     fn new_token(&mut self) -> u64 {
         self.next_token += 1;
         self.next_token
+    }
+
+    /// Accepts edits of `view` until [`close_edit`](Self::close_edit).
+    fn open_edit(&mut self, view: u64, by_host: bool, own_group: bool) -> u64 {
+        let token = self.new_token();
+        self.edits.push(OpenEdit {
+            token,
+            view,
+            by_host,
+            own_group,
+        });
+        token
+    }
+
+    fn close_edit(&mut self, token: u64) -> Option<OpenEdit> {
+        let i = self.edits.iter().position(|e| e.token == token)?;
+        Some(self.edits.remove(i))
+    }
+
+    /// Makes `(token, view)` the only running text command.
+    #[cfg(test)]
+    fn set_edit(&mut self, edit: Option<(u64, u64)>) {
+        self.edits = edit
+            .map(|(token, view)| OpenEdit {
+                token,
+                view,
+                by_host: false,
+                own_group: false,
+            })
+            .into_iter()
+            .collect();
+    }
+
+    fn may_edit(&self, token: u64, view: u64) -> bool {
+        self.edits
+            .iter()
+            .any(|e| e.token == token && e.view == view)
     }
 }
 
@@ -651,6 +700,11 @@ impl PluginHost {
         for inc in proc.peer.poll() {
             handle_incoming(ws, api, commands, hooks, &mut proc.peer, inc);
         }
+        if timeout >= RUN_TIMEOUT && matches!(r, Err(CallError::Timeout)) {
+            // It had its time already.
+            api::end_host_edits(ws, api);
+        }
+        finish_host_commands(ws, api, commands, hooks, &mut proc.peer);
         self.merge();
         r
     }
@@ -692,6 +746,7 @@ impl PluginHost {
                     self.api.host = i;
                     handle_incoming(ws, &mut self.api, commands, hooks, &mut h.peer, inc);
                 }
+                finish_host_commands(ws, &mut self.api, commands, hooks, &mut h.peer);
                 for g in h.peer.take_garbage() {
                     app_event::log(&format!("plugin host (stdout): {g}"));
                 }
@@ -768,10 +823,9 @@ impl PluginHost {
             "window_id": key,
             "view_id": view,
         });
-        let token = (kind == "text").then(|| self.api.new_token());
+        let token = (kind == "text").then(|| self.api.open_edit(view, false, true));
         if let Some(t) = token {
             params["edit_token"] = json!(t);
-            self.api.edit = Some((t, view));
             if let Some(d) = doc
                 && let Some(doc) = ws.session(key).and_then(|s| s.document_mut(d))
             {
@@ -779,8 +833,8 @@ impl PluginHost {
             }
         }
         let r = self.call_on(ws, host, "command.run", params, RUN_TIMEOUT);
-        if token.is_some() {
-            self.api.edit = None;
+        if let Some(t) = token {
+            self.api.close_edit(t);
             if let Some(d) = doc
                 && let Some(doc) = ws.session(key).and_then(|s| s.document_mut(d))
             {
@@ -841,6 +895,7 @@ impl PluginHost {
                 .call(method, params.clone(), FAST_TIMEOUT, &mut |m, p| {
                     api::serve(ws, api, m, p)
                 });
+            finish_host_commands(ws, api, &mut p.commands, &mut p.hooks, &mut proc.peer);
             match r {
                 Ok(Value::Array(a)) if a.len() == 2 => match a[0].as_str() {
                     Some("") => return CommandRewrite::Cancel,
@@ -1020,13 +1075,12 @@ impl PluginHost {
             return;
         }
         let view = view_id(key, doc_id);
-        let token = self.api.new_token();
+        let token = self.api.open_edit(view, false, true);
         let params = json!({
             "view_id": view,
             "window_id": key,
             "edit_token": token,
         });
-        self.api.edit = Some((token, view));
         doc.view_mut().begin_edit("on_pre_save");
         for p in &mut self.procs {
             if !p.hooks.contains("on_pre_save") {
@@ -1046,7 +1100,7 @@ impl PluginHost {
                 app_event::log(&format!("on_pre_save: {e}"));
             }
         }
-        self.api.edit = None;
+        self.api.close_edit(token);
         doc.view_mut().end_edit();
         self.api.touched.insert(key);
     }
@@ -1408,6 +1462,34 @@ fn handle_incoming(
             other => app_event::log(&format!("plugin host: unknown notification {other}")),
         },
         Incoming::Closed => {}
+    }
+}
+
+/// Serves the host until the text commands it runs by itself
+/// (`command.begin`) are done, so that nothing else, such as typing, gets
+/// into their edits. Gives up after [`RUN_TIMEOUT`], like `command.run`.
+fn finish_host_commands(
+    ws: &mut dyn Workspace,
+    api: &mut ApiState,
+    commands: &mut PluginCommands,
+    hooks: &mut BTreeSet<String>,
+    peer: &mut hl_ipc::Peer,
+) {
+    let mut deadline = Instant::now() + RUN_TIMEOUT;
+    while api.edits.iter().any(|e| e.by_host) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || peer.is_closed() {
+            app_event::log("a text command a plugin started did not finish");
+            api::end_host_edits(ws, api);
+            return;
+        }
+        let incoming = peer.wait(left);
+        // Serving the host (a dialog, say) is not the command's own time.
+        let served = Instant::now();
+        for inc in incoming {
+            handle_incoming(ws, api, commands, hooks, peer, inc);
+        }
+        deadline += served.elapsed();
     }
 }
 

@@ -879,6 +879,64 @@ def run_command(kind, name, args, window_id=0, view_id=0, edit_token=None):
     return {"ran": True}
 
 
+def run_own_command(name, args, window_id=0, view_id=0, ask=True):
+    """Run command ``name`` of this host for a plugin that called
+    ``run_command``, and return once it is done, like Sublime.
+
+    False if the editor has to run it: not a command of this host, the
+    editor's own command of that name wins, or the caller is not on the main
+    thread (the editor then runs the command a little later). ``ask`` says
+    whether listeners may rewrite the command first.
+    """
+    if threading.get_ident() != _hl_ipc.dispatcher.main_ident:
+        return False
+    kind = next((k for k in ("text", "window", "application")
+                 if name in _commands.get(k, {})), None)
+    if kind is None:
+        return False
+    if kind == "text" and not view_id:
+        view = sublime.Window(window_id).active_view() if window_id else None
+        if view is None:
+            return False
+        view_id = view.id()
+    try:
+        begun = _hl_ipc.call("command.begin", kind=kind, name=name,
+                             window_id=window_id, view_id=view_id)
+    except RuntimeError:
+        return False  # not while the editor only answers a query
+    if not begun or not begun.get("run"):
+        return False
+    token = begun.get("edit_token")
+    rewritten = None
+    ran = False
+    try:
+        if not ask:
+            pass
+        elif kind == "text":
+            rewritten = on_text_command(view_id, name, args)
+        elif kind == "window" and window_id:
+            rewritten = on_window_command(window_id, name, args)
+        if rewritten is None:
+            ran = run_command(kind, name, args, window_id, view_id, token)["ran"]
+    finally:
+        if token is not None:
+            _hl_ipc.call("command.end", edit_token=token)
+    if rewritten is not None:
+        # Listeners are not asked again about their own answer.
+        name, args = rewritten
+        if name and not run_own_command(name, args, window_id, view_id, ask=False):
+            if kind == "text":
+                _hl_ipc.call("view.run_command", view_id=view_id, name=name, args=args)
+            else:
+                _hl_ipc.call("window.run_command", window_id=window_id, name=name,
+                             args=args)
+    elif ran and kind != "application":
+        event = {"name": "on_post_%s_command" % kind, "window_id": window_id,
+                 "view_id": view_id, "command": name, "args": args}
+        _hl_ipc.dispatcher.post_main(lambda: dispatch_event(event))
+    return True
+
+
 def _call_filtered(fn, kwargs):
     """Call ``fn`` passing only the keyword arguments it accepts."""
     try:

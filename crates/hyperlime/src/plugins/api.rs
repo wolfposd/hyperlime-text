@@ -30,6 +30,7 @@ pub fn serve(ws: &mut dyn Workspace, st: &mut ApiState, method: &str, p: Value) 
         "window" => window(ws, st, method, &p),
         "sheet" => sheet(ws, st, method, &p),
         "view" => view(ws, st, method, &p),
+        "command" => command(ws, st, method, &p),
         "side_panel" => side_panel(ws, st, method, &p),
         _ => Err(format!("unknown method {method}")),
     }
@@ -1549,9 +1550,68 @@ fn shell_geom(
 
 fn check_edit(st: &ApiState, p: &Value, id: u64) -> Result<(), String> {
     let tok = u(p, "edit_token")?;
-    match st.edit {
-        Some((t, v)) if t == tok && v == id => Ok(()),
-        _ => Err("invalid edit".into()),
+    if st.may_edit(tok, id) {
+        Ok(())
+    } else {
+        Err("invalid edit".into())
+    }
+}
+
+/// `command.begin` / `command.end`: the host runs one of its own commands
+/// for a plugin (`View.run_command` returns once the command is done).
+fn command(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
+    match m {
+        "command.begin" => {
+            let name = s(p, "name")?;
+            let text = s(p, "kind")? == "text";
+            let id = p.get("view_id").and_then(Value::as_u64).unwrap_or(0);
+            let key = if text {
+                split_view_id(id).0
+            } else {
+                match p.get("window_id").and_then(Value::as_u64) {
+                    Some(k) if k != 0 => k,
+                    _ => ws.window_keys().first().copied().unwrap_or(0),
+                }
+            };
+            // The editor's own command of that name wins, as for a key.
+            if ses_of(ws, key)?.is_native_command(name) {
+                return Ok(json!({ "run": false }));
+            }
+            if !text {
+                return Ok(json!({ "run": true }));
+            }
+            let Ok(doc) = doc_ref(ws, id) else {
+                return Ok(json!({ "run": false }));
+            };
+            let own_group = !doc.view().in_edit();
+            doc.view_mut().begin_edit(name);
+            let token = st.open_edit(id, true, own_group);
+            Ok(json!({ "run": true, "edit_token": token }))
+        }
+        "command.end" => {
+            if let Some(e) = st.close_edit(u(p, "edit_token")?) {
+                end_host_edit(ws, st, e);
+            }
+            Ok(Value::Null)
+        }
+        _ => Err(format!("unknown method {m}")),
+    }
+}
+
+fn end_host_edit(ws: &mut dyn Workspace, st: &mut ApiState, e: super::OpenEdit) {
+    if e.own_group
+        && let Ok(doc) = doc_ref(ws, e.view)
+    {
+        doc.view_mut().end_edit();
+    }
+    st.touched.insert(split_view_id(e.view).0);
+}
+
+/// Ends the text commands the host started and never finished.
+pub(super) fn end_host_edits(ws: &mut dyn Workspace, st: &mut ApiState) {
+    while let Some(e) = st.edits.iter().rev().find(|e| e.by_host).copied() {
+        st.close_edit(e.token);
+        end_host_edit(ws, st, e);
     }
 }
 

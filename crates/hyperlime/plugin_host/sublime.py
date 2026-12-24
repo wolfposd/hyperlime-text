@@ -560,6 +560,9 @@ def set_clipboard(text):
 
 def run_command(cmd, args=None):
     """Run an application command."""
+    import sublime_plugin
+    if sublime_plugin.run_own_command(cmd, args):
+        return
     _hl_ipc.call("app.run_command", name=cmd, args=args)
 
 
@@ -1723,14 +1726,16 @@ class View(object):
                 region=[region.begin(), region.end()], text=text)
 
     def run_command(self, cmd, args=None):
+        import sublime_plugin
         ps = _pre_save_edit
         if ps is not None and ps[0] == self.view_id and ps[1] is not None:
-            import sublime_plugin
             if cmd in sublime_plugin._commands["text"]:
                 # A plugin text command while on_pre_save runs: run it here
                 # with the pre-save edit token (synchronously, like Sublime).
                 sublime_plugin.run_pre_save_text_command(self.view_id, cmd, args, ps[1])
                 return
+        if sublime_plugin.run_own_command(cmd, args, self.view_id >> 32, self.view_id):
+            return
         self._c("view.run_command", name=cmd, args=args)
 
     def sel(self):
@@ -2189,6 +2194,9 @@ class Window(object):
         return _view_or_none(self._c("window.find_open_file", path=fname))
 
     def run_command(self, cmd, args=None):
+        import sublime_plugin
+        if sublime_plugin.run_own_command(cmd, args, self.window_id):
+            return
         self._c("window.run_command", name=cmd, args=args)
 
     def folders(self):

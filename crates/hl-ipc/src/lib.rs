@@ -295,24 +295,50 @@ impl Peer {
     pub fn poll(&mut self) -> Vec<Incoming> {
         let mut out: Vec<Incoming> = self.backlog.drain(..).collect();
         while let Ok(ev) = self.rx.try_recv() {
-            match ev {
-                Event::Msg(Message::Request { id, method, params }) => {
-                    out.push(Incoming::Request { id, method, params });
+            out.extend(self.incoming(ev));
+        }
+        out
+    }
+
+    /// Like [`poll`](Self::poll), but waits up to `timeout` for traffic when
+    /// there is none yet.
+    pub fn wait(&mut self, timeout: Duration) -> Vec<Incoming> {
+        let mut out = self.poll();
+        if out.is_empty() && !self.closed {
+            match self.rx.recv_timeout(timeout) {
+                Ok(ev) => {
+                    out.extend(self.incoming(ev));
+                    out.extend(self.poll());
                 }
-                Event::Msg(Message::Notification { method, params }) => {
-                    out.push(Incoming::Notification { method, params });
-                }
-                Event::Msg(Message::Response { id, .. }) => {
-                    self.abandoned.remove(&id);
-                }
-                Event::Garbage(l) => self.garbage.push(l),
-                Event::Eof => {
-                    self.closed = true;
-                    out.push(Incoming::Closed);
-                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => self.closed = true,
             }
         }
         out
+    }
+
+    /// What the owner has to handle of `ev`, if anything.
+    fn incoming(&mut self, ev: Event) -> Option<Incoming> {
+        match ev {
+            Event::Msg(Message::Request { id, method, params }) => {
+                Some(Incoming::Request { id, method, params })
+            }
+            Event::Msg(Message::Notification { method, params }) => {
+                Some(Incoming::Notification { method, params })
+            }
+            Event::Msg(Message::Response { id, .. }) => {
+                self.abandoned.remove(&id);
+                None
+            }
+            Event::Garbage(l) => {
+                self.garbage.push(l);
+                None
+            }
+            Event::Eof => {
+                self.closed = true;
+                Some(Incoming::Closed)
+            }
+        }
     }
 
     /// Lines from the peer that weren't protocol messages, since the last

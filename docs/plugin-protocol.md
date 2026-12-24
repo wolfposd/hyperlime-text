@@ -724,6 +724,20 @@ the command and accepts `view.insert/erase/replace` only with the token of a
 command that is still running (anything else answers
 `{"error": "invalid edit"}`, raised as `ValueError`).
 
+When a plugin runs a command of its own host (`View.run_command`,
+`Window.run_command`, `sublime.run_command`) on the main thread, the host runs
+it itself, so it is done when the call returns, as in Sublime:
+
+| Method | Params | Result |
+|---|---|---|
+| `command.begin` | `kind`, `name`, `window_id`, `view_id` | `{"run": bool, "edit_token"?: int}`; `run` is false if the editor has a command of that name |
+| `command.end` | `edit_token` | `null` (text commands only) |
+
+Between the two the editor does nothing but serve the host, for at most the
+`5 s` of `command.run`. Such a command shares the undo group of a command
+already running on the view. From another thread, or for a command of another
+host, `*.run_command` goes to the editor, which runs it a little later.
+
 ## Command hooks
 
 Before the editor runs a text or window command (native or plugin, from a
@@ -738,7 +752,8 @@ command ran, `on_post_text_command` / `on_post_window_command` is sent as an
 answer it serves the host's API calls normally (through the window the
 command runs in); commands a plugin itself triggers through
 `view.run_command` / `window.run_command` are not hooked again (the host is
-busy), like `on_query_context` answers. Application commands have no hooks.
+busy), like `on_query_context` answers. Commands the host runs itself
+(`command.begin`) are the exception: it asks and tells its own listeners. Application commands have no hooks.
 
 Palette (`.sublime-commands`) and menu (`.sublime-menu`) entries naming
 plugin commands get their `is_enabled` / `is_visible` / `is_checked` /

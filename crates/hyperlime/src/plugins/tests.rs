@@ -161,7 +161,7 @@ fn a_plugin_edit_of_a_clone_reaches_the_other_view_when_the_window_is_touched() 
     let a = f.view();
     f.ws.shells[0].run_command("clone_file", &Value::Null);
     let b = f.view();
-    f.st.edit = Some((7, b));
+    f.st.set_edit(Some((7, b)));
     f.ws.shells[0]
         .session
         .doc
@@ -372,7 +372,7 @@ fn edits_need_the_running_commands_token() {
         json!({"view_id": v, "edit_token": 1, "point": 0, "text": "x"}),
     );
     assert_eq!(e, Err("invalid edit".into()));
-    f.st.edit = Some((7, v));
+    f.st.set_edit(Some((7, v)));
     f.ws.shells[0]
         .session
         .doc
@@ -567,7 +567,7 @@ fn statuses_and_regions() {
     assert_eq!(pr.regions, vec![hl_text::Region::new(4, 6)]);
     assert!(f.st.touched.contains(&f.key()));
     // An edit before the regions moves them.
-    f.st.edit = Some((1, v));
+    f.st.set_edit(Some((1, v)));
     f.ok(
         "view.insert",
         json!({"view_id": v, "edit_token": 1, "point": 0, "text": "ab"}),
@@ -695,7 +695,7 @@ fn watcher_reports_panel_view_events() {
     assert_eq!(names, ["on_new"]);
     assert_eq!(evs[0]["view_id"], json!(pid));
     // A plugin edit of the panel: on_modified + on_selection_modified.
-    f.st.edit = Some((5, pid));
+    f.st.set_edit(Some((5, pid)));
     f.ws.shells[0]
         .session
         .document_mut(d)
@@ -712,7 +712,7 @@ fn watcher_reports_panel_view_events() {
         .unwrap()
         .view_mut()
         .end_edit();
-    f.st.edit = None;
+    f.st.set_edit(None);
     let evs = w.diff(&f.ws);
     let names: Vec<&str> = evs.iter().map(|e| e["name"].as_str().unwrap()).collect();
     assert_eq!(
@@ -755,7 +755,7 @@ fn panel_read_only_and_assign_syntax_via_api() {
         json!(true)
     );
     // Plugin edits are refused on a read-only view...
-    f.st.edit = Some((3, pid));
+    f.st.set_edit(Some((3, pid)));
     f.ws.shells[0]
         .session
         .document_mut(d)
@@ -773,7 +773,7 @@ fn panel_read_only_and_assign_syntax_via_api() {
         .unwrap()
         .view_mut()
         .end_edit();
-    f.st.edit = None;
+    f.st.set_edit(None);
     assert_eq!(
         f.ok("view.substr", json!({"view_id": pid, "region": [0, 100]})),
         json!("")
@@ -1077,7 +1077,7 @@ fn output_panels_via_api() {
     );
     // Write into it the way a running plugin text command would.
     let (_, d) = split_view_id(pid);
-    f.st.edit = Some((9, pid));
+    f.st.set_edit(Some((9, pid)));
     f.ws.shells[0]
         .session
         .document_mut(d)
@@ -1094,7 +1094,7 @@ fn output_panels_via_api() {
         .unwrap()
         .view_mut()
         .end_edit();
-    f.st.edit = None;
+    f.st.set_edit(None);
     assert_eq!(
         f.ok("view.substr", json!({"view_id": pid, "region": [0, 100]})),
         json!("line1\nline2\n")
@@ -1910,6 +1910,113 @@ class FillTextCommand(sublime_plugin.TextCommand):
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert_eq!(panel_text(&f), "hello\nworld");
+}
+
+/// Runs `code` as a plugin in the real host, then `command` in it.
+fn run_plugin(code: &str, command: &str) -> Option<(Fx, PluginHost)> {
+    if !python3_available() {
+        eprintln!("python3 not found; skipping");
+        return None;
+    }
+    let mut f = fx("abc");
+    let dirs = f.ws.shells[0].session.dirs().clone();
+    let pkg = dirs.packages().join("Nested");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(pkg.join("nested.py"), code).unwrap();
+    let mut host = PluginHost::new(dirs, "python3".into(), std::sync::Arc::new(|| {}));
+    host.start(&mut f.ws);
+    assert!(host.is_running(), "host failed to start");
+    let (key, doc) = (f.key(), f.ws.shells[0].session.active_id());
+    assert!(host.run_command(&mut f.ws, key, Some(doc), command, &Value::Null));
+    Some((f, host))
+}
+
+fn output_panel_text(f: &Fx, name: &str) -> String {
+    let ses = &f.ws.shells[0].session;
+    ses.find_output_panel(name)
+        .and_then(|id| ses.document(id))
+        .map(|d| d.view().buffer().text())
+        .unwrap_or_default()
+}
+
+/// LSP's references panel: a plugin command clears it, `append` fills it.
+/// The clearing has to be over when `run_command` returns.
+const REFERENCES: &str = r#"
+import sublime, sublime_plugin
+
+class ClearItCommand(sublime_plugin.TextCommand):
+    def run(self, edit):
+        self.view.erase(edit, sublime.Region(0, self.view.size()))
+
+def fill(window):
+    v = window.create_output_panel("refs")
+    for word in ("old", "new"):
+        v.run_command("clear_it")
+        v.run_command("append", {"characters": word, "force": True})
+    sublime.set_clipboard("filled:" + v.substr(sublime.Region(0, v.size())))
+
+class FillNowCommand(sublime_plugin.WindowCommand):
+    def run(self):
+        fill(self.window)
+
+class FillLaterCommand(sublime_plugin.WindowCommand):
+    def run(self):
+        sublime.set_timeout(lambda: fill(self.window), 1)
+"#;
+
+#[test]
+fn real_host_runs_a_plugins_own_command_at_once() {
+    let Some((f, _host)) = run_plugin(REFERENCES, "fill_now") else {
+        return;
+    };
+    assert_eq!(output_panel_text(&f, "refs"), "new");
+}
+
+/// The same from a timer, where the editor is not waiting for the host.
+#[test]
+fn real_host_runs_a_plugins_own_command_at_once_from_a_timer() {
+    let Some((mut f, mut host)) = run_plugin(REFERENCES, "fill_later") else {
+        return;
+    };
+    wait_clipboard(&mut host, &mut f, "filled:new");
+    assert_eq!(output_panel_text(&f, "refs"), "new");
+    let ses = &f.ws.shells[0].session;
+    let d = ses.find_output_panel("refs").unwrap();
+    assert!(
+        !ses.document(d).unwrap().view().in_edit(),
+        "undo group open"
+    );
+}
+
+/// Commands within a command are one undo step, and listeners may rewrite
+/// them (without being asked about their own answer).
+#[test]
+fn real_host_nested_commands_share_the_undo_step_and_the_listeners() {
+    let code = r#"
+import sublime, sublime_plugin
+
+class PutCommand(sublime_plugin.TextCommand):
+    def run(self, edit, text):
+        self.view.insert(edit, 0, text)
+
+class OuterCommand(sublime_plugin.TextCommand):
+    def run(self, edit):
+        self.view.insert(edit, 0, "1")
+        self.view.run_command("put", {"text": "2"})
+        self.view.insert(edit, 0, "3")
+
+class Listen(sublime_plugin.EventListener):
+    def on_text_command(self, view, name, args):
+        if name == "put":
+            return ("put", {"text": args["text"] + "!"})
+"#;
+    let Some((mut f, _host)) = run_plugin(code, "outer") else {
+        return;
+    };
+    let ses = &mut f.ws.shells[0].session;
+    assert_eq!(ses.doc.view().buffer().text(), "32!1abc");
+    ses.run_command("undo", &Value::Null);
+    assert_eq!(ses.doc.view().buffer().text(), "abc");
 }
 
 /// The real Python host: a plugin opens a quick panel and receives the
@@ -5666,7 +5773,7 @@ mod window_state_calls {
 
     fn type_text(f: &mut Fx, at: usize, text: &str) {
         let v = f.view();
-        f.st.edit = Some((7, v));
+        f.st.set_edit(Some((7, v)));
         f.ws.shells[0]
             .session
             .doc
@@ -5797,7 +5904,7 @@ mod view_symbol_calls {
     fn symbols_follow_the_current_text() {
         let mut f = fx_as("main.rs", SRC);
         let v = f.view();
-        f.st.edit = Some((7, v));
+        f.st.set_edit(Some((7, v)));
         f.ws.shells[0]
             .session
             .doc

@@ -1818,6 +1818,11 @@ impl Session {
         self.plugins.as_ref()
     }
 
+    /// True if the editor itself has a command `name`.
+    pub fn is_native_command(&self, name: &str) -> bool {
+        self.reg.contains(name)
+    }
+
     /// The scope a command resolves to, as the hook kind (`"text"` /
     /// `"window"`); `None` for application commands and unknown (plugin)
     /// commands, which are hooked where they run.
