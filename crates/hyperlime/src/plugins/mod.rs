@@ -1099,58 +1099,64 @@ impl PluginHost {
         None
     }
 
-    /// `on_query_completions`: asks plugins for completions at `locations`
-    /// (the carets) of view `view` (`doc`), with the [`FAST_TIMEOUT`], and
-    /// merges the answers of all hosts. `query_id` tags the `CompletionList`s
-    /// a plugin fills later (they arrive as `completions.update`, see
-    /// [`Session::plugin_completions_arrived`]). `None` if no listener
-    /// implements it, none answered, or the hosts are down or slow. Plugins
-    /// may only read the view meanwhile.
+    /// `on_query_completions`: asks the plugins `q`, with the
+    /// [`FAST_TIMEOUT`], and merges the answers of all hosts. The
+    /// `CompletionList`s a plugin fills later arrive as `completions.update`
+    /// (see [`Session::plugin_completions_arrived`]); a host that did not
+    /// answer in time counts as one of those.
     pub fn query_completions(
         &mut self,
-        view: u64,
-        doc: &crate::document::Document,
-        prefix: &str,
-        locations: &[usize],
-        query_id: u64,
-    ) -> Option<PluginCompletions> {
+        ws: &mut dyn Workspace,
+        q: &crate::session::CompletionQuestion,
+    ) -> PluginCompletions {
         let params = json!({
-            "view_id": view,
-            "prefix": prefix,
-            "locations": locations,
-            "query_id": query_id,
+            "view_id": q.view,
+            "prefix": q.prefix,
+            "locations": q.locations,
+            "query_id": q.id,
         });
-        let mut out: Option<PluginCompletions> = None;
-        for p in &mut self.procs {
-            if !p.hooks.contains("on_query_completions") {
+        let mut all = PluginCompletions::default();
+        for i in 0..self.procs.len() {
+            let p = &self.procs[i];
+            if p.proc.is_none() || !p.hooks.contains("on_query_completions") {
                 continue;
             }
-            let Some(proc) = p.proc.as_mut() else {
-                continue;
-            };
-            let r = proc.peer.call_nested_only(
+            match self.call_on(
+                ws,
+                i,
                 "event.query_completions",
                 params.clone(),
                 FAST_TIMEOUT,
-                &mut |m, p| api::serve_doc(doc, view, m, p),
-            );
-            match r {
-                Ok(v) if v.is_object() => {
+            ) {
+                Ok(v) => {
                     let c = PluginCompletions::from_value(&v);
-                    match out.as_mut() {
-                        Some(all) => {
-                            all.items.extend(c.items);
-                            all.flags |= c.flags;
-                            all.pending += c.pending;
-                        }
-                        None => out = Some(c),
-                    }
+                    all.items.extend(c.items);
+                    all.flags |= c.flags;
+                    all.pending += c.pending;
                 }
-                Ok(_) => {}
-                Err(e) => app_event::log(&format!("on_query_completions: {e}")),
+                Err(_) => all.pending += 1,
             }
         }
-        out
+        all
+    }
+
+    /// Asks the plugins what the windows' completion popups wait for.
+    fn answer_completions(&mut self, ws: &mut dyn Workspace) {
+        for key in ws.window_keys() {
+            let Some(q) = ws.session(key).and_then(Session::take_completion_question) else {
+                continue;
+            };
+            let c = self.query_completions(ws, &q);
+            // Nothing yet, but a list is on its way: keep what is shown.
+            if c.items.is_empty() && c.pending > 0 {
+                continue;
+            }
+            if let Some(s) = ws.session(key)
+                && s.plugin_completions_arrived(q.id, c.items, c.flags)
+            {
+                ws.touched(key);
+            }
+        }
     }
 
     /// Sends the windows' queued panel callbacks (quick panel / input panel
@@ -1197,6 +1203,9 @@ impl PluginHost {
         for p in reload {
             self.reload(ws, &p);
         }
+        // After the events: a language server is told about the typed letter
+        // before it is asked what may follow.
+        self.answer_completions(ws);
     }
 
     /// Stops the hosts and starts them again on `legacy` (and `modern`, for
@@ -1291,20 +1300,6 @@ pub fn context_hook(
         let h = weak.upgrade()?;
         let mut h = h.try_borrow_mut().ok()?;
         h.query_context(view, doc, key, op, operand, all)
-    })
-}
-
-/// The editor's completion source for plugins: asks the host (see
-/// [`PluginHost::query_completions`]). Answers `None` while the host is busy
-/// or gone.
-pub fn completion_hook(
-    host: &std::rc::Rc<std::cell::RefCell<PluginHost>>,
-) -> crate::session::CompletionHook {
-    let weak = std::rc::Rc::downgrade(host);
-    std::rc::Rc::new(move |view, doc, prefix, locations, query_id| {
-        let h = weak.upgrade()?;
-        let mut h = h.try_borrow_mut().ok()?;
-        h.query_completions(view, doc, prefix, locations, query_id)
     })
 }
 

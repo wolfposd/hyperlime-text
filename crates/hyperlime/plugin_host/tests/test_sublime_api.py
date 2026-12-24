@@ -233,6 +233,16 @@ class ViewApiTests(HostTestCase):
         s.set("anything", 2)
         self.assertEqual(hits, [1, 1])
 
+    def test_a_closed_view_is_not_a_settings_change(self):
+        s = self.view.settings()
+        s.set("k", 1)
+        hits = []
+        s.add_on_change("t", lambda: hits.append(1))
+        # The editor answers {} for the settings of a view that is gone.
+        self.editor.views[self.view.id()]["settings"] = {}
+        sublime_plugin.dispatch_event({"name": "settings_changed", "target": None})
+        self.assertEqual(hits, [])
+
     def test_module_functions(self):
         sublime.set_clipboard("clip")
         self.assertEqual(sublime.get_clipboard(), "clip")

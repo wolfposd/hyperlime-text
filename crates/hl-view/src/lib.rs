@@ -344,6 +344,8 @@ pub type SnippetResolver = Box<dyn Fn(&str) -> Option<String> + Send>;
 pub struct View {
     pub(crate) buffer: Buffer,
     pub(crate) selection: Selection,
+    /// The selection was set to nothing: `selection` is only a stand-in.
+    pub(crate) no_selection: bool,
     pub(crate) history: UndoHistory,
     pub(crate) settings: ViewSettings,
     pub(crate) clock: Box<dyn Clock>,
@@ -408,6 +410,7 @@ impl View {
         Self {
             buffer,
             selection,
+            no_selection: false,
             history: UndoHistory::new(),
             settings: ViewSettings::default(),
             clock: Box::new(MonotonicClock::new()),
@@ -495,8 +498,17 @@ impl View {
             .map(|s| (s.region, s.xpos))
             .collect();
         self.sync_folds();
+        let none = items.is_empty();
         self.set_regions(items);
+        self.no_selection = none;
         self.unfold_selection_hits();
+    }
+
+    /// Whether the selection was last set to nothing (a plugin's
+    /// `view.sel().clear()`). [`selection`](Self::selection) always has a
+    /// region, so it holds a caret at the start of the buffer then.
+    pub fn has_no_selection(&self) -> bool {
+        self.no_selection
     }
 
     /// The line of the last selection's caret, for scrolling into view.

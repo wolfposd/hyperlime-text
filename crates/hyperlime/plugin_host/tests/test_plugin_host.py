@@ -912,6 +912,17 @@ class ZipPackageTests(HostTestCase):
         self.assertEqual(sys.modules["Zipped.helpers"].VALUE, 7)
         self.assertTrue(sys.modules["Zipped"].__path__[0].endswith("Zipped.sublime-package"))
 
+    def test_a_package_loads_after_the_one_its_name_extends(self):
+        # As file names, "LSP-x.sublime-package" sorts before
+        # "LSP.sublime-package"; LSP-x imports LSP, though.
+        self.make_zip("Base", {"plugin.py": ZIPPED})
+        self.make_zip("Base-helper", {"boot.py": "from Base.plugin import *\n"})
+        self.write("Base-loose/boot.py", "from Base.plugin import *\n")
+        res = self.load()
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(res["loaded"],
+                         ["Base.plugin", "Base-helper.boot", "Base-loose.boot"])
+
     def test_loose_package_overrides_zip_files(self):
         self.make_zip("Both", {"plugin.py": ZIPPED})
         self.write("Both/plugin.py", ZIPPED_LOOSE_WINS)

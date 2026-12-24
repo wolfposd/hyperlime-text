@@ -86,8 +86,12 @@ cheap guard for the per-keystroke hooks): `event.on_text_command` /
 The editor sends `event.query_completions` when the completion popup opens
 or refreshes (a word character typed, a character listed in the
 `auto_complete_triggers` setting, or `auto_complete`), only if
-`on_query_completions` is in `hooks`. While it waits, plugins may only read
-the view (as for `event.query_context`). Every listener's answer is merged:
+`on_query_completions` is in `hooks`. It is sent after the `event`s of the
+input that led to it, so plugins know about the typed character
+(`on_text_changed`, `on_modified`) before they are asked, and the whole API
+is available while the editor waits. The popup shows the plugins' items for
+the previous character of the same word until they answer. Every listener's
+answer is merged:
 a list, an `(items, flags)` pair or a `CompletionList`. Each item is
 normalised to
 
@@ -246,11 +250,12 @@ On a view target the `syntax` key is the view's syntax path (`Packages/Rust/Rust
 editor request (made from a timer, an event handler, the async thread or a
 plugin thread) carries `"_hl_top": true` in its params. While the editor
 waits in a restricted call (`command.query`, `event.query_context`,
-`event.query_completions`, `input.call`, `event.on_pre_save`) it answers
+`input.call`, `event.on_pre_save`) it answers
 only untagged requests and leaves tagged ones for its next poll, so they
 never see the restricted API. Likewise the host, while it waits for an
 editor response on its main thread, runs only the editor's requests and
-defers its own timers and events.
+defers its own timers and events (`event.query_completions`
+waits its turn behind the events sent before it).
 
 `add_on_change(tag, callback)` / `clear_on_change(tag)` are host-side: the
 callback runs when any value of that settings object changed. The host checks

@@ -44,7 +44,10 @@ impl View {
         let change = self.buffer.replace(r, &text);
         self.history.record(Edit::new(b, removed, text.to_string()));
         let sel = Self::map_regions(&self.regions(), &[change], Bias::After);
+        // An edit after `sel().clear()` does not bring a caret back.
+        let none = self.no_selection;
         self.set_regions(sel);
+        self.no_selection = none;
         self.snippet_after_edit(&[change]);
         if own_group {
             self.end_edit();

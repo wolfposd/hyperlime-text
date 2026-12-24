@@ -1332,6 +1332,10 @@ def _settings_changed(target):
             current = Settings(entry["target"]).to_dict()
         except RuntimeError:
             continue
+        if not current and "view" in entry["target"]:
+            # The view was closed: an open one always has settings.
+            _settings_listeners.pop(_target_key(entry["target"]), None)
+            continue
         if current == entry["snapshot"]:
             continue
         entry["snapshot"] = current

@@ -312,13 +312,20 @@ def _push_commands():
 # Loader
 # ---------------------------------------------------------------------------
 
+def _load_order(name):
+    """Sort key: ``Default`` first, ``User`` last, by name in between. The name
+    without ``.sublime-package``: ``LSP-jdtls`` imports ``LSP``, so it has to
+    come after it, and ``-`` sorts before ``.``."""
+    return (name == "User", name != "Default", name.lower())
+
+
 def _ordered_packages(packages_dir):
     try:
         names = [n for n in os.listdir(packages_dir)
                  if not n.startswith(".") and os.path.isdir(os.path.join(packages_dir, n))]
     except OSError:
         return []
-    names.sort(key=lambda n: (n == "User", n != "Default", n.lower()))
+    names.sort(key=_load_order)
     return names
 
 
@@ -326,12 +333,13 @@ def _zipped_packages(installed_dir):
     """``[(name, zip path)]`` for every ``*.sublime-package`` in
     ``installed_dir``, sorted by name."""
     try:
-        names = sorted(n for n in os.listdir(installed_dir)
-                       if n.endswith(".sublime-package")
-                       and os.path.isfile(os.path.join(installed_dir, n)))
+        names = [n[:-len(".sublime-package")] for n in os.listdir(installed_dir)
+                 if n.endswith(".sublime-package")
+                 and os.path.isfile(os.path.join(installed_dir, n))]
     except OSError:
         return []
-    return [(n[:-len(".sublime-package")], os.path.join(installed_dir, n)) for n in names]
+    return [(n, os.path.join(installed_dir, n + ".sublime-package"))
+            for n in sorted(names, key=_load_order)]
 
 
 # The host's own packages: ``Default`` (``Default.exec`` etc.) and ``Hyperlime
@@ -607,6 +615,8 @@ def _available_packages(packages_dir, zips):
     for name, _ in zips:
         if name not in names:
             names.append(name)
+    # Unpacked and zipped packages may import each other.
+    names.sort(key=_load_order)
     if "Default" not in names:
         # The host's own Default modules (``Default.exec`` ...) always exist.
         names.insert(0, "Default")

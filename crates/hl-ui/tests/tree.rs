@@ -497,3 +497,19 @@ fn splitter_paints_a_fallback_line_only_without_theme_layers() {
     ui.set_attr(n, "pressed", true);
     assert_eq!(rects(&mut ui)[0].a, 160);
 }
+
+/// A box added late still goes under the floating nodes, over the docked ones.
+#[test]
+fn send_below_floats_keeps_popups_on_top() {
+    let mut ui = Ui::new("root", Container);
+    let root = ui.root();
+    let float = || LayoutStyle {
+        position: Position::Absolute(Rect::new(0.0, 0.0, 10.0, 10.0)),
+        ..LayoutStyle::default()
+    };
+    let docked = ui.add(root, "a", fixed(50.0, 10.0), Container).unwrap();
+    let popup = ui.add(root, "popup", float(), Container).unwrap();
+    let note = ui.add(root, "note", float(), Container).unwrap();
+    ui.send_below_floats(note);
+    assert_eq!(ui.children(root), [docked, note, popup]);
+}

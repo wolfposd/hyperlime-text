@@ -219,6 +219,12 @@ fn children_intrinsic(children: &[SChild], style: &Style, m: &mut dyn TextMeasur
     let space = |st: &Style, m: &mut dyn TextMeasure| m.measure(" ", &text_style(st)).w;
     for c in children {
         match c {
+            SChild::Node(b) if b.tag == "br" => {
+                block_max = block_max.max(inline_sum);
+                inline_sum = 0.0;
+                started = false;
+                pending = false;
+            }
             SChild::Text(t) if style.pre => {
                 inline_sum += text_intrinsic(t, style, m);
                 started = true;
@@ -1221,6 +1227,14 @@ mod tests {
     fn shrink_wrap_when_content_is_narrow() {
         let l = render_str("<div>hi</div>", 320.0);
         assert!((l.size.w - 2.0 * 8.4).abs() < 0.01, "{}", l.size.w);
+    }
+
+    /// Lines separated by `<br>` are as wide as the widest one, not as all
+    /// of them in a row.
+    #[test]
+    fn a_line_break_ends_the_measured_line() {
+        let l = render_str("<span>abc</span><br><span>de</span><br>fghij", 320.0);
+        assert!((l.size.w - 5.0 * 8.4).abs() < 0.01, "{}", l.size.w);
     }
 
     #[test]

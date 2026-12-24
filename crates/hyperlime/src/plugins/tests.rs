@@ -413,6 +413,65 @@ fn selection_round_trip() {
 }
 
 #[test]
+fn a_cleared_selection_is_empty_until_something_is_selected() {
+    let mut f = fx("hello world");
+    let v = f.view();
+    let set = |f: &mut Fx, r: Value| {
+        f.ok("view.sel_set", json!({"view_id": v, "regions": r}));
+    };
+    let sel = |f: &mut Fx| f.ok("view.sel", json!({"view_id": v}));
+    set(&mut f, json!([[3, 3]]));
+    // `view.sel().clear()`: `add()` reads the list and appends to it, so no
+    // caret may be left over at the start.
+    set(&mut f, json!([]));
+    assert_eq!(sel(&mut f), json!([]));
+    set(&mut f, json!([[6, 6]]));
+    assert_eq!(sel(&mut f), json!([[6, 6]]));
+    // The user moving the caret selects something again.
+    set(&mut f, json!([]));
+    f.ws.shells[0].run_command("move", &json!({"by": "characters", "forward": true}));
+    assert_eq!(sel(&mut f), json!([[1, 1]]));
+}
+
+#[test]
+fn settings_of_a_closed_view_are_empty() {
+    let mut f = fx("x");
+    let t = json!({"view": f.view() + 1000});
+    for (m, want) in [
+        ("settings.get", Value::Null),
+        ("settings.has", json!(false)),
+        ("settings.set", Value::Null),
+        ("settings.erase", Value::Null),
+        ("settings.to_dict", json!({})),
+    ] {
+        let p = json!({"target": t, "key": "tab_size", "value": 1});
+        assert_eq!(f.ok(m, p), want, "{m}");
+    }
+    for m in [
+        "view.erase_status",
+        "view.erase_regions",
+        "view.hide_popup",
+        "view.syntax",
+    ] {
+        let p = json!({"view_id": f.view() + 1000, "key": "k"});
+        assert_eq!(f.ok(m, p), Value::Null, "{m}");
+    }
+}
+
+#[test]
+fn new_file_takes_a_syntax() {
+    let mut f = fx("x");
+    let w = f.key();
+    let java = "Packages/Java/Java.sublime-syntax";
+    let v = f.ok("window.new_file", json!({"window_id": w, "syntax": java}));
+    let got = f.ok(
+        "settings.get",
+        json!({"target": {"view": v}, "key": "syntax"}),
+    );
+    assert_eq!(got, json!(java));
+}
+
+#[test]
 fn settings_for_views_and_files() {
     let mut f = fx("x");
     let v = f.view();
@@ -3681,6 +3740,25 @@ fn phantoms_and_annotations_via_api() {
     assert!(ann.w > 0.0 && ann.h > 0.0);
     // Right-aligned: near the right edge of the 1000px window.
     assert!(ann.right() > 900.0, "{ann:?}");
+    // Several lines (LSP's quick fixes) are as wide as the longest one.
+    let links = "<a href=\"subl:note\">note note note note</a><br>".repeat(20);
+    f.ok(
+        "view.add_regions",
+        json!({
+            "view_id": v, "key": "fixes", "regions": [[6, 11]], "annotations": [links],
+        }),
+    );
+    f.ws.shells[0].invalidate();
+    f.ws.shells[0].paint();
+    let fixes = f.ws.shells[0]
+        .phantom_shown()
+        .iter()
+        .find(|(a, _)| *a == crate::phantoms::BoxAnchor::Annotation("fixes".into(), 0))
+        .map(|(_, r)| *r)
+        .expect("annotation box shown");
+    assert!(fixes.x > 500.0, "{fixes:?}");
+    f.ok("view.erase_regions", json!({"view_id": v, "key": "fixes"}));
+    f.ws.shells[0].paint();
     let (cx, cy) = f.ws.shells[0]
         .box_link_point(
             &crate::phantoms::BoxAnchor::Annotation("ann".into(), 0),
@@ -3886,6 +3964,11 @@ fn real_host_query_completions() {
 import sublime, sublime_plugin
 
 class Comp(sublime_plugin.EventListener):
+    seen = None
+
+    def on_modified(self, view):
+        self.seen = view.size()
+
     def on_query_completions(self, view, prefix, locations):
         if prefix == "zz":
             return ([
@@ -3895,6 +3978,7 @@ class Comp(sublime_plugin.EventListener):
                 sublime.CompletionItem("zzkeep", completion="!",
                                        flags=sublime.COMPLETION_FLAG_KEEP_PREFIX),
                 "zzsize%d" % view.size(),
+                "zzsaw%s" % self.seen,
             ], sublime.INHIBIT_WORD_COMPLETIONS)
         if prefix == "qq":
             clist = sublime.CompletionList()
@@ -3925,7 +4009,11 @@ class Comp(sublime_plugin.EventListener):
     for c in ["z", "z"] {
         s.run_command("insert", &json!({"characters": c}));
     }
+    host.borrow_mut().after_input(&mut f.ws);
 
+    // The plugins heard of the typed letter before they were asked.
+    let t = popup_triggers(&f);
+    assert!(t.contains(&"zzsaw15".to_owned()), "{t:?}");
     // Plugin items only: INHIBIT_WORD_COMPLETIONS hides "zzword"; the
     // plugin read the view (size 15) while the editor waited.
     let t = popup_triggers(&f);
@@ -3959,6 +4047,7 @@ class Comp(sublime_plugin.EventListener):
     for c in ["z", "z"] {
         s.run_command("insert", &json!({"characters": c}));
     }
+    host.borrow_mut().after_input(&mut f.ws);
     commit_trigger(&mut f, "zzcmd");
     assert_eq!(f.text(), "zzword alpha\nzzfoo(x) CMD");
 
@@ -3968,6 +4057,7 @@ class Comp(sublime_plugin.EventListener):
     for c in ["z", "z"] {
         s.run_command("insert", &json!({"characters": c}));
     }
+    host.borrow_mut().after_input(&mut f.ws);
     commit_trigger(&mut f, "zzkeep");
     assert_eq!(f.text(), "zzword alpha\nzzfoo(x) CMD zz!");
 
@@ -3977,6 +4067,7 @@ class Comp(sublime_plugin.EventListener):
     for c in ["q", "q"] {
         s.run_command("insert", &json!({"characters": c}));
     }
+    host.borrow_mut().after_input(&mut f.ws);
     assert!(!popup_triggers(&f).contains(&"qqlate".to_owned()));
     let mut h = host.borrow_mut();
     for _ in 0..200 {
@@ -5271,7 +5362,13 @@ class {name}MarkCommand(sublime_plugin.TextCommand):
         assert_eq!(q("old_ctx"), Some(true));
         assert_eq!(q("new_ctx"), Some(true));
         assert_eq!(q("nobody_knows"), None);
-        let c = host.query_completions(v, doc, "", &[0], 1).unwrap();
+        let q = crate::session::CompletionQuestion {
+            id: 1,
+            view: v,
+            prefix: String::new(),
+            locations: vec![0],
+        };
+        let c = host.query_completions(&mut f.ws, &q);
         let mut triggers: Vec<&str> = c.items.iter().map(|i| i.trigger.as_str()).collect();
         triggers.sort_unstable();
         assert_eq!(triggers, ["new_item", "old_item"]);

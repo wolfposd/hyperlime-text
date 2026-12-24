@@ -65,6 +65,7 @@ impl View {
             sel.set_single(Region::point(0));
         }
         self.selection = sel;
+        self.no_selection = false;
     }
 
     pub(crate) fn seps(&self) -> &str {
@@ -1019,6 +1020,7 @@ impl View {
                     r
                 });
                 self.selection = sel;
+                self.no_selection = false;
             }
         }
         self.find_state = Some(FindState {

@@ -2073,7 +2073,8 @@ impl Shell {
                 };
                 let bw = (ann.layout.size.w + 2.0 * crate::phantoms::BOX_PAD).min(area_w);
                 let bh = ann.layout.size.h + 2.0 * crate::phantoms::BOX_PAD;
-                let x = (area_w - bw - frame.scroll_px.0).max(0.0);
+                // At the view's edge, however far it is scrolled sideways.
+                let x = (area_w - bw).max(0.0);
                 let y = tops[row] - frame.scroll_px.1;
                 let wr = Rect::new(
                     (embed.x + x) / scale,
@@ -2112,6 +2113,10 @@ impl Shell {
                 .session
                 .document(d)
                 .map_or(0, |doc| doc.phantom_version());
+            let background = matches!(anchor, BoxAnchor::Annotation(..))
+                .then(|| views.iter().find(|(vd, ..)| *vd == d))
+                .flatten()
+                .map(|(_, f, _)| f.colors.background);
             let clip = views
                 .iter()
                 .find(|(vd, ..)| *vd == d)
@@ -2122,6 +2127,7 @@ impl Shell {
                         if let Some(w) = self.ui.widget_mut::<HtmlBox>(*n) {
                             w.set_layout((*layout).clone());
                             w.border = border;
+                            w.background = background;
                             w.clip = clip;
                         }
                         if let Some(l) = self.ui.layout_mut(*n) {
@@ -2137,6 +2143,7 @@ impl Shell {
                     let mut w = HtmlBox::new(anchor.clone(), clip);
                     w.set_layout((*layout).clone());
                     w.border = border;
+                    w.background = background;
                     let Some(n) = self.ui.add(
                         self.n.root,
                         "html_box",
@@ -2149,6 +2156,7 @@ impl Shell {
                     ) else {
                         continue;
                     };
+                    self.ui.send_below_floats(n);
                     self.phantom_nodes.insert(anchor, (n, d, version, wr));
                     changed = true;
                 }

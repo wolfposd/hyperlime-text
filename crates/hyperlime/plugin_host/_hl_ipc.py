@@ -32,6 +32,11 @@ import traceback
 
 _STOP = object()
 
+# Editor requests that wait for the events sent before them, even when an
+# event's handler is itself waiting for the editor: plugins must know the text
+# they are asked to complete. The editor answers every request meanwhile.
+_IN_ORDER = frozenset(["event.query_completions"])
+
 
 def log(message):
     """Write a line to the console log (the host's stderr)."""
@@ -312,7 +317,8 @@ class Channel(object):
                 params = {}
             if "id" in msg:
                 rid = msg["id"]
-                self.dispatcher.post_main(lambda: self._serve(rid, method, params), nested=True)
+                self.dispatcher.post_main(lambda: self._serve(rid, method, params),
+                                          nested=method not in _IN_ORDER)
             else:
                 self.dispatcher.post_main(lambda: self._serve_notification(method, params))
         elif "id" in msg:

@@ -289,8 +289,8 @@ pub struct Session {
     /// The last `on_query_completions` round, whose late `CompletionList`s
     /// are merged into the popup (see [`Session::plugin_completions_arrived`]).
     completion_query: Option<CompletionQuery>,
-    /// Asks plugins for completions (installed with the plugin host).
-    completion_hook: Option<CompletionHook>,
+    /// The prefix length the open popup (or running query) was asked with.
+    popup_min: usize,
     /// Paths of closed tabs, newest last (`reopen_last_file`).
     closed_files: Vec<PathBuf>,
     /// The project symbol index (see `session/symbols.rs`), while the
@@ -331,10 +331,19 @@ pub struct Session {
 pub type ContextHook =
     Rc<dyn Fn(u64, &Document, &str, hl_keymap::Operator, &Value, bool) -> Option<bool>>;
 
-/// See [`Session::set_plugin_host`]: `(view id, document, prefix, caret
-/// locations, query id)`.
-pub type CompletionHook =
-    Rc<dyn Fn(u64, &Document, &str, &[usize], u64) -> Option<crate::plugins::PluginCompletions>>;
+/// A question for the plugins' `on_query_completions`, see
+/// [`Session::take_completion_question`].
+#[derive(Debug, Clone)]
+pub struct CompletionQuestion {
+    /// The id late `CompletionList`s are tagged with.
+    pub id: u64,
+    /// The view it is about.
+    pub view: u64,
+    /// The word before the caret.
+    pub prefix: String,
+    /// The carets.
+    pub locations: Vec<usize>,
+}
 
 /// What the plugins answered for the popup now shown, kept so lists they
 /// fill later can be merged in while the caret stays put.
@@ -351,6 +360,11 @@ struct CompletionQuery {
     /// The items so far and their flags.
     items: Vec<hl_snippets::CompletionItem>,
     flags: u32,
+    /// The items are those of the previous letter of the same word, shown
+    /// until the plugins answer for this one.
+    stale: bool,
+    /// The plugins were asked.
+    asked: bool,
 }
 
 /// Re-indents pasted `text` to `base` (see `Session::reindent_paste`).
@@ -556,7 +570,7 @@ impl Session {
             chain_depth: 0,
             clones: clones::Clones::default(),
             completion_query: None,
-            completion_hook: None,
+            popup_min: 0,
             closed_files: Vec::new(),
             symbol_index: None,
             index_folders: None,
@@ -1159,33 +1173,57 @@ impl Session {
     }
 
     /// Opens (or recomputes) the popup for the prefix before the caret:
-    /// asks the plugins (`on_query_completions`) and merges their items
-    /// with the buffer words and the library. Hidden when there is nothing
-    /// to offer.
+    /// the buffer words and the library, plus what the plugins offer. They
+    /// are asked after this input (see
+    /// [`take_completion_question`](Self::take_completion_question)); their
+    /// items for the previous letter of the word stay until they answer.
+    /// Hidden when there is nothing to offer.
     fn open_popup(&mut self, min_prefix: usize) {
-        self.completion_query = None;
+        let last = self.completion_query.take();
+        self.popup_min = min_prefix;
         let prefix = self.doc.view().completion_prefix();
         if prefix.chars().count() < min_prefix {
             self.popup = None;
             return;
         }
-        if let Some(hook) = self.completion_hook.clone() {
+        if self.plugins.is_some() {
             let id = NEXT_COMPLETION_QUERY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let vid = crate::plugins::view_id(self.key, self.active_id);
-            let locations: Vec<usize> = self.doc.view().selection().iter().map(|r| r.b).collect();
-            if let Some(r) = hook(vid, &self.doc, &prefix, &locations, id) {
-                self.completion_query = Some(CompletionQuery {
-                    id,
-                    doc: self.active_id,
-                    caret: locations.last().copied().unwrap_or(0),
-                    prefix,
-                    min_prefix,
-                    items: r.items,
-                    flags: r.flags,
-                });
-            }
+            let caret = self.doc.view().selection().last().map_or(0, |r| r.b);
+            let word = |caret: usize, prefix: &str| caret.saturating_sub(prefix.chars().count());
+            let (items, flags) = last
+                .filter(|q| {
+                    q.doc == self.active_id && word(q.caret, &q.prefix) == word(caret, &prefix)
+                })
+                .map(|q| (q.items, q.flags))
+                .unwrap_or_default();
+            self.completion_query = Some(CompletionQuery {
+                id,
+                doc: self.active_id,
+                caret,
+                prefix,
+                min_prefix,
+                items,
+                flags,
+                stale: true,
+                asked: false,
+            });
         }
         self.popup = self.compute_popup(min_prefix);
+    }
+
+    /// What to ask the plugins for the popup now open, once. The host takes
+    /// it after it told them about the change that led to it, so a language
+    /// server knows the text it is asked about.
+    pub fn take_completion_question(&mut self) -> Option<CompletionQuestion> {
+        let view = crate::plugins::view_id(self.key, self.active_id);
+        let q = self.completion_query.as_mut().filter(|q| !q.asked)?;
+        q.asked = true;
+        (q.doc == self.active_id).then(|| CompletionQuestion {
+            id: q.id,
+            view,
+            prefix: q.prefix.clone(),
+            locations: self.doc.view().selection().iter().map(|r| r.b).collect(),
+        })
     }
 
     /// The popup for the current caret, with the plugins' items so far.
@@ -1195,8 +1233,8 @@ impl Session {
             .compute_popup_with(min_prefix, q.map(|q| (q.items.as_slice(), q.flags)))
     }
 
-    /// A plugin filled a `CompletionList` of query `id` late
-    /// (`completions.update`): merges `items` into the popup if the caret
+    /// The plugins answered query `id`, or filled one of its
+    /// `CompletionList`s late (`completions.update`): merges `items` into the popup if the caret
     /// and prefix are still where they were asked. True if the popup
     /// changed.
     pub fn plugin_completions_arrived(
@@ -1215,6 +1253,10 @@ impl Session {
         {
             self.completion_query = None;
             return false;
+        }
+        if std::mem::take(&mut q.stale) {
+            q.items.clear();
+            q.flags = 0;
         }
         q.items.extend(items);
         q.flags |= flags;
@@ -1239,7 +1281,9 @@ impl Session {
     /// `auto_complete`, at least two chars of prefix, where the caret's
     /// scope matches `auto_complete_selector`); a char listed in the
     /// `auto_complete_triggers` setting opens it with any prefix; backspace
-    /// refreshes it while shown; every other command hides it.
+    /// refreshes it while shown; every other command hides it. A popup that
+    /// opened with a shorter prefix (a trigger char, `auto_complete`) stays
+    /// while its word is typed: `cart.` offers members, and so does `cart.a`.
     fn update_popup(&mut self, name: &str, args: &Value) {
         let typed = match (name, args.get("characters").and_then(Value::as_str)) {
             ("insert", Some(c)) => {
@@ -1252,12 +1296,15 @@ impl Session {
             _ => None,
         };
         let word = typed.is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+        // Shown, or asked for and waiting for a plugin's answer.
+        let open = self.popup.is_some() || self.completion_query.is_some();
         if !self.doc.auto_complete_enabled() {
             self.close_popup();
-        } else if (word && self.doc.auto_complete_here())
-            || (name == "left_delete" && self.popup.is_some())
-        {
-            self.open_popup(2);
+        } else if word && (open || self.doc.auto_complete_here()) {
+            self.open_popup(if open { self.popup_min.min(2) } else { 2 });
+        } else if name == "left_delete" && self.popup.is_some() {
+            // Deleting the whole word hides it.
+            self.open_popup(self.popup_min.clamp(1, 2));
         } else if typed.is_some_and(|ch| self.doc.is_auto_complete_trigger(ch)) {
             self.open_popup(0);
         } else {
@@ -1762,7 +1809,6 @@ impl Session {
     /// `on_post_*_command`), `on_pre_save` and palette/menu queries.
     pub fn set_plugin_host(&mut self, host: crate::plugins::HostRef) {
         self.context_hook = Some(crate::plugins::context_hook(&host));
-        self.completion_hook = Some(crate::plugins::completion_hook(&host));
         self.plugins = Some(host);
     }
 

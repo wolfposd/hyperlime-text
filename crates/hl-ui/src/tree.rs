@@ -426,6 +426,28 @@ impl Ui {
         Some(id)
     }
 
+    /// Moves `id` below its floating (absolutely placed) siblings: right
+    /// after the last sibling that takes part in the normal layout.
+    pub fn send_below_floats(&mut self, id: NodeId) {
+        let Some(parent) = self.node(id).and_then(|n| n.parent) else {
+            return;
+        };
+        let mut children = self.children(parent).to_vec();
+        children.retain(|&c| c != id);
+        let at = children
+            .iter()
+            .rposition(|&c| {
+                self.node(c)
+                    .is_some_and(|n| !matches!(n.layout.position, Position::Absolute(_)))
+            })
+            .map_or(0, |i| i + 1);
+        children.insert(at, id);
+        if let Some(p) = self.node_mut(parent) {
+            p.children = children;
+        }
+        self.needs_layout = true;
+    }
+
     /// Remove `id` and its subtree (the root cannot be removed).
     pub fn remove(&mut self, id: NodeId) {
         if id == self.root || self.node(id).is_none() {

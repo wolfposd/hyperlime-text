@@ -283,6 +283,8 @@ pub struct HtmlBox {
     layout: Option<std::rc::Rc<hl_minihtml::Layout>>,
     /// Left border colour (region annotations' `annotation_color`).
     pub border: Option<Rgba>,
+    /// Fill behind the content (annotations lie over the text).
+    pub background: Option<Rgba>,
     /// The view's rectangle in the same (window) coordinates as the node's
     /// rect; painting and hit-testing are clipped to it.
     pub clip: Rect,
@@ -296,6 +298,7 @@ impl HtmlBox {
         HtmlBox {
             layout: None,
             border: None,
+            background: None,
             clip,
             anchor,
         }
@@ -343,6 +346,13 @@ impl Widget for HtmlBox {
         let r = cx.rect;
         if r.w <= 0.0 || r.h <= 0.0 {
             return;
+        }
+        if let Some(c) = self.background {
+            cx.list.push(DrawCmd::Rect {
+                rect: intersect(r, self.clip),
+                color: c,
+                radius: 0.0,
+            });
         }
         if let Some(c) = self.border {
             let b = (2.0 * cx.scale).round().max(1.0);

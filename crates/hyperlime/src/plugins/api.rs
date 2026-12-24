@@ -557,6 +557,15 @@ fn settings(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R 
         };
     }
     if let Some(id) = p["target"].get("view").and_then(Value::as_u64) {
+        // A plugin's `on_close` runs once the view is gone; like in Sublime
+        // its settings are just empty then (LSP cleans up through them).
+        if doc_ref(ws, id).is_err() {
+            return Ok(match m {
+                "settings.has" => json!(false),
+                "settings.to_dict" => json!({}),
+                _ => Value::Null,
+            });
+        }
         let key = p.get("key").and_then(Value::as_str);
         match (m, key) {
             ("settings.get" | "settings.has", Some("syntax")) => {
@@ -971,7 +980,15 @@ fn window(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
         "window.new_file" => {
             ws.run_command(key, "new_file", &Value::Null);
             st.touched.insert(key);
-            Ok(json!(vid(ses_of(ws, key)?.active_id())))
+            let ses = ses_of(ws, key)?;
+            let id = ses.active_id();
+            if let Some(what) = p.get("syntax").and_then(Value::as_str)
+                && let Some(syntax) = ses.resolve_syntax(what)
+                && let Some(doc) = ses.document_mut(id)
+            {
+                doc.set_syntax_id(syntax);
+            }
+            Ok(json!(vid(id)))
         }
         "window.open_file" => {
             let raw = s(p, "path")?;
@@ -1542,6 +1559,19 @@ fn view(ws: &mut dyn Workspace, st: &mut ApiState, m: &str, p: &Value) -> R {
     let id = u(p, "view_id")?;
     let (key, d) = split_view_id(id);
     // Methods that need the window, not just the document.
+    // Cleaning up a view that is gone (a plugin's `on_close`) does nothing,
+    // and it has no syntax.
+    if matches!(
+        m,
+        "view.set_status"
+            | "view.erase_status"
+            | "view.erase_regions"
+            | "view.hide_popup"
+            | "view.syntax"
+    ) && doc_ref(ws, id).is_err()
+    {
+        return Ok(Value::Null);
+    }
     match m {
         // The outline of a view from the calling host (`null` drops it).
         "view.set_outline" => {
@@ -2365,6 +2395,9 @@ fn view_read_inner(doc: &Document, id: u64, m: &str, p: &Value) -> R {
             let r = doc.view().buffer().transform_region(r, from);
             Ok(json!([r.a, r.b]))
         }
+        // After `sel().clear()`, so that `add()` does not add to a left-over
+        // caret.
+        "view.sel" if doc.view().has_no_selection() => Ok(json!([])),
         "view.sel" => Ok(json!(
             doc.view()
                 .selection()

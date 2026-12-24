@@ -272,6 +272,33 @@ fn completion_popup_flow() {
     assert!(f.s.popup().is_some());
 }
 
+/// `cart.` opens the popup through a trigger char; the first letter of the
+/// member narrows it instead of closing it for being a short prefix.
+#[test]
+fn a_popup_opened_by_a_trigger_stays_while_typing() {
+    let mut f = fx("a.rs", "alpha apple zulu\n");
+    f.s.doc.settings().unwrap().set(
+        "auto_complete_triggers",
+        json!([{"characters": ".", "selector": "source"}]),
+    );
+    f.end();
+    f.typ("x.");
+    assert!(f.s.popup().is_some(), "the trigger opens it");
+    f.typ("a");
+    let t = f.popup_triggers();
+    assert!(t.contains(&"alpha".to_string()), "{t:?}");
+    assert!(!t.contains(&"zulu".to_string()), "{t:?}");
+    f.typ("p");
+    assert!(f.popup_triggers().contains(&"apple".to_string()));
+    f.key("backspace");
+    assert!(f.s.popup().is_some());
+    f.key("backspace");
+    assert!(f.s.popup().is_none(), "the word is gone");
+    // Without a trigger, one letter is still too short.
+    f.typ(" a");
+    assert!(f.s.popup().is_none());
+}
+
 #[test]
 fn auto_complete_setting_off_disables_the_popup() {
     let mut f = fx("a.txt", "hello world\n");
