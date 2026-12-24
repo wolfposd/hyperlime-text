@@ -1373,8 +1373,8 @@ def _text_changed(params):
         return
     view = sublime.View(vid)
     current = _ensure_text_listeners(view)
-    if not current:
-        return
+    if not current or view.buffer().buffer_id != vid:
+        return  # (a clone's change is reported for the primary view, too)
     changes = [sublime.TextChange(_position(c.get("a", {})), _position(c.get("b", {})),
                                   c.get("len_utf16", 0), c.get("len_utf8", 0), c.get("str", ""))
                for c in params.get("changes") or []]
@@ -1384,7 +1384,13 @@ def _text_changed(params):
             fn = getattr(inst, attr, None)
             if callable(fn):
                 bucket.append((fn, (changes,)))
-    _run_targets(sync)
+    count = params.get("change_count")
+    sublime._text_change = (
+        None if count is None else (threading.get_ident(), vid, count))
+    try:
+        _run_targets(sync)
+    finally:
+        sublime._text_change = None
     if asyn:
         _hl_ipc.dispatcher.post_async(lambda: _run_targets(asyn))
 

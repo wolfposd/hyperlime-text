@@ -177,8 +177,8 @@ impl Peer {
     }
 
     /// Sends a request and waits up to `timeout` for its response. Requests
-    /// the peer makes meanwhile go to `serve` and are answered right away;
-    /// notifications are kept for the next [`poll`](Self::poll).
+    /// the peer makes meanwhile, and those a restricted call put off, go to
+    /// `serve` and are answered right away; notifications are kept for the next [`poll`](Self::poll).
     pub fn call(
         &mut self,
         method: &str,
@@ -192,7 +192,7 @@ impl Peer {
     /// Like [`call`](Self::call), but only the peer's requests made while
     /// handling this one go to `serve`. Requests the peer marks as
     /// independent (`"_hl_top": true` in their params: sent from a timer or
-    /// another thread) wait for the next [`poll`](Self::poll), so a
+    /// another thread) wait for the next [`poll`](Self::poll) or `call`, so a
     /// restricted `serve` (a query that only sees one view) never answers
     /// them.
     pub fn call_nested_only(
@@ -215,6 +215,9 @@ impl Peer {
     ) -> Result<Value, CallError> {
         if self.closed {
             return Err(CallError::Closed);
+        }
+        if !defer_independent {
+            self.serve_put_off(serve)?;
         }
         let id = self.next_id;
         self.next_id += 1;
@@ -287,6 +290,27 @@ impl Peer {
                 }
             }
         }
+    }
+
+    /// Answers the requests an earlier [`call_nested_only`](Self::call_nested_only)
+    /// left for later. The peer may be unable to get to the next call before
+    /// it has those answers, and would run into its timeout.
+    fn serve_put_off(
+        &mut self,
+        serve: &mut dyn FnMut(&str, Value) -> Result<Value, String>,
+    ) -> Result<(), CallError> {
+        for inc in std::mem::take(&mut self.backlog) {
+            match inc {
+                Incoming::Request { id, method, params } => {
+                    let r = serve(&method, params);
+                    if self.respond(id, r).is_err() {
+                        return Err(CallError::Closed);
+                    }
+                }
+                other => self.backlog.push_back(other),
+            }
+        }
+        Ok(())
     }
 
     /// Everything that arrived since the last poll, without blocking. The

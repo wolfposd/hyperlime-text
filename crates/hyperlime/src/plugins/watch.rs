@@ -177,6 +177,7 @@ impl Watcher {
                             if !changes.is_empty() {
                                 let mut e = ev("on_text_changed", Some(id), *k);
                                 e["changes"] = Value::Array(changes);
+                                e["change_count"] = json!(snap.change_count);
                                 out.push(e);
                             }
                         }

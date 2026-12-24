@@ -174,7 +174,9 @@ settings, named settings files and the queried view.
   mouse rests ~300 ms over the view), `on_post_text_command`
   (+`name`,`args`), `on_new_window` (`window_id`), `on_pre_close_window`
   (`window_id`), `on_post_window_command` (`window_id`,`name`,`args`),
-  `on_exit`.
+  `on_exit`; `on_text_changed` (+`changes`, `change_count`: the view's count
+  after them, which `View.change_count()` answers in the handlers even if the
+  person has typed on since).
 - `callback` `{"token": <int>, "args": [..]}`: runs a Python callback the host
   registered earlier (quick panel `on_select`/`on_highlight`, input panel
   `on_done`/`on_change`/`on_cancel`, popup `on_navigate`/`on_hide`, phantom
@@ -250,8 +252,10 @@ On a view target the `syntax` key is the view's syntax path (`Packages/Rust/Rust
 editor request (made from a timer, an event handler, the async thread or a
 plugin thread) carries `"_hl_top": true` in its params. While the editor
 waits in a restricted call (`command.query`, `event.query_context`,
-`input.call`, `event.on_pre_save`) it answers
-only untagged requests and leaves tagged ones for its next poll, so they
+`input.call`, `event.on_pre_save`, and the command hooks of the editor's own
+commands) it answers
+only untagged requests and leaves tagged ones for its next poll or
+unrestricted call (answered before that call is sent), so they
 never see the restricted API. Likewise the host, while it waits for an
 editor response on its main thread, runs only the editor's requests and
 defers its own timers and events (`event.query_completions`

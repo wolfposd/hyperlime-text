@@ -859,7 +859,9 @@ impl PluginHost {
     /// about to run (`kind` is `"text"` or `"window"`), with the fast
     /// timeout, asked of each host with such a listener until one rewrites
     /// or cancels the command. The hosts' API calls meanwhile are served
-    /// through `ws`.
+    /// through `ws`; where that has no window UI (a hook asked from within the
+    /// session), what plugins ask for on their own, from a timer or another
+    /// thread, waits for the next [`poll`](Self::poll).
     pub fn before_command(
         &mut self,
         ws: &mut dyn Workspace,
@@ -881,6 +883,7 @@ impl PluginHost {
             "name": name,
             "args": args,
         });
+        let restricted = ws.shell(key).is_none();
         for (i, p) in self.procs.iter_mut().enumerate() {
             if !p.hooks.contains(event) {
                 continue;
@@ -890,11 +893,13 @@ impl PluginHost {
             };
             self.api.host = i;
             let api = &mut self.api;
-            let r = proc
-                .peer
-                .call(method, params.clone(), FAST_TIMEOUT, &mut |m, p| {
-                    api::serve(ws, api, m, p)
-                });
+            let serve = &mut |m: &str, p| api::serve(ws, api, m, p);
+            let r = if restricted {
+                proc.peer
+                    .call_nested_only(method, params.clone(), FAST_TIMEOUT, serve)
+            } else {
+                proc.peer.call(method, params.clone(), FAST_TIMEOUT, serve)
+            };
             finish_host_commands(ws, api, &mut p.commands, &mut p.hooks, &mut proc.peer);
             match r {
                 Ok(Value::Array(a)) if a.len() == 2 => match a[0].as_str() {

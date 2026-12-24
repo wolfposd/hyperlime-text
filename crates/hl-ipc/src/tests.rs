@@ -478,3 +478,62 @@ fn independent_requests_wait_for_poll_in_a_restricted_call() {
         [Incoming::Request { id: 1, method, .. }] if method == "window.find_output_panel"
     ));
 }
+
+/// What a restricted call left for later is answered by the next ordinary
+/// call, before it waits: the host may need that answer to get to it.
+#[test]
+fn an_ordinary_call_answers_what_a_restricted_one_put_off() {
+    let (mut peer, _) = fake_host({
+        let mut waiting = None;
+        let mut answer = None;
+        move |m, w| match m {
+            Message::Request { id, method, .. } if method == "query" => {
+                send(
+                    w,
+                    Message::Notification {
+                        method: "log".into(),
+                        params: json!({}),
+                    },
+                );
+                send(
+                    w,
+                    Message::Request {
+                        id: 1,
+                        method: "view.size".into(),
+                        params: json!({"_hl_top": true}),
+                    },
+                );
+                send(
+                    w,
+                    Message::Response {
+                        id,
+                        result: Ok(json!(true)),
+                    },
+                );
+            }
+            // Gets its turn only once request 1 is answered.
+            Message::Request { id, .. } => match answer.take() {
+                Some(result) => send(w, Message::Response { id, result }),
+                None => waiting = Some(id),
+            },
+            Message::Response { id: 1, result } => match waiting.take() {
+                Some(id) => send(w, Message::Response { id, result }),
+                None => answer = Some(result),
+            },
+            _ => {}
+        }
+    });
+    let wait = Duration::from_secs(5);
+    let r = peer.call_nested_only("query", json!({}), wait, &mut |_, _| Ok(json!(0)));
+    assert_eq!(r, Ok(json!(true)));
+    let r = peer.call("completions", json!({}), wait, &mut |m, _| {
+        assert_eq!(m, "view.size");
+        Ok(json!(7))
+    });
+    assert_eq!(r, Ok(json!(7)));
+    // Only the notification is left.
+    assert!(matches!(
+        peer.poll().as_slice(),
+        [Incoming::Notification { method, .. }] if method == "log"
+    ));
+}

@@ -191,6 +191,30 @@ class PackageSupportTest(HostTestCase):
         self.host.handle_notification("event", {"name": "on_close", "view_id": vid})
         self.assertNotIn(vid, sublime_plugin._text_listeners)
 
+    def test_a_late_text_change_has_its_own_change_count(self):
+        self.write("Tcl3/plugin.py", """
+            import sublime_plugin
+            SEEN = []
+            class L(sublime_plugin.TextChangeListener):
+                @classmethod
+                def is_applicable(cls, buffer):
+                    return True
+                def on_text_changed(self, changes):
+                    SEEN.append((self.buffer.primary_view().change_count(), changes[0].str))
+            """)
+        self.assertEqual(self.load()["errors"], [])
+        vid = self.editor.add_view("abc")
+        self.editor.windows[self.editor.views[vid]["window"]]["views"].append(vid)
+        self.host.handle_notification("event", {"name": "on_load", "view_id": vid})
+        self.editor.views[vid]["change_count"] = 9  # typed on already
+        pos = {"pt": 1, "row": 0, "col": 1, "col_utf16": 1, "col_utf8": 1}
+        for count, text in ((8, "X"), (9, "Y")):
+            self.host.handle_notification("event", {
+                "name": "on_text_changed", "view_id": vid, "change_count": count,
+                "changes": [{"a": pos, "b": pos, "str": text, "len_utf16": 0, "len_utf8": 0}]})
+        self.assertEqual(sys.modules["Tcl3.plugin"].SEEN, [(8, "X"), (9, "Y")])
+        self.assertEqual(sublime.View(vid).change_count(), 9)
+
     def test_view_event_listeners_mapping(self):
         self.write("Vel/plugin.py", """
             import sublime_plugin

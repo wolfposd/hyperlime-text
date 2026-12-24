@@ -660,6 +660,9 @@ fn watcher_reports_changes_in_order() {
             "str": "x", "len_utf16": 0, "len_utf8": 0,
         }])
     );
+    // And the count it led to, however late a plugin asks.
+    let count = f.ok("view.change_count", json!({"view_id": v}));
+    assert_eq!(evs[0]["change_count"], count);
     f.ws.shells[0].run_command("new_file", &Value::Null);
     let evs = w.diff(&f.ws);
     let names: Vec<&str> = evs.iter().map(|e| e["name"].as_str().unwrap()).collect();
@@ -2017,6 +2020,84 @@ class Listen(sublime_plugin.EventListener):
     assert_eq!(ses.doc.view().buffer().text(), "32!1abc");
     ses.run_command("undo", &Value::Null);
     assert_eq!(ses.doc.view().buffer().text(), "abc");
+}
+
+/// A thread (LSP's log) that asks for a panel while the editor waits for an
+/// `on_text_command` answer gets it afterwards, not an error.
+#[test]
+fn real_host_other_requests_wait_for_a_command_hook() {
+    let code = r#"
+import sublime, sublime_plugin, threading, time
+
+class ReadyCommand(sublime_plugin.WindowCommand):
+    def run(self):
+        pass
+
+def ask(window):
+    try:
+        sublime.set_clipboard("panel:%s" % window.active_panel())
+    except Exception as e:
+        sublime.set_clipboard("error:%s" % e)
+
+class Listen(sublime_plugin.EventListener):
+    def on_text_command(self, view, name, args):
+        if name == "insert":
+            threading.Thread(target=ask, args=(view.window(),)).start()
+            time.sleep(0.05)
+"#;
+    let Some((mut f, host)) = run_plugin(code, "ready") else {
+        return;
+    };
+    let host = std::rc::Rc::new(std::cell::RefCell::new(host));
+    f.ws.shells[0].session.set_plugin_host(host.clone());
+    f.ws.shells[0].run_command("insert", &json!({"characters": "x"}));
+    wait_clipboard(&mut host.borrow_mut(), &mut f, "panel:None");
+}
+
+/// The real Python host: a timer's request that a key's context query left
+/// for later doesn't block the completion question that comes right after.
+#[test]
+fn real_host_completions_after_a_put_off_request() {
+    let code = r#"
+import sublime, sublime_plugin
+
+class ReadyCommand(sublime_plugin.WindowCommand):
+    def run(self):
+        view = self.window.active_view()
+        sublime.set_timeout(lambda: view.size(), 0)
+
+class Listen(sublime_plugin.EventListener):
+    def on_query_context(self, view, key, operator, operand, match_all):
+        return True if key == "mine" else None
+
+    def on_query_completions(self, view, prefix, locations):
+        return ["zzfoo"]
+"#;
+    let Some((mut f, mut host)) = run_plugin(code, "ready") else {
+        return;
+    };
+    // The timer's request is on its way; nobody polls.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let doc = f.ws.shells[0].session.active_id();
+    let v = view_id(f.key(), doc);
+    let known = host.query_context(
+        v,
+        f.ws.shells[0].session.document(doc).unwrap(),
+        "mine",
+        hl_keymap::Operator::Equal,
+        &json!(true),
+        false,
+    );
+    assert_eq!(known, Some(true));
+    let q = crate::session::CompletionQuestion {
+        id: 1,
+        view: v,
+        prefix: "zz".into(),
+        locations: vec![0],
+    };
+    let c = host.query_completions(&mut f.ws, &q);
+    assert_eq!(c.pending, 0, "timed out");
+    assert_eq!(c.items.len(), 1);
 }
 
 /// The real Python host: a plugin opens a quick panel and receives the

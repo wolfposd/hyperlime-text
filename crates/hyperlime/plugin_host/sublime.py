@@ -347,6 +347,12 @@ def _init(packages_path="", installed_packages_path="", cache_path="", user_dir=
 # that token, so a formatter on save edits the buffer that gets written.
 _pre_save_edit = None
 
+# ``(thread, view id, change count)`` while ``on_text_changed`` handlers run. The
+# events reach the host a little late: the person may have typed on, but the
+# handlers must see the count that belongs to their change (LSP numbers the
+# document's versions with it, and drops a change whose number it knows).
+_text_change = None
+
 
 def packages_path():
     """Path of the ``Packages`` directory."""
@@ -1637,6 +1643,9 @@ class View(object):
         self._c("view.set_line_endings", line_endings=line_endings)
 
     def change_count(self):
+        change = _text_change
+        if change is not None and change[:2] == (threading.get_ident(), self.view_id):
+            return change[2]
         return self._c("view.change_count")
 
     def symbols(self):
@@ -1712,6 +1721,8 @@ class View(object):
         """Text of a region, or the single character at a point."""
         if isinstance(x, Region):
             return self._c("view.substr", region=[x.begin(), x.end()])
+        if x < 0:
+            return "\0"
         return self._c("view.substr", region=[x, x + 1])
 
     def insert(self, edit, point, text):
