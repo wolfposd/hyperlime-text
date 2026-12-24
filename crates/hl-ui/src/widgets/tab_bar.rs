@@ -33,13 +33,19 @@
 //! and `dirty_color` (via [`ElementStyle::extra_color`]; fallbacks are
 //! derived from `fg`). Numeric `extra` keys, in logical px:
 //! `tab_min_width` (default 80), `tab_max_width` (default 240),
-//! `tab_padding` (horizontal title padding, default 10),
+//! `tab_stack_width` (one strip of a stack, default 6), `tab_padding` (horizontal title padding, default 10),
 //! `tab_padding_v` (vertical padding, default 6), `close_width` (close hit
 //! area width, default 18) and `tab_radius` (corner radius, default 6).
 //!
-//! Tab widths are measured in [`Widget::measure`] and cached, so events and
-//! paint agree; a title too wide for `tab_max_width` is truncated with "…"
-//! at measure time.
+//! # Widths
+//!
+//! A tab is as wide as its title, between `tab_min_width` and
+//! `tab_max_width`. When the tabs don't fit, the widest shrink first, down to
+//! the minimum. When even that isn't enough, the tabs that find no room are
+//! stacked at the left and right end: the nearest [`STACKED`] of each side
+//! show as thin strips, the rest is hidden behind them. Widths are measured
+//! in [`Widget::measure`] and cached, so events and paint agree; a title too
+//! wide for its tab is truncated with "…" at measure time.
 //!
 //! # Actions
 //!
@@ -64,9 +70,10 @@
 //!
 //! Hovering a tab paints `hover_bg` and the `×` glyph; a dirty tab shows a
 //! `●` dot instead, unless hovered. [`Event::PointerLeave`] clears the
-//! hover. The wheel scrolls horizontally (`Event::Scroll`'s `delta.x`, or
-//! `delta.y` for a plain wheel); the offset is clamped to the overflow, and
-//! selecting a tab scrolls it into view.
+//! hover. The wheel moves tabs out of one stack and into the other
+//! (`Event::Scroll`'s `delta.x`, or `delta.y` for a plain wheel); the offset
+//! is clamped to the overflow. Selecting a tab, by a click on its strip too,
+//! brings it into view.
 
 use std::cell::Cell;
 
@@ -173,6 +180,9 @@ struct Drag {
 /// Horizontal distance in logical px before a press becomes a drag.
 const DRAG_THRESHOLD: f32 = 4.0;
 
+/// How many tabs of a stack show as a strip.
+pub const STACKED: usize = 3;
+
 /// The tab strip. See the [module docs](self).
 #[derive(Debug)]
 pub struct TabBar {
@@ -189,12 +199,16 @@ pub struct TabBar {
     close_w: f32,
     min_w: f32,
     max_w: f32,
+    stack_w: f32,
     radius: f32,
     cross_w: f32,
     dot_w: f32,
     scale: f32,
     scroll: Cell<f32>,
     viewport_w: Cell<f32>,
+    /// What [`ensure_visible`](TabBar::ensure_visible) last acted on: the
+    /// selected tab, its index, the number of tabs and the viewport width.
+    followed: Cell<Option<(u64, usize, usize, f32)>>,
 }
 
 impl Default for TabBar {
@@ -223,6 +237,29 @@ fn truncate(text: &mut dyn TextMeasure, s: &str, style: &TextStyle, avail: f32) 
     t
 }
 
+/// The width that no tab may exceed so that tabs which would like to be
+/// `wanted` wide fit into `avail`, but at least `min`.
+fn width_cap(wanted: &[f32], avail: f32, min: f32) -> f32 {
+    let mut sorted = wanted.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let mut left = avail;
+    for (i, w) in sorted.iter().enumerate() {
+        let share = left / (sorted.len() - i) as f32;
+        if *w > share {
+            return share.max(min);
+        }
+        left -= w;
+    }
+    f32::INFINITY
+}
+
+/// The tabs between boundaries `b` as rectangles inside `content`.
+fn to_rects(b: &[f32], content: Rect) -> Vec<Rect> {
+    b.windows(2)
+        .map(|w| Rect::new(content.x + w[0], content.y, w[1] - w[0], content.h))
+        .collect()
+}
+
 impl TabBar {
     /// An empty tab strip.
     pub fn new() -> Self {
@@ -239,12 +276,14 @@ impl TabBar {
             close_w: 18.0,
             min_w: 80.0,
             max_w: 240.0,
+            stack_w: 6.0,
             radius: 6.0,
             cross_w: 6.0,
             dot_w: 6.0,
             scale: 1.0,
             scroll: Cell::new(0.0),
             viewport_w: Cell::new(0.0),
+            followed: Cell::new(None),
         }
     }
 
@@ -331,20 +370,65 @@ impl TabBar {
         y < content.y - tol || y > content.bottom() + tol || x < content.x || x > content.right()
     }
 
+    /// The boundaries between tabs `widths` wide in a strip `avail` wide:
+    /// tab `i` goes from the `i`th to the next one. Tabs that find no room
+    /// are a strip of a stack, or have no width at all.
+    fn boundaries(&self, widths: impl Iterator<Item = f32>, avail: f32) -> Vec<f32> {
+        let mut b = vec![0.0];
+        let mut x = 0.0;
+        for w in widths {
+            x += w;
+            b.push(x);
+        }
+        if x <= avail + 0.5 {
+            return b;
+        }
+        let scroll = self.scroll.get().clamp(0.0, x - avail);
+        let n = b.len() - 1;
+        let k = self.stack(avail);
+        let strips = |tabs: usize| k * tabs.min(STACKED) as f32;
+        let end = |i: usize| avail - strips(n - i);
+        for x in &mut b {
+            *x -= scroll;
+        }
+        // Tabs 0..left are in the left stack, right.. in the right one.
+        let left = (1..=n).take_while(|&i| b[i] <= strips(i)).count();
+        let right = (0..n).rev().take_while(|&i| b[i] >= end(i)).last();
+        let right = right.unwrap_or(n);
+        for (i, x) in b.iter_mut().enumerate() {
+            *x = if i < left {
+                strips((i + STACKED).saturating_sub(left.max(STACKED)))
+            } else if i > right {
+                avail - strips((right + STACKED).min(n) - i.min((right + STACKED).min(n)))
+            } else {
+                x.clamp(strips(i), end(i))
+            };
+        }
+        b
+    }
+
+    /// The width of one strip of a stack in a bar `avail` wide.
+    fn stack(&self, avail: f32) -> f32 {
+        self.stack_w.min(avail / (2 * STACKED + 2) as f32)
+    }
+
+    fn all_widths(&self) -> impl Iterator<Item = f32> + '_ {
+        (0..self.tabs.len()).map(|i| self.width(i))
+    }
+
+    /// The rectangles of all tabs inside `content`.
+    fn rects(&self, content: Rect) -> Vec<Rect> {
+        to_rects(&self.boundaries(self.all_widths(), content.w), content)
+    }
+
     /// Where tab `dragged` lands when released at `x`: the number of other
     /// tabs whose midpoint is left of the pointer.
     fn reorder_index(&self, dragged: usize, x: f32, content: Rect) -> usize {
-        let x = x - content.x + self.scroll_offset();
-        let mut new_index = 0;
-        let mut left = 0.0;
-        for i in 0..self.tabs.len() {
-            let w = self.width(i);
-            if i != dragged && left + w / 2.0 < x {
-                new_index += 1;
-            }
-            left += w;
-        }
-        new_index
+        self.rects(content)
+            .iter()
+            .enumerate()
+            .filter(|(i, r)| *i != dragged && r.x + r.w / 2.0 < x)
+            .count()
     }
 
     /// While a drag reorders: the dragged tab's index, its rectangle under
@@ -357,25 +441,12 @@ impl TabBar {
         }
         let target = self.reorder_index(d.index, d.x, content);
         let dw = self.width(d.index);
-        let mut rects = Vec::with_capacity(self.tabs.len());
-        let mut left = 0.0;
-        let mut slot = 0;
-        for i in 0..self.tabs.len() {
-            if i == d.index {
-                rects.push(Rect::default());
-                continue;
-            }
-            if slot == target {
-                left += dw;
-            }
-            rects.push(Rect::new(
-                content.x + left - self.scroll_offset(),
-                content.y,
-                self.width(i),
-                content.h,
-            ));
-            left += self.width(i);
-            slot += 1;
+        let mut order: Vec<usize> = (0..self.tabs.len()).filter(|&i| i != d.index).collect();
+        order.insert(target, d.index);
+        let b = self.boundaries(order.iter().map(|&i| self.width(i)), content.w);
+        let mut rects = vec![Rect::default(); self.tabs.len()];
+        for (i, r) in order.into_iter().zip(to_rects(&b, content)) {
+            rects[i] = r;
         }
         // The dragged tab keeps the offset at which it was grabbed.
         let orig = self.tab_rect(d.index, content)?;
@@ -385,17 +456,15 @@ impl TabBar {
         Some((d.index, dragged, rects))
     }
 
-    /// The rectangle of tab `index` inside `content`, given the scroll offset.
+    /// The rectangle of tab `index` inside `content`: a thin strip, or
+    /// without width, when the tab is in a stack.
     pub fn tab_rect(&self, index: usize, content: Rect) -> Option<Rect> {
-        self.tabs.get(index).map(|_| {
-            let left: f32 = (0..index).map(|i| self.width(i)).sum();
-            Rect::new(
-                content.x + left - self.scroll_offset(),
-                content.y,
-                self.width(index),
-                content.h,
-            )
-        })
+        self.rects(content).get(index).copied()
+    }
+
+    /// True if tab `index` has less room than it needs, in `rect`.
+    fn squeezed(&self, index: usize, rect: Rect) -> bool {
+        rect.w < self.width(index) - 0.5
     }
 
     /// What `pos` hits inside `content`: a tab body, a close area, or nothing.
@@ -403,43 +472,31 @@ impl TabBar {
         if !content.contains(pos) {
             return None;
         }
-        let x = pos.x - content.x + self.scroll_offset();
-        let mut left = 0.0;
-        for i in 0..self.tabs.len() {
-            let w = self.width(i);
-            if x >= left && x < left + w {
-                return Some(if x >= left + w - self.close_w && !self.tabs[i].no_close {
-                    TabHit::Close(i)
-                } else {
-                    TabHit::Tab(i)
-                });
-            }
-            left += w;
-        }
-        None
+        let rects = self.rects(content);
+        let i = rects
+            .iter()
+            .position(|r| pos.x >= r.x && pos.x < r.right())?;
+        let r = rects[i];
+        Some(
+            if pos.x >= r.right() - self.close_w && !self.tabs[i].no_close && !self.squeezed(i, r) {
+                TabHit::Close(i)
+            } else {
+                TabHit::Tab(i)
+            },
+        )
     }
 
     /// The position a tab dropped at window x `x` would take among all the
     /// tabs: the number of tabs whose midpoint is left of `x`.
     pub fn insertion_index(&self, x: f32, content: Rect) -> usize {
-        let x = x - content.x + self.scroll_offset();
-        let mut left = 0.0;
-        let mut n = 0;
-        for i in 0..self.tabs.len() {
-            let w = self.width(i);
-            if left + w / 2.0 < x {
-                n += 1;
-            }
-            left += w;
-        }
-        n
+        self.reorder_index(usize::MAX, x, content)
     }
 
     /// The window x of the boundary before tab `index` (`index == len` is the
     /// right end of the last tab), given the strip's `content` rectangle.
     pub fn boundary_x(&self, index: usize, content: Rect) -> f32 {
-        let left: f32 = (0..index.min(self.tabs.len())).map(|i| self.width(i)).sum();
-        (content.x + left - self.scroll_offset()).clamp(content.x, content.right())
+        let b = self.boundaries(self.all_widths(), content.w);
+        (content.x + b[index.min(self.tabs.len())]).min(content.right())
     }
 
     // ---- scrolling ----
@@ -458,7 +515,8 @@ impl TabBar {
         self.scroll.set(x.clamp(0.0, self.max_scroll()));
     }
 
-    /// Scroll so the selected tab is fully visible (no-op before layout).
+    /// Scroll so the selected tab is fully visible (no-op before layout), if
+    /// it is another one or the strip changed: the wheel may move it away.
     fn ensure_visible(&self) {
         let Some(sel) = self.tabs.iter().position(|t| t.selected) else {
             return;
@@ -467,8 +525,15 @@ impl TabBar {
         if vw <= 0.0 || self.widths.len() != self.tabs.len() {
             return;
         }
-        let left: f32 = (0..sel).map(|i| self.width(i)).sum();
-        let right = left + self.width(sel);
+        let now = Some((self.tabs[sel].id, sel, self.tabs.len(), vw));
+        if self.followed.replace(now) == now {
+            return;
+        }
+        // Next to the stacks, not under them.
+        let strips = |tabs: usize| self.stack(vw) * tabs.min(STACKED) as f32;
+        let left: f32 = self.all_widths().take(sel).sum();
+        let right = left + self.width(sel) + strips(self.tabs.len() - 1 - sel);
+        let left = left - strips(sel);
         let mut s = self.scroll.get();
         if left < s {
             s = left;
@@ -490,28 +555,35 @@ impl Widget for TabBar {
         self.close_w = cx.style.extra_f32("close_width").unwrap_or(18.0) * s;
         self.min_w = cx.style.extra_f32("tab_min_width").unwrap_or(80.0) * s;
         self.max_w = cx.style.extra_f32("tab_max_width").unwrap_or(240.0) * s;
+        self.stack_w = cx.style.extra_f32("tab_stack_width").unwrap_or(6.0) * s;
         self.radius = cx.style.extra_f32("tab_radius").unwrap_or(6.0) * s;
         let probe = cx.text.measure("Ag", &style);
         self.text_h = probe.h;
         self.tab_h = probe.h + 2.0 * pad_v;
         let chrome = 2.0 * self.pad_x + self.close_w;
-        self.widths.clear();
+        let desired: Vec<f32> = self
+            .tabs
+            .iter()
+            .map(|t| cx.text.measure(&t.title, &style).w + chrome)
+            .collect();
+        self.widths = desired
+            .iter()
+            .map(|w| w.min(self.max_w).max(self.min_w))
+            .collect();
+        let cap = width_cap(&self.widths, max.w, self.min_w);
         self.titles.clear();
-        for t in &self.tabs {
-            let full = cx.text.measure(&t.title, &style).w;
-            let desired = full + chrome;
-            let w = desired.clamp(self.min_w, self.max_w);
-            let title = if desired <= w {
+        for ((t, w), desired) in self.tabs.iter().zip(&mut self.widths).zip(desired) {
+            *w = w.min(cap);
+            let title = if desired <= *w {
                 t.title.clone()
             } else {
-                truncate(cx.text, &t.title, &style, w - chrome)
+                truncate(cx.text, &t.title, &style, *w - chrome)
             };
-            self.widths.push(w);
             self.titles.push(title);
         }
         self.cross_w = cx.text.measure("×", &style).w;
         self.dot_w = cx.text.measure("●", &style).w;
-        Size::new(self.content_width(), self.tab_h)
+        Size::new(self.content_width().min(max.w.max(0.0)), self.tab_h)
     }
 
     fn paint(&self, cx: &mut PaintCx<'_>) {
@@ -542,6 +614,10 @@ impl Widget for TabBar {
         // While reordering, the others make room and the dragged tab follows
         // the pointer (painted last, on top).
         let preview = self.reorder_preview(c);
+        let normal = match preview {
+            Some(_) => Vec::new(),
+            None => self.rects(c),
+        };
         let mut order: Vec<usize> = (0..self.tabs.len()).collect();
         if let Some((d, ..)) = preview {
             order.retain(|&i| i != d);
@@ -550,12 +626,9 @@ impl Widget for TabBar {
         for i in order {
             let rect = match &preview {
                 Some((_, _, rects)) => rects[i],
-                None => match self.tab_rect(i, c) {
-                    Some(r) => r,
-                    None => continue,
-                },
+                None => normal[i],
             };
-            if rect.right() <= c.x || rect.x >= c.right() {
+            if rect.w < 0.5 {
                 continue;
             }
             let dragging = preview.as_ref().is_some_and(|(d, ..)| *d == i);
@@ -574,6 +647,26 @@ impl Widget for TabBar {
                 });
                 cx.list.push(DrawCmd::PopClip);
             }
+            let squeezed = self.squeezed(i, rect);
+            if squeezed && rect.w <= self.stack(c.w) + 0.5 {
+                // In a stack: just a line.
+                let line = self.scale.max(1.0).round();
+                let x = rect.x + ((rect.w - line) / 2.0).round();
+                let inset = (rect.h * 0.2).round();
+                cx.list.push(DrawCmd::Rect {
+                    rect: Rect::new(x, rect.y + inset, line, rect.h - 2.0 * inset),
+                    color: if self.tabs[i].dirty {
+                        dirty_fg
+                    } else {
+                        fg.with_alpha(110)
+                    },
+                    radius: 0.0,
+                });
+                continue;
+            }
+            if squeezed {
+                cx.list.push(DrawCmd::PushClip(rect));
+            }
             let mut ts = st.clone();
             if self.tabs[i].transient {
                 ts.italic = true;
@@ -582,6 +675,10 @@ impl Widget for TabBar {
             if let Some(title) = self.titles.get(i) {
                 cx.list
                     .text(Point::new(rect.x + self.pad_x, ty), title.clone(), ts);
+            }
+            if squeezed {
+                cx.list.push(DrawCmd::PopClip);
+                continue;
             }
             let glyph = if hovered && !self.tabs[i].no_close {
                 Some(("×", self.cross_w, fg))

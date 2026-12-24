@@ -155,11 +155,14 @@ fn rects(ui: &mut Ui) -> Vec<(Rect, Rgba)> {
 #[test]
 fn layout_widths_min_max_and_truncation() {
     let long = "x".repeat(50);
-    let (mut ui, id) = setup(vec![
-        Tab::new(1, "a"),
-        Tab::new(2, long),
-        Tab::new(3, "medium title"),
-    ]);
+    let (mut ui, id) = setup_w(
+        500.0,
+        vec![
+            Tab::new(1, "a"),
+            Tab::new(2, long),
+            Tab::new(3, "medium title"),
+        ],
+    );
     let c = ui.content_rect(id).unwrap();
     assert_eq!(ui.rect(id).unwrap().h, TAB_H);
     // Short title clamps up to the minimum width.
@@ -346,10 +349,11 @@ fn wheel_scrolls_horizontally_and_clamps() {
         });
     }
     assert_eq!(bar(&ui, id).scroll_offset(), 400.0, "clamped at max");
-    // Scrolled tabs move left; the hit test follows the scroll offset.
+    // Scrolled tabs move left; the hit test follows the scroll offset. The
+    // first 18 px are the stack of the tabs that went out of view.
     let c = ui.content_rect(id).unwrap();
     assert_eq!(
-        bar(&ui, id).hit(Point::new(10.0, Y), c),
+        bar(&ui, id).hit(Point::new(30.0, Y), c),
         Some(TabHit::Tab(5))
     );
     // Scroll outside the strip is not handled.
@@ -367,7 +371,8 @@ fn selecting_a_tab_scrolls_it_into_view() {
     ui.widget_mut::<TabBar>(id).unwrap().select(9);
     relayout(&mut ui, 400.0, &Style);
     ui.paint();
-    assert_eq!(bar(&ui, id).scroll_offset(), 320.0);
+    // The last tab is a 6 px strip beside it.
+    assert_eq!(bar(&ui, id).scroll_offset(), 326.0);
     ui.widget_mut::<TabBar>(id).unwrap().select(10);
     relayout(&mut ui, 400.0, &Style);
     ui.paint();
@@ -665,4 +670,112 @@ fn primary_click_toggles_multi_selection_and_paints_it() {
         .collect();
     assert_eq!(bgs.len(), 2, "{bgs:?}");
     assert!(bgs.iter().any(|r| r.x < MIN_W) && bgs.iter().any(|r| r.x >= MIN_W));
+}
+
+fn tab_rects(ui: &Ui, id: NodeId) -> Vec<(f32, f32)> {
+    let c = ui.content_rect(id).unwrap();
+    (0..bar(ui, id).tabs().len())
+        .map(|i| bar(ui, id).tab_rect(i, c).unwrap())
+        .map(|r| (r.x, r.w))
+        .collect()
+}
+
+#[test]
+fn the_widest_tabs_shrink_first_down_to_the_minimum() {
+    let tabs = || {
+        vec![
+            Tab::new(1, "a"),
+            Tab::new(2, "x".repeat(50)),
+            Tab::new(3, "y".repeat(50)),
+        ]
+    };
+    // 80 + 240 + 240 = 560 fit.
+    let (ui, id) = setup_w(560.0, tabs());
+    assert_eq!(
+        tab_rects(&ui, id),
+        [(0.0, 80.0), (80.0, 240.0), (320.0, 240.0)]
+    );
+    // The two long ones share what the short one leaves.
+    let (mut ui, id) = setup_w(400.0, tabs());
+    assert_eq!(
+        tab_rects(&ui, id),
+        [(0.0, 80.0), (80.0, 160.0), (240.0, 160.0)]
+    );
+    // 160 - 38 = 122 px: 19 chars + "…" = 120 px.
+    assert_eq!(texts(&mut ui)[1].0, format!("{}…", "x".repeat(19)));
+    let (ui, id) = setup_w(240.0, tabs());
+    assert_eq!(
+        tab_rects(&ui, id),
+        [(0.0, 80.0), (80.0, 80.0), (160.0, 80.0)]
+    );
+}
+
+#[test]
+fn tabs_without_room_are_stacked_at_both_ends() {
+    let tabs: Vec<Tab> = (1..=20).map(|i| Tab::new(i, format!("t{i}"))).collect();
+    let (mut ui, id) = setup(tabs);
+    // At the start all of the stack is on the right: tabs 5, 6 and 7 as
+    // strips, the rest without width; tab 4 has what is left.
+    let r = tab_rects(&ui, id);
+    assert_eq!(r[..4], [0.0, 80.0, 160.0, 240.0].map(|x| (x, 80.0)));
+    assert_eq!(r[4], (320.0, 62.0));
+    assert_eq!(r[5..8], [(382.0, 6.0), (388.0, 6.0), (394.0, 6.0)]);
+    assert!(r[8..].iter().all(|r| *r == (400.0, 0.0)), "{r:?}");
+    assert_eq!(text_strings(&mut ui), ["t1", "t2", "t3", "t4", "t5"]);
+
+    // A tab in the middle: a stack on both sides, the tab fully visible.
+    ui.widget_mut::<TabBar>(id).unwrap().select(10);
+    relayout(&mut ui, 400.0, &Style);
+    ui.paint();
+    let r = tab_rects(&ui, id);
+    assert_eq!(r[9], (302.0, 80.0));
+    assert_eq!(r[10..13], [(382.0, 6.0), (388.0, 6.0), (394.0, 6.0)]);
+    assert_eq!(r[2..5], [(0.0, 6.0), (6.0, 6.0), (12.0, 6.0)]);
+    assert!(r[..2].iter().all(|r| *r == (0.0, 0.0)), "{r:?}");
+    // The strips are lines in the title colour, three on each side.
+    let lines = rects(&mut ui).iter().filter(|(r, _)| r.w == 1.0).count();
+    assert_eq!(lines, 6);
+    // The tabs always fill the bar without a gap.
+    for (a, b) in r.iter().zip(&r[1..]) {
+        assert_eq!(a.0 + a.1, b.0, "{r:?}");
+    }
+
+    // A strip can't be closed by a click, only selected; then it is in view.
+    let a = click(&mut ui, 397.0);
+    assert_eq!(cmds(&a), [("select_tab".to_string(), json!({"id": 13}))]);
+    ui.paint();
+    assert_eq!(tab_rects(&ui, id)[12].1, MIN_W);
+}
+
+#[test]
+fn the_wheel_may_move_the_selected_tab_into_a_stack() {
+    let mut tabs: Vec<Tab> = (1..=20).map(|i| Tab::new(i, format!("t{i}"))).collect();
+    tabs[0].selected = true;
+    let (mut ui, id) = setup(tabs);
+    ui.paint();
+    ui.dispatch(&Event::Scroll {
+        pos: Point::new(100.0, Y),
+        delta: Point::new(500.0, 0.0),
+    });
+    ui.paint();
+    assert_eq!(bar(&ui, id).scroll_offset(), 500.0);
+    // Selecting brings it back.
+    ui.widget_mut::<TabBar>(id).unwrap().select(2);
+    relayout(&mut ui, 400.0, &Style);
+    ui.paint();
+    assert_eq!(tab_rects(&ui, id)[1], (6.0, MIN_W));
+}
+
+#[test]
+fn a_tab_can_be_dragged_along_a_full_bar() {
+    let tabs: Vec<Tab> = (1..=20).map(|i| Tab::new(i, format!("t{i}"))).collect();
+    let (mut ui, _id) = setup(tabs);
+    down(&mut ui, 40.0, MouseButton::Left, 1);
+    move_to(&mut ui, 210.0);
+    ui.paint();
+    let a = up(&mut ui, 210.0, MouseButton::Left);
+    assert_eq!(
+        cmds(&a)[1],
+        ("move_tab".to_string(), json!({"id": 1, "index": 2}))
+    );
 }
