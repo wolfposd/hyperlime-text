@@ -28,7 +28,7 @@ mod run;
 mod select;
 mod system;
 
-pub use assets::{MAKE_BUILD, PYTHON_BUILD, RUST_BUILD, default_build_systems};
+pub use assets::{MAKE_BUILD, MAVEN_BUILD, PYTHON_BUILD, RUST_BUILD, default_build_systems};
 pub use errors::{BuildError, ErrorCursor, parse_errors, parse_errors_with_lines};
 pub use expand::{BuildContext, Platform, expand};
 pub use run::{BuildEvent, BuildHandle, BuildRunner};

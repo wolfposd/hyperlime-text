@@ -313,9 +313,14 @@ impl Session {
         }
         let ctx = self.build_context();
         if system.working_dir.is_none() {
-            system.working_dir = ctx
-                .folder
-                .as_ref()
+            // A project's tool runs where its keyfile is (`mvn` does not look
+            // for the `pom.xml` in the folders above), else in the folder.
+            let project = ctx.file.as_deref().and_then(|f| {
+                let folder = ctx.folder.as_deref().map(super::canon);
+                system.keyfile_dir(&super::canon(f), folder.as_deref())
+            });
+            system.working_dir = project
+                .or_else(|| ctx.folder.clone())
                 .map(|p| p.to_string_lossy().into_owned());
         }
         self.start_build(system, ctx);
@@ -603,5 +608,70 @@ impl Session {
         } else {
             err.message.clone()
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::paths::DataDirs;
+
+    /// A session on `file` of a two-module Maven project `shop`, with the
+    /// folder above the project open.
+    fn maven(file: &str) -> (tempfile::TempDir, PathBuf, Session) {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap().join("work");
+        std::fs::create_dir_all(root.join("shop/core")).unwrap();
+        for (name, text) in [
+            ("shop/pom.xml", "<project/>"),
+            ("shop/core/pom.xml", "<project/>"),
+            ("shop/core/App.java", "class App {}\n"),
+            ("shop/core/tool.py", "print(1)\n"),
+        ] {
+            std::fs::write(root.join(name), text).unwrap();
+        }
+        let s = Session::with_args(
+            DataDirs::at(t.path().join("data")),
+            &[root.join(file)],
+            std::slice::from_ref(&root),
+            false,
+        )
+        .unwrap();
+        (t, root, s)
+    }
+
+    #[test]
+    fn files_of_a_maven_project_build_with_maven() {
+        for (file, system) in [
+            ("shop/core/App.java", "Maven"),
+            ("shop/pom.xml", "Maven"),
+            ("shop/core/tool.py", "Python"),
+        ] {
+            let (_t, _, s) = maven(file);
+            let picked = s.pick_system().and_then(|b| b.name.as_deref());
+            assert_eq!(picked, Some(system), "{file}");
+        }
+    }
+
+    #[test]
+    fn a_build_with_keyfiles_runs_in_the_project_folder() {
+        let (_t, root, mut s) = maven("shop/core/App.java");
+        let print = if cfg!(windows) { "cd" } else { "pwd -P" };
+        let system = json!({ "name": "Where", "shell_cmd": print, "keyfiles": ["pom.xml"] });
+        let system = BuildSystem::from_value(&system).unwrap();
+        s.build.add_system(system, "test".into());
+        s.build_command(&json!({ "system": "Where" }));
+        for _ in 0..1000 {
+            s.poll_background();
+            if !s.build_state().is_running() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let lines = s.build_lines();
+        let got = std::fs::canonicalize(lines[0].trim());
+        assert_eq!(got.ok(), Some(root.join("shop")), "{lines:?}");
     }
 }

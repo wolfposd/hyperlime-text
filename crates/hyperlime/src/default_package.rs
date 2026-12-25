@@ -128,6 +128,10 @@ pub fn register(set: &mut PackageSet) {
                 include_bytes!("../../hl-build/assets/Make.sublime-build"),
             ),
             (
+                "Maven.sublime-build",
+                include_bytes!("../../hl-build/assets/Maven.sublime-build"),
+            ),
+            (
                 "Hyperlime.sublime-commands",
                 include_bytes!("../assets/Hyperlime/Hyperlime.sublime-commands"),
             ),

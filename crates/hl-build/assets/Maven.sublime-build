@@ -1,0 +1,25 @@
+{
+    // Hyperlime's default Maven build: compile the project (main and test
+    // classes) of the current file. It runs in the folder of the project's
+    // `pom.xml`: the outermost one inside the opened folder, so a project
+    // with several modules is built as a whole.
+    "name": "Maven",
+    // A shell command, because `mvn` is a `.cmd` script on Windows.
+    "shell_cmd": "mvn -B test-compile",
+    // Compiler errors look like `[ERROR] /p/src/App.java:[12,34] message`
+    // (`/C:/p/src/App.java` on Windows).
+    "file_regex": "^\\[ERROR\\]\\s+/?(?P<file>[A-Za-z]:[^:]+|/[^:]+):\\s?[\\[(](?P<line>\\d+),\\s?(?P<column>\\d+)[\\])]\\s*(?P<message>.*)$",
+    // Every file of a Maven project, except languages with their own build.
+    "selector": "- source.python - source.rust",
+    "keyfiles": ["pom.xml"],
+    "variants": [
+        { "name": "Test", "shell_cmd": "mvn -B test" },
+        {
+            "name": "Test current class",
+            "shell_cmd": "mvn -B test -Dtest=$file_base_name -Dsurefire.failIfNoSpecifiedTests=false"
+        },
+        { "name": "Package", "shell_cmd": "mvn -B package" },
+        { "name": "Install", "shell_cmd": "mvn -B install" },
+        { "name": "Clean", "shell_cmd": "mvn -B clean" },
+    ],
+}

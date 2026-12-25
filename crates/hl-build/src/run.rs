@@ -17,7 +17,9 @@
 use crate::expand::BuildContext;
 use crate::system::BuildSystem;
 use crate::{Error, Result};
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvError, Sender};
@@ -58,19 +60,22 @@ impl BuildRunner {
         for (key, value) in &sys.env {
             command.env(key, value);
         }
-        if let Some(path) = &sys.path {
-            // Prepend to the inherited PATH. Built by hand because
+        if !sys.env.iter().any(|(k, _)| k.eq_ignore_ascii_case("PATH")) || sys.path.is_some() {
+            // `path` goes before the inherited PATH. Built by hand because
             // `env::join_paths` rejects entries that already contain the
             // separator (the inherited PATH always does).
-            let mut joined = std::ffi::OsString::from(path);
-            if let Some(inherited) = std::env::var_os("PATH") {
-                joined.push(if cfg!(windows) { ";" } else { ":" });
-                joined.push(&inherited);
+            let inherited = std::env::var_os("PATH").unwrap_or_default();
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let inherited = with_tool_dirs(inherited, home.as_deref());
+            let mut joined = OsString::from(sys.path.as_deref().unwrap_or(""));
+            if !joined.is_empty() && !inherited.is_empty() {
+                joined.push(PATH_SEPARATOR);
             }
+            joined.push(&inherited);
             command.env("PATH", joined);
         }
         if let Some(dir) = &sys.working_dir {
-            command.current_dir(dir);
+            command.current_dir(plain_dir(dir));
         }
         command
             .stdin(Stdio::null())
@@ -222,6 +227,46 @@ impl Drop for BuildHandle {
     }
 }
 
+const PATH_SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
+
+/// `path` followed by the usual tool folders that exist and are not on it.
+/// An app started from the Dock or a desktop menu does not get the PATH of
+/// the user's shell, so `mvn` or `cargo` would not be found.
+fn with_tool_dirs(path: OsString, home: Option<&Path>) -> OsString {
+    if cfg!(windows) {
+        return path;
+    }
+    let system = ["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from);
+    let own = [
+        ".local/bin",
+        ".cargo/bin",
+        ".sdkman/candidates/java/current/bin",
+        ".sdkman/candidates/maven/current/bin",
+    ]
+    .into_iter()
+    .filter_map(|d| home.map(|h| h.join(d)));
+    let known: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let mut out = path;
+    for dir in system.into_iter().chain(own) {
+        if !known.contains(&dir) && dir.is_dir() {
+            if !out.is_empty() {
+                out.push(PATH_SEPARATOR);
+            }
+            out.push(dir);
+        }
+    }
+    out
+}
+
+/// `dir` without the `\\?\` of a canonical Windows path: `cmd.exe` cannot
+/// run in such a folder.
+fn plain_dir(dir: &str) -> &str {
+    match dir.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
+        _ => dir,
+    }
+}
+
 /// Builds the `Command` for an (already expanded) build system.
 fn build_command(sys: &BuildSystem) -> Result<Command> {
     if let Some(shell_cmd) = &sys.shell_cmd {
@@ -317,7 +362,27 @@ fn kill_tree_best_effort(pid: u32) {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::path::PathBuf;
+
+    #[test]
+    fn tool_folders_follow_the_inherited_path() {
+        let home = tempfile::tempdir().unwrap();
+        let cargo = home.path().join(".cargo/bin");
+        std::fs::create_dir_all(&cargo).unwrap();
+        let path = with_tool_dirs("/usr/bin".into(), Some(home.path()));
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(dirs[0], Path::new("/usr/bin"));
+        assert_eq!(dirs.contains(&cargo), !cfg!(windows));
+        // Folders that do not exist stay out, and nothing is added twice.
+        assert!(!dirs.contains(&home.path().join(".local/bin")));
+        assert_eq!(with_tool_dirs(path.clone(), Some(home.path())), path);
+    }
+
+    #[test]
+    fn a_canonical_windows_folder_loses_its_prefix() {
+        assert_eq!(plain_dir(r"\\?\C:\p"), r"C:\p");
+        assert_eq!(plain_dir(r"\\?\UNC\s\p"), r"\\?\UNC\s\p");
+        assert_eq!(plain_dir("/home/p"), "/home/p");
+    }
 
     fn ctx() -> BuildContext {
         BuildContext {

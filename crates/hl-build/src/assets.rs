@@ -11,12 +11,15 @@ pub const PYTHON_BUILD: &str = include_str!("../assets/Python.sublime-build");
 /// The generic Make build system (`assets/Make.sublime-build`).
 pub const MAKE_BUILD: &str = include_str!("../assets/Make.sublime-build");
 
-/// Hyperlime's built-in build systems: Rust, Python and Make, parsed.
+/// The default Maven build system (`assets/Maven.sublime-build`).
+pub const MAVEN_BUILD: &str = include_str!("../assets/Maven.sublime-build");
+
+/// Hyperlime's built-in build systems: Rust, Python, Make and Maven, parsed.
 ///
 /// The embedded files are compile-time constants covered by tests, so the
 /// `expect` cannot fire at runtime.
 pub fn default_build_systems() -> Vec<BuildSystem> {
-    [RUST_BUILD, PYTHON_BUILD, MAKE_BUILD]
+    [RUST_BUILD, PYTHON_BUILD, MAKE_BUILD, MAVEN_BUILD]
         .into_iter()
         .map(|text| BuildSystem::parse(text).expect("embedded .sublime-build assets are valid"))
         .collect()
@@ -29,9 +32,9 @@ mod tests {
     #[test]
     fn defaults_parse_and_are_sane() {
         let systems = default_build_systems();
-        assert_eq!(systems.len(), 3);
+        assert_eq!(systems.len(), 4);
         let names: Vec<_> = systems.iter().filter_map(|s| s.name.as_deref()).collect();
-        assert_eq!(names, vec!["Rust", "Python", "Make"]);
+        assert_eq!(names, vec!["Rust", "Python", "Make", "Maven"]);
 
         let rust = &systems[0];
         assert_eq!(rust.selector.as_deref(), Some("source.rust"));
@@ -90,6 +93,37 @@ mod tests {
             caps.name("message").unwrap().as_str(),
             "*** missing target.  Stop."
         );
+    }
+
+    #[test]
+    fn maven_errors_are_found_on_every_platform() {
+        let maven = BuildSystem::parse(MAVEN_BUILD).unwrap();
+        assert_eq!(maven.keyfiles, vec!["pom.xml"]);
+        let re = regex::Regex::new(maven.file_regex.as_deref().unwrap()).unwrap();
+        for (line, file, at) in [
+            (
+                "[ERROR] /p/my app/App.java:[12,34] cannot find symbol",
+                "/p/my app/App.java",
+                ("12", "34"),
+            ),
+            (
+                "[ERROR] /C:/p/App.java:[3,5] cannot find symbol",
+                "C:/p/App.java",
+                ("3", "5"),
+            ),
+            (
+                "[ERROR] /p/App.kt: (7, 1) cannot find symbol",
+                "/p/App.kt",
+                ("7", "1"),
+            ),
+        ] {
+            let caps = re.captures(line).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(&caps["file"], file);
+            assert_eq!((&caps["line"], &caps["column"]), at);
+            assert_eq!(&caps["message"], "cannot find symbol");
+        }
+        assert!(!re.is_match("[ERROR] COMPILATION ERROR : "));
+        assert!(!re.is_match("[INFO] Total time:  0.5 s"));
     }
 
     #[test]

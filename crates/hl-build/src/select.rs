@@ -17,7 +17,7 @@
 
 use crate::system::BuildSystem;
 use globset::{GlobBuilder, GlobMatcher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Callback deciding whether a scope selector matches a scope: called as
 /// `scope_matches(selector, scope)` and expected to return whether `scope`
@@ -71,6 +71,28 @@ impl BuildSystem {
         }
         true
     }
+
+    /// The folder to run in when the system names `keyfiles` but no
+    /// `working_dir`: the outermost folder with a keyfile from `file` up to
+    /// `folder` (the opened folder), so a project of several modules is built
+    /// as a whole. If there is none, the nearest one above `folder`.
+    pub fn keyfile_dir(&self, file: &Path, folder: Option<&Path>) -> Option<PathBuf> {
+        let matchers = matchers(&self.keyfiles);
+        let mut inside = None;
+        for dir in file.ancestors().skip(1) {
+            let is_inside = folder.is_some_and(|f| dir.starts_with(f));
+            if !is_inside && inside.is_some() {
+                break;
+            }
+            if has_match(&matchers, dir) {
+                if !is_inside {
+                    return Some(dir.to_path_buf());
+                }
+                inside = Some(dir.to_path_buf());
+            }
+        }
+        inside
+    }
 }
 
 /// Compiles one glob. `*` does not cross `/`.
@@ -113,24 +135,27 @@ fn matches_file_patterns(patterns: &[String], file: &Path) -> bool {
 /// Whether any keyfile glob matches a name in `file`'s directory or any
 /// ancestor directory.
 fn keyfile_present(keyfiles: &[String], file: &Path) -> bool {
-    let matchers: Vec<GlobMatcher> = keyfiles.iter().filter_map(|k| matcher(k)).collect();
+    let matchers = matchers(keyfiles);
+    file.ancestors().skip(1).any(|d| has_match(&matchers, d))
+}
+
+/// Compiles the globs, leaving out invalid ones.
+fn matchers(patterns: &[String]) -> Vec<GlobMatcher> {
+    patterns.iter().filter_map(|k| matcher(k)).collect()
+}
+
+/// Whether a name in `dir` matches one of `matchers`.
+fn has_match(matchers: &[GlobMatcher], dir: &Path) -> bool {
     if matchers.is_empty() {
         return false;
     }
-    let mut dir = file.parent();
-    while let Some(d) = dir {
-        if let Ok(entries) = std::fs::read_dir(d) {
-            for entry in entries.filter_map(|e| e.ok()) {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if matchers.iter().any(|m| m.is_match(&*name)) {
-                    return true;
-                }
-            }
-        }
-        dir = d.parent();
-    }
-    false
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.filter_map(|e| e.ok()).any(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            matchers.iter().any(|m| m.is_match(&*name))
+        })
+    })
 }
 
 #[cfg(test)]
@@ -205,6 +230,26 @@ mod tests {
         assert!(!make.matches(Some(Path::new("/tmp/lonely.c")), None, &sel));
         // No file: keyfiles cannot be checked.
         assert!(!make.matches(None, None, &sel));
+    }
+
+    #[test]
+    fn keyfile_dir_is_the_whole_project_inside_the_opened_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = root.join("shop/core/src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(root.join("shop/pom.xml"), "").unwrap();
+        std::fs::write(root.join("shop/core/pom.xml"), "").unwrap();
+        let file = src.join("App.java");
+        let maven = system(json!({ "keyfiles": ["pom.xml"] }));
+        let at = |folder: &Path| maven.keyfile_dir(&file, Some(folder));
+        // The folder above the project, the project, one module, its sources.
+        assert_eq!(at(root), Some(root.join("shop")));
+        assert_eq!(at(&root.join("shop")), Some(root.join("shop")));
+        assert_eq!(at(&root.join("shop/core")), Some(root.join("shop/core")));
+        assert_eq!(at(&src), Some(root.join("shop/core")));
+        let none = system(json!({}));
+        assert_eq!(none.keyfile_dir(&file, Some(root)), None);
     }
 
     #[test]

@@ -64,7 +64,7 @@ it and ship it.
 - Sidebar with project folders, `.gitignore`-aware
 - `.sublime-project` files, workspaces and **hot exit**: unsaved work survives
   a restart
-- Build systems (⌘B) with an output panel and error navigation (F4)
+- Build systems (⌘B) for Rust, Python, Make and Maven, with an output panel and error navigation (F4)
 - Native macOS menu bar, plus context menus for editor, tabs and sidebar
 
 ### Look and feel
