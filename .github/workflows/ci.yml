@@ -15,6 +15,8 @@ jobs:
   check:
     name: check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # Usually 4 to 6 minutes, about 11 without a cache: stop a hung test early.
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -40,6 +42,7 @@ jobs:
   plugin-host:
     name: plugin host (Python ${{ matrix.python }})
     runs-on: ubuntu-22.04
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -58,6 +61,7 @@ jobs:
   deny:
     name: cargo-deny
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
